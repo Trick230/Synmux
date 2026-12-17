@@ -1,0 +1,103 @@
+// Where the command-line tools are, and how to start one without a console window.
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Clone, Debug)]
+pub struct Tools {
+    pub ffmpeg: PathBuf,
+    pub mkvmerge: PathBuf,
+    pub mkvextract: PathBuf,
+    pub x264: PathBuf,
+    pub x265: PathBuf,
+    pub svtav1: PathBuf,
+    pub nvencc: PathBuf,
+    pub qaac: PathBuf,
+    pub opusenc: PathBuf,
+}
+
+fn exe(dir: &Path, sub: &str, name: &str) -> PathBuf {
+    let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    dir.join(sub).join(file)
+}
+
+impl Tools {
+    /// The tools in `dir`, laid out as the old C++ app had them.
+    pub fn at(dir: &Path) -> Tools {
+        Tools {
+            ffmpeg: exe(dir, "ffmpeg", "ffmpeg"),
+            mkvmerge: exe(dir, "mkvtools", "mkvmerge"),
+            mkvextract: exe(dir, "mkvtools", "mkvextract"),
+            x264: exe(dir, "Video/x264", "x264"),
+            x265: exe(dir, "Video/x265", "x265"),
+            svtav1: exe(dir, "Video/Av1", "SvtAv1EncApp"),
+            nvencc: exe(dir, "Video/NVEncC", "NVEncC64"),
+            qaac: exe(dir, "Audio/qaac", "qaac64"),
+            opusenc: exe(dir, "Audio/opus", "opusenc"),
+        }
+    }
+
+    /// First existing of $SYNMUX_TOOLS, <exe dir>/tools, then runtime/tools of any ancestor of the exe.
+    pub fn find() -> Tools {
+        if let Some(d) = std::env::var_os("SYNMUX_TOOLS").map(PathBuf::from).filter(|d| d.is_dir()) {
+            return Tools::at(&d);
+        }
+        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
+        let beside = exe_dir.join("tools");
+        if beside.is_dir() {
+            return Tools::at(&beside);
+        }
+        for a in exe_dir.ancestors() {
+            let d = a.join("runtime").join("tools");
+            if d.is_dir() {
+                return Tools::at(&d);
+            }
+        }
+        Tools::at(&beside)
+    }
+
+    /// Names (file names) of the tools that are not there.
+    pub fn missing(&self) -> Vec<String> {
+        [&self.ffmpeg, &self.mkvmerge, &self.mkvextract, &self.x264, &self.x265, &self.svtav1, &self.nvencc, &self.qaac, &self.opusenc]
+            .iter()
+            .filter(|p| !p.exists())
+            .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+            .collect()
+    }
+
+    /// The subset of `missing` without which no job can run (the encoders are checked per job).
+    pub fn missing_required(&self) -> Vec<String> {
+        [&self.ffmpeg, &self.mkvmerge, &self.mkvextract]
+            .iter()
+            .filter(|p| !p.exists())
+            .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+            .collect()
+    }
+
+    /// The same tools with absolute paths, so they still resolve when a child runs in another folder.
+    pub fn absolute(&self) -> Tools {
+        let a = |p: &PathBuf| std::path::absolute(p).unwrap_or_else(|_| p.clone());
+        Tools {
+            ffmpeg: a(&self.ffmpeg),
+            mkvmerge: a(&self.mkvmerge),
+            mkvextract: a(&self.mkvextract),
+            x264: a(&self.x264),
+            x265: a(&self.x265),
+            svtav1: a(&self.svtav1),
+            nvencc: a(&self.nvencc),
+            qaac: a(&self.qaac),
+            opusenc: a(&self.opusenc),
+        }
+    }
+}
+
+/// A command that opens no console window.
+pub fn command(exe: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    c
+}

@@ -1,0 +1,246 @@
+// What the window and the pipeline share: the files, their tracks, the options and a job's state.
+// No GUI code and no process code in here.
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Video,
+    Audio,
+    Subtitle,
+}
+
+/// Colour as CICP code points (what every encoder understands); None: untagged.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Color {
+    pub primaries: Option<u8>,
+    pub transfer: Option<u8>,
+    pub matrix: Option<u8>,
+    pub full_range: bool,
+    pub rgb: bool,
+    pub mastering: Option<Mastering>,
+    pub cll: Option<(u32, u32)>, // MaxCLL, MaxFALL
+}
+
+/// Mastering display: chromaticities (x, y) and luminance in cd/m2.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mastering {
+    pub r: (f64, f64),
+    pub g: (f64, f64),
+    pub b: (f64, f64),
+    pub white: (f64, f64),
+    pub min: f64,
+    pub max: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VideoInfo {
+    pub width: u32,
+    pub height: u32,
+    pub fps: Option<(u32, u32)>, // exact, 24000/1001 for 23.98
+    pub dar: Option<(u32, u32)>, // only when the pixels are not square
+    pub interlaced: bool,
+    pub color: Color,
+    pub dovi_profile: Option<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Track {
+    pub kind: Kind,
+    /// ffmpeg's stream index in `file`.
+    pub index: u32,
+    /// mkvmerge's track id in `file`; None: mkvmerge cannot read this track (it goes through ffmpeg first).
+    pub mkv_id: Option<u32>,
+    /// None: a track of the job's source; Some: an external file's only track used.
+    pub file: Option<PathBuf>,
+    pub codec: String, // ffmpeg's short name: hevc, h264, av1, aac, subrip, hdmv_pgs_subtitle ...
+    pub lang: String,  // ISO 639-2 or BCP 47, "und" when unknown
+    pub title: String,
+    pub channels: u32, // audio only, else 0
+    pub default: bool,
+    pub forced: bool,
+    pub video: Option<VideoInfo>,
+    /// The track's own length in seconds, 0 when unknown.
+    pub duration: f64,
+    /// Goes to the output.
+    pub keep: bool,
+}
+
+/// A source as probed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Media {
+    pub path: PathBuf,
+    pub matroska: bool,
+    pub duration: f64, // seconds, 0 when unknown
+    pub start: f64,    // the container's start time in seconds
+    pub tracks: Vec<Track>,
+    pub attachments: usize,
+    pub chapters: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Encodes and muxes; with both codecs on Copy it only muxes.
+    Convert,
+    /// Writes each kept track to its own file.
+    Extract,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoCodec {
+    Copy,
+    X264,
+    X265,
+    SvtAv1,
+    NvencAv1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioCodec {
+    Copy,
+    Opus,
+    Aac,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Container {
+    Mkv,
+    Mp4,
+}
+
+const X26X_PRESETS: &[&str] =
+    &["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow", "placebo"];
+const SVT_PRESETS: &[&str] = &["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"];
+const NVENC_PRESETS: &[&str] = &["P1", "P2", "P3", "P4", "P5", "P6", "P7"];
+
+impl VideoCodec {
+    pub const ALL: [VideoCodec; 5] =
+        [VideoCodec::Copy, VideoCodec::X264, VideoCodec::X265, VideoCodec::SvtAv1, VideoCodec::NvencAv1];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoCodec::Copy => "Copy",
+            VideoCodec::X264 => "H.264 (x264)",
+            VideoCodec::X265 => "HEVC (x265)",
+            VideoCodec::SvtAv1 => "AV1 (SVT-AV1)",
+            VideoCodec::NvencAv1 => "AV1 (NVENC)",
+        }
+    }
+
+    pub fn presets(self) -> &'static [&'static str] {
+        match self {
+            VideoCodec::Copy => &[],
+            VideoCodec::X264 | VideoCodec::X265 => X26X_PRESETS,
+            VideoCodec::SvtAv1 => SVT_PRESETS,
+            VideoCodec::NvencAv1 => NVENC_PRESETS,
+        }
+    }
+
+    /// The choices an encoder starts with.
+    pub fn defaults(self) -> VideoOptions {
+        let (quality, preset, ten_bit) = match self {
+            VideoCodec::Copy => (0, 0, false),
+            VideoCodec::X264 => (18, 6, false),
+            VideoCodec::X265 => (20, 6, true),
+            VideoCodec::SvtAv1 => (28, 4, true),
+            VideoCodec::NvencAv1 => (28, 6, true),
+        };
+        VideoOptions { quality, preset, ten_bit, extra: String::new() }
+    }
+
+    /// The quality scale (lower is better) the encoder takes.
+    pub fn quality_range(self) -> (i32, i32) {
+        match self {
+            VideoCodec::SvtAv1 => (1, 70),
+            VideoCodec::NvencAv1 => (1, 63),
+            _ => (1, 51),
+        }
+    }
+}
+
+impl AudioCodec {
+    pub const ALL: [AudioCodec; 3] = [AudioCodec::Copy, AudioCodec::Opus, AudioCodec::Aac];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AudioCodec::Copy => "Copy",
+            AudioCodec::Opus => "Opus",
+            AudioCodec::Aac => "AAC (qaac)",
+        }
+    }
+}
+
+/// Stereo bitrates offered, kb/s; other layouts scale from it.
+pub const BITRATES: [u32; 6] = [96, 128, 160, 192, 256, 320];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoOptions {
+    pub quality: i32,
+    pub preset: usize, // index into VideoCodec::presets
+    pub ten_bit: bool,
+    pub extra: String, // more encoder arguments, split like a shell does (quotes)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Options {
+    pub mode: Mode,
+    pub video: VideoCodec,
+    /// One set per encoder, in VideoCodec::ALL order, so switching encoders keeps each one's choices.
+    pub video_options: [VideoOptions; 5],
+    pub audio: AudioCodec,
+    pub bitrate: u32, // stereo, kb/s
+    pub container: Container,
+    pub out_dir: String, // empty: next to each source
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            mode: Mode::Convert,
+            video: VideoCodec::Copy,
+            video_options: VideoCodec::ALL.map(VideoCodec::defaults),
+            audio: AudioCodec::Copy,
+            bitrate: 160,
+            container: Container::Mkv,
+            out_dir: String::new(),
+        }
+    }
+}
+
+impl Options {
+    fn slot(&self) -> usize {
+        VideoCodec::ALL.iter().position(|c| *c == self.video).unwrap_or(0)
+    }
+
+    pub fn vo(&self) -> &VideoOptions {
+        &self.video_options[self.slot()]
+    }
+
+    pub fn vo_mut(&mut self) -> &mut VideoOptions {
+        let i = self.slot();
+        &mut self.video_options[i]
+    }
+}
+
+/// One source in the list: what it has and what is kept of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Job {
+    pub media: Media, // external tracks are appended to media.tracks, with `file` set
+    pub keep_chapters: bool,
+    pub keep_attachments: bool,
+}
+
+/// Where a job is. The pipeline writes it, the window reads it.
+#[derive(Clone, Debug)]
+pub enum State {
+    Waiting,
+    Running { stage: String, progress: f32, fps: f32, started: Instant },
+    /// `note`: what could not be kept (empty: nothing to say).
+    Done { output: PathBuf, seconds: u32, note: String },
+    Failed { error: String },
+    Cancelled,
+}
+
+pub fn stem(p: &Path) -> String {
+    p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
