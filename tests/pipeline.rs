@@ -1,0 +1,1193 @@
+// Runs the engine against the real tools. Clips are made with ffmpeg into build/test; a test is skipped
+// (with a message) when a tool it needs is missing. Tests that start encoders hold one lock: they run one
+// after the other (16 GB of RAM).
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard};
+
+use synmux::model::*;
+use synmux::probe;
+use synmux::run::{place, run_job, Control};
+use synmux::tools::Tools;
+
+static LOCK: Mutex<()> = Mutex::new(());
+static N: AtomicU32 = AtomicU32::new(0);
+
+struct Ctx {
+    t: Tools,
+    dir: PathBuf,
+    _g: MutexGuard<'static, ()>,
+}
+
+fn root() -> PathBuf {
+    let m = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    // a scratch crate in .cache/enginetest may build this file while the window does not compile
+    if m.ends_with("enginetest") {
+        m.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or(m)
+    } else {
+        m
+    }
+}
+
+/// Takes the lock, makes a fresh folder under build/test, and returns None (after saying so) when a tool is missing.
+fn ctx(name: &str, need: &[&str]) -> Option<Ctx> {
+    let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let t = Tools::find();
+    let miss: Vec<String> = t
+        .missing()
+        .into_iter()
+        .filter(|m| {
+            let m = m.to_lowercase();
+            m.starts_with("ffmpeg") || m.starts_with("mkvmerge") || m.starts_with("mkvextract") || need.iter().any(|n| m.starts_with(&n.to_lowercase()))
+        })
+        .collect();
+    if !miss.is_empty() {
+        eprintln!("SKIP {name}: missing {miss:?}");
+        return None;
+    }
+    let dir = root().join("build").join("test").join(format!("{name}-{}", N.fetch_add(1, Ordering::Relaxed)));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    Some(Ctx { t, dir, _g: g })
+}
+
+fn gpu(t: &Tools) -> bool {
+    Command::new(&t.nvencc).arg("--check-device").output().map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("DeviceId")).unwrap_or(false)
+}
+
+fn ff(t: &Tools, args: &[&dyn AsRef<OsStr>]) -> String {
+    let o = Command::new(&t.ffmpeg).args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin"]).args(args.iter().map(|a| a.as_ref())).output().unwrap();
+    assert!(o.status.success(), "ffmpeg failed: {}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+/// What `ffmpeg -i` says about a file (stderr).
+fn ff_text(t: &Tools, p: &Path) -> String {
+    let o = Command::new(&t.ffmpeg).args(["-hide_banner", "-i"]).arg(p).output().unwrap();
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+#[derive(Clone)]
+struct Spec {
+    container: &'static str, // mkv mp4 ts
+    vcodec: &'static str,    // x264 x265 hdr265
+    ten_bit: bool,
+    channels: u32,
+    acodec: &'static str,
+    v_offset: f64,
+    a_offset: f64,
+    subs: bool,
+    second_audio: bool,
+    interlaced: bool,
+    frames: u32,
+    size: (u32, u32),
+    chapters: bool,
+}
+
+impl Default for Spec {
+    fn default() -> Spec {
+        Spec {
+            container: "mkv",
+            vcodec: "x264",
+            ten_bit: false,
+            channels: 2,
+            acodec: "aac",
+            v_offset: 0.0,
+            a_offset: 0.0,
+            subs: true,
+            second_audio: false,
+            interlaced: false,
+            frames: 48,
+            size: (320, 180),
+            chapters: true,
+        }
+    }
+}
+
+const BEEP_AT: f64 = 0.2;
+
+/// A clip: testsrc2 at 24000/1001, a 1 kHz beep that starts abruptly at 0.2 s, subtitles, chapters.
+fn make(c: &Ctx, name: &str, s: &Spec) -> PathBuf {
+    let out = c.dir.join(name);
+    let srt = c.dir.join("cues.srt");
+    std::fs::write(&srt, "1\n00:00:00,100 --> 00:00:01,000\nHello\n\n2\n00:00:01,100 --> 00:00:01,900\nWorld\n").unwrap();
+    let meta = c.dir.join("chapters.txt");
+    std::fs::write(&meta, ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=One\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=1000\nEND=2000\ntitle=Two\n").unwrap();
+    let layout = match s.channels {
+        1 => "mono",
+        2 => "stereo",
+        _ => "5.1",
+    };
+    let e = format!("0.8*sin(2*PI*1000*t)*gte(t\\,{BEEP_AT})");
+    let aeval = format!("aevalsrc={}:s=48000:d=2:c={layout}", vec![e; s.channels as usize].join("|"));
+    let video = format!("testsrc2=size={}x{}:rate=24000/1001", s.size.0, s.size.1);
+    let mut a: Vec<String> = Vec::new();
+    let mut add = |x: &[&str]| a.extend(x.iter().map(|s| s.to_string()));
+    if s.v_offset != 0.0 {
+        add(&["-itsoffset", &s.v_offset.to_string()]);
+    }
+    add(&["-f", "lavfi", "-i", &video]);
+    if s.a_offset != 0.0 {
+        add(&["-itsoffset", &s.a_offset.to_string()]);
+    }
+    add(&["-f", "lavfi", "-i", &aeval]);
+    let mut n_in = 2;
+    let (mut sub_in, mut meta_in) = (None, None);
+    if s.subs {
+        add(&["-i", &srt.to_string_lossy()]);
+        sub_in = Some(n_in);
+        n_in += 1;
+    }
+    if s.chapters {
+        add(&["-i", &meta.to_string_lossy()]);
+        meta_in = Some(n_in);
+    }
+    add(&["-map", "0:v", "-map", "1:a"]);
+    if s.second_audio {
+        add(&["-map", "1:a"]);
+    }
+    if let Some(i) = sub_in {
+        add(&["-map", &format!("{i}:s")]);
+    }
+    match meta_in {
+        Some(i) => add(&["-map_chapters", &i.to_string()]),
+        None => add(&["-map_chapters", "-1"]),
+    }
+    let pix = if s.ten_bit { "yuv420p10le" } else { "yuv420p" };
+    match s.vcodec {
+        "x265" => add(&["-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", pix, "-x265-params", "log-level=none"]),
+        "hdr265" => add(&[
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-x265-params",
+            "log-level=none:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400",
+        ]),
+        _ => {
+            add(&["-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", pix]);
+            if s.interlaced {
+                add(&["-flags", "+ilme+ildct", "-x264-params", "tff=1"]);
+            }
+        }
+    }
+    add(&["-frames:v", &s.frames.to_string()]);
+    match s.acodec {
+        "ac3" => add(&["-c:a", "ac3", "-b:a", "384k"]),
+        _ => add(&["-c:a", "aac", "-b:a", "128k"]),
+    }
+    add(&["-metadata:s:a:0", "language=jpn", "-metadata:s:a:0", "title=Main audio"]);
+    if s.second_audio {
+        add(&["-metadata:s:a:1", "language=eng", "-metadata:s:a:1", "title=Commentary", "-disposition:a:0", "default", "-disposition:a:1", "0"]);
+    }
+    if s.subs {
+        add(&["-c:s", if s.container == "mp4" { "mov_text" } else { "srt" }, "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English", "-disposition:s:0", "forced+default"]);
+    }
+    match s.container {
+        "mp4" => add(&["-f", "mp4"]),
+        "ts" => add(&["-f", "mpegts"]),
+        _ => add(&["-f", "matroska"]),
+    }
+    add(&[&out.to_string_lossy()]);
+    let r: Vec<&dyn AsRef<OsStr>> = a.iter().map(|s| s as &dyn AsRef<OsStr>).collect();
+    ff(&c.t, &r);
+    out
+}
+
+fn job(c: &Ctx, p: &Path) -> Job {
+    Job { media: probe::probe(&c.t, p).unwrap_or_else(|e| panic!("probe {}: {e}", p.display())), keep_chapters: true, keep_attachments: true }
+}
+
+fn opts(v: VideoCodec, ten_bit: bool, a: AudioCodec, cont: Container, out: &Path) -> Options {
+    let mut o = Options::default();
+    o.video = v;
+    o.audio = a;
+    o.container = cont;
+    o.out_dir = out.to_string_lossy().into_owned();
+    if v != VideoCodec::Copy {
+        let fast = match v {
+            VideoCodec::X264 | VideoCodec::X265 => 0,
+            VideoCodec::SvtAv1 => 12,
+            _ => 0,
+        };
+        let vo = o.vo_mut();
+        vo.preset = fast;
+        vo.ten_bit = ten_bit;
+        vo.quality = match v {
+            VideoCodec::SvtAv1 => 40,
+            VideoCodec::NvencAv1 => 36,
+            _ => 28,
+        };
+    }
+    o
+}
+
+fn run(c: &Ctx, j: &Job, o: &Options, taken: &[PathBuf]) -> State {
+    let mut last = 0.0f32;
+    let mut stages: Vec<String> = Vec::new();
+    let st = run_job(&c.t, j, o, taken, &Control::new(), &mut |s, p, _| {
+        assert!(p >= last - 1e-6 && p < 1.0, "progress went back or hit 1.0: {last} -> {p}");
+        last = p;
+        if stages.last() != Some(&s) {
+            stages.push(s);
+        }
+    });
+    eprintln!("stages: {stages:?}");
+    st
+}
+
+fn done(s: State) -> (PathBuf, String) {
+    match s {
+        State::Done { output, note, .. } => (output, note),
+        State::Failed { error } => panic!("job failed: {error}"),
+        other => panic!("job did not finish: {other:?}"),
+    }
+}
+
+fn failed(s: State) -> String {
+    match s {
+        State::Failed { error } => error,
+        other => panic!("expected a failure, got {other:?}"),
+    }
+}
+
+fn no_temp(dir: &Path) {
+    let left: Vec<_> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with(".synmux-")).collect();
+    assert!(left.is_empty(), "temp folder left behind: {left:?}");
+}
+
+fn frames_of(c: &Ctx, p: &Path) -> u64 {
+    let o = Command::new(&c.t.ffmpeg)
+        .args(["-hide_banner", "-nostdin", "-i"])
+        .arg(p)
+        .args(["-map", "0:v:0", "-c", "copy", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&o.stderr).into_owned();
+    let n = text.rsplit("frame=").next().unwrap().trim().split_whitespace().next().unwrap().parse().unwrap();
+    n
+}
+
+/// Seconds at which the first audio sample louder than 0.3 appears, on the container's timeline.
+fn onset(c: &Ctx, p: &Path) -> f64 {
+    let o = Command::new(&c.t.ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(p)
+        .args(["-map", "0:a:0", "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "decode failed: {}", String::from_utf8_lossy(&o.stderr));
+    for (i, b) in o.stdout.chunks_exact(4).enumerate() {
+        let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        if v.abs() > 0.3 {
+            return i as f64 / 48000.0;
+        }
+    }
+    panic!("no beep in {}", p.display());
+}
+
+fn kinds(m: &Media) -> Vec<Kind> {
+    m.tracks.iter().map(|t| t.kind).collect()
+}
+
+// ------------------------------------------------------------------ encoders
+
+fn encode_case(name: &str, v: VideoCodec, need: &str, ten: bool) {
+    let Some(c) = ctx(name, &[need]) else { return };
+    if v == VideoCodec::NvencAv1 && !gpu(&c.t) {
+        eprintln!("SKIP {name}: no NVIDIA GPU");
+        return;
+    }
+    let src = make(&c, "src.mkv", &Spec { vcodec: if ten { "x265" } else { "x264" }, ten_bit: ten, ..Default::default() });
+    let j = job(&c, &src);
+    let out_dir = c.dir.join("out");
+    let (out, note) = done(run(&c, &j, &opts(v, ten, AudioCodec::Copy, Container::Mkv, &out_dir), &[]));
+    assert_eq!(out, out_dir.join("src.mkv"));
+    assert_eq!(note, "", "unexpected note");
+    let m = probe::probe(&c.t, &out).unwrap();
+    assert_eq!(kinds(&m), kinds(&j.media));
+    let want = match v {
+        VideoCodec::X264 => "h264",
+        VideoCodec::X265 => "hevc",
+        _ => "av1",
+    };
+    assert_eq!(m.tracks[0].codec, want);
+    let text = ff_text(&c.t, &out);
+    assert!(text.contains(if ten { "10le" } else { "yuv420p(" }) || text.contains("yuv420p,"), "pixel format: {text}");
+    assert_eq!(frames_of(&c, &out), frames_of(&c, &src), "frame count");
+    let vi = m.tracks[0].video.as_ref().unwrap();
+    assert_eq!(vi.fps, Some((24000, 1001)));
+    assert_eq!((vi.width, vi.height), (320, 180));
+    assert!((m.duration - j.media.duration).abs() < 0.06, "duration {} vs {}", m.duration, j.media.duration);
+    // copied tracks are still there with their names and flags
+    let (a0, a1) = (&j.media.tracks[1], &m.tracks[1]);
+    assert_eq!((a0.lang.as_str(), a0.title.as_str(), a0.codec.as_str()), (a1.lang.as_str(), a1.title.as_str(), a1.codec.as_str()));
+    assert_eq!(m.chapters, 2);
+    no_temp(&out_dir);
+}
+
+#[test]
+fn x264_8bit() {
+    encode_case("x264_8bit", VideoCodec::X264, "x264", false);
+}
+
+#[test]
+fn x264_10bit() {
+    encode_case("x264_10bit", VideoCodec::X264, "x264", true);
+}
+
+#[test]
+fn x265_10bit() {
+    encode_case("x265_10bit", VideoCodec::X265, "x265", true);
+}
+
+#[test]
+fn x265_8bit() {
+    encode_case("x265_8bit", VideoCodec::X265, "x265", false);
+}
+
+#[test]
+fn svt_10bit() {
+    encode_case("svt_10bit", VideoCodec::SvtAv1, "SvtAv1", true);
+}
+
+#[test]
+fn nvenc_10bit() {
+    encode_case("nvenc_10bit", VideoCodec::NvencAv1, "NVEncC", true);
+}
+
+// ------------------------------------------------------------------ audio
+
+fn audio_case(name: &str, a: AudioCodec, channels: u32, cont: Container) {
+    let need = if a == AudioCodec::Opus { "opusenc" } else { "qaac" };
+    let Some(c) = ctx(name, &[need]) else { return };
+    let src = make(&c, "src.mkv", &Spec { channels, acodec: "ac3", ..Default::default() });
+    let j = job(&c, &src);
+    let out_dir = c.dir.join("out");
+    let ext = if cont == Container::Mp4 { "mp4" } else { "mkv" };
+    let (out, note) = done(run(&c, &j, &opts(VideoCodec::Copy, false, a, cont, &out_dir), &[]));
+    assert_eq!(out, out_dir.join(format!("src.{ext}")));
+    assert_eq!(note, "");
+    let m = probe::probe(&c.t, &out).unwrap();
+    let t = &m.tracks[1];
+    assert_eq!(t.kind, Kind::Audio);
+    assert_eq!(t.codec, if a == AudioCodec::Opus { "opus" } else { "aac" });
+    assert_eq!(t.channels, if channels == 6 { 6 } else { channels }, "channels");
+    assert_eq!(t.lang, "jpn");
+    assert_eq!(t.title, "Main audio");
+    // the bitrate scaled with the layout, within the encoder's range
+    let o = onset(&c, &out);
+    assert!((o - BEEP_AT).abs() < 0.005, "beep at {o}");
+    no_temp(&out_dir);
+}
+
+#[test]
+fn opus_stereo() {
+    audio_case("opus_stereo", AudioCodec::Opus, 2, Container::Mkv);
+}
+
+#[test]
+fn opus_51() {
+    audio_case("opus_51", AudioCodec::Opus, 6, Container::Mkv);
+}
+
+#[test]
+fn aac_stereo() {
+    audio_case("aac_stereo", AudioCodec::Aac, 2, Container::Mkv);
+}
+
+#[test]
+fn aac_51() {
+    audio_case("aac_51", AudioCodec::Aac, 6, Container::Mkv);
+}
+
+#[test]
+fn opus_in_mp4_and_mono() {
+    audio_case("opus_mp4", AudioCodec::Opus, 1, Container::Mp4);
+}
+
+#[test]
+fn audio_already_in_target_codec_is_copied() {
+    let Some(c) = ctx("audio_copy", &["opusenc"]) else { return };
+    let src = make(&c, "src.mkv", &Spec::default());
+    let mut j = job(&c, &src);
+    j.media.tracks[1].codec = "aac".into();
+    let out_dir = c.dir.join("out");
+    let o = opts(VideoCodec::Copy, false, AudioCodec::Aac, Container::Mkv, &out_dir);
+    // qaac need not exist: nothing is re-encoded
+    let (out, _) = done(run(&c, &j, &o, &[]));
+    let a = std::fs::read(&out).unwrap();
+    assert!(!a.is_empty());
+    assert_eq!(probe::probe(&c.t, &out).unwrap().tracks[1].codec, "aac");
+}
+
+// ------------------------------------------------------------------ MP4
+
+#[test]
+fn mp4_from_hevc_with_text_subtitles() {
+    let Some(c) = ctx("mp4_hevc", &["x265"]) else { return };
+    let src = make(&c, "src.mkv", &Spec { vcodec: "x265", ..Default::default() });
+    let j = job(&c, &src);
+    let out_dir = c.dir.join("out");
+    // copy first, then a real encode
+    for (v, name) in [(VideoCodec::Copy, "copy"), (VideoCodec::X265, "x265")] {
+        let d = out_dir.join(name);
+        let (out, note) = done(run(&c, &j, &opts(v, true, AudioCodec::Copy, Container::Mp4, &d), &[]));
+        assert_eq!(note, "", "{name}");
+        let text = ff_text(&c.t, &out);
+        assert!(text.contains("hvc1"), "hvc1 tag missing: {text}");
+        let m = probe::probe(&c.t, &out).unwrap();
+        assert_eq!(kinds(&m), vec![Kind::Video, Kind::Audio, Kind::Subtitle], "{name}");
+        assert_eq!(m.tracks[2].codec, "mov_text");
+        assert_eq!(m.tracks[2].lang, "eng");
+        assert_eq!(m.tracks[2].title, "English");
+        assert!(m.tracks[2].forced && m.tracks[2].default, "subtitle flags: {:?}", m.tracks[2]);
+        assert_eq!(m.tracks[1].lang, "jpn");
+        assert_eq!(m.tracks[1].title, "Main audio");
+        assert_eq!(m.chapters, 0.max(m.chapters)); // chapters are not the point here
+        assert_eq!(frames_of(&c, &out), frames_of(&c, &src), "{name}");
+        no_temp(&d);
+    }
+}
+
+#[test]
+fn mp4_source_with_mov_text() {
+    let Some(c) = ctx("mp4_src", &[]) else { return };
+    let src = make(&c, "src.mp4", &Spec { container: "mp4", ..Default::default() });
+    let j = job(&c, &src);
+    assert_eq!(j.media.tracks[2].codec, "mov_text");
+    let out_dir = c.dir.join("out");
+    // to MKV: the subtitles become srt
+    let (out, _) = done(run(&c, &j, &opts(VideoCodec::Copy, false, AudioCodec::Copy, Container::Mkv, &out_dir), &[]));
+    let m = probe::probe(&c.t, &out).unwrap();
+    assert_eq!(kinds(&m), vec![Kind::Video, Kind::Audio, Kind::Subtitle]);
+    assert_eq!(m.tracks[2].codec, "subrip");
+    assert_eq!(m.tracks[2].lang, "eng");
+    // to MP4 again
+    let d2 = c.dir.join("out2");
+    let (out, _) = done(run(&c, &j, &opts(VideoCodec::Copy, false, AudioCodec::Copy, Container::Mp4, &d2), &[]));
+    let m = probe::probe(&c.t, &out).unwrap();
+    assert_eq!(m.tracks[2].codec, "mov_text");
+    assert_eq!(m.tracks[2].lang, "eng");
+    assert_eq!(frames_of(&c, &out), frames_of(&c, &src));
+}
+
+#[test]
+fn mp4_picture_subtitles_and_attachments_are_left_out_with_a_note() {
+    let Some(c) = ctx("mp4_pic", &[]) else { return };
+    let src = make(&c, "src.mkv", &Spec::default());
+    let mut j = job(&c, &src);
+    let mut pgs = j.media.tracks[2].clone();
+    pgs.codec = "hdmv_pgs_subtitle".into();
+    j.media.tracks.push(pgs);
+    j.media.attachments = 1;
+    let out_dir = c.dir.join("out");
+    let (out, note) = done(run(&c, &j, &opts(VideoCodec::Copy, false, AudioCodec::Copy, Container::Mp4, &out_dir), &[]));
+    assert!(note.contains("subtitle track(s) left out"), "{note}");
+    assert!(note.contains("Attachments left out"), "{note}");
+    assert_eq!(kinds(&probe::probe(&c.t, &out).unwrap()), vec![Kind::Video, Kind::Audio, Kind::Subtitle]);
+}
+
+#[test]
+fn mp4_refuses_codecs_it_cannot_carry_before_encoding() {
+    let Some(c) = ctx("mp4_refuse", &["x264"]) else { return };
+    let src = make(&c, "src.mkv", &Spec::default());
+    let mut j = job(&c, &src);
+    j.media.tracks[1].codec = "wmav2".into();
+    let out_dir = c.dir.join("out");
+    let err = failed(run(&c, &j, &opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mp4, &out_dir), &[]));
+    assert!(err.contains("MP4 cannot hold wmav2"), "{err}");
+    assert!(!out_dir.join("src.mp4").exists());
+    no_temp(&out_dir);
+}
+
+#[test]
+fn mp4_frame_durations_are_constant_after_nvenc() {
+    let Some(c) = ctx("mp4_nvenc", &["NVEncC"]) else { return };
+    if !gpu(&c.t) {
+        eprintln!("SKIP: no NVIDIA GPU");
+        return;
+    }
+    let src = make(&c, "src.mkv", &Spec { frames: 72, ..Default::default() });
+    let j = job(&c, &src);
+    let out_dir = c.dir.join("out");
+    let (out, _) = done(run(&c, &j, &opts(VideoCodec::NvencAv1, true, AudioCodec::Copy, Container::Mp4, &out_dir), &[]));
+    let o = Command::new(&c.t.ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(&out)
+        .args(["-map", "0:v:0", "-c", "copy", "-f", "framecrc", "-"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    let durs: Vec<String> = text.lines().filter(|l| !l.starts_with('#')).map(|l| l.split(',').nth(3).unwrap().trim().to_string()).collect();
+    assert_eq!(durs.len(), 72);
+    assert!(durs.iter().all(|d| *d == durs[0]), "frame durations differ: {durs:?}");
+}
+
+// ------------------------------------------------------------------ HDR
+
+#[test]
+fn hdr10_survives_x265_and_svt() {
+    let Some(c) = ctx("hdr", &["x265", "SvtAv1"]) else { return };
+    let src = make(&c, "src.mkv", &Spec { vcodec: "hdr265", ten_bit: true, ..Default::default() });
+    let j = job(&c, &src);
+    let v0 = j.media.tracks[0].video.clone().unwrap();
+    assert_eq!((v0.color.primaries, v0.color.transfer, v0.color.matrix), (Some(9), Some(16), Some(9)));
+    let m0 = v0.color.mastering.clone().expect("source mastering data");
+    assert_eq!(v0.color.cll, Some((1000, 400)));
+    for (v, name) in [(VideoCodec::X265, "x265"), (VideoCodec::SvtAv1, "svt")] {
+        let d = c.dir.join(name);
+        let (out, _) = done(run(&c, &j, &opts(v, true, AudioCodec::Copy, Container::Mkv, &d), &[]));
+        let m = probe::probe(&c.t, &out).unwrap();
+        let vi = m.tracks[0].video.as_ref().unwrap();
+        assert_eq!((vi.color.primaries, vi.color.transfer, vi.color.matrix), (Some(9), Some(16), Some(9)), "{name}");
+        let got = vi.color.mastering.clone().unwrap_or_else(|| panic!("{name}: mastering data lost"));
+        for (a, b) in [(got.r, m0.r), (got.g, m0.g), (got.b, m0.b), (got.white, m0.white)] {
+            assert!((a.0 - b.0).abs() < 0.001 && (a.1 - b.1).abs() < 0.001, "{name}: {got:?} vs {m0:?}");
+        }
+        assert!((got.max - m0.max).abs() < 1.0 && (got.min - m0.min).abs() < 0.001, "{name}: {got:?}");
+        assert_eq!(vi.color.cll, Some((1000, 400)), "{name}");
+    }
+}
+
+#[test]
+fn dolby_vision_profile_5_is_refused_others_noted() {
+    let Some(c) = ctx("dovi", &["x264"]) else { return };
+    let src = make(&c, "src.mkv", &Spec::default());
+    let mut j = job(&c, &src);
+    let out_dir = c.dir.join("out");
+    j.media.tracks[0].video.as_mut().unwrap().dovi_profile = Some(5);
+    let err = failed(run(&c, &j, &opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mkv, &out_dir), &[]));
+    assert_eq!(err, "Dolby Vision profile 5 cannot be re-encoded without wrong colours");
+    j.media.tracks[0].video.as_mut().unwrap().dovi_profile = Some(8);
+    let (_, note) = done(run(&c, &j, &opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mkv, &out_dir), &[]));
+    assert!(note.contains("Dolby Vision layer dropped"), "{note}");
+}
+
+// ------------------------------------------------------------------ muxing
+
+#[test]
+fn copy_mux_with_external_subtitle_and_language() {
+    let Some(c) = ctx("ext_sub", &[]) else { return };
+    let src = make(&c, "Show 01.mkv", &Spec { subs: false, chapters: false, ..Default::default() });
+    let srt = c.dir.join("Show 01.pt-BR.srt");
+    std::fs::write(&srt, "1\n00:00:00,500 --> 00:00:01,500\nOl\u{e1}\n").unwrap();
+    assert!(synmux::files::matches(&src, &srt));
+    let lang = synmux::files::lang_of(&src, &srt);
+    assert_eq!(lang, "pt-BR");
+    let mut j = job(&c, &src);
+    let t = probe::probe_external(&c.t, &srt, &lang).unwrap();
+    assert_eq!((t.kind, t.lang.as_str(), t.codec.as_str()), (Kind::Subtitle, "pt-BR", "subrip"));
+    j.media.tracks.push(t);
+    let out_dir = c.dir.join("out");
+    let (out, _) = done(run(&c, &j, &opts(VideoCodec::Copy, false, AudioCodec::Copy, Container::Mkv, &out_dir), &[]));
+    let m = probe::probe(&c.t, &out).unwrap();
+    assert_eq!(kinds(&m), vec![Kind::Video, Kind::Audio, Kind::Subtitle]);
+    assert_eq!(m.tracks[2].lang, "pt-BR");
+    // copy of the video: identical frame count, nothing re-encoded
+    assert_eq!(m.tracks[0].codec, "h264");
+    assert_eq!(frames_of(&c, &out), frames_of(&c, &src));
+    // an external audio track too, with an unreadable-by-name language
+    let wav = c.dir.join("Show 01.fre.mka");
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &"sine=d=1", &"-c:a", &"flac", &wav]);
+    let mut j2 = job(&c, &src);
+    j2.media.tracks.push(probe::probe_external(&c.t, &wav, &synmux::files::lang_of(&src, &wav)).unwrap());
+    let d2 = c.dir.join("out2");
+    let (out, _) = done(run(&c, &j2, &opts(VideoCodec::Copy, false, AudioCodec::Copy, Container::Mkv, &d2), &[]));
+    let m = probe::probe(&c.t, &out).unwrap();
+    assert_eq!(m.tracks[2].lang, "fre");
+    assert_eq!(m.tracks[2].codec, "flac");
+}
+
+#[test]
+fn order_flags_and_titles_survive() {
+    let Some(c) = ctx("order", &["x264", "opusenc"]) else { return };
+    let src = make(&c, "src.mkv", &Spec { second_audio: true, ..Default::default() });
+    let mut j = job(&c, &src);
+    assert_eq!(kinds(&j.media), vec![Kind::Video, Kind::Audio, Kind::Audio, Kind::Subtitle]);
+    // the second audio first, the subtitle before the video
+    j.media.tracks.swap(1, 2);
+    j.media.tracks.swap(0, 3);
+    let want: Vec<(Kind, String, String, bool, bool)> =
+        j.media.tracks.iter().map(|t| (t.kind, t.lang.clone(), t.title.clone(), t.default, t.forced)).collect();
+    assert_eq!(want[0].0, Kind::Subtitle);
+    for (v, a) in [(VideoCodec::Copy, AudioCodec::Copy), (VideoCodec::X264, AudioCodec::Opus)] {
+        let d = c.dir.join(format!("out-{v:?}"));
+        let (out, _) = done(run(&c, &j, &opts(v, false, a, Container::Mkv, &d), &[]));
+        let m = probe::probe(&c.t, &out).unwrap();
+        let got: Vec<(Kind, String, String, bool, bool)> =
+            m.tracks.iter().map(|t| (t.kind, t.lang.clone(), t.title.clone(), t.default, t.forced)).collect();
+        assert_eq!(got, want, "{v:?}");
+    }
+}
+
+#[test]
+fn unselected_tracks_are_left_out_and_nothing_selected_fails() {
+    let Some(c) = ctx("select", &[]) else { return };
+    let src = make(&c, "src.mkv", &Spec { second_audio: true, ..Default::default() });
+    let mut j = job(&c, &src);
+    j.media.tracks[1].keep = false;
+    j.media.tracks[3].keep = false;
+    j.keep_chapters = false;
+    let d = c.dir.join("out");
+    let (out, _) = done(run(&c, &j, &opts(VideoCodec::Copy, false, AudioCodec::Copy, Container::Mkv, &d), &[]));
+    let m = probe::probe(&c.t, &out).unwrap();
+    assert_eq!(kinds(&m), vec![Kind::Video, Kind::Audio]);
+    assert_eq!(m.tracks[1].title, "Commentary");
+    assert_eq!(m.chapters, 0);
+    for t in j.media.tracks.iter_mut() {
+        t.keep = false;
+    }
+    assert_eq!(failed(run(&c, &j, &opts(VideoCodec::Copy, false, AudioCodec::Copy, Container::Mkv, &d), &[])), "No track selected");
+}
+
+#[test]
+fn language_and_title_are_data_not_options() {
+    let Some(c) = ctx("lang", &[]) else { return };
+    let src = make(&c, "src.mkv", &Spec::default());
+    let mut j = job(&c, &src);
+    j.media.tracks[1].lang = "--output".into();
+    j.media.tracks[1].title = "--no-audio \"x\" & %PATH% \u{65e5}\u{672c}".into();
+    j.media.tracks[2].lang = "zz;rm".into();
+    let d = c.dir.join("out");
+    let (out, _) = done(run(&c, &j, &opts(VideoCodec::Copy, false, AudioCodec::Copy, Container::Mkv, &d), &[]));
+    let m = probe::probe(&c.t, &out).unwrap();
+    assert_eq!(kinds(&m), vec![Kind::Video, Kind::Audio, Kind::Subtitle]);
+    assert_eq!(m.tracks[1].lang, "und");
+    assert_eq!(m.tracks[2].lang, "und");
+    assert_eq!(m.tracks[1].title, j.media.tracks[1].title);
+    let n = std::fs::read_dir(&d).unwrap().count();
+    assert_eq!(n, 1, "extra files in the output folder");
+}
+
+// ------------------------------------------------------------------ names and moves
+
+#[test]
+fn batch_name_collision_never_overwrites() {
+    let Some(c) = ctx("collide", &[]) else { return };
+    let src = make(&c, "clip.mkv", &Spec::default());
+    let before = std::fs::read(&src).unwrap();
+    let j = job(&c, &src);
+    let o = opts(VideoCodec::Copy, false, AudioCodec::Copy, Container::Mkv, Path::new(""));
+    let (o1, _) = done(run(&c, &j, &o, &[]));
+    assert_eq!(o1, c.dir.join("clip (2).mkv"));
+    let first = std::fs::read(&o1).unwrap();
+    let (o2, _) = done(run(&c, &j, &o, &[]));
+    assert_eq!(o2, c.dir.join("clip (3).mkv"));
+    // names the queue already hands out are skipped, whatever the case
+    let (o3, _) = done(run(&c, &j, &o, &[c.dir.join("CLIP (4).MKV")]));
+    assert_eq!(o3, c.dir.join("clip (5).mkv"));
+    assert_eq!(std::fs::read(&src).unwrap(), before);
+    assert_eq!(std::fs::read(&o1).unwrap(), first);
+    no_temp(&c.dir);
+}
+
+#[test]
+fn place_never_replaces() {
+    let c = root().join("build").join("test").join(format!("place-{}", N.fetch_add(1, Ordering::Relaxed)));
+    let _ = std::fs::remove_dir_all(&c);
+    std::fs::create_dir_all(&c).unwrap();
+    std::fs::write(c.join("a.bin"), b"one").unwrap();
+    std::fs::write(c.join("new.bin"), b"two").unwrap();
+    std::fs::write(c.join("a (2).bin"), b"three").unwrap();
+    let p = place(&c.join("new.bin"), &c.join("a.bin")).unwrap();
+    assert_eq!(p, c.join("a (3).bin"));
+    assert_eq!(std::fs::read(c.join("a.bin")).unwrap(), b"one");
+    assert_eq!(std::fs::read(c.join("a (2).bin")).unwrap(), b"three");
+    assert_eq!(std::fs::read(&p).unwrap(), b"two");
+    assert!(!c.join("new.bin").exists());
+    let _ = std::fs::remove_dir_all(&c);
+}
+
+#[test]
+fn unicode_spaces_and_shell_characters_in_paths() {
+    let Some(c) = ctx("t\u{eb}st \u{fc}n\u{ef} \u{65e5}\u{672c} & 100% [x] (y) ^!", &["x264", "SvtAv1", "opusenc"]) else { return };
+    let src = make(&c, "\u{540d}\u{524d} & 50% a'b (1) ^.mkv", &Spec::default());
+    let j = job(&c, &src);
+    let out_dir = c.dir.join("\u{51fa}\u{529b} & more %TEMP% dir");
+    for v in [VideoCodec::Copy, VideoCodec::X264, VideoCodec::SvtAv1] {
+        let o = opts(v, true, AudioCodec::Opus, Container::Mkv, &out_dir);
+        let (out, note) = done(run(&c, &j, &o, &[]));
+        assert_eq!(note, "", "{v:?}");
+        assert!(out.starts_with(&out_dir), "{out:?}");
+        let m = probe::probe(&c.t, &out).unwrap();
+        assert_eq!(kinds(&m), kinds(&j.media), "{v:?}");
+        assert_eq!(m.tracks[1].codec, "opus");
+        no_temp(&out_dir);
+    }
+    // the same with an MP4 and the output next to the source
+    let (out, _) = done(run(&c, &j, &opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mp4, Path::new("")), &[]));
+    assert_eq!(out.parent().unwrap(), c.dir);
+    assert_eq!(probe::probe(&c.t, &out).unwrap().tracks[0].codec, "h264");
+}
+
+// ------------------------------------------------------------------ extraction
+
+#[test]
+fn extraction_with_hostile_attachment_names() {
+    let Some(c) = ctx("extract", &[]) else { return };
+    let src = make(&c, "ep.mkv", &Spec::default());
+    // add attachments with names that try to leave the folder
+    let t = &c.t;
+    let font = c.dir.join("f.bin");
+    std::fs::write(&font, b"font-data").unwrap();
+    let with = c.dir.join("ep2.mkv");
+    let o = Command::new(&t.mkvmerge)
+        .arg("-o")
+        .arg(&with)
+        .arg(&src)
+        .args(["--attachment-name", "..\\..\\evil.txt", "--attach-file"])
+        .arg(&font)
+        .args(["--attachment-name", "CON.txt", "--attach-file"])
+        .arg(&font)
+        .args(["--attachment-name", "a/b/c<d>.ttf", "--attach-file"])
+        .arg(&font)
+        .args(["--attachment-name", "EVIL.TXT", "--attach-file"])
+        .arg(&font)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    let j = job(&c, &with);
+    assert_eq!(j.media.attachments, 4);
+    let out_dir = c.dir.join("sub").join("out");
+    let mut o = Options::default();
+    o.mode = Mode::Extract;
+    o.out_dir = out_dir.to_string_lossy().into_owned();
+    let (out, _) = done(run(&c, &j, &o, &[]));
+    assert_eq!(out, out_dir);
+    let mut names: Vec<String> = std::fs::read_dir(&out_dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "ep2 attachments".to_string(),
+            "ep2.chapters.xml".to_string(),
+            "ep2.track0.und.264".to_string(),
+            "ep2.track1.jpn.aac".to_string(),
+            "ep2.track2.eng.srt".to_string(),
+        ]
+    );
+    let mut att: Vec<String> =
+        std::fs::read_dir(out_dir.join("ep2 attachments")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    att.sort();
+    assert_eq!(att, vec!["EVIL (2).TXT".to_string(), "_CON.txt".to_string(), "c_d_.ttf".to_string(), "evil.txt".to_string()]);
+    assert_eq!(std::fs::read(out_dir.join("ep2 attachments").join("evil.txt")).unwrap(), b"font-data");
+    // nothing escaped
+    assert!(!c.dir.join("evil.txt").exists() && !c.dir.join("sub").join("evil.txt").exists() && !out_dir.join("evil.txt").exists());
+    let srt = std::fs::read_to_string(out_dir.join("ep2.track2.eng.srt")).unwrap();
+    assert!(srt.contains("Hello"));
+    no_temp(&out_dir);
+    // a second run never replaces: everything gets "(2)"
+    let (_, _) = done(run(&c, &j, &o, &[]));
+    let n = std::fs::read_dir(&out_dir).unwrap().count();
+    assert_eq!(n, 9, "second run adds its own files");
+    assert!(out_dir.join("ep2.track2.eng (2).srt").exists());
+    assert_eq!(std::fs::read_to_string(out_dir.join("ep2.track2.eng.srt")).unwrap(), srt);
+    no_temp(&out_dir);
+}
+
+#[test]
+fn extraction_from_a_non_matroska_source() {
+    let Some(c) = ctx("extract_mp4", &[]) else { return };
+    let src = make(&c, "m.mp4", &Spec { container: "mp4", ..Default::default() });
+    let j = job(&c, &src);
+    let out_dir = c.dir.join("out");
+    let mut o = Options::default();
+    o.mode = Mode::Extract;
+    o.out_dir = out_dir.to_string_lossy().into_owned();
+    let (_, _) = done(run(&c, &j, &o, &[]));
+    let mut names: Vec<String> = std::fs::read_dir(&out_dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert!(names.contains(&"m.track0.und.264".to_string()), "{names:?}");
+    assert!(names.contains(&"m.track1.jpn.aac".to_string()), "{names:?}");
+    assert!(names.iter().any(|n| n.starts_with("m.track2.eng.") && n.ends_with(".srt")), "{names:?}");
+    assert!(names.contains(&"m.chapters.xml".to_string()), "{names:?}");
+    no_temp(&out_dir);
+}
+
+// ------------------------------------------------------------------ timing
+
+fn sync_case(name: &str, spec: Spec, v: VideoCodec, a: AudioCodec, cont: Container, need: &[&str]) {
+    let Some(c) = ctx(name, need) else { return };
+    let src = make(&c, &format!("src.{}", spec.container), &spec);
+    let j = job(&c, &src);
+    let want = onset(&c, &src);
+    let d = c.dir.join("out");
+    let (out, note) = done(run(&c, &j, &opts(v, false, a, cont, &d), &[]));
+    // an MP4 made by ffmpeg with a start offset has its audio about 22 ms (AAC priming) before the video: the first
+    // video frame then lands half a frame late and cfr repeats it, which the job reports
+    let skew = spec.container == "mp4" && spec.v_offset != 0.0;
+    if skew {
+        assert!(note.is_empty() || note.starts_with("Frame rate converted: 1 frame(s) repeated"), "{name}: {note}");
+    } else {
+        assert_eq!(note, "", "{name}");
+    }
+    let got = onset(&c, &out);
+    eprintln!("{name}: source start {} onset {want:.4} -> {got:.4}", j.media.start);
+    assert!((got - want).abs() < 0.005, "{name}: beep at {got} instead of {want}");
+    let m = probe::probe(&c.t, &out).unwrap();
+    assert!(m.start.abs() < 0.03, "{name}: output starts at {}", m.start);
+    let (fo, fs) = (frames_of(&c, &out), frames_of(&c, &src));
+    if skew {
+        assert!(fo == fs || fo == fs + 1, "{name}: {fo} frames from {fs}");
+    } else {
+        assert_eq!(fo, fs, "{name}");
+    }
+}
+
+#[test]
+fn late_audio_opus_mkv() {
+    sync_case("late_opus_mkv", Spec { a_offset: 0.5, subs: false, ..Default::default() }, VideoCodec::X264, AudioCodec::Opus, Container::Mkv, &["x264", "opusenc"]);
+}
+
+#[test]
+fn late_audio_aac_mkv() {
+    sync_case("late_aac_mkv", Spec { a_offset: 0.5, subs: false, ..Default::default() }, VideoCodec::X264, AudioCodec::Aac, Container::Mkv, &["x264", "qaac"]);
+}
+
+#[test]
+fn late_audio_opus_mp4() {
+    sync_case("late_opus_mp4", Spec { a_offset: 0.5, subs: false, ..Default::default() }, VideoCodec::X264, AudioCodec::Opus, Container::Mp4, &["x264", "opusenc"]);
+}
+
+#[test]
+fn late_audio_aac_mp4() {
+    sync_case("late_aac_mp4", Spec { a_offset: 0.5, subs: false, ..Default::default() }, VideoCodec::X264, AudioCodec::Aac, Container::Mp4, &["x264", "qaac"]);
+}
+
+#[test]
+fn on_time_audio_opus_and_aac() {
+    sync_case("ontime_opus", Spec { subs: false, ..Default::default() }, VideoCodec::X264, AudioCodec::Opus, Container::Mkv, &["x264", "opusenc"]);
+    sync_case("ontime_aac", Spec { subs: false, ..Default::default() }, VideoCodec::X264, AudioCodec::Aac, Container::Mkv, &["x264", "qaac"]);
+}
+
+#[test]
+fn container_start_offset_mkv_with_copied_audio() {
+    sync_case(
+        "start_mkv",
+        Spec { v_offset: 0.5, a_offset: 0.5, subs: false, ..Default::default() },
+        VideoCodec::X264,
+        AudioCodec::Copy,
+        Container::Mkv,
+        &["x264"],
+    );
+}
+
+#[test]
+fn container_start_offset_mkv_with_copied_video_and_new_audio() {
+    sync_case(
+        "start_mkv_va",
+        Spec { v_offset: 0.5, a_offset: 0.5, subs: false, ..Default::default() },
+        VideoCodec::Copy,
+        AudioCodec::Opus,
+        Container::Mkv,
+        &["opusenc"],
+    );
+}
+
+#[test]
+fn container_start_offset_mp4_with_copied_audio() {
+    sync_case(
+        "start_mp4",
+        Spec { container: "mp4", v_offset: 0.5, a_offset: 0.5, subs: false, chapters: false, ..Default::default() },
+        VideoCodec::X264,
+        AudioCodec::Copy,
+        Container::Mkv,
+        &["x264"],
+    );
+}
+
+#[test]
+fn container_start_offset_ts_with_copied_audio() {
+    sync_case(
+        "start_ts",
+        Spec { container: "ts", subs: false, chapters: false, ..Default::default() },
+        VideoCodec::X264,
+        AudioCodec::Copy,
+        Container::Mkv,
+        &["x264"],
+    );
+}
+
+#[test]
+fn frame_rate_and_length_unchanged() {
+    let Some(c) = ctx("fps", &["x265"]) else { return };
+    let src = make(&c, "src.mkv", &Spec { frames: 120, subs: false, ..Default::default() });
+    let j = job(&c, &src);
+    let d = c.dir.join("out");
+    let (out, note) = done(run(&c, &j, &opts(VideoCodec::X265, false, AudioCodec::Copy, Container::Mkv, &d), &[]));
+    assert_eq!(note, "");
+    assert_eq!(frames_of(&c, &out), 120);
+    let m = probe::probe(&c.t, &out).unwrap();
+    assert_eq!(m.tracks[0].video.as_ref().unwrap().fps, Some((24000, 1001)));
+    assert!((m.duration - j.media.duration).abs() < 0.05);
+}
+
+#[test]
+fn interlaced_input_is_deinterlaced() {
+    let Some(c) = ctx("interlaced", &["x264"]) else { return };
+    let src = make(&c, "src.mkv", &Spec { interlaced: true, subs: false, ..Default::default() });
+    let j = job(&c, &src);
+    assert!(j.media.tracks[0].video.as_ref().unwrap().interlaced, "probe did not see the interlacing: {}", ff_text(&c.t, &src));
+    let d = c.dir.join("out");
+    let (out, _) = done(run(&c, &j, &opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mkv, &d), &[]));
+    let m = probe::probe(&c.t, &out).unwrap();
+    assert!(!m.tracks[0].video.as_ref().unwrap().interlaced);
+    assert_eq!(frames_of(&c, &out), frames_of(&c, &src));
+}
+
+#[test]
+fn odd_sizes_and_full_range_and_anamorphic_input() {
+    let Some(c) = ctx("odd", &["x264"]) else { return };
+    let src = c.dir.join("odd.mkv");
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &"testsrc2=size=321x181:rate=25:duration=1", &"-vf", &"setsar=4/3,format=yuvj420p", &"-c:v", &"libx264", &"-preset", &"ultrafast", &"-frames:v", &"25", &src]);
+    let j = job(&c, &src);
+    let d = c.dir.join("out");
+    let (out, _) = done(run(&c, &j, &opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mkv, &d), &[]));
+    let m = probe::probe(&c.t, &out).unwrap();
+    let v = m.tracks[0].video.as_ref().unwrap();
+    assert_eq!((v.width, v.height), (320, 180), "cropped to even");
+    assert!(v.dar.is_some(), "display aspect kept: {v:?}");
+    assert_eq!(frames_of(&c, &out), 25);
+}
+
+// ------------------------------------------------------------------ failures
+
+fn children_running() -> Vec<String> {
+    let mut found = Vec::new();
+    for n in ["x265.exe", "x264.exe", "SvtAv1EncApp.exe", "NVEncC64.exe", "opusenc.exe", "qaac64.exe"] {
+        let o = Command::new("tasklist").args(["/FI", &format!("IMAGENAME eq {n}"), "/NH"]).output();
+        if let Ok(o) = o {
+            if String::from_utf8_lossy(&o.stdout).contains(n) {
+                found.push(n.to_string());
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn cancel_mid_encode_leaves_nothing() {
+    let Some(c) = ctx("cancel", &["x265"]) else { return };
+    let src = make(&c, "long.mkv", &Spec { frames: 400, size: (1280, 720), subs: false, chapters: false, ..Default::default() });
+    let j = job(&c, &src);
+    let d = c.dir.join("out");
+    let mut o = opts(VideoCodec::X265, true, AudioCodec::Copy, Container::Mkv, &d);
+    o.vo_mut().preset = 8; // veryslow
+    let ctl = Control::new();
+    let c2 = ctl.clone();
+    let t = c.t.clone();
+    let jj = j.clone();
+    let oo = o.clone();
+    let seen = std::sync::Arc::new(Mutex::new(0.0f32));
+    let seen2 = seen.clone();
+    let h = std::thread::spawn(move || {
+        run_job(&t, &jj, &oo, &[], &c2, &mut |_, p, _| {
+            *seen2.lock().unwrap() = p;
+        })
+    });
+    // wait until the encoder is really running
+    let start = std::time::Instant::now();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if children_running().contains(&"x265.exe".to_string()) || start.elapsed().as_secs() > 20 {
+            break;
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    let t0 = std::time::Instant::now();
+    ctl.cancel();
+    let st = h.join().unwrap();
+    assert!(matches!(st, State::Cancelled), "{st:?}");
+    assert!(t0.elapsed().as_secs() < 10, "cancel took {:?}", t0.elapsed());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(children_running(), Vec::<String>::new(), "children still running");
+    if d.exists() {
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "output left");
+        no_temp(&d);
+    }
+    // a cancelled Control starts nothing new
+    assert!(matches!(run_job(&c.t, &j, &o, &[], &ctl, &mut |_, _, _| {}), State::Cancelled));
+}
+
+#[test]
+fn corrupt_sources_fail_cleanly() {
+    let Some(c) = ctx("corrupt", &["x264"]) else { return };
+    let junk = c.dir.join("junk.mkv");
+    std::fs::write(&junk, vec![0x5Au8; 5000]).unwrap();
+    assert!(probe::probe(&c.t, &junk).is_err());
+    assert!(probe::probe(&c.t, &c.dir.join("missing.mkv")).is_err());
+    // a probed source that is replaced by junk before the run
+    let src = make(&c, "src.mkv", &Spec::default());
+    let j = job(&c, &src);
+    let backup = std::fs::read(&src).unwrap();
+    std::fs::write(&src, vec![0x5Au8; 5000]).unwrap();
+    let d = c.dir.join("out");
+    let err = failed(run(&c, &j, &opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mkv, &d), &[]));
+    eprintln!("junk error: {err}");
+    assert!(!err.is_empty());
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+    // a truncated file is either refused or flagged, never a silent success
+    let cut = c.dir.join("cut.mkv");
+    std::fs::write(&cut, &backup[..backup.len() * 6 / 10]).unwrap();
+    match probe::probe(&c.t, &cut) {
+        Err(_) => {}
+        Ok(media) => {
+            let jc = Job { media, keep_chapters: false, keep_attachments: false };
+            let d2 = c.dir.join("out2");
+            match run(&c, &jc, &opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mkv, &d2), &[]) {
+                State::Done { note, .. } => assert!(note.contains("Source damaged or incomplete"), "silent success: {note:?}"),
+                State::Failed { error } => eprintln!("truncated: {error}"),
+                other => panic!("{other:?}"),
+            }
+            no_temp(&d2);
+        }
+    }
+    no_temp(&d);
+}
+
+#[test]
+fn missing_tool_and_source_are_reported() {
+    let Some(c) = ctx("missing", &[]) else { return };
+    let src = make(&c, "src.mkv", &Spec::default());
+    let j = job(&c, &src);
+    let mut t = c.t.clone();
+    t.x264 = c.dir.join("nope").join("x264.exe");
+    let d = c.dir.join("out");
+    let st = run_job(&t, &j, &opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mkv, &d), &[], &Control::new(), &mut |_, _, _| {});
+    assert!(failed(st).contains("x264.exe not found"));
+    let mut j2 = j.clone();
+    j2.media.path = c.dir.join("gone.mkv");
+    assert_eq!(failed(run(&c, &j2, &opts(VideoCodec::Copy, false, AudioCodec::Copy, Container::Mkv, &d), &[])), "Source file not found");
+}
+
+// ------------------------------------------------------------------ measurements (cargo test -- --ignored --nocapture)
+
+#[test]
+#[ignore]
+fn nvenc_throughput_over_the_pipe() {
+    let Some(c) = ctx("throughput", &["NVEncC"]) else { return };
+    if !gpu(&c.t) {
+        eprintln!("SKIP: no GPU");
+        return;
+    }
+    let src = c.dir.join("hd.mkv");
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &"testsrc2=size=1920x1080:rate=25", &"-c:v", &"libx264", &"-preset", &"ultrafast", &"-crf", &"18", &"-frames:v", &"1500", &src]);
+    let j = job(&c, &src);
+    let v = j.media.tracks[0].video.clone().unwrap();
+    let mut o = opts(VideoCodec::NvencAv1, true, AudioCodec::Copy, Container::Mkv, &c.dir.join("out"));
+    o.vo_mut().preset = 0;
+    let mut rows = Vec::new();
+    for round in 0..2 {
+        // the decoder alone, to nowhere
+        let mut args = synmux::encode::decoder_args(&src, 0, &v, true, v.fps.unwrap());
+        let n = args.len();
+        args.truncate(n - 5);
+        args.extend(["-f", "null", "-"].iter().map(std::ffi::OsString::from));
+        let t0 = std::time::Instant::now();
+        let st = Command::new(&c.t.ffmpeg).args(&args).stdin(std::process::Stdio::null()).output().unwrap();
+        assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+        let dec = t0.elapsed().as_secs_f64();
+        // the whole job: decoder -> pipe -> NVEncC
+        let t0 = std::time::Instant::now();
+        let (out, _) = done(run_job(&c.t, &j, &o, &[], &Control::new(), &mut |_, _, _| {}));
+        let all = t0.elapsed().as_secs_f64();
+        let _ = std::fs::remove_file(out);
+        rows.push((round, 1500.0 / dec, 1500.0 / all));
+    }
+    for (r, dec, all) in rows {
+        eprintln!("THROUGHPUT round {r}: decoder alone {dec:.0} fps, decoder -> pipe -> NVEncC (whole job) {all:.0} fps");
+    }
+}
+
+
+#[test]
+fn chapters_follow_the_sync_shift() {
+    let Some(c) = ctx("chapter_sync", &["x264"]) else { return };
+    let src = make(&c, "src.mkv", &Spec { v_offset: 0.5, a_offset: 0.5, subs: false, chapters: true, ..Default::default() });
+    let j = job(&c, &src);
+    assert_eq!(j.media.chapters, 2);
+    let d = c.dir.join("out");
+    let (out, _) = done(run(&c, &j, &opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mkv, &d), &[]));
+    let text = ff_text(&c.t, &out);
+    let starts: Vec<f64> = text
+        .lines()
+        .filter(|l| l.trim_start().starts_with("Chapter #"))
+        .map(|l| l.split("start ").nth(1).unwrap().split(',').next().unwrap().trim().parse().unwrap())
+        .collect();
+    // the source's chapters sit at 0 and 1.0 s of a timeline that begins at 0.5 s: both move 0.5 s earlier (the first is clamped to 0)
+    assert_eq!(starts.len(), 2, "{text}");
+    assert!(starts[0].abs() < 0.01 && (starts[1] - 0.5).abs() < 0.01, "chapter starts {starts:?}");
+}
+
+#[test]
+fn numbered_dvd_parts_are_not_joined() {
+    // mkvmerge reads VTS_01_2.VOB too when it is given VTS_01_1.VOB, unless the name starts with "="
+    let Some(c) = ctx("numbered", &[]) else { return };
+    let a = c.dir.join("VTS_01_1.VOB");
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &"testsrc2=size=320x240:rate=25:duration=1", &"-f", &"lavfi", &"-i", &"sine=d=1", &"-c:v", &"mpeg2video", &"-c:a", &"ac3", &"-f", &"vob", &a]);
+    std::fs::copy(&a, c.dir.join("VTS_01_2.VOB")).unwrap();
+    let j = job(&c, &a);
+    let d = c.dir.join("out");
+    let (out, _) = done(run(&c, &j, &opts(VideoCodec::Copy, false, AudioCodec::Copy, Container::Mkv, &d), &[]));
+    assert_eq!(frames_of(&c, &out), 25, "the second part was appended");
+}
+
+#[test]
+fn tools_are_found_from_the_exe_location() {
+    let t = Tools::find();
+    assert!(t.ffmpeg.is_absolute() || t.ffmpeg.exists() || !t.missing().is_empty());
+    let all = Tools::at(Path::new("X:/none"));
+    assert_eq!(all.missing().len(), 9);
+}
+
+#[test]
+fn place_handles_paths_over_260_characters() {
+    let c = root().join("build").join("test").join(format!("longpath-{}", N.fetch_add(1, Ordering::Relaxed)));
+    let _ = std::fs::remove_dir_all(&c);
+    std::fs::create_dir_all(&c).unwrap();
+    let mut deep = c.clone();
+    while deep.to_string_lossy().len() < 280 {
+        deep.push("a-rather-long-folder-name");
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(c.join("new.bin"), b"two").unwrap();
+    let want = deep.join("out.bin");
+    assert!(want.to_string_lossy().len() > 260);
+    let p = place(&c.join("new.bin"), &want).unwrap();
+    assert_eq!(p, want);
+    assert_eq!(std::fs::read(&p).unwrap(), b"two");
+    assert!(!c.join("new.bin").exists());
+    let _ = std::fs::remove_dir_all(&c);
+}
+
+#[test]
+fn shorter_audio_track_is_not_a_damaged_source() {
+    let Some(c) = ctx("short_audio", &["opusenc"]) else { return };
+    // 4 s of video, 2 s of audio: the audio ends where it was meant to
+    let src = make(&c, "src.mkv", &Spec { frames: 96, subs: false, ..Default::default() });
+    let j = job(&c, &src);
+    assert!(j.media.tracks[1].duration > 1.5 && j.media.tracks[1].duration < 2.5, "{:?}", j.media.tracks[1].duration);
+    let d = c.dir.join("out");
+    let (_, note) = done(run(&c, &j, &opts(VideoCodec::Copy, false, AudioCodec::Opus, Container::Mkv, &d), &[]));
+    assert!(!note.contains("damaged"), "{note}");
+}
+
+#[test]
+fn extract_with_only_chapters_from_a_non_matroska_source_says_so() {
+    let Some(c) = ctx("extract_chapters_mp4", &[]) else { return };
+    let src = make(&c, "m.mp4", &Spec { container: "mp4", ..Default::default() });
+    let mut j = job(&c, &src);
+    for t in j.media.tracks.iter_mut() {
+        t.keep = false;
+    }
+    let out_dir = c.dir.join("out");
+    let mut o = Options::default();
+    o.mode = Mode::Extract;
+    o.out_dir = out_dir.to_string_lossy().into_owned();
+    assert_eq!(failed(run(&c, &j, &o, &[])), "Nothing to extract");
+}

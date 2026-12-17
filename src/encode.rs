@@ -1,0 +1,765 @@
+// Argument builders for every tool. Pure functions: no process is started here.
+use std::ffi::OsString;
+use std::path::Path;
+
+use crate::model::{AudioCodec, Color, Kind, Mastering, Track, VideoCodec, VideoInfo, VideoOptions};
+
+fn os(s: &str) -> OsString {
+    OsString::from(s)
+}
+
+/// Splits like a shell: spaces separate, "double" and 'single' quotes group, a backslash is plain
+/// (Windows paths).
+pub fn split_args(s: &str) -> Vec<String> {
+    let (mut out, mut cur, mut quote, mut has) = (Vec::new(), String::new(), None::<char>, false);
+    for c in s.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                has = true;
+            }
+            None if c.is_whitespace() => {
+                if has || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    has = false;
+                }
+            }
+            None => cur.push(c),
+        }
+    }
+    if has || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+// ---------- video ----------
+
+/// The colour the encoder is told about, after the decoder has converted: RGB becomes BT.709 limited.
+pub fn effective_color(v: &VideoInfo) -> Color {
+    let mut c = v.color.clone();
+    if c.rgb {
+        c.matrix = Some(1);
+        c.primaries = c.primaries.or(Some(1));
+        c.transfer = c.transfer.or(Some(1));
+        c.rgb = false;
+    }
+    c.full_range = false;
+    c
+}
+
+pub fn decoder_args(src: &Path, index: u32, v: &VideoInfo, ten_bit: bool, fps: (u32, u32)) -> Vec<OsString> {
+    let mut vf: Vec<String> = Vec::new();
+    if v.interlaced {
+        vf.push("bwdif=mode=send_frame:deint=all".into());
+    }
+    if v.width % 2 == 1 || v.height % 2 == 1 {
+        vf.push("crop=trunc(iw/2)*2:trunc(ih/2)*2".into());
+    }
+    if v.color.rgb {
+        vf.push("scale=out_color_matrix=bt709:out_range=tv".into());
+    } else if v.color.full_range {
+        vf.push("scale=out_range=tv".into());
+    }
+    let mut a: Vec<OsString> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-progress", "pipe:2", "-nostats", "-i"]
+        .iter()
+        .map(|s| os(s))
+        .collect();
+    a.push(src.as_os_str().to_owned());
+    for s in ["-map", &format!("0:{index}"), "-an", "-sn", "-dn"] {
+        a.push(os(s));
+    }
+    if !vf.is_empty() {
+        a.push(os("-vf"));
+        a.push(os(&vf.join(",")));
+    }
+    let pix = if ten_bit { "yuv420p10le" } else { "yuv420p" };
+    for s in ["-pix_fmt", pix, "-fps_mode", "cfr", "-r", &format!("{}/{}", fps.0, fps.1), "-f", "yuv4mpegpipe", "-strict", "-1", "pipe:1"] {
+        a.push(os(s));
+    }
+    a
+}
+
+/// The file extension the encoder's output has.
+pub fn video_ext(c: VideoCodec) -> &'static str {
+    match c {
+        VideoCodec::X264 => "264",
+        VideoCodec::X265 => "265",
+        VideoCodec::SvtAv1 | VideoCodec::NvencAv1 => "ivf",
+        VideoCodec::Copy => "",
+    }
+}
+
+fn prim_name(n: u8) -> Option<&'static str> {
+    Some(match n {
+        1 => "bt709",
+        4 => "bt470m",
+        5 => "bt470bg",
+        6 => "smpte170m",
+        7 => "smpte240m",
+        8 => "film",
+        9 => "bt2020",
+        10 => "smpte428",
+        11 => "smpte431",
+        12 => "smpte432",
+        _ => return None,
+    })
+}
+
+fn transfer_name(n: u8) -> Option<&'static str> {
+    Some(match n {
+        1 => "bt709",
+        4 => "bt470m",
+        5 => "bt470bg",
+        6 => "smpte170m",
+        7 => "smpte240m",
+        8 => "linear",
+        9 => "log100",
+        10 => "log316",
+        11 => "iec61966-2-4",
+        12 => "bt1361e",
+        13 => "iec61966-2-1",
+        14 => "bt2020-10",
+        15 => "bt2020-12",
+        16 => "smpte2084",
+        17 => "smpte428",
+        18 => "arib-std-b67",
+        _ => return None,
+    })
+}
+
+fn matrix_name(n: u8) -> Option<&'static str> {
+    Some(match n {
+        0 => "gbr",
+        1 => "bt709",
+        4 => "fcc",
+        5 => "bt470bg",
+        6 => "smpte170m",
+        7 => "smpte240m",
+        8 => "ycgco",
+        9 => "bt2020nc",
+        10 => "bt2020c",
+        11 => "smpte2085",
+        12 => "chroma-derived-nc",
+        13 => "chroma-derived-c",
+        14 => "ictcp",
+        _ => return None,
+    })
+}
+
+/// "G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)" with chromaticities in steps of 0.00002 and luminance in 0.0001 cd/m2
+/// (x264, x265, NVEncC).
+fn mastering_int(m: &Mastering) -> String {
+    let c = |v: f64| (v * 50000.0).round() as i64;
+    let l = |v: f64| (v * 10000.0).round() as i64;
+    format!(
+        "G({},{})B({},{})R({},{})WP({},{})L({},{})",
+        c(m.g.0),
+        c(m.g.1),
+        c(m.b.0),
+        c(m.b.1),
+        c(m.r.0),
+        c(m.r.1),
+        c(m.white.0),
+        c(m.white.1),
+        l(m.max),
+        l(m.min)
+    )
+}
+
+/// The same with plain numbers (SVT-AV1).
+fn mastering_float(m: &Mastering) -> String {
+    format!(
+        "G({},{})B({},{})R({},{})WP({},{})L({},{})",
+        m.g.0, m.g.1, m.b.0, m.b.1, m.r.0, m.r.1, m.white.0, m.white.1, m.max, m.min
+    )
+}
+
+fn push(a: &mut Vec<OsString>, items: &[&str]) {
+    a.extend(items.iter().map(|s| os(s)));
+}
+
+fn colour_named(a: &mut Vec<OsString>, c: &Color, prim: &str, trc: &str, mat: &str) {
+    if let Some(n) = c.primaries.and_then(prim_name) {
+        push(a, &[prim, n]);
+    }
+    if let Some(n) = c.transfer.and_then(transfer_name) {
+        push(a, &[trc, n]);
+    }
+    if let Some(n) = c.matrix.and_then(matrix_name) {
+        push(a, &[mat, n]);
+    }
+}
+
+/// The encoder's command line (without the program). The picture arrives on stdin as YUV4MPEG; the result goes
+/// to `out`, a name relative to the encoder's working folder.
+pub fn encoder_args(codec: VideoCodec, vo: &VideoOptions, color: &Color, out: &str) -> Vec<OsString> {
+    let preset = codec.presets().get(vo.preset).copied().unwrap_or("medium");
+    let depth = if vo.ten_bit { "10" } else { "8" };
+    let q = vo.quality.to_string();
+    let extra = split_args(&vo.extra);
+    let mut a: Vec<OsString> = Vec::new();
+    match codec {
+        VideoCodec::X264 => {
+            push(&mut a, &["--demuxer", "y4m", "--crf", &q, "--preset", preset, "--output-depth", depth, "--no-progress"]);
+            colour_named(&mut a, color, "--colorprim", "--transfer", "--colormatrix");
+            if let Some(m) = &color.mastering {
+                push(&mut a, &["--mastering-display", &mastering_int(m)]);
+            }
+            if let Some((c, f)) = color.cll {
+                push(&mut a, &["--cll", &format!("{c},{f}")]);
+            }
+            a.extend(extra.iter().map(|s| os(s)));
+            push(&mut a, &["-o", out, "-"]);
+        }
+        VideoCodec::X265 => {
+            push(&mut a, &["--y4m", "--input", "-", "--crf", &q, "--preset", preset, "--output-depth", depth, "--no-progress"]);
+            colour_named(&mut a, color, "--colorprim", "--transfer", "--colormatrix");
+            if let Some(m) = &color.mastering {
+                push(&mut a, &["--master-display", &mastering_int(m)]);
+            }
+            if let Some((c, f)) = color.cll {
+                push(&mut a, &["--max-cll", &format!("{c},{f}")]);
+            }
+            if (color.mastering.is_some() || color.cll.is_some()) && vo.ten_bit {
+                push(&mut a, &["--hdr10", "--hdr10-opt"]);
+            }
+            a.extend(extra.iter().map(|s| os(s)));
+            push(&mut a, &["-o", out]);
+        }
+        VideoCodec::SvtAv1 => {
+            push(&mut a, &["-i", "stdin", "--crf", &q, "--preset", preset, "--input-depth", depth, "--progress", "0"]);
+            for (flag, v) in [
+                ("--color-primaries", color.primaries),
+                ("--transfer-characteristics", color.transfer),
+                ("--matrix-coefficients", color.matrix),
+            ] {
+                if let Some(n) = v {
+                    push(&mut a, &[flag, &n.to_string()]);
+                }
+            }
+            if color.mastering.is_some() || color.cll.is_some() {
+                push(&mut a, &["--enable-hdr", "1"]);
+            }
+            if let Some(m) = &color.mastering {
+                push(&mut a, &["--mastering-display", &mastering_float(m)]);
+            }
+            if let Some((c, f)) = color.cll {
+                push(&mut a, &["--content-light", &format!("{c},{f}")]);
+            }
+            a.extend(extra.iter().map(|s| os(s)));
+            push(&mut a, &["-b", out]);
+        }
+        VideoCodec::NvencAv1 => {
+            push(&mut a, &["--y4m", "-i", "-", "--codec", "av1", "--qvbr", &q, "--preset", preset, "--output-depth", depth, "--log-level", "warn"]);
+            if let Some(n) = color.primaries.and_then(nv_prim) {
+                push(&mut a, &["--colorprim", n]);
+            }
+            if let Some(n) = color.transfer.and_then(transfer_name) {
+                push(&mut a, &["--transfer", n]);
+            }
+            if let Some(n) = color.matrix.and_then(nv_matrix) {
+                push(&mut a, &["--colormatrix", n]);
+            }
+            if let Some(m) = &color.mastering {
+                push(&mut a, &["--master-display", &mastering_int(m)]);
+            }
+            if let Some((c, f)) = color.cll {
+                push(&mut a, &["--max-cll", &format!("{c},{f}")]);
+            }
+            a.extend(extra.iter().map(|s| os(s)));
+            push(&mut a, &["-o", out]);
+        }
+        VideoCodec::Copy => {}
+    }
+    a
+}
+
+fn nv_prim(n: u8) -> Option<&'static str> {
+    Some(match n {
+        10 => "st428",
+        11 => "st431-2",
+        12 => "st432-1",
+        22 => "ebu3213-e",
+        _ => return prim_name(n),
+    })
+}
+
+fn nv_matrix(n: u8) -> Option<&'static str> {
+    Some(match n {
+        0 => "GBR",
+        8 => "YCgCo",
+        12 => "derived-ncl",
+        13 => "derived-cl",
+        11 | 14 => return None,
+        _ => return matrix_name(n),
+    })
+}
+
+// ---------- audio ----------
+
+/// ffmpeg's standard layout for a channel count; None above 8.
+pub fn layout_for(channels: u32) -> Option<&'static str> {
+    Some(match channels {
+        0 | 2 => "stereo",
+        1 => "mono",
+        3 => "3.0",
+        4 => "quad",
+        5 => "5.0",
+        6 => "5.1",
+        7 => "6.1",
+        8 => "7.1",
+        _ => return None,
+    })
+}
+
+/// kb/s for a layout, from the stereo choice; capped at what the encoder takes.
+pub fn audio_bitrate(stereo: u32, channels: u32, codec: AudioCodec) -> u32 {
+    let f = match channels {
+        0 | 2 => 1.0,
+        1 => 0.6,
+        3 | 4 => 1.75,
+        5 | 6 => 2.5,
+        _ => 3.25,
+    };
+    let ch = channels.max(1);
+    let cap = match codec {
+        AudioCodec::Opus => 256 * ch,
+        _ => 160 * ch.max(2),
+    };
+    ((stereo as f64 * f).round() as u32).clamp(8, cap)
+}
+
+pub fn audio_decoder_args(src: &Path, index: u32, channels: u32) -> Vec<OsString> {
+    let layout = layout_for(channels).unwrap_or("stereo");
+    let mut a: Vec<OsString> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-progress", "pipe:2", "-nostats", "-i"]
+        .iter()
+        .map(|s| os(s))
+        .collect();
+    a.push(src.as_os_str().to_owned());
+    // first_pts=0 pads the start with silence when the audio starts late, which keeps it in sync
+    let af = format!("aresample=async=1:first_pts=0,aformat=channel_layouts={layout}");
+    for s in ["-map", &format!("0:{index}"), "-vn", "-sn", "-dn", "-af", &af, "-c:a", "pcm_f32le", "-f", "wav", "pipe:1"] {
+        a.push(os(s));
+    }
+    a
+}
+
+pub fn opus_args(kbps: u32, out: &str) -> Vec<OsString> {
+    ["--quiet", "--ignorelength", "--bitrate", &kbps.to_string(), "-", out].iter().map(|s| os(s)).collect()
+}
+
+pub fn qaac_args(kbps: u32, out: &str) -> Vec<OsString> {
+    ["--silent", "--ignorelength", "--no-delay", "-v", &kbps.to_string(), "-o", out, "-"].iter().map(|s| os(s)).collect()
+}
+
+/// Already in the codec asked for: copy instead of encoding again.
+pub fn audio_is_target(track_codec: &str, want: AudioCodec) -> bool {
+    matches!((want, track_codec), (AudioCodec::Copy, _) | (AudioCodec::Opus, "opus") | (AudioCodec::Aac, "aac"))
+}
+
+pub fn audio_ext(c: AudioCodec) -> &'static str {
+    match c {
+        AudioCodec::Opus => "opus",
+        AudioCodec::Aac => "m4a",
+        AudioCodec::Copy => "",
+    }
+}
+
+// ---------- muxing ----------
+
+/// What mkvmerge is told about a video the encoder made.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EncodedVideo {
+    pub fps: (u32, u32),
+    pub dar: Option<(u32, u32)>,
+    pub color: Color,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MuxTrack {
+    pub kind: Kind,
+    pub tid: u32,
+    pub lang: String,
+    pub title: String,
+    pub default: bool,
+    pub forced: bool,
+    pub video: Option<EncodedVideo>,
+    /// Shift in ms (copied tracks of a source whose container starts late).
+    pub sync_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MuxInput {
+    pub file: String,
+    /// The source: its chapters and attachments may go along.
+    pub primary: bool,
+    pub chapters: bool,
+    pub attachments: bool,
+    pub chapter_sync_ms: Option<i64>,
+    pub tracks: Vec<MuxTrack>,
+}
+
+fn ids(tr: &[&MuxTrack]) -> String {
+    tr.iter().map(|t| t.tid.to_string()).collect::<Vec<_>>().join(",")
+}
+
+fn yn(b: bool) -> &'static str {
+    if b {
+        "1"
+    } else {
+        "0"
+    }
+}
+
+/// The mkvmerge options, one string per argument (they go into a JSON @file). `order`: (input, tid) in output order.
+pub fn mux_args(out: &str, inputs: &[MuxInput], order: &[(usize, u32)], timestamp_scale: Option<u32>) -> Vec<String> {
+    let mut a: Vec<String> = ["--gui-mode", "--ui-language", "en", "-o", out].iter().map(|s| s.to_string()).collect();
+    if let Some(s) = timestamp_scale {
+        a.push("--timestamp-scale".into());
+        a.push(s.to_string());
+    }
+    for inp in inputs {
+        for (kind, sel, off) in [
+            (Kind::Video, "--video-tracks", "-D"),
+            (Kind::Audio, "--audio-tracks", "-A"),
+            (Kind::Subtitle, "--subtitle-tracks", "-S"),
+        ] {
+            let tr: Vec<&MuxTrack> = inp.tracks.iter().filter(|t| t.kind == kind).collect();
+            if tr.is_empty() {
+                a.push(off.into());
+            } else {
+                a.push(sel.into());
+                a.push(ids(&tr));
+            }
+        }
+        for t in &inp.tracks {
+            let id = t.tid;
+            let mut kv = |k: &str, v: String| {
+                a.push(k.to_string());
+                a.push(format!("{id}:{v}"));
+            };
+            kv("--language", t.lang.clone());
+            kv("--track-name", t.title.clone());
+            kv("--default-track-flag", yn(t.default).into());
+            kv("--forced-display-flag", yn(t.forced).into());
+            if let Some(ms) = t.sync_ms.filter(|m| *m != 0) {
+                kv("--sync", ms.to_string());
+            }
+            if let Some(v) = &t.video {
+                kv("--default-duration", format!("{}/{}p", v.fps.0, v.fps.1));
+                if let Some(d) = v.dar {
+                    kv("--aspect-ratio", format!("{}/{}", d.0, d.1));
+                }
+                let c = &v.color;
+                if c.primaries.is_some() || c.transfer.is_some() || c.matrix.is_some() || c.mastering.is_some() || c.cll.is_some() {
+                    kv("--color-range", "1".into());
+                }
+                if let Some(n) = c.matrix {
+                    kv("--color-matrix-coefficients", n.to_string());
+                }
+                if let Some(n) = c.transfer {
+                    kv("--color-transfer-characteristics", n.to_string());
+                }
+                if let Some(n) = c.primaries {
+                    kv("--color-primaries", n.to_string());
+                }
+                if let Some((cl, fl)) = c.cll {
+                    kv("--max-content-light", cl.to_string());
+                    kv("--max-frame-light", fl.to_string());
+                }
+                if let Some(m) = &c.mastering {
+                    kv("--chromaticity-coordinates", format!("{},{},{},{},{},{}", m.r.0, m.r.1, m.g.0, m.g.1, m.b.0, m.b.1));
+                    kv("--white-color-coordinates", format!("{},{}", m.white.0, m.white.1));
+                    kv("--max-luminance", m.max.to_string());
+                    kv("--min-luminance", m.min.to_string());
+                }
+            }
+        }
+        if inp.primary && inp.chapters {
+            if let Some(ms) = inp.chapter_sync_ms.filter(|m| *m != 0) {
+                a.push("--chapter-sync".into());
+                a.push(ms.to_string());
+            }
+        } else {
+            a.push("--no-chapters".into());
+        }
+        if !(inp.primary && inp.attachments) {
+            a.push("--no-attachments".into());
+        }
+        a.push(format!("={}", inp.file));
+    }
+    if !order.is_empty() {
+        a.push("--track-order".into());
+        a.push(order.iter().map(|(f, t)| format!("{f}:{t}")).collect::<Vec<_>>().join(","));
+    }
+    a
+}
+
+/// Codecs a track may keep when the container is MP4 (copied, not re-encoded).
+pub fn mp4_can_carry(kind: Kind, codec: &str) -> bool {
+    match kind {
+        Kind::Video => matches!(codec, "h264" | "hevc" | "av1" | "vp9" | "mpeg4" | "mpeg2video"),
+        Kind::Audio => matches!(codec, "aac" | "ac3" | "eac3" | "mp3" | "mp2" | "opus" | "flac" | "alac" | "dts"),
+        Kind::Subtitle => mp4_text_sub(codec),
+    }
+}
+
+/// Subtitles ffmpeg turns into mov_text.
+pub fn mp4_text_sub(codec: &str) -> bool {
+    matches!(codec, "subrip" | "srt" | "ass" | "ssa" | "webvtt" | "mov_text" | "text")
+}
+
+/// ffmpeg: the MKV built first becomes the MP4. `maps`: stream indexes of the MKV to keep, `hevc`: output video
+/// positions that are HEVC.
+pub fn mp4_args(src: &str, out: &str, maps: &[u32], hevc: &[usize], timescale: Option<u32>) -> Vec<OsString> {
+    let mut a: Vec<OsString> = Vec::new();
+    push(&mut a, &["-hide_banner", "-loglevel", "error", "-nostdin", "-progress", "pipe:2", "-nostats", "-i", src]);
+    for m in maps {
+        push(&mut a, &["-map", &format!("0:{m}")]);
+    }
+    push(&mut a, &["-map_chapters", "0", "-c", "copy", "-c:s", "mov_text", "-strict", "-2", "-movflags", "+faststart"]);
+    for k in hevc {
+        push(&mut a, &[&format!("-tag:v:{k}"), "hvc1"]);
+    }
+    if let Some(ts) = timescale {
+        push(&mut a, &["-video_track_timescale", &ts.to_string()]);
+    }
+    push(&mut a, &["-f", "mp4", out]);
+    a
+}
+
+/// A video timescale that holds every frame duration exactly: a multiple of the rate's numerator.
+pub fn mp4_timescale(fps: (u32, u32)) -> u32 {
+    let mut t = fps.0;
+    while t < 10000 {
+        t += fps.0;
+    }
+    t
+}
+
+// ---------- extraction ----------
+
+/// The extension a track gets when written to its own file.
+pub fn extract_ext(codec: &str) -> &'static str {
+    match codec {
+        "h264" => "264",
+        "hevc" => "265",
+        "av1" => "ivf",
+        "aac" => "aac",
+        "ac3" => "ac3",
+        "eac3" => "eac3",
+        "dts" => "dts",
+        "truehd" | "mlp" => "thd",
+        "flac" => "flac",
+        "opus" => "opus",
+        "vorbis" => "ogg",
+        "mp3" => "mp3",
+        "subrip" | "srt" | "mov_text" => "srt", // mov_text goes through an srt remux first
+        "ass" | "ssa" => "ass",
+        "hdmv_pgs_subtitle" => "sup",
+        "dvd_subtitle" => "idx",
+        "webvtt" => "vtt",
+        c if c.starts_with("pcm_") => "wav",
+        _ => "bin",
+    }
+}
+
+/// "stem.track3.eng.srt" from clean parts.
+pub fn extract_name(stem: &str, t: &Track) -> String {
+    let lang: String = t.lang.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    let lang = if lang.is_empty() { "und".to_string() } else { lang };
+    format!("{}.track{}.{}.{}", stem, t.index, lang, extract_ext(&t.codec))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{VideoCodec as VC, VideoInfo};
+    use std::path::PathBuf;
+
+    fn strs(a: &[OsString]) -> Vec<String> {
+        a.iter().map(|s| s.to_string_lossy().into_owned()).collect()
+    }
+
+    fn hdr() -> Color {
+        Color {
+            primaries: Some(9),
+            transfer: Some(16),
+            matrix: Some(9),
+            mastering: Some(Mastering {
+                r: (0.68, 0.32),
+                g: (0.265, 0.69),
+                b: (0.15, 0.06),
+                white: (0.3127, 0.329),
+                min: 0.0001,
+                max: 1000.0,
+            }),
+            cll: Some((1000, 400)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn splitting() {
+        assert_eq!(split_args(r#"--a 1 --b "x y" 'p q' c\d\e "" z"#), ["--a", "1", "--b", "x y", "p q", r"c\d\e", "", "z"]);
+        assert_eq!(split_args(r#"--p "C:\my dir\f.txt" "#), ["--p", r"C:\my dir\f.txt"]);
+        assert_eq!(split_args("  "), Vec::<String>::new());
+        assert_eq!(split_args(r#"a"b c"d"#), ["ab cd"]);
+        assert_eq!(split_args(r#"open "unterminated x"#), ["open", "unterminated x"]);
+    }
+
+    #[test]
+    fn decoder_filters() {
+        let v = VideoInfo { width: 1919, height: 1080, interlaced: true, color: Color { full_range: true, ..Default::default() }, ..Default::default() };
+        let a = strs(&decoder_args(Path::new("a b.mkv"), 2, &v, true, (24000, 1001)));
+        let s = a.join(" ");
+        assert!(s.contains("-i a b.mkv -map 0:2 -an -sn -dn -vf bwdif=mode=send_frame:deint=all,crop=trunc(iw/2)*2:trunc(ih/2)*2,scale=out_range=tv "));
+        assert!(s.ends_with("-pix_fmt yuv420p10le -fps_mode cfr -r 24000/1001 -f yuv4mpegpipe -strict -1 pipe:1"));
+        let v = VideoInfo { width: 640, height: 480, color: Color { rgb: true, ..Default::default() }, ..Default::default() };
+        let s = strs(&decoder_args(Path::new("a.mkv"), 0, &v, false, (25, 1))).join(" ");
+        assert!(s.contains("-vf scale=out_color_matrix=bt709:out_range=tv -pix_fmt yuv420p "));
+        let v = VideoInfo { width: 640, height: 480, ..Default::default() };
+        assert!(!strs(&decoder_args(Path::new("a.mkv"), 0, &v, false, (25, 1))).contains(&"-vf".to_string()));
+    }
+
+    #[test]
+    fn rgb_is_tagged_bt709() {
+        let v = VideoInfo { color: Color { rgb: true, full_range: true, ..Default::default() }, ..Default::default() };
+        let c = effective_color(&v);
+        assert_eq!((c.matrix, c.primaries, c.transfer, c.full_range, c.rgb), (Some(1), Some(1), Some(1), false, false));
+        assert_eq!(effective_color(&VideoInfo::default()), Color::default());
+    }
+
+    #[test]
+    fn x264_line() {
+        let mut vo = VC::X264.defaults();
+        vo.extra = "--tune \"film grain\"".into();
+        let s = strs(&encoder_args(VC::X264, &vo, &hdr(), "v.264")).join(" ");
+        assert_eq!(
+            s,
+            "--demuxer y4m --crf 18 --preset slow --output-depth 8 --no-progress --colorprim bt2020 --transfer smpte2084 --colormatrix bt2020nc \
+             --mastering-display G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1) --cll 1000,400 --tune film grain -o v.264 -"
+        );
+    }
+
+    #[test]
+    fn x265_line() {
+        let vo = VC::X265.defaults();
+        let s = strs(&encoder_args(VC::X265, &vo, &hdr(), "v.265")).join(" ");
+        assert!(s.starts_with("--y4m --input - --crf 20 --preset slow --output-depth 10 --no-progress --colorprim bt2020"));
+        assert!(s.contains("--master-display G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1) --max-cll 1000,400 --hdr10 --hdr10-opt"));
+        assert!(s.ends_with("-o v.265"));
+        let plain = strs(&encoder_args(VC::X265, &vo, &Color::default(), "v.265")).join(" ");
+        assert!(!plain.contains("--colorprim") && !plain.contains("--hdr10"));
+    }
+
+    #[test]
+    fn svt_line() {
+        let vo = VC::SvtAv1.defaults();
+        let s = strs(&encoder_args(VC::SvtAv1, &vo, &hdr(), "v.ivf")).join(" ");
+        assert!(s.starts_with("-i stdin --crf 28 --preset 4 --input-depth 10 --progress 0 --color-primaries 9 --transfer-characteristics 16 --matrix-coefficients 9"));
+        assert!(s.contains("--mastering-display G(0.265,0.69)B(0.15,0.06)R(0.68,0.32)WP(0.3127,0.329)L(1000,0.0001) --content-light 1000,400"));
+        assert!(s.ends_with("-b v.ivf"));
+    }
+
+    #[test]
+    fn nvenc_line() {
+        let vo = VC::NvencAv1.defaults();
+        let s = strs(&encoder_args(VC::NvencAv1, &vo, &hdr(), "v.ivf")).join(" ");
+        assert!(s.starts_with("--y4m -i - --codec av1 --qvbr 28 --preset P7 --output-depth 10"));
+        assert!(s.contains("--colormatrix bt2020nc") && s.contains("--max-cll 1000,400"));
+        assert!(s.ends_with("-o v.ivf"));
+    }
+
+    #[test]
+    fn audio_rates() {
+        assert_eq!(audio_bitrate(160, 2, AudioCodec::Opus), 160);
+        assert_eq!(audio_bitrate(160, 1, AudioCodec::Opus), 96);
+        assert_eq!(audio_bitrate(160, 6, AudioCodec::Opus), 400);
+        assert_eq!(audio_bitrate(160, 8, AudioCodec::Aac), 520);
+        assert_eq!(audio_bitrate(320, 4, AudioCodec::Opus), 560);
+        assert_eq!(audio_bitrate(320, 1, AudioCodec::Opus), 192);
+        assert_eq!(layout_for(6), Some("5.1"));
+        assert_eq!(layout_for(9), None);
+        assert!(audio_is_target("opus", AudioCodec::Opus) && !audio_is_target("aac", AudioCodec::Opus) && audio_is_target("aac", AudioCodec::Aac));
+    }
+
+    #[test]
+    fn audio_lines() {
+        let s = strs(&audio_decoder_args(Path::new("s.mkv"), 1, 6)).join(" ");
+        assert!(s.contains("-map 0:1 -vn -sn -dn -af aresample=async=1:first_pts=0,aformat=channel_layouts=5.1 -c:a pcm_f32le -f wav pipe:1"));
+        assert_eq!(strs(&opus_args(160, "a.opus")).join(" "), "--quiet --ignorelength --bitrate 160 - a.opus");
+        assert_eq!(strs(&qaac_args(160, "a.m4a")).join(" "), "--silent --ignorelength --no-delay -v 160 -o a.m4a -");
+    }
+
+    fn track(kind: Kind, tid: u32) -> MuxTrack {
+        MuxTrack { kind, tid, lang: "eng".into(), title: "T".into(), default: true, forced: false, video: None, sync_ms: None }
+    }
+
+    #[test]
+    fn mux_line() {
+        let mut v = track(Kind::Video, 0);
+        v.video = Some(EncodedVideo { fps: (24000, 1001), dar: Some((64, 27)), color: hdr() });
+        let mut au = track(Kind::Audio, 1);
+        au.sync_ms = Some(-500);
+        let inputs = vec![
+            MuxInput { file: "v.265".into(), primary: false, chapters: false, attachments: false, chapter_sync_ms: None, tracks: vec![v] },
+            MuxInput {
+                file: "D:\\a & b\\s.mkv".into(),
+                primary: true,
+                chapters: true,
+                attachments: false,
+                chapter_sync_ms: Some(-500),
+                tracks: vec![au, track(Kind::Subtitle, 2)],
+            },
+        ];
+        let a = mux_args("o.mkv.part", &inputs, &[(0, 0), (1, 1), (1, 2)], Some(10000));
+        let s = a.join(" ");
+        assert!(s.starts_with("--gui-mode --ui-language en -o o.mkv.part --timestamp-scale 10000 --video-tracks 0 -A -S --language 0:eng --track-name 0:T"));
+        assert!(s.contains("--default-duration 0:24000/1001p --aspect-ratio 0:64/27 --color-range 0:1 --color-matrix-coefficients 0:9"));
+        assert!(s.contains("--max-content-light 0:1000 --max-frame-light 0:400 --chromaticity-coordinates 0:0.68,0.32,0.265,0.69,0.15,0.06"));
+        assert!(s.contains("--no-chapters --no-attachments =v.265 -D --audio-tracks 1 --subtitle-tracks 2"));
+        assert!(s.contains("--sync 1:-500"));
+        assert!(s.contains("--chapter-sync -500 --no-attachments =D:\\a & b\\s.mkv --track-order 0:0,1:1,1:2"));
+        assert!(!s.contains("--sync 2:"));
+    }
+
+    #[test]
+    fn mp4_line() {
+        let s = strs(&mp4_args("t.mkv", "o.mp4", &[0, 1, 3], &[0], Some(mp4_timescale((24000, 1001))))).join(" ");
+        assert_eq!(
+            s,
+            "-hide_banner -loglevel error -nostdin -progress pipe:2 -nostats -i t.mkv -map 0:0 -map 0:1 -map 0:3 -map_chapters 0 -c copy -c:s mov_text \
+             -strict -2 -movflags +faststart -tag:v:0 hvc1 -video_track_timescale 24000 -f mp4 o.mp4"
+        );
+        assert_eq!(mp4_timescale((25, 1)), 10000);
+        assert_eq!(mp4_timescale((30000, 1001)), 30000);
+        assert!(mp4_can_carry(Kind::Subtitle, "subrip") && !mp4_can_carry(Kind::Subtitle, "hdmv_pgs_subtitle"));
+        assert!(!mp4_can_carry(Kind::Video, "vp8") && !mp4_can_carry(Kind::Audio, "wmav2"));
+    }
+
+    #[test]
+    fn extraction_names() {
+        let t = Track {
+            kind: Kind::Subtitle,
+            index: 3,
+            mkv_id: Some(3),
+            file: None::<PathBuf>,
+            codec: "subrip".into(),
+            lang: "pt-BR".into(),
+            title: String::new(),
+            channels: 0,
+            default: false,
+            forced: false,
+            video: None,
+            duration: 0.0,
+            keep: true,
+        };
+        assert_eq!(extract_name("ep1", &t), "ep1.track3.pt-BR.srt");
+        assert_eq!(extract_ext("pcm_s16le"), "wav");
+        assert_eq!(extract_ext("whatever"), "bin");
+    }
+}

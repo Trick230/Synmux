@@ -1,0 +1,48 @@
+[package]
+name = "synmux"
+version = "0.1.0"
+edition = "2021"
+description = "Converts and muxes video by driving command-line encoders; GPUI front end"
+publish = false
+
+# no workspace above this crate: the table keeps cargo from looking for one
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# pinned: the API changes between versions
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+# graphemes for the text box (already in Cargo.lock, through gpui)
+unicode-segmentation = "1"
+# the file dialogs; pinned
+rfd = { version = "=0.18.0", default-features = false }
+# mkvmerge -J output and the mkvmerge @option file
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_JobObjects",
+    "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_System_Pipes", "Win32_Storage_FileSystem",
+] }
+
+# Linux: both display servers; fontconfig is opened at run time (dlopen), so building needs
+# no pkg-config or -dev package
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
+libc = "0.2"
+yeslogic-fontconfig-sys = { version = "=6.0.2", features = ["dlopen"] }
+rfd = { version = "=0.18.0", default-features = false, features = ["xdg-portal"] }
+
+# no panic = abort: tests and the app share one gpui build
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+[features]
+# a script of input played into the window (src/drive.rs), for checks without real input
+drive = []
