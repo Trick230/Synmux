@@ -1,0 +1,708 @@
+// The window: the list of sources and what happens to it (adding, probing, the queue of jobs),
+// the actions, and run(). What it draws is in view.rs, the texts in text.rs.
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui::{
+    actions, px, size, App, AppContext, Bounds, Context, Entity, FocusHandle, KeyBinding, Subscription, Task, TitlebarOptions, Window,
+    WindowBounds, WindowOptions,
+};
+use gpui_platform::application;
+use synmux::files;
+use synmux::model::{Job, Options, State, Track};
+use synmux::probe;
+use synmux::run::Control;
+use synmux::tools::Tools;
+
+use crate::queue;
+use crate::settings;
+use crate::theme::{self, Theme};
+use crate::widgets::{self, TextBox, TextBoxEvent};
+use worker::{shutdown, work};
+
+mod text;
+mod view;
+mod worker;
+
+actions!(synmux, [Tab, TabPrev]);
+
+/// Set when the window could not be opened: the process then exits non-zero.
+static FAILED: AtomicBool = AtomicBool::new(false);
+
+/// How many probes run at once.
+const PROBES: usize = 2;
+
+/// One source of the list. The window and the worker thread share the list; neither holds the
+/// lock while it does anything slow.
+struct Entry {
+    id: u64,
+    path: PathBuf,
+    job: Option<Job>,      // None: still being read, or it could not be
+    error: Option<String>, // why it could not be read
+    state: State,
+    queued: bool, // the worker still has to take it
+    in_run: bool, // part of the current or the last run: what the footer counts
+}
+
+type List = Arc<Mutex<Vec<Entry>>>;
+
+/// What the window keeps of a run to stop it: the worker sets `finished` as its last act.
+#[derive(Clone)]
+struct RunHandle {
+    control: Control,
+    finished: Arc<AtomicBool>,
+}
+
+/// The run that is live or was the last one: the window, the logoff hook and the code after run() share it.
+type Slot = Arc<Mutex<Option<RunHandle>>>;
+
+/// Something to read in the background; it waits its turn in `MainWindow::work`.
+enum Work {
+    Video { id: u64, path: PathBuf },
+    /// An audio or subtitle file for the source `id`; it waits until that one is read.
+    Extra { id: u64, path: PathBuf },
+}
+
+#[derive(Clone, Copy)]
+enum Dialog {
+    Files,
+    Folder,
+    Output,
+    Track(u64),
+}
+
+struct MainWindow {
+    tools: Tools,
+    missing: Vec<String>,
+    /// ffmpeg, mkvmerge or mkvextract is absent: Start stays off.
+    blocked: bool,
+    options: Options,
+    list: List,
+    next_id: u64,
+    selected: Option<u64>,
+    work: Vec<Work>,
+    probing: usize, // reads in flight
+    adding: usize,  // folders being walked
+    browsing: bool, // a file dialog is open
+    message: String,
+    slot: Slot,
+    running: bool,
+    sig: u64, // what the list looked like when the window last changed because of the worker
+    poll: Option<Task<()>>, // dropping it stops the polling
+    focus: FocusHandle,
+    list_focus: FocusHandle,
+    out_box: Entity<TextBox>,
+    extra_box: Entity<TextBox>,
+    _appearance: Subscription,
+    _boxes: Vec<Subscription>,
+}
+
+/// A finished source goes back to waiting when it is changed.
+fn stale(e: &mut Entry) {
+    if matches!(e.state, State::Done { .. }) {
+        e.state = State::Waiting;
+        e.in_run = false;
+    }
+}
+
+fn running(e: &Entry) -> bool {
+    matches!(e.state, State::Running { .. })
+}
+
+impl MainWindow {
+    fn new(options: Options, tools: Tools, slot: Slot, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let list_focus = cx.focus_handle().tab_stop(true);
+        // gpui resets the title bar's scheme when the system's changes: apply ours again after it
+        let _appearance = cx.observe_window_appearance(window, |_, window, cx| {
+            Theme::system_changed(window, cx);
+            window.defer(cx, |window, cx| theme::apply_caption(window, cx));
+            cx.notify();
+        });
+        let out_box = cx.new(|cx| TextBox::new(window, cx));
+        out_box.update(cx, |t, cx| t.set_text(&options.out_dir, window, cx));
+        let extra_box = cx.new(|cx| TextBox::new(window, cx));
+        extra_box.update(cx, |t, cx| t.set_text(&options.vo().extra, window, cx));
+        let _boxes = vec![
+            cx.subscribe_in(&out_box, window, |this, b, ev: &TextBoxEvent, _, cx| {
+                if matches!(ev, TextBoxEvent::Changed) {
+                    this.options.out_dir = b.read(cx).text().to_string();
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&extra_box, window, |this, b, ev: &TextBoxEvent, _, cx| {
+                if matches!(ev, TextBoxEvent::Changed) {
+                    this.options.vo_mut().extra = b.read(cx).text().to_string();
+                    cx.notify();
+                }
+            }),
+        ];
+        MainWindow {
+            missing: tools.missing(),
+            blocked: !tools.missing_required().is_empty(),
+            tools,
+            options,
+            list: Arc::default(),
+            next_id: 0,
+            selected: None,
+            work: vec![],
+            probing: 0,
+            adding: 0,
+            browsing: false,
+            message: String::new(),
+            slot,
+            running: false,
+            sig: 0,
+            poll: None,
+            focus,
+            list_focus,
+            out_box,
+            extra_box,
+            _appearance,
+            _boxes,
+        }
+    }
+
+    fn save(&self) {
+        settings::save(&self.options);
+    }
+
+    /// The extra-arguments box shows the chosen encoder's own.
+    fn sync_extra(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let text = self.options.vo().extra.clone();
+        self.extra_box.update(cx, |t, cx| t.set_text(&text, window, cx));
+    }
+
+    /// Anything still being read or walked: Start waits for it.
+    fn busy(&self) -> bool {
+        self.probing > 0 || self.adding > 0 || !self.work.is_empty()
+    }
+
+    /// The sources a Start would run now.
+    fn todo(&self) -> usize {
+        let l = self.list.lock().unwrap();
+        let states: Vec<Option<&State>> = l.iter().map(|e| e.job.as_ref().map(|_| &e.state)).collect();
+        queue::runnable(&states).len()
+    }
+
+    fn can_start(&self) -> bool {
+        !self.running && !self.blocked && !self.busy() && self.todo() > 0
+    }
+
+    // ---- adding and reading
+
+    fn add_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.message.clear();
+        self.adding += 1;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let found = cx.background_executor().spawn(async move { files::expand(&paths) }).await;
+            this.update(cx, |t, cx| {
+                t.adding -= 1;
+                t.added(found.0, found.1, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn added(&mut self, videos: Vec<PathBuf>, extras: Vec<PathBuf>, cx: &mut Context<Self>) {
+        for path in videos {
+            if self.list.lock().unwrap().iter().any(|e| e.path == path) {
+                continue;
+            }
+            let id = self.next_id;
+            self.next_id += 1;
+            // a source added while a run is live joins it
+            let live = self.running;
+            self.list.lock().unwrap().push(Entry {
+                id,
+                path: path.clone(),
+                job: None,
+                error: None,
+                state: State::Waiting,
+                queued: live,
+                in_run: live,
+            });
+            self.work.push(Work::Video { id, path });
+            if self.selected.is_none() {
+                self.selected = Some(id);
+            }
+        }
+        for extra in extras {
+            self.attach(extra);
+        }
+        self.pump(cx);
+        cx.notify();
+    }
+
+    /// Queues an extra file for the listed video it matches best; with a single source, for that one.
+    fn attach(&mut self, extra: PathBuf) {
+        let (videos, ids): (Vec<PathBuf>, Vec<u64>) = {
+            let l = self.list.lock().unwrap();
+            l.iter().map(|e| (e.path.clone(), e.id)).unzip()
+        };
+        let at = queue::best_match(&videos, &extra).or_else(|| (videos.len() == 1).then_some(0));
+        match at {
+            Some(i) => self.work.push(Work::Extra { id: ids[i], path: extra }),
+            None => {
+                let name = extra.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.message = format!("No video matches {name}");
+            }
+        }
+    }
+
+    /// Starts the reads that can start, at most PROBES at a time, in order.
+    fn pump(&mut self, cx: &mut Context<Self>) {
+        while self.probing < PROBES {
+            let ready = |w: &Work| match w {
+                Work::Video { .. } => true,
+                // not before its video is read (or has gone, or cannot be read)
+                Work::Extra { id, .. } => {
+                    self.list.lock().unwrap().iter().find(|e| e.id == *id).map_or(true, |e| e.job.is_some() || e.error.is_some())
+                }
+            };
+            let Some(at) = self.work.iter().position(ready) else { break };
+            match self.work.remove(at) {
+                Work::Video { id, path } => {
+                    self.probing += 1;
+                    let tools = self.tools.clone();
+                    cx.spawn(async move |this, cx| {
+                        let found = cx.background_executor().spawn(async move { probe::probe(&tools, &path) }).await;
+                        this.update(cx, |t, cx| {
+                            t.probing -= 1;
+                            t.probed(id, found);
+                            t.pump(cx);
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                    .detach();
+                }
+                Work::Extra { id, path } => {
+                    let video = self.list.lock().unwrap().iter().find(|e| e.id == id).and_then(|e| e.job.as_ref().map(|_| e.path.clone()));
+                    let Some(video) = video else { continue };
+                    self.probing += 1;
+                    let tools = self.tools.clone();
+                    cx.spawn(async move |this, cx| {
+                        let lang = files::lang_of(&video, &path);
+                        let file = path.clone();
+                        let found = cx.background_executor().spawn(async move { probe::probe_external(&tools, &file, lang) }).await;
+                        this.update(cx, |t, cx| {
+                            t.probing -= 1;
+                            t.extra_probed(id, &path, found);
+                            t.pump(cx);
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                    .detach();
+                }
+            }
+        }
+    }
+
+    fn probed(&mut self, id: u64, found: Result<synmux::model::Media, String>) {
+        let mut l = self.list.lock().unwrap();
+        let Some(e) = l.iter_mut().find(|e| e.id == id) else { return };
+        match found {
+            Ok(media) => e.job = Some(Job { media, keep_chapters: true, keep_attachments: true }),
+            Err(error) => {
+                e.error = Some(error);
+                e.queued = false;
+            }
+        }
+    }
+
+    fn extra_probed(&mut self, id: u64, path: &Path, found: Result<Track, String>) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut l = self.list.lock().unwrap();
+        let Some(e) = l.iter_mut().find(|e| e.id == id) else { return };
+        match found {
+            Ok(mut track) => {
+                let Some(job) = &mut e.job else { return };
+                if job.media.tracks.iter().any(|t| t.file.as_deref() == Some(path)) {
+                    return;
+                }
+                track.file = Some(path.to_path_buf());
+                track.keep = true;
+                job.media.tracks.push(track);
+                stale(e);
+            }
+            Err(error) => self.message = format!("{name}: {error}"),
+        }
+    }
+
+    fn browse(&mut self, what: Dialog, window: &mut Window, cx: &mut Context<Self>) {
+        if self.browsing {
+            return;
+        }
+        self.browsing = true;
+        let dialog = rfd::AsyncFileDialog::new().set_parent(&*window);
+        cx.spawn_in(window, async move |this, cx| {
+            let picked: Vec<PathBuf> = match what {
+                Dialog::Files => {
+                    let exts: Vec<&str> = files::VIDEO_EXT.iter().chain(files::EXTRA_EXT.iter()).copied().collect();
+                    dialog.add_filter("Video, audio and subtitles", &exts[..]).add_filter("All files", &["*"]).pick_files().await
+                }
+                Dialog::Track(_) => {
+                    let exts: Vec<&str> = files::EXTRA_EXT.iter().copied().collect();
+                    dialog.add_filter("Audio and subtitles", &exts[..]).add_filter("All files", &["*"]).pick_files().await
+                }
+                Dialog::Folder | Dialog::Output => dialog.pick_folder().await.map(|f| vec![f]),
+            }
+            .map(|v| v.iter().map(|f| f.path().to_path_buf()).collect())
+            .unwrap_or_default();
+            this.update_in(cx, |t, window, cx| {
+                t.browsing = false;
+                match what {
+                    Dialog::Files | Dialog::Folder => t.add_paths(picked, cx),
+                    Dialog::Track(id) => {
+                        t.work.extend(picked.into_iter().map(|path| Work::Extra { id, path }));
+                        t.pump(cx);
+                    }
+                    Dialog::Output => {
+                        if let Some(p) = picked.first() {
+                            t.options.out_dir = p.to_string_lossy().into_owned();
+                            let text = t.options.out_dir.clone();
+                            t.out_box.update(cx, |b, cx| b.set_text(&text, window, cx));
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // ---- the list
+
+    fn select(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected = Some(id);
+        window.focus(&self.list_focus, cx);
+        cx.notify();
+    }
+
+    fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let l = self.list.lock().unwrap();
+        if l.is_empty() {
+            return;
+        }
+        let at = self.selected.and_then(|id| l.iter().position(|e| e.id == id));
+        let to = match at {
+            Some(i) => (i as isize + delta).clamp(0, l.len() as isize - 1) as usize,
+            None => 0,
+        };
+        self.selected = Some(l[to].id);
+        cx.notify();
+    }
+
+    fn remove(&mut self, id: u64, cx: &mut Context<Self>) {
+        let mut l = self.list.lock().unwrap();
+        let Some(i) = l.iter().position(|e| e.id == id) else { return };
+        if running(&l[i]) {
+            return;
+        }
+        l.remove(i);
+        if self.selected == Some(id) {
+            self.selected = l.get(i).or(l.last()).map(|e| e.id);
+        }
+        cx.notify();
+    }
+
+    fn remove_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected {
+            self.remove(id, cx);
+        }
+    }
+
+    /// Everything but the source that is running.
+    fn clear(&mut self, cx: &mut Context<Self>) {
+        let mut l = self.list.lock().unwrap();
+        l.retain(running);
+        self.selected = l.first().map(|e| e.id);
+        self.message.clear();
+        cx.notify();
+    }
+
+    // ---- the tracks of the selected source
+
+    fn edit(&mut self, id: u64, f: impl FnOnce(&mut Job)) {
+        let mut l = self.list.lock().unwrap();
+        let Some(e) = l.iter_mut().find(|e| e.id == id && !running(e)) else { return };
+        if let Some(job) = &mut e.job {
+            f(job);
+            stale(e);
+        }
+    }
+
+    fn set_keep(&mut self, id: u64, track: usize, keep: bool) {
+        self.edit(id, |j| {
+            if let Some(t) = j.media.tracks.get_mut(track) {
+                t.keep = keep;
+            }
+        });
+    }
+
+    fn set_lang(&mut self, id: u64, track: usize, lang: String) {
+        self.edit(id, |j| {
+            if let Some(t) = j.media.tracks.get_mut(track).filter(|t| t.file.is_some()) {
+                t.lang = lang;
+            }
+        });
+    }
+
+    fn remove_track(&mut self, id: u64, track: usize) {
+        self.edit(id, |j| {
+            if j.media.tracks.get(track).is_some_and(|t| t.file.is_some()) {
+                j.media.tracks.remove(track);
+            }
+        });
+    }
+
+    /// The selected source's choices for every other source that is not running.
+    fn apply_to_all(&mut self) {
+        let Some(id) = self.selected else { return };
+        let mut l = self.list.lock().unwrap();
+        let Some(from) = l.iter().find(|e| e.id == id).and_then(|e| e.job.clone()) else { return };
+        for e in l.iter_mut().filter(|e| e.id != id && !running(e)) {
+            let changed = match &mut e.job {
+                Some(job) => {
+                    let before = job.clone();
+                    queue::apply_to_all(&from, job);
+                    *job != before
+                }
+                None => false,
+            };
+            if changed {
+                stale(e);
+            }
+        }
+    }
+
+    // ---- running
+
+    /// Start: the sources that are waiting, failed or cancelled (all, when everything is done),
+    /// one at a time on a worker thread. The options are the ones of this moment.
+    fn start(&mut self, cx: &mut Context<Self>) {
+        if !self.can_start() {
+            return;
+        }
+        {
+            let mut l = self.list.lock().unwrap();
+            let todo = {
+                let states: Vec<Option<&State>> = l.iter().map(|e| e.job.as_ref().map(|_| &e.state)).collect();
+                queue::runnable(&states)
+            };
+            for e in l.iter_mut() {
+                e.queued = false;
+                e.in_run = false;
+            }
+            for i in todo {
+                l[i].state = State::Waiting;
+                l[i].queued = true;
+                l[i].in_run = true;
+            }
+        }
+        self.message.clear();
+        let control = Control::new();
+        let finished = Arc::new(AtomicBool::new(false));
+        *self.slot.lock().unwrap() = Some(RunHandle { control: control.clone(), finished: finished.clone() });
+        let (list, tools, options) = (self.list.clone(), self.tools.clone(), self.options.clone());
+        std::thread::spawn(move || {
+            // set on any exit, a panic included
+            struct Done(Arc<AtomicBool>);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let _done = Done(finished);
+            work(&list, &tools, &options, &control);
+        });
+        self.running = true;
+        self.sig = self.signature();
+        // only while a run is live
+        self.poll = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(100)).await;
+            match this.update(cx, |t, cx| t.poll(cx)) {
+                Ok(true) => {}
+                _ => break,
+            }
+        }));
+        cx.notify();
+    }
+
+    fn cancel(&self) {
+        if let Some(r) = self.slot.lock().unwrap().as_ref() {
+            r.control.cancel();
+        }
+    }
+
+    /// What the worker did in the list, as one number: the window changes only when it changes.
+    fn signature(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for e in self.list.lock().unwrap().iter() {
+            e.id.hash(&mut h);
+            e.queued.hash(&mut h);
+            match &e.state {
+                State::Waiting => 0u8.hash(&mut h),
+                State::Running { stage, progress, fps, started } => {
+                    1u8.hash(&mut h);
+                    stage.hash(&mut h);
+                    ((progress * 1000.) as u32).hash(&mut h);
+                    (*fps as u32).hash(&mut h);
+                    // the time left changes with the clock
+                    started.elapsed().as_secs().hash(&mut h);
+                }
+                State::Done { .. } => 2u8.hash(&mut h),
+                State::Failed { .. } => 3u8.hash(&mut h),
+                State::Cancelled => 4u8.hash(&mut h),
+            }
+        }
+        h.finish()
+    }
+
+    /// What the 100 ms timer does. False: the run is over.
+    fn poll(&mut self, cx: &mut Context<Self>) -> bool {
+        let over = self.slot.lock().unwrap().as_ref().map_or(true, |r| r.finished.load(Ordering::SeqCst));
+        let sig = self.signature();
+        if over {
+            self.running = false;
+        }
+        if over || sig != self.sig {
+            self.sig = sig;
+            cx.notify();
+        }
+        !over
+    }
+
+    /// The folder of the last finished output.
+    fn last_output(&self) -> Option<PathBuf> {
+        let l = self.list.lock().unwrap();
+        l.iter().rev().find_map(|e| match &e.state {
+            State::Done { output, .. } => output.parent().map(Path::to_path_buf),
+            _ => None,
+        })
+    }
+
+    /// Drive builds: starts once everything is read. True when it started or there is nothing to start.
+    #[cfg(feature = "drive")]
+    fn try_start(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.busy() {
+            return false;
+        }
+        self.start(cx);
+        true
+    }
+}
+
+pub fn run(hidden: bool) {
+    let options = settings::load();
+    let tools = Tools::find();
+    let slot: Slot = Arc::default();
+    let after = slot.clone();
+    application().run(move |cx: &mut App| {
+        cx.bind_keys([KeyBinding::new("tab", Tab, None), KeyBinding::new("shift-tab", TabPrev, None)]);
+        widgets::bind_keys(cx);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        let bounds = Bounds::centered(None, size(px(900.), px(680.)), cx);
+        let open = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(720.), px(480.))),
+                focus: !hidden,
+                titlebar: Some(TitlebarOptions { title: Some("Synmux".into()), ..Default::default() }),
+                ..Default::default()
+            },
+            move |window, cx| {
+                Theme::install(window, cx);
+                // SYNMUX_HIDDEN: gpui refuses bounds outside the display, so the window is made
+                // normally (no focus) and moved away at once
+                #[cfg(all(windows, feature = "drive"))]
+                {
+                    if hidden {
+                        crate::winapi::move_off(window);
+                    }
+                }
+                let view = cx.new(|cx| MainWindow::new(options, tools, slot.clone(), window, cx));
+                // the options are saved when the window is asked to close, and a live run is stopped
+                // (the code after run() waits for it)
+                let saved = view.clone();
+                window.on_window_should_close(cx, move |_, cx| {
+                    saved.update(cx, |t, _| {
+                        t.save();
+                        t.cancel();
+                    });
+                    true
+                });
+                // Runs on every quit. At logoff gpui exits the process right after it, so run() never
+                // returns and the window still exists: save, stop the run and wait for its temp files to go.
+                let (quit_view, quit_slot) = (view.clone(), slot);
+                cx.on_app_quit(move |cx| {
+                    if !cx.windows().is_empty() {
+                        quit_view.read(cx).save();
+                        shutdown(&quit_slot, Duration::from_secs(3));
+                    }
+                    async {}
+                })
+                .detach();
+                // automated checks (drive builds): SYNMUX_ADD adds `|`-separated paths, SYNMUX_AUTOSTART=1
+                // starts once everything is read
+                #[cfg(feature = "drive")]
+                {
+                    if let Some(paths) = std::env::var_os("SYNMUX_ADD") {
+                        let paths: Vec<PathBuf> =
+                            paths.to_string_lossy().split('|').filter(|p| !p.is_empty()).map(PathBuf::from).collect();
+                        view.update(cx, |t, cx| t.add_paths(paths, cx));
+                    }
+                    if std::env::var_os("SYNMUX_AUTOSTART").is_some() {
+                        let v = view.downgrade();
+                        window
+                            .spawn(cx, async move |cx| loop {
+                                cx.background_executor().timer(Duration::from_millis(300)).await;
+                                match cx.update(|_, cx| v.update(cx, |t, cx| t.try_start(cx))) {
+                                    Ok(Ok(false)) => {}
+                                    _ => break,
+                                }
+                            })
+                            .detach();
+                    }
+                    crate::drive::start(window, cx);
+                }
+                // the window's own handle is made with it: set the title bar once it is there
+                window.defer(cx, |window, cx| theme::apply_caption(window, cx));
+                view
+            },
+        );
+        cx.spawn(async move |cx| {
+            if let Err(e) = open.await {
+                eprintln!("cannot open the window: {e:#}");
+                FAILED.store(true, Ordering::Relaxed);
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+        if !hidden {
+            cx.activate(true);
+        }
+    });
+    // closing the window while a run is live stops it too, and waits for its temp files to go
+    shutdown(&after, Duration::from_secs(10));
+    if FAILED.load(Ordering::Relaxed) {
+        std::process::exit(1);
+    }
+}

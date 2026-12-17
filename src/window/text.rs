@@ -1,0 +1,249 @@
+// The texts the list and the track boxes show, made from the model: no GUI code in here.
+use synmux::model::{Kind, Media, State, Track};
+
+/// 3:12 or 1:03:12.
+pub fn clock(seconds: u64) -> String {
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// A codec's usual name; ffmpeg's own short name in capitals when it has no better one.
+fn codec_name(codec: &str) -> String {
+    let name = match codec {
+        "hevc" => "HEVC",
+        "h264" => "H.264",
+        "av1" => "AV1",
+        "vp9" => "VP9",
+        "vc1" => "VC-1",
+        "mpeg2video" => "MPEG-2",
+        "mpeg4" => "MPEG-4",
+        "ac3" => "AC-3",
+        "eac3" => "E-AC-3",
+        "dts" => "DTS",
+        "truehd" => "TrueHD",
+        "flac" => "FLAC",
+        "opus" => "Opus",
+        "vorbis" => "Vorbis",
+        "aac" => "AAC",
+        "mp3" => "MP3",
+        "subrip" => "SRT",
+        "ass" => "ASS",
+        "ssa" => "SSA",
+        "webvtt" => "WebVTT",
+        "mov_text" => "TX3G",
+        "hdmv_pgs_subtitle" => "PGS",
+        "dvd_subtitle" => "VobSub",
+        c if c.starts_with("pcm_") => "PCM",
+        c => return c.to_uppercase(),
+    };
+    name.to_string()
+}
+
+fn layout(channels: u32) -> String {
+    match channels {
+        1 => "mono".into(),
+        2 => "2.0".into(),
+        3 => "2.1".into(),
+        6 => "5.1".into(),
+        8 => "7.1".into(),
+        n => format!("{n}ch"),
+    }
+}
+
+/// 24000/1001 as 23.976, 25 as 25.
+fn rate(fps: (u32, u32)) -> String {
+    if fps.1 == 0 {
+        return String::new();
+    }
+    let s = format!("{:.3}", fps.0 as f64 / fps.1 as f64);
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// `Audio · jpn · FLAC 5.1 · title (forced)`
+pub fn track_label(t: &Track) -> String {
+    let mut parts: Vec<String> = vec![match t.kind {
+        Kind::Video => "Video",
+        Kind::Audio => "Audio",
+        Kind::Subtitle => "Subtitle",
+    }
+    .to_string()];
+    if t.kind != Kind::Video {
+        parts.push(t.lang.clone());
+    }
+    let mut codec = codec_name(&t.codec);
+    if t.kind == Kind::Audio && t.channels > 0 {
+        codec = format!("{codec} {}", layout(t.channels));
+    }
+    parts.push(codec);
+    if let Some(v) = t.video.as_ref().filter(|v| v.width > 0) {
+        parts.push(format!("{}x{}", v.width, v.height));
+    }
+    if !t.title.is_empty() {
+        parts.push(t.title.clone());
+    }
+    let label = parts.join(" · ");
+    if t.forced {
+        format!("{label} (forced)")
+    } else {
+        label
+    }
+}
+
+/// `HEVC 1920x1080 23.976 HDR10 · 2 audio · 3 subtitles · 24:01`
+pub fn summary(m: &Media) -> String {
+    let own = || m.tracks.iter().filter(|t| t.file.is_none());
+    let mut parts: Vec<String> = vec![];
+    if let Some(t) = own().find(|t| t.kind == Kind::Video) {
+        let mut v = vec![codec_name(&t.codec)];
+        if let Some(i) = &t.video {
+            if i.width > 0 {
+                v.push(format!("{}x{}", i.width, i.height));
+            }
+            if let Some(f) = i.fps.map(rate).filter(|f| !f.is_empty()) {
+                v.push(f);
+            }
+            if i.dovi_profile.is_some() {
+                v.push("Dolby Vision".into());
+            } else if i.color.transfer == Some(16) {
+                v.push("HDR10".into());
+            } else if i.color.transfer == Some(18) {
+                v.push("HLG".into());
+            }
+        }
+        parts.push(v.join(" "));
+    }
+    let audio = own().filter(|t| t.kind == Kind::Audio).count();
+    let subs = own().filter(|t| t.kind == Kind::Subtitle).count();
+    if audio > 0 {
+        parts.push(format!("{audio} audio"));
+    }
+    if subs > 0 {
+        parts.push(format!("{subs} subtitle{}", if subs == 1 { "" } else { "s" }));
+    }
+    if m.duration > 0. {
+        parts.push(clock(m.duration as u64));
+    }
+    parts.join(" · ")
+}
+
+/// What the right side of a row says: nothing while waiting.
+pub fn status(state: &State) -> String {
+    match state {
+        State::Waiting => String::new(),
+        State::Running { stage, progress, fps, started } => {
+            let mut s = format!("{stage} {:.0}%", progress.clamp(0., 1.) * 100.);
+            if *fps >= 1. {
+                s.push_str(&format!(" · {:.0} fps", fps));
+            }
+            let done = *progress as f64;
+            let elapsed = started.elapsed().as_secs_f64();
+            // too early for a useful guess
+            if done > 0.02 {
+                s.push_str(&format!(" · {} left", clock((elapsed * (1. - done) / done).round() as u64)));
+            }
+            s
+        }
+        State::Done { seconds, note, .. } => {
+            let mut s = format!("Done · {}", clock(*seconds as u64));
+            if !note.is_empty() {
+                s.push_str(" · ");
+                s.push_str(note);
+            }
+            s
+        }
+        State::Failed { error } => format!("Failed: {}", error.lines().next().unwrap_or("").trim()),
+        State::Cancelled => "Cancelled".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use synmux::model::{Color, VideoInfo};
+
+    fn track(kind: Kind, codec: &str, lang: &str) -> Track {
+        Track {
+            kind,
+            index: 0,
+            mkv_id: None,
+            file: None,
+            codec: codec.into(),
+            lang: lang.into(),
+            title: String::new(),
+            channels: 0,
+            default: false,
+            forced: false,
+            video: None,
+            duration: 0.0,
+            keep: true,
+        }
+    }
+
+    #[test]
+    fn clocks() {
+        assert_eq!(clock(0), "0:00");
+        assert_eq!(clock(310), "5:10");
+        assert_eq!(clock(1441), "24:01");
+        assert_eq!(clock(3792), "1:03:12");
+    }
+
+    #[test]
+    fn frame_rates() {
+        assert_eq!(rate((24000, 1001)), "23.976");
+        assert_eq!(rate((25, 1)), "25");
+        assert_eq!(rate((30000, 1001)), "29.97");
+        assert_eq!(rate((1, 0)), "");
+    }
+
+    #[test]
+    fn labels() {
+        let mut a = track(Kind::Audio, "flac", "jpn");
+        a.channels = 6;
+        a.title = "Commentary".into();
+        assert_eq!(track_label(&a), "Audio · jpn · FLAC 5.1 · Commentary");
+        let mut s = track(Kind::Subtitle, "ass", "eng");
+        s.forced = true;
+        assert_eq!(track_label(&s), "Subtitle · eng · ASS (forced)");
+        let mut v = track(Kind::Video, "hevc", "und");
+        v.video = Some(VideoInfo { width: 1920, height: 1080, ..VideoInfo::default() });
+        assert_eq!(track_label(&v), "Video · HEVC · 1920x1080");
+        assert_eq!(track_label(&track(Kind::Subtitle, "xsub", "und")), "Subtitle · und · XSUB");
+    }
+
+    #[test]
+    fn summaries() {
+        let mut v = track(Kind::Video, "hevc", "und");
+        v.video = Some(VideoInfo {
+            width: 1920,
+            height: 1080,
+            fps: Some((24000, 1001)),
+            color: Color { transfer: Some(16), ..Color::default() },
+            ..VideoInfo::default()
+        });
+        let mut ext = track(Kind::Subtitle, "subrip", "eng");
+        ext.file = Some(PathBuf::from("x.srt"));
+        let tracks = vec![
+            v,
+            track(Kind::Audio, "aac", "jpn"),
+            track(Kind::Audio, "aac", "eng"),
+            track(Kind::Subtitle, "ass", "eng"),
+            ext,
+        ];
+        let m = Media { path: PathBuf::from("a.mkv"), matroska: true, duration: 1441.2, start: 0., tracks, attachments: 0, chapters: 0 };
+        assert_eq!(summary(&m), "HEVC 1920x1080 23.976 HDR10 · 2 audio · 1 subtitle · 24:01");
+    }
+
+    #[test]
+    fn statuses() {
+        assert_eq!(status(&State::Waiting), "");
+        assert_eq!(status(&State::Cancelled), "Cancelled");
+        assert_eq!(status(&State::Failed { error: "boom\nmore".into() }), "Failed: boom");
+        let done = State::Done { output: PathBuf::new(), seconds: 310, note: "no chapters".into() };
+        assert_eq!(status(&done), "Done · 5:10 · no chapters");
+    }
+}

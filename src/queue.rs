@@ -1,0 +1,167 @@
+// The list's rules, without any GUI: which sources a Start runs, which video an extra file belongs
+// to, and "Apply to all".
+use std::path::{Path, PathBuf};
+
+use synmux::files;
+use synmux::model::{stem, Job, Kind, State, Track};
+
+/// What a Start runs: the sources that are waiting, failed or cancelled; when every one is done,
+/// all again. `None`: not readable (no job), never run.
+pub fn runnable(states: &[Option<&State>]) -> Vec<usize> {
+    let pick = |f: fn(&State) -> bool| -> Vec<usize> {
+        states.iter().enumerate().filter(|(_, s)| s.is_some_and(f)).map(|(i, _)| i).collect()
+    };
+    let todo = pick(|s| matches!(s, State::Waiting | State::Failed { .. } | State::Cancelled));
+    if todo.is_empty() {
+        pick(|s| matches!(s, State::Done { .. }))
+    } else {
+        todo
+    }
+}
+
+/// The listed video an extra file (audio or subtitles) goes with: the longest name that matches.
+pub fn best_match(videos: &[PathBuf], extra: &Path) -> Option<usize> {
+    videos.iter().enumerate().filter(|(_, v)| files::matches(v, extra)).max_by_key(|(_, v)| stem(v).len()).map(|(i, _)| i)
+}
+
+type Key = (Kind, String, usize);
+
+/// Each own track's (kind, language, ordinal within that kind and language); None for external ones.
+fn keys(tracks: &[Track]) -> Vec<Option<Key>> {
+    let mut seen: Vec<Key> = vec![];
+    tracks
+        .iter()
+        .map(|t| {
+            if t.file.is_some() {
+                return None;
+            }
+            let ordinal = match seen.iter_mut().find(|k| k.0 == t.kind && k.1 == t.lang) {
+                Some(k) => {
+                    k.2 += 1;
+                    k.2
+                }
+                None => {
+                    seen.push((t.kind, t.lang.clone(), 0));
+                    0
+                }
+            };
+            Some((t.kind, t.lang.clone(), ordinal))
+        })
+        .collect()
+}
+
+/// "Apply to all": `to` keeps a track iff `from` keeps one with the same key; the flags are copied.
+/// External tracks of `to` are left alone.
+pub fn apply_to_all(from: &Job, to: &mut Job) {
+    let kept: Vec<Key> =
+        keys(&from.media.tracks).into_iter().zip(&from.media.tracks).filter(|(_, t)| t.keep).filter_map(|(k, _)| k).collect();
+    let own = keys(&to.media.tracks);
+    for (k, t) in own.into_iter().zip(to.media.tracks.iter_mut()) {
+        if let Some(k) = k {
+            t.keep = kept.contains(&k);
+        }
+    }
+    to.keep_chapters = from.keep_chapters;
+    to.keep_attachments = from.keep_attachments;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+    use synmux::model::Media;
+
+    fn track(kind: Kind, lang: &str, keep: bool, file: Option<&str>) -> Track {
+        Track {
+            kind,
+            index: 0,
+            mkv_id: None,
+            file: file.map(PathBuf::from),
+            codec: String::new(),
+            lang: lang.into(),
+            title: String::new(),
+            channels: 0,
+            default: false,
+            forced: false,
+            video: None,
+            duration: 0.0,
+            keep,
+        }
+    }
+
+    fn job(tracks: Vec<Track>, chapters: bool) -> Job {
+        Job {
+            media: Media {
+                path: PathBuf::from("a.mkv"),
+                matroska: true,
+                duration: 0.,
+                start: 0.,
+                tracks,
+                attachments: 0,
+                chapters: 0,
+            },
+            keep_chapters: chapters,
+            keep_attachments: chapters,
+        }
+    }
+
+    #[test]
+    fn start_runs_what_is_not_done() {
+        let done = State::Done { output: PathBuf::new(), seconds: 1, note: String::new() };
+        let failed = State::Failed { error: String::new() };
+        let s = [Some(&done), Some(&State::Waiting), None, Some(&failed), Some(&State::Cancelled)];
+        assert_eq!(runnable(&s), vec![1, 3, 4]);
+    }
+
+    #[test]
+    fn start_runs_all_again_when_every_one_is_done() {
+        let done = State::Done { output: PathBuf::new(), seconds: 1, note: String::new() };
+        assert_eq!(runnable(&[Some(&done), None, Some(&done)]), vec![0, 2]);
+        assert!(runnable(&[None]).is_empty());
+        assert!(runnable(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_running_source_is_not_run_again() {
+        let running = State::Running { stage: String::new(), progress: 0., fps: 0., started: Instant::now() };
+        assert!(runnable(&[Some(&running)]).is_empty());
+    }
+
+    #[test]
+    fn the_longest_matching_name_wins() {
+        let videos = [PathBuf::from("d/Show.mkv"), PathBuf::from("d/Show - 01.mkv"), PathBuf::from("d/Show - 02.mkv")];
+        assert_eq!(best_match(&videos, Path::new("d/Show - 01.eng.srt")), Some(1));
+        assert_eq!(best_match(&videos, Path::new("d/Other.eng.srt")), None);
+    }
+
+    #[test]
+    fn apply_to_all_follows_kind_language_and_ordinal() {
+        let from = job(
+            vec![
+                track(Kind::Video, "und", true, None),
+                track(Kind::Audio, "jpn", true, None),
+                track(Kind::Audio, "jpn", false, None),
+                track(Kind::Subtitle, "eng", true, None),
+            ],
+            false,
+        );
+        let mut to = job(
+            vec![
+                track(Kind::Video, "und", false, None),
+                track(Kind::Audio, "eng", true, None),
+                track(Kind::Audio, "jpn", false, None),
+                track(Kind::Audio, "jpn", true, None),
+                track(Kind::Audio, "jpn", true, None),
+                track(Kind::Subtitle, "eng", false, Some("x.srt")),
+                track(Kind::Subtitle, "eng", false, None),
+            ],
+            true,
+        );
+        apply_to_all(&from, &mut to);
+        let keep: Vec<bool> = to.media.tracks.iter().map(|t| t.keep).collect();
+        // video kept; eng audio absent in `from`; first jpn kept, second not, third has no match;
+        // the external subtitle is left alone; the own eng subtitle is kept
+        assert_eq!(keep, vec![true, false, true, false, false, false, true]);
+        assert!(!to.keep_chapters && !to.keep_attachments);
+    }
+}

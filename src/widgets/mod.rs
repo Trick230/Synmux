@@ -1,0 +1,37 @@
+// The window's own controls: their look and keys.
+mod button;
+mod checkbox;
+mod dropdown;
+mod radios;
+mod scroll;
+mod section;
+mod stepper;
+mod textbox;
+
+pub use button::{Btn, IconButton};
+pub use checkbox::CheckBox;
+pub use dropdown::Dropdown;
+pub use radios::Radios;
+pub use scroll::ScrollView;
+pub use section::Section;
+pub use stepper::Stepper;
+pub use textbox::{bind_keys, TextBox, TextBoxEvent};
+
+use gpui::{App, Global};
+
+/// Whether the last input was a key: only then do the focus rectangles show (keyboard mode).
+/// gpui's own flag also flips on a mouse move, which is not wanted here.
+struct KeyboardMode(bool);
+
+impl Global for KeyboardMode {}
+
+pub fn keyboard(cx: &App) -> bool {
+    cx.try_global::<KeyboardMode>().is_some_and(|k| k.0)
+}
+
+pub fn set_keyboard(on: bool, cx: &mut App) {
+    if keyboard(cx) != on {
+        cx.set_global(KeyboardMode(on));
+        cx.refresh_windows();
+    }
+}
