@@ -1,0 +1,572 @@
+// What the window draws: the top row, the list, the Tracks and Output sections and the footer.
+use std::path::Path;
+
+use gpui::{
+    div, prelude::*, px, relative, App, Context, ElementId, Entity, ExternalPaths, IntoElement, KeyDownEvent, MouseButton, Render, Role,
+    SharedString, Window,
+};
+use synmux::model::{AudioCodec, Container, Job, Mode, State, Track, VideoCodec, BITRATES};
+
+use super::{text, Dialog, MainWindow, Tab, TabPrev};
+use crate::theme::{self, Colors};
+use crate::widgets::{self, Btn, CheckBox, Dropdown, IconButton, Radios, ScrollView, Section, Stepper};
+
+type Me = Entity<MainWindow>;
+
+/// The languages an external track can be set to (the current one is added when it is another).
+const LANGS: [&str; 9] = ["und", "eng", "por", "pt-BR", "jpn", "spa", "fre", "ger", "ita"];
+
+const LEAD: f32 = 64.; // the width of a row's caption
+
+/// A handler for a button: runs on the window and repaints it.
+fn act(this: &Me, f: impl Fn(&mut MainWindow, &mut Window, &mut Context<MainWindow>) + 'static) -> impl Fn(&mut Window, &mut App) + 'static {
+    let t = this.downgrade();
+    move |window, cx| {
+        t.update(cx, |t, cx| {
+            f(t, window, cx);
+            cx.notify();
+        })
+        .ok();
+    }
+}
+
+/// The same for a control that hands over a value.
+fn act1<A: 'static>(
+    this: &Me,
+    f: impl Fn(&mut MainWindow, A, &mut Window, &mut Context<MainWindow>) + 'static,
+) -> impl Fn(A, &mut Window, &mut App) + 'static {
+    let t = this.downgrade();
+    move |a, window, cx| {
+        t.update(cx, |t, cx| {
+            f(t, a, window, cx);
+            cx.notify();
+        })
+        .ok();
+    }
+}
+
+fn open_dir(dir: &Path) {
+    #[cfg(windows)]
+    let opener = "explorer";
+    #[cfg(not(windows))]
+    let opener = "xdg-open";
+    let _ = std::process::Command::new(opener).arg(dir).spawn();
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tone {
+    Normal,
+    Dim,
+    Warn,
+}
+
+/// One source as the list draws it.
+struct Row {
+    id: u64,
+    name: String,
+    summary: String,
+    summary_warn: bool,
+    status: String,
+    tone: Tone,
+    progress: Option<f32>,
+    running: bool,
+    selected: bool,
+}
+
+/// The selected source, for the Tracks section.
+struct Picked {
+    id: u64,
+    name: String,
+    job: Option<Job>,
+    error: Option<String>,
+    running: bool,
+}
+
+/// The list as the frame needs it, taken under the lock so that nothing is held while drawing.
+struct Snap {
+    rows: Vec<Row>,
+    picked: Option<Picked>,
+    runs: usize,   // sources in the current or last run
+    done: usize,   // of them done
+    failed: usize, // of them failed
+    overall: f32,
+}
+
+impl MainWindow {
+    fn snapshot(&self) -> Snap {
+        let l = self.list.lock().unwrap();
+        let mut snap = Snap { rows: vec![], picked: None, runs: 0, done: 0, failed: 0, overall: 0. };
+        let mut sum = 0.;
+        for e in l.iter() {
+            let name = e.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let (summary, summary_warn) = match (&e.job, &e.error) {
+                (Some(j), _) => (text::summary(&j.media), false),
+                (None, Some(err)) => (err.lines().next().unwrap_or("").to_string(), true),
+                (None, None) => ("Reading...".to_string(), false),
+            };
+            let selected = self.selected == Some(e.id);
+            if selected {
+                snap.picked = Some(Picked {
+                    id: e.id,
+                    name: name.clone(),
+                    job: e.job.clone(),
+                    error: e.error.clone(),
+                    running: matches!(e.state, State::Running { .. }),
+                });
+            }
+            let (tone, progress) = match &e.state {
+                State::Failed { .. } => (Tone::Warn, None),
+                State::Cancelled => (Tone::Dim, None),
+                State::Running { progress, .. } => (Tone::Normal, Some(*progress)),
+                _ => (Tone::Normal, None),
+            };
+            if e.in_run {
+                snap.runs += 1;
+                match &e.state {
+                    State::Done { .. } => {
+                        snap.done += 1;
+                        sum += 1.;
+                    }
+                    State::Failed { .. } | State::Cancelled => {
+                        snap.failed += usize::from(matches!(e.state, State::Failed { .. }));
+                        sum += 1.;
+                    }
+                    State::Running { progress, .. } => sum += progress.clamp(0., 1.),
+                    State::Waiting => {}
+                }
+            }
+            snap.rows.push(Row {
+                id: e.id,
+                name,
+                summary,
+                summary_warn,
+                status: text::status(&e.state),
+                tone,
+                progress,
+                running: progress.is_some(),
+                selected,
+            });
+        }
+        if snap.runs > 0 {
+            snap.overall = sum / snap.runs as f32;
+        }
+        snap
+    }
+}
+
+fn file_row(r: Row, pos: usize, total: usize, c: Colors, this: &Me) -> impl IntoElement {
+    let id = r.id;
+    let select = this.downgrade();
+    let remove = act(this, move |t, _, cx| t.remove(id, cx));
+    let tone = match r.tone {
+        Tone::Normal => c.text,
+        Tone::Dim => c.dim,
+        Tone::Warn => c.warn,
+    };
+    div()
+        .id(ElementId::from(SharedString::from(format!("source-{id}"))))
+        .relative()
+        .flex_none()
+        .h(px(44.))
+        .px(px(12.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.))
+        .role(Role::ListItem)
+        .aria_label(SharedString::from(r.name.clone()))
+        .aria_selected(r.selected)
+        .aria_position_in_set(pos + 1)
+        .aria_size_of_set(total)
+        .when(r.selected, |d| {
+            d.bg(c.pick).child(div().absolute().left_0().top(px(15.)).w(px(3.)).h(px(14.)).rounded(px(1.5)).bg(c.accent))
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| widgets::set_keyboard(false, cx))
+        .on_click(move |_, window, cx| {
+            select.update(cx, |t, cx| t.select(id, window, cx)).ok();
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(r.name.clone()))
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.))
+                        .text_color(if r.summary_warn { c.warn } else { c.dim })
+                        .child(r.summary),
+                ),
+        )
+        .when(!r.status.is_empty(), |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .max_w(px(320.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(tone)
+                    .child(r.status),
+            )
+        })
+        .when(!r.running, |d| {
+            d.child(
+                IconButton::new(format!("remove-{id}"), format!("Remove {}", r.name))
+                    .glyph(div().text_color(c.dim).child("\u{00d7}"))
+                    .on_click(remove),
+            )
+        })
+        .when_some(r.progress, |d, p| {
+            d.child(
+                div()
+                    .absolute()
+                    .left(px(12.))
+                    .right(px(12.))
+                    .bottom_0()
+                    .h(px(2.))
+                    .bg(c.track)
+                    .child(div().h_full().w(relative(p.clamp(0., 1.))).bg(c.accent)),
+            )
+        })
+}
+
+fn track_row(i: usize, t: &Track, id: u64, locked: bool, this: &Me) -> impl IntoElement {
+    let mut label = text::track_label(t);
+    if let Some(name) = t.file.as_ref().and_then(|f| f.file_name()) {
+        label = format!("{label} \u{00b7} {}", name.to_string_lossy());
+    }
+    let mut langs: Vec<String> = LANGS.iter().map(|l| l.to_string()).collect();
+    if !langs.contains(&t.lang) {
+        langs.push(t.lang.clone());
+    }
+    let at = langs.iter().position(|l| *l == t.lang).unwrap_or(0);
+    let items: Vec<SharedString> = langs.iter().map(|l| SharedString::from(l.clone())).collect();
+    div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            div().flex_1().min_w(px(0.)).overflow_hidden().child(
+                CheckBox::new(format!("track-{id}-{i}"), label, t.keep)
+                    .enabled(!locked)
+                    .on_change(act1(this, move |t, on: bool, _, _| t.set_keep(id, i, on))),
+            ),
+        )
+        .when(t.file.is_some(), |d| {
+            d.child(
+                Dropdown::new(format!("lang-{id}-{i}"), "Language", items, at)
+                    .width(90.)
+                    .enabled(!locked)
+                    .on_select(act1(this, move |t, to: usize, _, _| t.set_lang(id, i, langs[to].clone()))),
+            )
+            .child(
+                IconButton::new(format!("track-remove-{id}-{i}"), "Remove track")
+                    .glyph(div().child("\u{00d7}"))
+                    .on_click(act(this, move |t, _, _| t.remove_track(id, i))),
+            )
+        })
+}
+
+impl Render for MainWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = theme::colors(cx);
+        let this = cx.entity();
+        let running = self.running;
+        let snap = self.snapshot();
+        let o = &self.options;
+        let row = || div().flex().flex_row().items_center().gap(px(8.));
+        let lead = |t: &'static str| div().flex_none().w(px(LEAD)).text_color(c.dim).child(t);
+        let cap = |t: &'static str| div().flex_none().text_color(c.dim).child(t);
+
+        // ---- top row
+        let sources = snap.rows.len();
+        let top = row()
+            .child(
+                Radios::new("mode", "Mode", "Convert", "Extract", i32::from(o.mode == Mode::Extract))
+                    .enabled(!running)
+                    .on_change(act1(&this, |t, i: i32, _, _| t.options.mode = if i == 0 { Mode::Convert } else { Mode::Extract })),
+            )
+            .child(div().flex_1())
+            .child(Btn::new("add-files", "Add files...").on_click(act(&this, |t, w, cx| t.browse(Dialog::Files, w, cx))))
+            .child(Btn::new("add-folder", "Add folder...").on_click(act(&this, |t, w, cx| t.browse(Dialog::Folder, w, cx))))
+            .child(Btn::new("clear", "Clear").enabled(sources > 0).on_click(act(&this, |t, _, cx| t.clear(cx))));
+
+        // ---- the list
+        let ring = self.list_focus.is_focused(window) && widgets::keyboard(cx);
+        let body = if sources == 0 {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(c.dim)
+                .child("Drop videos or folders here")
+                .into_any_element()
+        } else {
+            let rows = snap.rows.into_iter().enumerate().map(|(i, r)| file_row(r, i, sources, c, &this));
+            ScrollView::new("sources").child(div().flex().flex_col().children(rows)).into_any_element()
+        };
+        let pick = c.pick;
+        let list = div()
+            .id("sources-list")
+            .track_focus(&self.list_focus)
+            .relative()
+            .flex_1()
+            .min_h(px(120.))
+            .flex()
+            .flex_col()
+            .rounded(px(4.))
+            .bg(c.edit)
+            .role(Role::List)
+            .aria_label("Sources")
+            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(pick))
+            .on_key_down(cx.listener(|t, e: &KeyDownEvent, _, cx| {
+                widgets::set_keyboard(true, cx);
+                match e.keystroke.key.as_str() {
+                    "up" => t.step(-1, cx),
+                    "down" => t.step(1, cx),
+                    "delete" => t.remove_selected(cx),
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
+            .child(body)
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(4.))
+                    .border(px(if ring { 2. } else { 1. }))
+                    .border_color(if ring { c.accent } else { c.panel_line }),
+            );
+
+        // ---- the selected source's tracks
+        let mut tracks = Section::new("Tracks");
+        let header = {
+            let (id, can) = snap.picked.as_ref().map_or((0, false), |p| (p.id, p.job.is_some() && !p.running));
+            row()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_color(c.dim)
+                        .child(snap.picked.as_ref().map_or("No source selected".to_string(), |p| p.name.clone())),
+                )
+                .child(Btn::new("add-track", "Add track...").enabled(can).on_click(act(&this, move |t, w, cx| t.browse(Dialog::Track(id), w, cx))))
+                .when(sources > 1, |d| {
+                    d.child(Btn::new("apply-all", "Apply to all").enabled(can).on_click(act(&this, |t, _, _| t.apply_to_all())))
+                })
+        };
+        tracks = tracks.child(header);
+        match &snap.picked {
+            Some(Picked { id, job: Some(job), running: locked, .. }) => {
+                let (id, locked) = (*id, *locked);
+                let mut rows: Vec<gpui::AnyElement> = vec![];
+                for (i, t) in job.media.tracks.iter().enumerate() {
+                    rows.push(track_row(i, t, id, locked, &this).into_any_element());
+                }
+                if job.media.chapters > 0 {
+                    rows.push(
+                        CheckBox::new(format!("chapters-{id}"), format!("Chapters ({})", job.media.chapters), job.keep_chapters)
+                            .enabled(!locked)
+                            .on_change(act1(&this, move |t, on: bool, _, _| t.edit(id, |j| j.keep_chapters = on)))
+                            .into_any_element(),
+                    );
+                }
+                if job.media.attachments > 0 {
+                    rows.push(
+                        CheckBox::new(format!("attachments-{id}"), format!("Attachments ({})", job.media.attachments), job.keep_attachments)
+                            .enabled(!locked)
+                            .on_change(act1(&this, move |t, on: bool, _, _| t.edit(id, |j| j.keep_attachments = on)))
+                            .into_any_element(),
+                    );
+                }
+                tracks = tracks.child(
+                    div().id("tracks").max_h(px(170.)).flex().flex_col().gap(px(4.)).overflow_y_scroll().children(rows),
+                );
+            }
+            Some(Picked { error: Some(e), .. }) => {
+                tracks = tracks.child(div().text_color(c.warn).child(e.lines().next().unwrap_or("").to_string()));
+            }
+            Some(_) => tracks = tracks.child(div().text_color(c.dim).child("Reading...")),
+            None => {}
+        }
+
+        // ---- the options
+        let mut output = Section::new("Output");
+        if o.mode == Mode::Convert {
+            let vo = o.vo();
+            let (lo, hi) = o.video.quality_range();
+            let presets: Vec<SharedString> = o.video.presets().iter().map(|p| SharedString::from(*p)).collect();
+            let preset = vo.preset.min(presets.len().saturating_sub(1));
+            let codecs: Vec<SharedString> = VideoCodec::ALL.iter().map(|v| SharedString::from(v.label())).collect();
+            let at = VideoCodec::ALL.iter().position(|v| *v == o.video).unwrap_or(0);
+            let encoding = o.video != VideoCodec::Copy;
+            output = output.child(
+                row()
+                    .child(lead("Video"))
+                    .child(Dropdown::new("video-codec", "Video codec", codecs, at).width(150.).enabled(!running).on_select(act1(
+                        &this,
+                        |t, i: usize, w, cx| {
+                            t.options.video = VideoCodec::ALL[i];
+                            t.sync_extra(w, cx);
+                        },
+                    )))
+                    .when(encoding, |d| {
+                        d.child(cap("Quality"))
+                            .child(
+                                Stepper::new("quality", "Quality", vo.quality, lo, hi)
+                                    .enabled(!running)
+                                    .on_change(act1(&this, |t, v: i32, _, _| t.options.vo_mut().quality = v)),
+                            )
+                            .child(cap("Preset"))
+                            .child(
+                                Dropdown::new("preset", "Preset", presets, preset)
+                                    .width(110.)
+                                    .enabled(!running)
+                                    .on_select(act1(&this, |t, i: usize, _, _| t.options.vo_mut().preset = i)),
+                            )
+                            .child(
+                                CheckBox::new("ten-bit", "10-bit", vo.ten_bit)
+                                    .enabled(!running)
+                                    .on_change(act1(&this, |t, on: bool, _, _| t.options.vo_mut().ten_bit = on)),
+                            )
+                    }),
+            );
+            if encoding {
+                self.extra_box.update(cx, |t, _| t.configure("Extra encoder arguments".into(), "Extra encoder arguments".into(), !running));
+                output = output.child(row().child(div().flex_none().w(px(LEAD))).child(self.extra_box.clone()));
+            }
+            let audios: Vec<SharedString> = AudioCodec::ALL.iter().map(|a| SharedString::from(a.label())).collect();
+            let bitrates: Vec<SharedString> = BITRATES.iter().map(|b| SharedString::from(format!("{b} kb/s stereo"))).collect();
+            output = output
+                .child(
+                    row()
+                        .child(lead("Audio"))
+                        .child(
+                            Dropdown::new("audio-codec", "Audio codec", audios, AudioCodec::ALL.iter().position(|a| *a == o.audio).unwrap_or(0))
+                                .width(150.)
+                                .enabled(!running)
+                                .on_select(act1(&this, |t, i: usize, _, _| t.options.audio = AudioCodec::ALL[i])),
+                        )
+                        .when(o.audio != AudioCodec::Copy, |d| {
+                            d.child(
+                                Dropdown::new("bitrate", "Audio bitrate", bitrates, BITRATES.iter().position(|b| *b == o.bitrate).unwrap_or(0))
+                                    .width(150.)
+                                    .enabled(!running)
+                                    .on_select(act1(&this, |t, i: usize, _, _| t.options.bitrate = BITRATES[i])),
+                            )
+                        }),
+                )
+                .child(
+                    row().child(lead("Container")).child(
+                        Dropdown::new(
+                            "container",
+                            "Container",
+                            vec!["MKV".into(), "MP4".into()],
+                            usize::from(o.container == Container::Mp4),
+                        )
+                        .width(150.)
+                        .enabled(!running)
+                        .on_select(act1(&this, |t, i: usize, _, _| t.options.container = if i == 0 { Container::Mkv } else { Container::Mp4 })),
+                    ),
+                );
+        }
+        self.out_box.update(cx, |t, _| t.configure("Output folder".into(), "Next to each source".into(), !running));
+        output = output.child(
+            row()
+                .child(lead("Folder"))
+                .child(self.out_box.clone())
+                .child(Btn::new("browse", "Browse...").enabled(!running).on_click(act(&this, |t, w, cx| t.browse(Dialog::Output, w, cx)))),
+        );
+
+        // ---- the footer
+        let last_output = self.last_output();
+        let (status, warn) = if !self.missing.is_empty() {
+            (format!("Missing tools: {}", self.missing.join(", ")), true)
+        } else if !self.message.is_empty() {
+            (self.message.clone(), true)
+        } else if snap.runs > 0 {
+            let mut s = format!("{} of {}", snap.done, snap.runs);
+            if snap.failed > 0 {
+                s.push_str(&format!(" \u{00b7} {} failed", snap.failed));
+            }
+            (s, false)
+        } else if o.mode == Mode::Convert && o.video == VideoCodec::Copy && o.audio == AudioCodec::Copy {
+            ("Copies the tracks without re-encoding".to_string(), false)
+        } else {
+            (String::new(), false)
+        };
+        let can_start = self.can_start();
+        let overall = snap.overall.clamp(0., 1.);
+        let footer = row()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(if warn { c.warn } else { c.dim })
+                    .child(status),
+            )
+            // the rail only while a run is live; its room stays, so nothing moves
+            .child(
+                div().relative().flex_none().w(px(200.)).h(px(4.)).rounded(px(2.)).when(running, |d| {
+                    d.bg(c.track).child(div().absolute().top_0().left_0().h_full().w(relative(overall)).rounded(px(2.)).bg(c.accent))
+                }),
+            )
+            .when_some(last_output, |d, dir| {
+                d.child(Btn::new("open-folder", "Open folder").on_click(move |_, _| open_dir(&dir)))
+            })
+            .child(
+                Btn::new("start", if running { "Cancel" } else { "Start" })
+                    .primary(!running)
+                    .enabled(running || can_start)
+                    .on_click(act(&this, |t, _, cx| {
+                        if t.running {
+                            t.cancel();
+                        } else {
+                            t.start(cx);
+                        }
+                    })),
+            );
+
+        div()
+            .id("root")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|_, _: &Tab, window, cx| {
+                widgets::set_keyboard(true, cx);
+                window.focus_next(cx);
+            }))
+            .on_action(cx.listener(|_, _: &TabPrev, window, cx| {
+                widgets::set_keyboard(true, cx);
+                window.focus_prev(cx);
+            }))
+            // the whole window takes files and folders
+            .on_drop(cx.listener(|t, paths: &ExternalPaths, _, cx| t.add_paths(paths.paths().to_vec(), cx)))
+            .size_full()
+            .flex()
+            .flex_col()
+            .p(px(16.))
+            .gap(px(12.))
+            .bg(c.window)
+            .text_color(c.text)
+            .text_size(px(13.))
+            .child(top)
+            .child(list)
+            .child(tracks)
+            .child(output)
+            .child(footer)
+    }
+}

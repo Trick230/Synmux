@@ -1,0 +1,122 @@
+use std::rc::Rc;
+
+use gpui::{
+    canvas, div, point, prelude::*, px, App, ElementId, IntoElement, KeyDownEvent, LineCap, LineJoin, MouseButton,
+    PathBuilder, PathStyle, Role, SharedString, StrokeOptions, Toggled, Window,
+};
+
+use super::set_keyboard;
+use crate::theme;
+
+type OnChange = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+
+/// A box with a label; a click or Space toggles it. Greyed out, it ignores both.
+#[derive(IntoElement)]
+pub struct CheckBox {
+    id: ElementId,
+    label: SharedString,
+    checked: bool,
+    enabled: bool,
+    on_change: Option<OnChange>,
+}
+
+impl CheckBox {
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>, checked: bool) -> Self {
+        CheckBox { id: id.into(), label: label.into(), checked, enabled: true, on_change: None }
+    }
+
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    pub fn on_change(mut self, f: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
+        self.on_change = Some(Rc::new(f));
+        self
+    }
+}
+
+impl RenderOnce for CheckBox {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let c = theme::colors(cx);
+        let CheckBox { id, label, checked, enabled, on_change } = self;
+        let focus = window.use_keyed_state(id.clone(), cx, |_, cx| cx.focus_handle().tab_stop(true)).read(cx).clone();
+        let ring = enabled && focus.is_focused(window) && super::keyboard(cx);
+        if !enabled && focus.is_focused(window) {
+            // a disabled control leaves the tab order: hand the focus on, or Tab goes dead
+            window.defer(cx, |window, cx| window.focus_next(cx));
+        }
+        let toggle = move |window: &mut Window, cx: &mut App| {
+            if let Some(f) = &on_change {
+                f(!checked, window, cx);
+            }
+        };
+        let click = toggle.clone();
+
+        let mark = div().id("mark").size(px(16.)).rounded(px(3.));
+        let mark = if checked {
+            let rest = if enabled { c.accent } else { c.disabled };
+            mark.bg(rest).when(enabled, |d| {
+                d.group_hover("cb", |s| s.bg(c.accent_hover)).group_active("cb", |s| s.bg(c.accent_press))
+            })
+        } else {
+            mark.bg(c.edit)
+                .border_1()
+                .border_color(if enabled { c.mark } else { c.disabled })
+                .when(enabled, |d| d.group_hover("cb", |s| s.bg(c.ctl_hover)).group_active("cb", |s| s.bg(c.ctl_press)))
+        };
+        let tick = canvas(
+            |_, _, _| (),
+            move |b, _, window, _| {
+                // the check mark: viewbox 12x10 drawn into 10x8 at (3, 4) of the box
+                let at = |x: f32, y: f32| b.origin + point(px(3. + x * 10. / 12.), px(4. + y * 8. / 10.));
+                let mut path = PathBuilder::stroke(px(1.8)).with_style(PathStyle::Stroke(StrokeOptions {
+                    line_width: 1.8,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..StrokeOptions::default()
+                }));
+                path.move_to(at(1., 5.));
+                path.line_to(at(4.5, 8.5));
+                path.line_to(at(11., 1.5));
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, c.on_accent);
+                }
+            },
+        )
+        .absolute()
+        .size_full();
+
+        div()
+            .id(id)
+            .group("cb")
+            .relative()
+            .h(px(20.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .role(Role::CheckBox)
+            .aria_label(label.clone())
+            .aria_toggled(if checked { Toggled::True } else { Toggled::False })
+            .when(enabled, |d| {
+                d.track_focus(&focus)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| set_keyboard(false, cx))
+                    // Space is handled on key down (below); gpui also turns Enter and Space into a click on release
+                    .on_click(move |e, window, cx| {
+                        if !e.is_keyboard() {
+                            click(window, cx);
+                        }
+                    })
+                    .on_key_down(move |e: &KeyDownEvent, window, cx| {
+                        set_keyboard(true, cx);
+                        if e.keystroke.key == "space" {
+                            toggle(window, cx);
+                            cx.stop_propagation();
+                        }
+                    })
+            })
+            .child(div().w(px(24.)).h_full().pl(px(2.)).flex().items_center().child(mark.relative().when(checked, |d| d.child(tick))))
+            .child(div().text_color(if enabled { c.text } else { c.disabled }).whitespace_nowrap().child(label))
+            .when(ring, |d| d.child(div().absolute().inset_0().rounded(px(3.)).border_1().border_color(c.text)))
+    }
+}
