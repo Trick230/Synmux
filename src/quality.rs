@@ -6,7 +6,7 @@ use crate::chunk::uses;
 use crate::model::{Color, Content, VideoCodec};
 
 pub const SAMPLES: usize = 5;
-const SECONDS: f64 = 3.0;
+pub const SECONDS: f64 = 3.0;
 
 /// How far below its ceiling a sample may score.
 const MARGIN: f64 = 1.0;
@@ -60,7 +60,10 @@ pub fn skip_reason(codec: VideoCodec, color: &Color, dur: f64, extra: &str) -> O
     const RATE: &[&str] = &[
         "--crf", "--qp", "--bitrate", "--lossless", "--rc", "--tbr", "--cqp", "--cbr", "--vbr", "--qvbr", "--vbr-quality",
     ];
-    if uses(extra, RATE, &["-q", "-B"]) || (codec == VideoCodec::SvtAv1 && uses(extra, &["--config"], &["-c"])) {
+    if uses(extra, RATE, &["-q", "-B"])
+        || (codec == VideoCodec::SvtAv1 && uses(extra, &["--config"], &["-c"]))
+        || (codec == VideoCodec::NvencAv1 && uses(extra, &["--dynamic-rc"], &[]))
+    {
         return Some("set by the extra arguments");
     }
     None
@@ -91,13 +94,16 @@ pub fn scale_name(codec: VideoCodec) -> &'static str {
 }
 
 /// ffmpeg scoring `sample` (None: the source itself) against the source pictures on stdin. The log is a name
-/// in the working folder: a path would need escaping.
-pub fn score_args(sample: Option<&str>, height: u32, fps: (u32, u32), threads: usize, log: &str) -> Vec<OsString> {
+/// in the working folder: a path would need escaping. `strict`: scores are not cut off at 100, which hides losses
+/// in motion, and banding is measured too.
+pub fn score_args(sample: Option<&str>, height: u32, fps: (u32, u32), threads: usize, strict: bool, log: &str) -> Vec<OsString> {
     let model = if height > 1440 { "vmaf_4k_v0.6.1" } else { "vmaf_v0.6.1" };
     // Pictures pair by number: the same clock on both sides, and not FRAME_RATE, which a raw stream may state
     // differently. The tags are made equal so that ffmpeg converts neither side.
     let same = format!("settb=AVTB,setpts=N*{}/{}/TB,setparams=range=tv:colorspace=bt709", fps.1, fps.0);
-    let vmaf = format!("libvmaf=shortest=1:log_fmt=json:log_path={log}:pool=harmonic_mean:n_threads={threads}:model=version={model}");
+    // the quotes keep the backslash for the filter's own options, where it keeps the colon
+    let model = if strict { format!("'version={model}\\:disable_clip=true':feature=name=cambi") } else { format!("version={model}") };
+    let vmaf = format!("libvmaf=shortest=1:log_fmt=json:log_path={log}:pool=harmonic_mean:n_threads={threads}:model={model}");
     let mut a = vec!["-hide_banner", "-loglevel", "error", "-nostdin"];
     let graph = match sample {
         Some(s) => {
@@ -110,12 +116,13 @@ pub fn score_args(sample: Option<&str>, height: u32, fps: (u32, u32), threads: u
     a.into_iter().map(OsString::from).collect()
 }
 
-/// The number of pictures compared and their harmonic mean, from libvmaf's JSON log.
-pub fn parse_score(json: &str) -> Option<(u64, f64)> {
+/// The number of pictures compared, their harmonic mean and, if measured, their mean banding, from libvmaf's JSON log.
+pub fn parse_score(json: &str) -> Option<(u64, f64, Option<f64>)> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let n = v["frames"].as_array()?.len() as u64;
     let s = v["pooled_metrics"]["vmaf"]["harmonic_mean"].as_f64()?;
-    (n > 0 && s.is_finite()).then_some((n, s))
+    let cambi = v["pooled_metrics"]["cambi"]["mean"].as_f64();
+    (n > 0 && s.is_finite()).then_some((n, s, cambi))
 }
 
 #[cfg(test)]
@@ -175,6 +182,10 @@ mod tests {
         for s in ["--tbr 900", "--rc 1", "--config a.cfg", "-c a.cfg"] {
             assert!(skips(VideoCodec::SvtAv1, s), "{s}");
         }
+        for s in ["--dynamic-rc 0:9,qvbr=20", "--qvbr 20", "--cqp 30"] {
+            assert!(skips(VideoCodec::NvencAv1, s), "{s}");
+        }
+        assert!(!skips(VideoCodec::NvencAv1, "--max-bitrate 9000 --vbv-bufsize 9000"));
         for s in ["--tune grain", "--vbv-maxrate 9000 --vbv-bufsize 9000", "--nal-hrd vbr", "--nalu-file x", "--roi-map-file r", "--rc-lookahead 40"] {
             assert!(!skips(x264, s) && !skips(VideoCodec::X265, s) && !skips(VideoCodec::SvtAv1, s), "{s}");
         }
@@ -193,13 +204,20 @@ mod tests {
     #[test]
     fn scores() {
         let j = r#"{"frames":[{"frameNum":0},{"frameNum":1}],"pooled_metrics":{"vmaf":{"min":90.0,"harmonic_mean":95.5}}}"#;
-        assert_eq!(parse_score(j), Some((2, 95.5)));
+        assert_eq!(parse_score(j), Some((2, 95.5, None)));
+        let j = r#"{"frames":[{"frameNum":0}],"pooled_metrics":{"cambi":{"mean":1.25},"vmaf":{"harmonic_mean":95.5}}}"#;
+        assert_eq!(parse_score(j), Some((1, 95.5, Some(1.25))));
         assert_eq!(parse_score("{}"), None);
         assert_eq!(parse_score(""), None);
-        let line = |s, h| score_args(s, h, (25, 1), 8, "q.json").iter().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+        let line = |s, h| score_args(s, h, (25, 1), 8, false, "q.json").iter().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
         assert!(line(Some("s.264"), 1440).contains("-i s.264 -f yuv4mpegpipe -i pipe:0"));
         assert!(line(Some("s.264"), 1440).contains("model=version=vmaf_v0.6.1"));
-        assert!(line(None, 1080).contains("libvmaf=shortest=1:"));
+        assert!(line(None, 1080).contains("libvmaf=shortest=1:") && !line(None, 1080).contains("cambi"));
+        for (height, model) in [(1080, "vmaf_v0.6.1"), (2160, "vmaf_4k_v0.6.1")] {
+            let strict = score_args(None, height, (25, 1), 8, true, "q.json");
+            let end = format!(r":model='version={model}\:disable_clip=true':feature=name=cambi");
+            assert!(strict.iter().any(|a| a.to_string_lossy().ends_with(&end)));
+        }
         assert!(line(None, 2160).contains("split[d][r]") && line(None, 2160).contains("vmaf_4k_v0.6.1"));
     }
 }

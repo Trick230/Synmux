@@ -1123,6 +1123,25 @@ fn auto_quality_is_reported() {
     no_temp(&out_dir);
 }
 
+#[test]
+#[ignore = "never run so far: several whole encodes"]
+fn nvenc_scenes_are_checked() {
+    let Some(c) = ctx("nvenc_scenes", &["NVEncC"]) else { return };
+    if !gpu(&c.t) {
+        eprintln!("SKIP: no GPU");
+        return;
+    }
+    let src = make(&c, "src.mkv", &Spec { frames: 1000, subs: false, chapters: false, ..Default::default() });
+    let out_dir = c.dir.join("out");
+    let mut o = opts(VideoCodec::NvencAv1, true, AudioCodec::Copy, Container::Mkv, &out_dir);
+    o.auto_quality = true;
+    let (out, note) = done(run(&c, &job(&c, &src), &o, &[]));
+    assert!(note.contains("every scene checked") || note.contains("below the target"), "{note}");
+    assert!(!note.contains(" failed: "), "{note}");
+    assert_eq!(frames_of(&c, &out), 1000);
+    no_temp(&out_dir);
+}
+
 // ------------------------------------------------------------------ measurements (cargo test -- --ignored --nocapture)
 
 #[test]
