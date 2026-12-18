@@ -75,7 +75,9 @@ Start the app with `build/app/synmux.exe`, add sources, choose the options, and 
 | --- | --- | --- |
 | Mode | Convert | Convert encodes and muxes (Copy and Copy only remuxes); Extract writes each kept track to its own file |
 | Video | Copy | Copy, H.264 (x264), HEVC (x265), AV1 (SVT-AV1), AV1 (NVENC, NVIDIA GPU) |
-| Quality | per encoder | Lower is better; the start values are 18 (x264), 20 (x265), 28 (SVT-AV1, NVENC) |
+| Quality | per encoder | Lower is better; the start values are 15 (x264), 13 (x265), 18 (SVT-AV1), 24 (NVENC), used when Auto quality is off or not possible |
+| Content | Anime | Anime, Film or Grain: sets the encoder profile and the range the automatic quality searches |
+| Auto quality | on | Short samples are encoded and compared with the source by VMAF to choose the number. Skipped for HDR, unknown length, files under 10 s, or extra arguments that set the rate (a note says why) |
 | 10-bit | on for x265, SVT-AV1, NVENC | Encode at 10 bits |
 | Audio | Copy | Copy, Opus (opusenc), AAC (qaac); a source already in the target codec is copied |
 | Bitrate | 160 kb/s | Stereo rate, 96 to 320 kb/s, scaled by channel count |
@@ -89,7 +91,7 @@ The settings are kept in `%APPDATA%\Synmux\settings.txt` (else `$XDG_CONFIG_HOME
 
 1. **Probe:** the source is read with mkvmerge -J and FFmpeg, for tracks, chapters, attachments and HDR side data.
 2. **Plan:** each track is copied or encoded, and the job is written to a temporary folder next to the output.
-3. **Encode:** the encoders run as child processes inside a Windows Job Object, so cancel or a crash ends them all.
+3. **Encode:** the encoders run as child processes inside a Windows Job Object, so cancel or a crash ends them all. x264, x265 and SVT-AV1 encode longer tracks in parallel chunks (not NVENC); each chunk's pictures are checked against a scan of the source, and if they do not match, the track is encoded whole and a note says why.
 4. **Mux:** mkvmerge assembles the result; tracks it cannot read go through FFmpeg first.
 5. **Verify:** the output is checked for its tracks and frame count before it is moved to its final name.
 
