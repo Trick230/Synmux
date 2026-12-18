@@ -2,7 +2,7 @@
 // that a result is complete, and the final non-overwriting move. No GUI code in here.
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -10,10 +10,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::encode::{self, EncodedVideo, MuxInput, MuxTrack};
+use crate::chunk;
+use crate::encode::{self, EncodedVideo, MuxInput, MuxTrack, Source};
 use crate::files;
-use crate::model::{AudioCodec, Container, Job, Kind, Mode, Options, State, Track, VideoCodec};
+use crate::model::{AudioCodec, Container, Job, Kind, Mode, Options, State, Track, VideoCodec, VideoOptions};
 use crate::probe::{self, MkAttachment};
+use crate::quality;
 use crate::tools::{self, Tools};
 
 /// A Windows Job Object that kills what is in it when its handle is closed.
@@ -436,6 +438,97 @@ impl Proc {
             let _ = h.join();
         }
     }
+
+    /// Takes the exit status once there is one, and then the rest of the output.
+    fn poll(&mut self) -> R<bool> {
+        if self.status.is_none() {
+            self.status = self.ctl.try_wait(&mut self.child).map_err(|e| Fail::msg(format!("{}: {e}", self.name)))?;
+            if self.status.is_some() {
+                for h in self.readers.drain(..) {
+                    let _ = h.join();
+                }
+            }
+        }
+        Ok(self.status.is_some())
+    }
+}
+
+/// No child outlives the code that watches it.
+impl Drop for Proc {
+    fn drop(&mut self) {
+        if self.status.is_none() {
+            self.kill();
+        }
+    }
+}
+
+// ---------- decoder and encoder pairs, several at once ----------
+
+struct Pair {
+    dec: Vec<OsString>,
+    exe: PathBuf,
+    enc: Vec<OsString>,
+    frames: u64,
+}
+
+struct Active {
+    k: usize,
+    dec: Proc,
+    enc: Proc,
+    accepted: bool,
+}
+
+enum Stop {
+    /// Cancelled, or a process that could not be run at all.
+    Fail(Fail),
+    /// An encoder failed: its line.
+    Encoder(String),
+    /// The pictures did not arrive as they should.
+    Pictures(String),
+}
+
+impl From<Fail> for Stop {
+    fn from(f: Fail) -> Stop {
+        Stop::Fail(f)
+    }
+}
+
+/// What a pair has finished.
+enum Part {
+    /// The decoder sent this many pictures.
+    Pictures(u64),
+    /// The encoder's file is complete.
+    File,
+}
+
+/// The pictures looked at where a chunk starts, before anything is encoded.
+const PROBE: u64 = 8;
+
+/// What the scan of a whole track found.
+struct Scan {
+    crc: Vec<(u64, u32)>,
+    plan: Vec<(u64, u64)>,
+    phase: f64,
+    dup: u64,
+    drop: u64,
+    damaged: bool,
+}
+
+const DAMAGED: &str = "Source damaged or incomplete";
+
+/// The check for samples.
+fn some_pictures(_: usize, part: Part) -> Result<(), String> {
+    match part {
+        Part::Pictures(0) => Err("no pictures in a sample".into()),
+        _ => Ok(()),
+    }
+}
+
+/// The start of a file, enough for its headers.
+fn head_of(p: &Path) -> std::io::Result<Vec<u8>> {
+    let mut b = Vec::new();
+    std::fs::File::open(p)?.take(64 << 10).read_to_end(&mut b)?;
+    Ok(b)
 }
 
 // ---------- stages and progress ----------
@@ -464,6 +557,11 @@ impl Stages {
         let v = ((before + w * frac.clamp(0.0, 1.0)) / self.total).clamp(0.0, 0.995);
         self.last = self.last.max(v);
         self.last
+    }
+
+    /// The stage starts over: the bar goes back to where it began.
+    fn restart(&mut self) {
+        self.last = self.weights.iter().take(self.idx.max(0) as usize).sum::<f32>() / self.total;
     }
 }
 
@@ -673,11 +771,316 @@ impl<'a> Runner<'a> {
         }
         let g = lock(&decp.prog);
         let short = dur > 0.0 && (dur - g.out_us as f64 / 1e6) > 1.0;
-        let n = "Source damaged or incomplete".to_string();
+        let n = DAMAGED.to_string();
         if (short || !lock(&decp.tail).is_empty()) && !self.notes.contains(&n) {
             self.notes.push(n);
         }
         Ok(Prog { out_us: g.out_us, fps: g.fps, frames: g.frames, dup: g.dup, drop: g.drop, pct: g.pct, warnings: Vec::new() })
+    }
+
+    fn start_pair(&self, k: usize, j: &Pair) -> R<Active> {
+        let (r, w) = make_pipe().map_err(|e| Fail::msg(format!("Cannot make a pipe: {e}")))?;
+        let enc = self.start(&exe_name(&j.exe), &j.exe, &j.enc, Flavor::Plain, r, None)?;
+        let dec = self.start("ffmpeg", &self.tools.ffmpeg, &j.dec, Flavor::Ffmpeg, Stdio::null(), Some(w))?;
+        Ok(Active { k, dec, enc, accepted: false })
+    }
+
+    /// Runs decoder-encoder pairs, `workers` at a time, in order; the first failure ends them all. `accept` sees
+    /// what each pair (by index) finished and may say what is wrong with it. `span`: the part of the stage this is.
+    fn pairs(
+        &mut self,
+        jobs: &[Pair],
+        workers: usize,
+        span: (f32, f32),
+        accept: &dyn Fn(usize, Part) -> Result<(), String>,
+    ) -> Result<Vec<u64>, Stop> {
+        let total = jobs.iter().map(|j| j.frames).sum::<u64>().max(1);
+        let mut sent = vec![0; jobs.len()];
+        let mut active: Vec<Active> = Vec::new(); // dropped on every way out, which kills what still runs
+        let (mut next, mut finished) = (0, 0);
+        loop {
+            self.check()?;
+            while next < jobs.len() && active.len() < workers.max(1) {
+                active.push(self.start_pair(next, &jobs[next])?);
+                next += 1;
+            }
+            let (mut now, mut fps, mut ended) = (finished, 0.0, false);
+            let mut i = 0;
+            while i < active.len() {
+                let x = &mut active[i];
+                let enc_over = x.enc.poll()?;
+                let dec_over = x.dec.poll()?;
+                let (frames, rate, produced) = {
+                    let g = lock(&x.dec.prog);
+                    (g.frames, g.fps, g.frames > 0 || g.out_us > 0)
+                };
+                if enc_over && !x.enc.ok() {
+                    self.check()?; // a cancel kills them too
+                    // a decoder that never produced a picture is the root cause
+                    return Err(if dec_over && !x.dec.ok() && !produced {
+                        Stop::Pictures(x.dec.error_line())
+                    } else {
+                        Stop::Encoder(x.enc.error_line())
+                    });
+                }
+                if dec_over && x.dec.ok() && !x.accepted {
+                    accept(x.k, Part::Pictures(frames)).map_err(Stop::Pictures)?;
+                    x.accepted = true;
+                }
+                if dec_over && enc_over {
+                    self.check()?;
+                    if !x.dec.ok() {
+                        return Err(Stop::Pictures(x.dec.error_line()));
+                    }
+                    accept(x.k, Part::File).map_err(Stop::Pictures)?;
+                    sent[x.k] = frames;
+                    finished += jobs[x.k].frames;
+                    now += jobs[x.k].frames;
+                    active.swap_remove(i);
+                    ended = true;
+                    continue;
+                }
+                now += frames.min(jobs[x.k].frames);
+                if !dec_over {
+                    fps += rate;
+                }
+                i += 1;
+            }
+            self.tick(span.0 + span.1 * (now as f64 / total as f64) as f32, fps);
+            if next == jobs.len() && active.is_empty() {
+                return Ok(sent);
+            }
+            if !ended {
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        }
+    }
+
+    /// Reads the whole track once for its checksums and scene changes, and plans the chunks. Or says why not.
+    fn scan(&mut self, s: &Source, dur: f64) -> R<Result<Scan, String>> {
+        let (crc, cuts) = (self.tmp.join("scan.crc"), self.tmp.join("scan.txt"));
+        let ff = self.tools.ffmpeg.clone();
+        let p = self.run_tool("ffmpeg", &ff, &s.scan_args("scan.crc", "scan.txt"), Flavor::Ffmpeg, dur)?;
+        let sums = std::fs::read_to_string(&crc).ok().and_then(|t| chunk::parse_crc(&t));
+        let seen = std::fs::File::open(&cuts).ok().map(|f| chunk::parse_cuts(BufReader::new(f)));
+        let _ = std::fs::remove_file(&crc);
+        let _ = std::fs::remove_file(&cuts);
+        if !p.ok() {
+            return Ok(Err(p.error_line()));
+        }
+        let (Some(crc), Some((first, cuts))) = (sums, seen) else { return Ok(Err("the scan cannot be read".into())) };
+        let (sent, dup, drop) = {
+            let g = lock(&p.prog);
+            (g.frames, g.dup, g.drop)
+        };
+        if crc.is_empty() || crc.len() as u64 != sent {
+            return Ok(Err(format!("the scan has {} of {sent} frames", crc.len())));
+        }
+        let fps = s.fps.0 as f64 / s.fps.1 as f64;
+        let phase = chunk::phase(first, fps);
+        let damaged = dur - crc.len() as f64 / fps > 1.0 || !lock(&p.tail).is_empty();
+        let plan = chunk::plan(crc.len() as u64, &chunk::cut_frames(&cuts, phase, fps), fps);
+        let mut scan = Scan { crc, plan, phase, dup, drop, damaged };
+        let good = self.probe_cuts(s, &scan)?;
+        match chunk::merge(&scan.plan, &good) {
+            Some(p) => scan.plan = p,
+            None => {
+                let bad = good.iter().filter(|g| !**g).count();
+                return Ok(Err(format!("{bad} of {} chunk starts give other pictures", good.len() - 1)));
+            }
+        }
+        Ok(Ok(scan))
+    }
+
+    /// Whether seeking to each chunk gives the scan's pictures, judged by its first ones.
+    fn probe_cuts(&mut self, s: &Source, scan: &Scan) -> R<Vec<bool>> {
+        let fps = s.fps.0 as f64 / s.fps.1 as f64;
+        let ff = self.tools.ffmpeg.clone();
+        let mut good = vec![true; scan.plan.len()];
+        let starts: Vec<usize> = (1..scan.plan.len()).collect();
+        for some in starts.chunks(chunk::workers(s.info.width, s.info.height, chunk::free_ram())) {
+            let mut procs = Vec::new();
+            for &k in some {
+                let (first, len) = scan.plan[k];
+                let args = s.probe_args(chunk::seek_to(first, scan.phase, fps), len.min(PROBE), &format!("p{k}.crc"));
+                procs.push(self.start("ffmpeg", &ff, &args, Flavor::Ffmpeg, Stdio::null(), None)?);
+            }
+            self.wait(&mut procs.iter_mut().collect::<Vec<_>>(), 0, 0.0)?;
+            for (p, &k) in procs.iter().zip(some) {
+                let (first, len) = scan.plan[k];
+                let file = self.tmp.join(format!("p{k}.crc"));
+                let sums = std::fs::read_to_string(&file).unwrap_or_default();
+                good[k] = p.ok() && chunk::same_pictures(&scan.crc, first, len.min(PROBE), &sums);
+                let _ = std::fs::remove_file(&file);
+            }
+        }
+        Ok(good)
+    }
+
+    /// Encodes the track as chunks into `out`. Or says why it has to be encoded whole (empty: chunks would bring
+    /// nothing); nothing is left behind then.
+    fn chunks(&mut self, s: &Source, scan: &Scan, vo: &VideoOptions, exe: &Path, out: &str) -> R<Result<(), String>> {
+        let codec = self.o.video;
+        let fps = s.fps.0 as f64 / s.fps.1 as f64;
+        let plan = &scan.plan;
+        let workers = chunk::workers(s.info.width, s.info.height, chunk::free_ram()).min(plan.len());
+        if workers < 2 {
+            return Ok(Err(String::new()));
+        }
+        let mut share = chunk::share(codec, workers, cores());
+        if codec == VideoCodec::X264 {
+            share.push("--stitchable".into()); // the same headers whatever the pictures are
+        }
+        let color = encode::effective_color(s.info);
+        let name = |k: usize| format!("c{k}.{}", encode::video_ext(codec));
+        let jobs: Vec<Pair> = plan
+            .iter()
+            .enumerate()
+            .map(|(k, &(first, frames))| Pair {
+                dec: s.chunk_args(chunk::seek_to(first, scan.phase, fps), frames, &format!("c{k}.crc")),
+                exe: exe.to_path_buf(),
+                enc: encode::encoder_args(codec, vo, self.o.content, &color, s.fps, &share, &name(k)),
+                frames,
+            })
+            .collect();
+        let tmp = self.tmp.clone();
+        let headers = std::cell::RefCell::new(None); // the first finished chunk's
+        let accept = |k: usize, part: Part| match part {
+            Part::Pictures(sent) => {
+                let (first, len) = plan[k];
+                let sums = std::fs::read_to_string(tmp.join(format!("c{k}.crc"))).unwrap_or_default();
+                if sent == len && chunk::same_pictures(&scan.crc, first, len, &sums) {
+                    Ok(())
+                } else {
+                    Err(format!("chunk {}: the pictures differ", k + 1))
+                }
+            }
+            Part::File => {
+                let h = head_of(&tmp.join(name(k))).map(|b| chunk::headers(codec, &b)).unwrap_or_default();
+                if !h.is_empty() && *headers.borrow_mut().get_or_insert_with(|| h.clone()) == h {
+                    Ok(())
+                } else {
+                    Err(format!("chunk {}: the stream headers differ", k + 1))
+                }
+            }
+        };
+        let done = match self.pairs(&jobs, workers, (0.0, 1.0), &accept) {
+            Ok(_) => self.join(plan, &name, scan.crc.len() as u64, out)?,
+            Err(Stop::Fail(f)) => return Err(f),
+            Err(Stop::Encoder(e) | Stop::Pictures(e)) => Err(e),
+        };
+        for k in 0..plan.len() {
+            let _ = std::fs::remove_file(tmp.join(name(k)));
+            let _ = std::fs::remove_file(tmp.join(format!("c{k}.crc")));
+        }
+        if done.is_err() {
+            let _ = std::fs::remove_file(tmp.join(out));
+        }
+        self.check()?;
+        Ok(done)
+    }
+
+    /// The finished chunks one after the other in `out`; each is deleted once it is in. A disk error is the
+    /// job's: a whole encode would need the same room.
+    fn join(&self, plan: &[(u64, u64)], name: &dyn Fn(usize) -> String, total: u64, out: &str) -> R<Result<(), String>> {
+        let io = |e: std::io::Error| Fail::msg(format!("Cannot join the chunks: {e}"));
+        let mut w = BufWriter::with_capacity(1 << 20, std::fs::File::create(self.tmp.join(out)).map_err(io)?);
+        let mut head = None;
+        for (k, &(first, len)) in plan.iter().enumerate() {
+            self.check()?;
+            let p = self.tmp.join(name(k));
+            let mut f = BufReader::with_capacity(1 << 20, std::fs::File::open(&p).map_err(io)?);
+            if self.o.video == VideoCodec::SvtAv1 {
+                match chunk::append_ivf(&mut f, &mut w, first, len, total, &mut head) {
+                    Ok(()) => {}
+                    Err(chunk::JoinError::Io(e)) => return Err(io(e)),
+                    Err(chunk::JoinError::Format(e)) => return Ok(Err(format!("chunk {}: {e}", k + 1))),
+                }
+            } else {
+                std::io::copy(&mut f, &mut w).map_err(io)?;
+            }
+            drop(f);
+            let _ = std::fs::remove_file(&p);
+        }
+        w.flush().map_err(io)?;
+        Ok(Ok(()))
+    }
+
+    /// The quality number to use, or why it could not be found.
+    fn find_quality(&mut self, s: &Source, vo: &VideoOptions, exe: &Path, dur: f64) -> R<Result<i32, String>> {
+        match self.search_quality(s, vo, exe, dur) {
+            Ok(q) => Ok(Ok(q)),
+            Err(Stop::Fail(Fail::Cancelled)) => Err(Fail::Cancelled),
+            Err(Stop::Fail(Fail::Msg(m)) | Stop::Encoder(m) | Stop::Pictures(m)) => Ok(Err(m)),
+        }
+    }
+
+    fn search_quality(&mut self, s: &Source, vo: &VideoOptions, exe: &Path, dur: f64) -> Result<i32, Stop> {
+        let codec = self.o.video;
+        let frames = quality::sample_frames(s.fps.0 as f64 / s.fps.1 as f64);
+        let decs: Vec<Vec<OsString>> = quality::starts(dur).iter().map(|t| s.sample_args(Some(*t), frames)).collect();
+        let workers = if codec == VideoCodec::NvencAv1 { 1 } else { chunk::workers(s.info.width, s.info.height, chunk::free_ram()) };
+        let share = chunk::share(codec, workers, cores());
+        let color = encode::effective_color(s.info);
+        let (lo, hi) = quality::range(codec, self.o.content);
+        // the stage in equal parts: the ceilings, then encoding and scoring for every number tried
+        let part = 1.0 / (1 + 2 * quality::steps(lo, hi)) as f32;
+        let small = part / quality::SAMPLES as f32;
+        let mut ceilings = Vec::new();
+        for (i, d) in decs.iter().enumerate() {
+            ceilings.push(self.score(s, d, None, frames, (small * i as f32, small))?);
+        }
+        let mut at = part;
+        quality::search(lo, hi, |q| {
+            let vo = VideoOptions { quality: q, ..vo.clone() };
+            let name = |i: usize| format!("q{i}.{}", encode::video_ext(codec));
+            let jobs: Vec<Pair> = decs
+                .iter()
+                .enumerate()
+                .map(|(i, d)| Pair {
+                    dec: d.clone(),
+                    exe: exe.to_path_buf(),
+                    enc: encode::encoder_args(codec, &vo, self.o.content, &color, s.fps, &share, &name(i)),
+                    frames,
+                })
+                .collect();
+            let sent = self.pairs(&jobs, workers, (at, part), &some_pictures)?;
+            let mut good = true;
+            for (i, d) in decs.iter().enumerate() {
+                let (n, score) = self.score(s, d, Some(&name(i)), frames, (at + part + small * i as f32, small))?;
+                if n != sent[i] || n != ceilings[i].0 {
+                    return Err(Stop::Pictures("the samples' frame counts differ".into()));
+                }
+                if !quality::good(score, ceilings[i].1) {
+                    good = false;
+                    break;
+                }
+            }
+            for i in 0..decs.len() {
+                let _ = std::fs::remove_file(self.tmp.join(name(i)));
+            }
+            at += 2.0 * part;
+            Ok(good)
+        })
+    }
+
+    /// VMAF of a sample (None: of the source itself) against the pictures `dec` sends; with their number.
+    fn score(&mut self, s: &Source, dec: &[OsString], sample: Option<&str>, frames: u64, span: (f32, f32)) -> Result<(u64, f64), Stop> {
+        const LOG: &str = "score.json";
+        let log = self.tmp.join(LOG);
+        let _ = std::fs::remove_file(&log);
+        let job = Pair {
+            dec: dec.to_vec(),
+            exe: self.tools.ffmpeg.clone(),
+            enc: quality::score_args(sample, s.info.height, s.fps, cores(), LOG),
+            frames,
+        };
+        let sent = self.pairs(&[job], 1, span, &some_pictures)?;
+        match std::fs::read_to_string(&log).ok().and_then(|t| quality::parse_score(&t)) {
+            Some((n, v)) if n == sent[0] => Ok((n, v)),
+            Some(_) => Err(Stop::Pictures("the samples' frame counts differ".into())),
+            None => Err(Stop::Pictures("no score".into())),
+        }
     }
 
     /// One tool to the end, e.g. mkvmerge. Returns it for its exit code and warnings.
@@ -884,11 +1287,38 @@ impl<'a> Runner<'a> {
         let n_video = kept.iter().filter(|&&i| act[i] == Act::Video).count();
         let n_audio = kept.iter().filter(|&&i| act[i] == Act::Audio).count();
         let copied: Vec<usize> = kept.iter().copied().filter(|&i| act[i] == Act::Copy).collect();
+        // how each video track is done: (scanned for chunks, why its quality cannot be measured)
+        let mut ways: Vec<(bool, Option<&str>)> = Vec::new();
         // in the order the encodes will run
         let mut w: Vec<f32> = Vec::new();
         for &i in &kept {
             match act[i] {
-                Act::Video => w.push(90.0 / n_video.max(1) as f32),
+                Act::Video => {
+                    let t = &media.tracks[i];
+                    let v = t.video.clone().unwrap_or_default();
+                    let dur = if t.duration > 0.0 { t.duration } else { media.duration };
+                    let whole = chunk::needs_whole_file(o.video, &vo.extra);
+                    // a deinterlacer looks at the pictures before the first one, which a chunk does not have
+                    let scan = o.video != VideoCodec::NvencAv1
+                        && !v.interlaced
+                        && !chunk::one_piece(o.video, &vo.extra)
+                        && dur > chunk::WORTH
+                        && chunk::workers(v.width, v.height, chunk::free_ram()) > 1;
+                    let skip = quality::skip_reason(o.video, &encode::effective_color(&v), dur, &vo.extra)
+                        .or(whole.then_some("the extra arguments need the whole file"));
+                    let mut left = 90.0 / n_video.max(1) as f32;
+                    if scan {
+                        w.push(left * 0.05);
+                        left *= 0.95;
+                    }
+                    if o.auto_quality && skip.is_none() {
+                        let part = left * (60.0 / (60.0 + dur)) as f32;
+                        w.push(part);
+                        left -= part;
+                    }
+                    w.push(left);
+                    ways.push((scan, skip));
+                }
                 Act::Audio => w.push(3.0),
                 _ => {}
             }
@@ -924,20 +1354,69 @@ impl<'a> Runner<'a> {
                         self.notes.push("Frame rate unknown, 25 fps assumed".into());
                     }
                     let name = format!("v{vn}.{}", encode::video_ext(o.video));
+                    let (scan, skip) = ways[vn];
                     vn += 1;
                     let dec = encode::decoder_args(&src, t.index, &v, vo.ten_bit, fps);
                     let color = encode::effective_color(&v);
-                    let enc = encode::encoder_args(o.video, &vo, &color, &name);
                     let exe = match o.video {
                         VideoCodec::X264 => tl.x264.clone(),
                         VideoCodec::X265 => tl.x265.clone(),
                         VideoCodec::SvtAv1 => tl.svtav1.clone(),
                         _ => tl.nvencc.clone(),
                     };
-                    let stage = "Video";
-                    self.begin(stage);
                     let dur = if t.duration > 0.0 { t.duration } else { media.duration };
-                    let p = self.pipeline((&tl.ffmpeg, dec), (&exe, enc), &name, dur)?;
+                    let source = Source { path: &src, index: t.index, info: &v, ten_bit: vo.ten_bit, fps };
+                    let mut vo = vo.clone();
+                    let scan = if scan {
+                        self.begin("Analysing");
+                        Some(self.scan(&source, dur)?)
+                    } else {
+                        None
+                    };
+                    if o.auto_quality {
+                        let found = match skip {
+                            Some(why) => Err(why.to_string()),
+                            None => {
+                                self.begin("Finding quality");
+                                self.find_quality(&source, &vo, &exe, dur)?
+                            }
+                        };
+                        let scale = quality::scale_name(o.video);
+                        self.notes.push(match found {
+                            Ok(q) => {
+                                vo.quality = q;
+                                format!("Auto quality: {scale} {q}")
+                            }
+                            Err(why) => format!("Auto quality not used ({why}): {scale} {}", vo.quality),
+                        });
+                    }
+                    self.begin("Video");
+                    let mut p = Prog::default();
+                    let mut chunked = false;
+                    if let Some(scan) = scan {
+                        let done = match scan {
+                            Ok(sc) => self.chunks(&source, &sc, &vo, &exe, &name)?.map(|()| sc),
+                            Err(why) => Err(why),
+                        };
+                        match done {
+                            Ok(sc) => {
+                                chunked = true;
+                                (p.frames, p.dup, p.drop) = (sc.crc.len() as u64, sc.dup, sc.drop);
+                                if sc.damaged && !self.notes.iter().any(|n| n == DAMAGED) {
+                                    self.notes.push(DAMAGED.into());
+                                }
+                            }
+                            Err(why) if why.is_empty() => {}
+                            Err(why) => {
+                                self.notes.push(format!("Encoded in one piece ({why})"));
+                                self.stages.restart();
+                            }
+                        }
+                    }
+                    if !chunked {
+                        let enc = encode::encoder_args(o.video, &vo, o.content, &color, fps, &[], &name);
+                        p = self.pipeline((&tl.ffmpeg, dec), (&exe, enc), &name, dur)?;
+                    }
                     if p.dup > 0 || p.drop > 0 {
                         self.notes.push(format!("Frame rate converted: {} frame(s) repeated, {} dropped", p.dup, p.drop));
                     }
@@ -1223,6 +1702,10 @@ impl<'a> Runner<'a> {
     }
 }
 
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
 fn exe_name(p: &Path) -> String {
     p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "tool".into())
 }
@@ -1292,6 +1775,16 @@ mod tests {
         s.hold = true;
         s.idx = 0;
         assert!(s.overall(1.0) >= v, "a held side step moves nothing");
+    }
+
+    #[test]
+    fn a_stage_that_starts_over_takes_the_bar_back_to_its_start() {
+        let mut s = Stages::new(vec![10.0, 80.0, 10.0]);
+        s.idx = 1;
+        assert!(s.overall(0.9) > 0.8);
+        s.restart();
+        assert!((s.overall(0.0) - 0.1).abs() < 1e-5);
+        assert!((s.overall(0.5) - 0.5).abs() < 1e-5);
     }
 
     #[test]

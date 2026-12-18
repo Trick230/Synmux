@@ -2,7 +2,8 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use crate::model::{AudioCodec, Color, Kind, Mastering, Track, VideoCodec, VideoInfo, VideoOptions};
+use crate::chunk;
+use crate::model::{AudioCodec, Color, Content, Kind, Mastering, Track, VideoCodec, VideoInfo, VideoOptions};
 
 fn os(s: &str) -> OsString {
     OsString::from(s)
@@ -50,7 +51,8 @@ pub fn effective_color(v: &VideoInfo) -> Color {
     c
 }
 
-pub fn decoder_args(src: &Path, index: u32, v: &VideoInfo, ten_bit: bool, fps: (u32, u32)) -> Vec<OsString> {
+/// The filters every reading of a track goes through, so that all of them see the same pictures.
+fn filters(v: &VideoInfo) -> Vec<String> {
     let mut vf: Vec<String> = Vec::new();
     if v.interlaced {
         vf.push("bwdif=mode=send_frame:deint=all".into());
@@ -63,22 +65,92 @@ pub fn decoder_args(src: &Path, index: u32, v: &VideoInfo, ten_bit: bool, fps: (
     } else if v.color.full_range {
         vf.push("scale=out_range=tv".into());
     }
-    let mut a: Vec<OsString> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-progress", "pipe:2", "-nostats", "-i"]
-        .iter()
-        .map(|s| os(s))
-        .collect();
-    a.push(src.as_os_str().to_owned());
-    for s in ["-map", &format!("0:{index}"), "-an", "-sn", "-dn"] {
-        a.push(os(s));
+    vf
+}
+
+/// A video track as the encoder will get it.
+pub struct Source<'a> {
+    pub path: &'a Path,
+    pub index: u32,
+    pub info: &'a VideoInfo,
+    pub ten_bit: bool,
+    pub fps: (u32, u32),
+}
+
+impl Source<'_> {
+    fn input(&self, seek: Option<f64>) -> Vec<OsString> {
+        let mut a: Vec<OsString> = Vec::new();
+        push(&mut a, &["-hide_banner", "-loglevel", "error", "-nostdin", "-progress", "pipe:2", "-nostats"]);
+        if let Some(t) = seek {
+            push(&mut a, &["-ss", &format!("{t:.6}")]);
+        }
+        push(&mut a, &["-i"]);
+        a.push(self.path.as_os_str().to_owned());
+        a
     }
-    if !vf.is_empty() {
-        a.push(os("-vf"));
-        a.push(os(&vf.join(",")));
+
+    fn output(&self, a: &mut Vec<OsString>, vf: &[String], frames: Option<u64>, to: &[&str]) {
+        push(a, &["-map", &format!("0:{}", self.index), "-an", "-sn", "-dn"]);
+        if !vf.is_empty() {
+            push(a, &["-vf", &vf.join(",")]);
+        }
+        let pix = if self.ten_bit { "yuv420p10le" } else { "yuv420p" };
+        push(a, &["-pix_fmt", pix, "-fps_mode", "cfr", "-r", &format!("{}/{}", self.fps.0, self.fps.1)]);
+        if let Some(n) = frames {
+            push(a, &["-frames:v", &n.to_string()]);
+        }
+        push(a, to);
     }
-    let pix = if ten_bit { "yuv420p10le" } else { "yuv420p" };
-    for s in ["-pix_fmt", pix, "-fps_mode", "cfr", "-r", &format!("{}/{}", fps.0, fps.1), "-f", "yuv4mpegpipe", "-strict", "-1", "pipe:1"] {
-        a.push(os(s));
+
+    /// `frames` pictures from `seek` on (None: from the start) to stdout.
+    pub fn sample_args(&self, seek: Option<f64>, frames: u64) -> Vec<OsString> {
+        let mut a = self.input(seek);
+        self.output(&mut a, &filters(self.info), Some(frames), Y4M);
+        a
     }
+
+    /// A chunk's filters. `seek` is `chunk::LEAD` of a frame before its first picture: that is taken off again.
+    fn chunk_filters(&self, seek: Option<f64>) -> Vec<String> {
+        let mut vf = filters(self.info);
+        if seek.is_some() {
+            vf.push(format!("setpts=PTS-{}*{}/{}/TB", chunk::LEAD, self.fps.1, self.fps.0));
+        }
+        vf
+    }
+
+    /// The same for a chunk, with one checksum per picture in the file `crc`.
+    pub fn chunk_args(&self, seek: Option<f64>, frames: u64, crc: &str) -> Vec<OsString> {
+        let vf = self.chunk_filters(seek);
+        let mut a = self.input(seek);
+        self.output(&mut a, &vf, Some(frames), Y4M);
+        self.output(&mut a, &vf, Some(frames), &["-c:v", "rawvideo", "-f", "framecrc", crc]);
+        a
+    }
+
+    /// Only the checksums of a chunk's first `frames` pictures.
+    pub fn probe_args(&self, seek: Option<f64>, frames: u64, crc: &str) -> Vec<OsString> {
+        let mut a = self.input(seek);
+        self.output(&mut a, &self.chunk_filters(seek), Some(frames), &["-c:v", "rawvideo", "-f", "framecrc", crc]);
+        a
+    }
+
+    /// The whole track: one checksum per picture in `crc`, and the time and scene change of each source
+    /// picture in `cuts`, from a small copy that leaves the checksummed pictures alone.
+    pub fn scan_args(&self, crc: &str, cuts: &str) -> Vec<OsString> {
+        let mut a = self.input(None);
+        self.output(&mut a, &filters(self.info), None, &["-c:v", "rawvideo", "-f", "framecrc", crc]);
+        push(&mut a, &["-map", &format!("0:{}", self.index), "-an", "-sn", "-dn", "-vf"]);
+        push(&mut a, &[&format!("scale=640:-2,scdet,metadata=mode=print:file={cuts}"), "-fps_mode", "passthrough", "-f", "null", "-"]);
+        a
+    }
+}
+
+const Y4M: &[&str] = &["-f", "yuv4mpegpipe", "-strict", "-1", "pipe:1"];
+
+pub fn decoder_args(src: &Path, index: u32, v: &VideoInfo, ten_bit: bool, fps: (u32, u32)) -> Vec<OsString> {
+    let s = Source { path: src, index, info: v, ten_bit, fps };
+    let mut a = s.input(None);
+    s.output(&mut a, &filters(v), None, Y4M);
     a
 }
 
@@ -193,13 +265,87 @@ fn colour_named(a: &mut Vec<OsString>, c: &Color, prim: &str, trc: &str, mat: &s
     }
 }
 
+/// The user's extra arguments have a --tune of x264 or x265. Both apply it before every other option, so ours
+/// would undo it.
+fn own_tune(codec: VideoCodec, extra: &str) -> bool {
+    match codec {
+        VideoCodec::X264 => chunk::uses(extra, &["--tune"], &[]),
+        VideoCodec::X265 => chunk::uses(extra, &["--tune"], &["-t"]),
+        _ => false,
+    }
+}
+
+/// The encoder's fine tuning for a kind of content; only what does not undo a --tune when the user gave one (`tune`).
+fn profile_args(codec: VideoCodec, content: Content, fps: (u32, u32), tune: bool) -> Vec<OsString> {
+    let rate = fps.0 as f64 / fps.1.max(1) as f64;
+    let (max, min) = (((rate * 10.0).round() as u32).max(1).to_string(), (rate.round() as u32).max(1).to_string());
+    let mut a = Vec::new();
+    match codec {
+        VideoCodec::X264 if tune => push(&mut a, &["--rc-lookahead", "60", "--keyint", &max, "--min-keyint", &min]),
+        VideoCodec::X265 if tune => {
+            push(&mut a, &["--no-sao", "--rd", "4", "--no-strong-intra-smoothing"]);
+            push(&mut a, &["--rc-lookahead", "60", "--keyint", &max, "--min-keyint", &min]);
+        }
+        VideoCodec::X264 => {
+            push(&mut a, &["--aq-mode", "3", "--rc-lookahead", "60", "--keyint", &max, "--min-keyint", &min]);
+            push(&mut a, match content {
+                Content::Anime => &["--no-mbtree", "--qcomp", "0.65", "--aq-strength", "0.7", "--bframes", "8", "--deblock", "-1:-1"],
+                Content::Film => &["--aq-strength", "0.8", "--qcomp", "0.7", "--deblock", "-2:-2"],
+                Content::Grain => &[
+                    "--no-mbtree", "--qcomp", "0.7", "--aq-strength", "0.6", "--deblock", "-2:-2", "--no-dct-decimate", "--ipratio", "1.3",
+                    "--pbratio", "1.2",
+                ],
+            });
+        }
+        VideoCodec::X265 => {
+            push(&mut a, &["--no-sao", "--aq-mode", "3", "--qcomp", "0.7", "--rd", "4", "--no-strong-intra-smoothing"]);
+            push(&mut a, &["--rc-lookahead", "60", "--keyint", &max, "--min-keyint", &min]);
+            push(&mut a, match content {
+                Content::Anime => &["--no-cutree", "--aq-strength", "0.7", "--deblock", "-1:-1"],
+                Content::Film => &["--aq-strength", "0.8", "--deblock", "-2:-2"],
+                Content::Grain => {
+                    &["--no-cutree", "--aq-strength", "0.6", "--deblock", "-2:-2", "--rskip", "0", "--ipratio", "1.2", "--pbratio", "1.1"]
+                }
+            });
+            push(&mut a, &["--psy-rd", "2.0", "--psy-rdoq", "1.5", "--bframes", "8", "--cbqpoffs", "-2", "--crqpoffs", "-2"]);
+        }
+        VideoCodec::SvtAv1 => {
+            let (line, texture) = match content {
+                Content::Anime => ("5", "4"),
+                Content::Film => ("4", "5"),
+                Content::Grain => ("3", "7"),
+            };
+            push(&mut a, &["--lineart-psy-bias", line, "--texture-psy-bias", texture]);
+        }
+        VideoCodec::NvencAv1 => {
+            push(&mut a, &["--tune", "uhq", "--multipass", "2pass-full", "--lookahead", "32"]);
+            push(&mut a, &["--lookahead-level", "3", "--aq", "--aq-temporal"]);
+            if content == Content::Grain {
+                push(&mut a, &["--tf-level", "0"]); // the temporal filter removes grain
+            }
+        }
+        VideoCodec::Copy => {}
+    }
+    a
+}
+
 /// The encoder's command line (without the program). The picture arrives on stdin as YUV4MPEG; the result goes
-/// to `out`, a name relative to the encoder's working folder.
-pub fn encoder_args(codec: VideoCodec, vo: &VideoOptions, color: &Color, out: &str) -> Vec<OsString> {
+/// to `out`, a name relative to the encoder's working folder. `share`: what limits it when several run at once.
+pub fn encoder_args(
+    codec: VideoCodec,
+    vo: &VideoOptions,
+    content: Content,
+    color: &Color,
+    fps: (u32, u32),
+    share: &[String],
+    out: &str,
+) -> Vec<OsString> {
     let preset = codec.presets().get(vo.preset).copied().unwrap_or("medium");
     let depth = if vo.ten_bit { "10" } else { "8" };
     let q = vo.quality.to_string();
     let extra = split_args(&vo.extra);
+    let mut tuned = profile_args(codec, content, fps, own_tune(codec, &vo.extra));
+    tuned.extend(share.iter().map(|s| os(s)));
     let mut a: Vec<OsString> = Vec::new();
     match codec {
         VideoCodec::X264 => {
@@ -211,6 +357,7 @@ pub fn encoder_args(codec: VideoCodec, vo: &VideoOptions, color: &Color, out: &s
             if let Some((c, f)) = color.cll {
                 push(&mut a, &["--cll", &format!("{c},{f}")]);
             }
+            a.extend(tuned);
             a.extend(extra.iter().map(|s| os(s)));
             push(&mut a, &["-o", out, "-"]);
         }
@@ -226,6 +373,7 @@ pub fn encoder_args(codec: VideoCodec, vo: &VideoOptions, color: &Color, out: &s
             if (color.mastering.is_some() || color.cll.is_some()) && vo.ten_bit {
                 push(&mut a, &["--hdr10", "--hdr10-opt"]);
             }
+            a.extend(tuned);
             a.extend(extra.iter().map(|s| os(s)));
             push(&mut a, &["-o", out]);
         }
@@ -249,6 +397,7 @@ pub fn encoder_args(codec: VideoCodec, vo: &VideoOptions, color: &Color, out: &s
             if let Some((c, f)) = color.cll {
                 push(&mut a, &["--content-light", &format!("{c},{f}")]);
             }
+            a.extend(tuned);
             a.extend(extra.iter().map(|s| os(s)));
             push(&mut a, &["-b", out]);
         }
@@ -269,6 +418,7 @@ pub fn encoder_args(codec: VideoCodec, vo: &VideoOptions, color: &Color, out: &s
             if let Some((c, f)) = color.cll {
                 push(&mut a, &["--max-cll", &format!("{c},{f}")]);
             }
+            a.extend(tuned);
             a.extend(extra.iter().map(|s| os(s)));
             push(&mut a, &["-o", out]);
         }
@@ -633,34 +783,42 @@ mod tests {
         assert_eq!(effective_color(&VideoInfo::default()), Color::default());
     }
 
+    const FPS: (u32, u32) = (24000, 1001);
+
+    fn line(codec: VC, vo: &VideoOptions, color: &Color, out: &str) -> String {
+        strs(&encoder_args(codec, vo, Content::Anime, color, FPS, &[], out)).join(" ")
+    }
+
     #[test]
     fn x264_line() {
         let mut vo = VC::X264.defaults();
         vo.extra = "--tune \"film grain\"".into();
-        let s = strs(&encoder_args(VC::X264, &vo, &hdr(), "v.264")).join(" ");
+        let s = line(VC::X264, &vo, &hdr(), "v.264");
         assert_eq!(
             s,
-            "--demuxer y4m --crf 18 --preset slow --output-depth 8 --no-progress --colorprim bt2020 --transfer smpte2084 --colormatrix bt2020nc \
-             --mastering-display G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1) --cll 1000,400 --tune film grain -o v.264 -"
+            "--demuxer y4m --crf 15 --preset veryslow --output-depth 8 --no-progress --colorprim bt2020 --transfer smpte2084 --colormatrix bt2020nc \
+             --mastering-display G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1) --cll 1000,400 \
+             --rc-lookahead 60 --keyint 240 --min-keyint 24 \
+             --tune film grain -o v.264 -"
         );
     }
 
     #[test]
     fn x265_line() {
         let vo = VC::X265.defaults();
-        let s = strs(&encoder_args(VC::X265, &vo, &hdr(), "v.265")).join(" ");
-        assert!(s.starts_with("--y4m --input - --crf 20 --preset slow --output-depth 10 --no-progress --colorprim bt2020"));
+        let s = line(VC::X265, &vo, &hdr(), "v.265");
+        assert!(s.starts_with("--y4m --input - --crf 13 --preset slower --output-depth 10 --no-progress --colorprim bt2020"));
         assert!(s.contains("--master-display G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1) --max-cll 1000,400 --hdr10 --hdr10-opt"));
         assert!(s.ends_with("-o v.265"));
-        let plain = strs(&encoder_args(VC::X265, &vo, &Color::default(), "v.265")).join(" ");
+        let plain = line(VC::X265, &vo, &Color::default(), "v.265");
         assert!(!plain.contains("--colorprim") && !plain.contains("--hdr10"));
     }
 
     #[test]
     fn svt_line() {
         let vo = VC::SvtAv1.defaults();
-        let s = strs(&encoder_args(VC::SvtAv1, &vo, &hdr(), "v.ivf")).join(" ");
-        assert!(s.starts_with("-i stdin --crf 28 --preset 4 --input-depth 10 --progress 0 --color-primaries 9 --transfer-characteristics 16 --matrix-coefficients 9"));
+        let s = line(VC::SvtAv1, &vo, &hdr(), "v.ivf");
+        assert!(s.starts_with("-i stdin --crf 18 --preset 2 --input-depth 10 --progress 0 --color-primaries 9 --transfer-characteristics 16 --matrix-coefficients 9"));
         assert!(s.contains("--mastering-display G(0.265,0.69)B(0.15,0.06)R(0.68,0.32)WP(0.3127,0.329)L(1000,0.0001) --content-light 1000,400"));
         assert!(s.ends_with("-b v.ivf"));
     }
@@ -668,10 +826,87 @@ mod tests {
     #[test]
     fn nvenc_line() {
         let vo = VC::NvencAv1.defaults();
-        let s = strs(&encoder_args(VC::NvencAv1, &vo, &hdr(), "v.ivf")).join(" ");
-        assert!(s.starts_with("--y4m -i - --codec av1 --qvbr 28 --preset P7 --output-depth 10"));
+        let s = line(VC::NvencAv1, &vo, &hdr(), "v.ivf");
+        assert!(s.starts_with("--y4m -i - --codec av1 --qvbr 24 --preset P7 --output-depth 10"));
         assert!(s.contains("--colormatrix bt2020nc") && s.contains("--max-cll 1000,400"));
         assert!(s.ends_with("-o v.ivf"));
+    }
+
+    #[test]
+    fn profiles_per_codec_and_content() {
+        let x264 = "--aq-mode 3 --rc-lookahead 60 --keyint 240 --min-keyint 24";
+        let x265 = "--no-sao --aq-mode 3 --qcomp 0.7 --rd 4 --no-strong-intra-smoothing --rc-lookahead 60 --keyint 240 --min-keyint 24";
+        let psy = "--psy-rd 2.0 --psy-rdoq 1.5 --bframes 8 --cbqpoffs -2 --crqpoffs -2";
+        let nv = "--tune uhq --multipass 2pass-full --lookahead 32 --lookahead-level 3 --aq --aq-temporal";
+        for (codec, content, want) in [
+            (VC::X264, Content::Anime, format!("{x264} --no-mbtree --qcomp 0.65 --aq-strength 0.7 --bframes 8 --deblock -1:-1")),
+            (VC::X264, Content::Film, format!("{x264} --aq-strength 0.8 --qcomp 0.7 --deblock -2:-2")),
+            (
+                VC::X264,
+                Content::Grain,
+                format!("{x264} --no-mbtree --qcomp 0.7 --aq-strength 0.6 --deblock -2:-2 --no-dct-decimate --ipratio 1.3 --pbratio 1.2"),
+            ),
+            (VC::X265, Content::Anime, format!("{x265} --no-cutree --aq-strength 0.7 --deblock -1:-1 {psy}")),
+            (VC::X265, Content::Film, format!("{x265} --aq-strength 0.8 --deblock -2:-2 {psy}")),
+            (
+                VC::X265,
+                Content::Grain,
+                format!("{x265} --no-cutree --aq-strength 0.6 --deblock -2:-2 --rskip 0 --ipratio 1.2 --pbratio 1.1 {psy}"),
+            ),
+            (VC::SvtAv1, Content::Anime, "--lineart-psy-bias 5 --texture-psy-bias 4".into()),
+            (VC::SvtAv1, Content::Film, "--lineart-psy-bias 4 --texture-psy-bias 5".into()),
+            (VC::SvtAv1, Content::Grain, "--lineart-psy-bias 3 --texture-psy-bias 7".into()),
+            (VC::NvencAv1, Content::Anime, nv.to_string()),
+            (VC::NvencAv1, Content::Film, nv.to_string()),
+            (VC::NvencAv1, Content::Grain, format!("{nv} --tf-level 0")),
+        ] {
+            assert_eq!(strs(&profile_args(codec, content, FPS, false)).join(" "), want, "{codec:?} {content:?}");
+            let mut vo = codec.defaults();
+            vo.extra = "--mine 1".into();
+            let s = strs(&encoder_args(codec, &vo, content, &hdr(), FPS, &["--share".into(), "8".into()], "out")).join(" ");
+            let end = if codec == VC::SvtAv1 { "-b out" } else if codec == VC::X264 { "-o out -" } else { "-o out" };
+            assert!(s.ends_with(&format!(" {want} --share 8 --mine 1 {end}")), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_tune_of_the_user_is_not_undone() {
+        for (codec, extra, own) in [
+            (VC::X264, "--tune animation", true),
+            (VC::X264, "--tune=psnr", true),
+            (VC::X264, "-t 2", false), // trellis
+            (VC::X265, "--tune grain", true),
+            (VC::X265, "-t grain", true),
+            (VC::X265, "--aq-mode 1", false),
+        ] {
+            let mut vo = codec.defaults();
+            vo.extra = extra.into();
+            let s = strs(&encoder_args(codec, &vo, Content::Grain, &Color::default(), FPS, &[], "out")).join(" ");
+            assert!(s.contains("--rc-lookahead 60 --keyint 240 --min-keyint 24"), "{s}");
+            for part in ["--aq-mode 3", "--aq-strength", "--qcomp", "--deblock", "--ipratio"] {
+                assert_eq!(s.contains(part), !own, "{extra}: {part} in {s}");
+            }
+        }
+        assert!(!own_tune(VC::NvencAv1, "--tune hq") && !own_tune(VC::SvtAv1, "--tune 0"));
+    }
+
+    #[test]
+    fn clip_lines() {
+        let v = VideoInfo { width: 1920, height: 1080, color: Color { full_range: true, ..Default::default() }, ..Default::default() };
+        let s = Source { path: Path::new("a.mkv"), index: 1, info: &v, ten_bit: true, fps: FPS };
+        let pic = "-pix_fmt yuv420p10le -fps_mode cfr -r 24000/1001";
+        let t = strs(&s.sample_args(Some(12.5), 72)).join(" ");
+        assert!(t.ends_with(&format!("-ss 12.500000 -i a.mkv -map 0:1 -an -sn -dn -vf scale=out_range=tv {pic} -frames:v 72 -f yuv4mpegpipe -strict -1 pipe:1")));
+        let t = strs(&s.chunk_args(Some(20.0), 480, "c.crc")).join(" ");
+        let out = format!("-map 0:1 -an -sn -dn -vf scale=out_range=tv,setpts=PTS-0.4*1001/24000/TB {pic} -frames:v 480");
+        assert!(t.ends_with(&format!("-ss 20.000000 -i a.mkv {out} -f yuv4mpegpipe -strict -1 pipe:1 {out} -c:v rawvideo -f framecrc c.crc")), "{t}");
+        let t = strs(&s.probe_args(Some(20.0), 8, "p.crc")).join(" ");
+        assert!(t.ends_with(&format!("-ss 20.000000 -i a.mkv {} -c:v rawvideo -f framecrc p.crc", out.replace("480", "8"))), "{t}");
+        let t = strs(&s.chunk_args(None, 480, "c.crc")).join(" ");
+        assert!(!t.contains("-ss") && !t.contains("setpts"));
+        let t = strs(&s.scan_args("s.crc", "s.txt")).join(" ");
+        assert!(t.contains(&format!("-vf scale=out_range=tv {pic} -c:v rawvideo -f framecrc s.crc -map 0:1")));
+        assert!(t.ends_with("-vf scale=640:-2,scdet,metadata=mode=print:file=s.txt -fps_mode passthrough -f null -"));
     }
 
     #[test]

@@ -1,0 +1,205 @@
+// Automatic quality: which samples are encoded, how they are scored and how the number is searched. No process
+// is started here.
+use std::ffi::OsString;
+
+use crate::chunk::uses;
+use crate::model::{Color, Content, VideoCodec};
+
+pub const SAMPLES: usize = 5;
+const SECONDS: f64 = 3.0;
+
+/// How far below its ceiling a sample may score.
+const MARGIN: f64 = 1.0;
+
+/// The qualities (best, worst) the search may choose from: a wrong score can do no more harm than this.
+pub fn range(codec: VideoCodec, content: Content) -> (i32, i32) {
+    let (lo, hi) = match codec {
+        VideoCodec::X264 => (12, 17),
+        VideoCodec::X265 => (11, 15),
+        VideoCodec::SvtAv1 => (12, 22),
+        _ => (16, 27),
+    };
+    (lo, match content {
+        Content::Anime => hi,
+        Content::Film => hi + 1,
+        Content::Grain => hi - 1,
+    })
+}
+
+/// The highest number in lo..=hi that passes; `lo` when none does.
+pub fn search<E>(lo: i32, hi: i32, mut passes: impl FnMut(i32) -> Result<bool, E>) -> Result<i32, E> {
+    let (mut best, mut top) = (lo, hi);
+    while best < top {
+        let mid = (best + top + 1) / 2;
+        if passes(mid)? {
+            best = mid;
+        } else {
+            top = mid - 1;
+        }
+    }
+    Ok(best)
+}
+
+/// The most numbers `search` can try.
+pub fn steps(lo: i32, hi: i32) -> u32 {
+    let n = (hi - lo + 1).max(1) as u32;
+    u32::BITS - (n - 1).leading_zeros()
+}
+
+/// Why the quality cannot be found by measuring; None: it can. `dur` in seconds, 0: unknown.
+pub fn skip_reason(codec: VideoCodec, color: &Color, dur: f64, extra: &str) -> Option<&'static str> {
+    if matches!(color.transfer, Some(16) | Some(18)) {
+        return Some("HDR");
+    }
+    if dur <= 0.0 {
+        return Some("unknown length");
+    }
+    if dur < 10.0 {
+        return Some("too short");
+    }
+    const RATE: &[&str] = &[
+        "--crf", "--qp", "--bitrate", "--lossless", "--rc", "--tbr", "--cqp", "--cbr", "--vbr", "--qvbr", "--vbr-quality",
+    ];
+    if uses(extra, RATE, &["-q", "-B"]) || (codec == VideoCodec::SvtAv1 && uses(extra, &["--config"], &["-c"])) {
+        return Some("set by the extra arguments");
+    }
+    None
+}
+
+/// Where the samples start (seconds), spread over 10..90 % of the length.
+pub fn starts(dur: f64) -> [f64; SAMPLES] {
+    let (a, b) = (dur * 0.1, dur * 0.9 - SECONDS);
+    std::array::from_fn(|i| a + (b - a) * i as f64 / (SAMPLES - 1) as f64)
+}
+
+pub fn sample_frames(fps: f64) -> u64 {
+    ((SECONDS * fps).round() as u64).max(1)
+}
+
+/// `ceiling` is the source's score against itself: identical pictures do not always score 100.
+pub fn good(score: f64, ceiling: f64) -> bool {
+    score >= ceiling - MARGIN
+}
+
+/// What the encoder calls its quality number.
+pub fn scale_name(codec: VideoCodec) -> &'static str {
+    if codec == VideoCodec::NvencAv1 {
+        "QVBR"
+    } else {
+        "CRF"
+    }
+}
+
+/// ffmpeg scoring `sample` (None: the source itself) against the source pictures on stdin. The log is a name
+/// in the working folder: a path would need escaping.
+pub fn score_args(sample: Option<&str>, height: u32, fps: (u32, u32), threads: usize, log: &str) -> Vec<OsString> {
+    let model = if height > 1440 { "vmaf_4k_v0.6.1" } else { "vmaf_v0.6.1" };
+    // Pictures pair by number: the same clock on both sides, and not FRAME_RATE, which a raw stream may state
+    // differently. The tags are made equal so that ffmpeg converts neither side.
+    let same = format!("settb=AVTB,setpts=N*{}/{}/TB,setparams=range=tv:colorspace=bt709", fps.1, fps.0);
+    let vmaf = format!("libvmaf=shortest=1:log_fmt=json:log_path={log}:pool=harmonic_mean:n_threads={threads}:model=version={model}");
+    let mut a = vec!["-hide_banner", "-loglevel", "error", "-nostdin"];
+    let graph = match sample {
+        Some(s) => {
+            a.extend(["-i", s]);
+            format!("[0:v]{same}[d];[1:v]{same}[r];[d][r]{vmaf}")
+        }
+        None => format!("[0:v]{same},split[d][r];[d][r]{vmaf}"),
+    };
+    a.extend(["-f", "yuv4mpegpipe", "-i", "pipe:0", "-filter_complex", &graph, "-f", "null", "-"]);
+    a.into_iter().map(OsString::from).collect()
+}
+
+/// The number of pictures compared and their harmonic mean, from libvmaf's JSON log.
+pub fn parse_score(json: &str) -> Option<(u64, f64)> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let n = v["frames"].as_array()?.len() as u64;
+    let s = v["pooled_metrics"]["vmaf"]["harmonic_mean"].as_f64()?;
+    (n > 0 && s.is_finite()).then_some((n, s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find(lo: i32, hi: i32, last_good: i32) -> (i32, u32) {
+        let mut n = 0;
+        let q = search(lo, hi, |q| {
+            assert!(q > lo && q <= hi);
+            n += 1;
+            Ok::<bool, ()>(q <= last_good)
+        });
+        (q.unwrap(), n)
+    }
+
+    #[test]
+    fn the_search_finds_the_last_good_number() {
+        assert_eq!(find(12, 22, 99).0, 22, "all pass");
+        assert_eq!(find(12, 22, 0).0, 12, "none pass");
+        for (lo, hi) in [(12, 17), (11, 15), (12, 22), (16, 28), (5, 5)] {
+            for good in lo..=hi {
+                let (q, n) = find(lo, hi, good);
+                assert_eq!(q, good);
+                assert!(n <= steps(lo, hi));
+            }
+        }
+        assert_eq!(search(1, 9, |_| Err::<bool, _>("broken")), Err("broken"));
+    }
+
+    #[test]
+    fn ranges_follow_the_content() {
+        assert_eq!(range(VideoCodec::X264, Content::Anime), (12, 17));
+        assert_eq!(range(VideoCodec::X265, Content::Film), (11, 16));
+        assert_eq!(range(VideoCodec::SvtAv1, Content::Grain), (12, 21));
+        assert_eq!(range(VideoCodec::NvencAv1, Content::Anime), (16, 27));
+    }
+
+    #[test]
+    fn the_ceiling_counts_not_100() {
+        assert!(good(96.5, 97.4) && good(96.4, 97.4) && !good(96.3, 97.4));
+        assert!(!good(98.9, 100.0));
+    }
+
+    #[test]
+    fn what_cannot_be_measured() {
+        let c = |t| Color { transfer: t, ..Default::default() };
+        let x264 = VideoCodec::X264;
+        assert_eq!(skip_reason(x264, &c(Some(16)), 100.0, ""), Some("HDR"));
+        assert_eq!(skip_reason(x264, &c(Some(18)), 100.0, ""), Some("HDR"));
+        assert_eq!(skip_reason(x264, &c(None), 0.0, ""), Some("unknown length"));
+        assert_eq!(skip_reason(x264, &c(None), 9.9, ""), Some("too short"));
+        let skips = |codec, extra: &str| skip_reason(codec, &c(Some(1)), 100.0, extra).is_some();
+        for s in ["--crf=20", "--bitrate 900", "-B 900", "-q 20"] {
+            assert!(skips(x264, s), "{s}");
+        }
+        for s in ["--tbr 900", "--rc 1", "--config a.cfg", "-c a.cfg"] {
+            assert!(skips(VideoCodec::SvtAv1, s), "{s}");
+        }
+        for s in ["--tune grain", "--vbv-maxrate 9000 --vbv-bufsize 9000", "--nal-hrd vbr", "--nalu-file x", "--roi-map-file r", "--rc-lookahead 40"] {
+            assert!(!skips(x264, s) && !skips(VideoCodec::X265, s) && !skips(VideoCodec::SvtAv1, s), "{s}");
+        }
+    }
+
+    #[test]
+    fn samples_stay_inside() {
+        for d in [10.0, 60.0, 1440.0] {
+            let s = starts(d);
+            assert!((s[0] - d * 0.1).abs() < 1e-9 && s[SAMPLES - 1] + SECONDS <= d * 0.9 + 1e-9);
+            assert!(s.windows(2).all(|w| w[0] < w[1]));
+        }
+        assert_eq!(sample_frames(24000.0 / 1001.0), 72);
+    }
+
+    #[test]
+    fn scores() {
+        let j = r#"{"frames":[{"frameNum":0},{"frameNum":1}],"pooled_metrics":{"vmaf":{"min":90.0,"harmonic_mean":95.5}}}"#;
+        assert_eq!(parse_score(j), Some((2, 95.5)));
+        assert_eq!(parse_score("{}"), None);
+        assert_eq!(parse_score(""), None);
+        let line = |s, h| score_args(s, h, (25, 1), 8, "q.json").iter().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+        assert!(line(Some("s.264"), 1440).contains("-i s.264 -f yuv4mpegpipe -i pipe:0"));
+        assert!(line(Some("s.264"), 1440).contains("model=version=vmaf_v0.6.1"));
+        assert!(line(None, 1080).contains("libvmaf=shortest=1:"));
+        assert!(line(None, 2160).contains("split[d][r]") && line(None, 2160).contains("vmaf_4k_v0.6.1"));
+    }
+}

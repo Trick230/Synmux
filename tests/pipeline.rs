@@ -204,6 +204,7 @@ fn job(c: &Ctx, p: &Path) -> Job {
 
 fn opts(v: VideoCodec, ten_bit: bool, a: AudioCodec, cont: Container, out: &Path) -> Options {
     let mut o = Options::default();
+    o.auto_quality = false;
     o.video = v;
     o.audio = a;
     o.container = cont;
@@ -1063,6 +1064,63 @@ fn missing_tool_and_source_are_reported() {
     let mut j2 = j.clone();
     j2.media.path = c.dir.join("gone.mkv");
     assert_eq!(failed(run(&c, &j2, &opts(VideoCodec::Copy, false, AudioCodec::Copy, Container::Mkv, &d), &[])), "Source file not found");
+}
+
+// ------------------------------------------------------------------ chunks and automatic quality
+
+fn chunk_case(name: &str, v: VideoCodec, need: &str, offset: f64) {
+    let Some(c) = ctx(name, &[need]) else { return };
+    let src = make(&c, "src.mkv", &Spec { frames: 1500, v_offset: offset, subs: false, chapters: false, ..Default::default() });
+    let j = job(&c, &src);
+    let out_dir = c.dir.join("out");
+    let mut stages: Vec<String> = Vec::new();
+    let o = opts(v, true, AudioCodec::Copy, Container::Mkv, &out_dir);
+    let st = run_job(&c.t, &j, &o, &[], &Control::new(), &mut |s, _, _| {
+        if stages.last() != Some(&s) {
+            stages.push(s);
+        }
+    });
+    let (out, note) = done(st);
+    assert!(!note.contains("Encoded in one piece"), "{note}");
+    assert!(stages.contains(&"Analysing".to_string()), "not scanned (little free memory?): {stages:?}");
+    let m = probe::probe(&c.t, &out).unwrap();
+    assert!((m.duration - j.media.duration).abs() < 0.1, "duration {} vs {}", m.duration, j.media.duration);
+    if offset == 0.0 {
+        assert_eq!(frames_of(&c, &out), 1500);
+    }
+    no_temp(&out_dir);
+}
+
+#[test]
+fn chunks_x264() {
+    chunk_case("chunks_x264", VideoCodec::X264, "x264", 0.0);
+}
+
+#[test]
+fn chunks_x265() {
+    chunk_case("chunks_x265", VideoCodec::X265, "x265", 0.0);
+}
+
+#[test]
+fn chunks_svt() {
+    chunk_case("chunks_svt", VideoCodec::SvtAv1, "SvtAv1", 0.0);
+}
+
+#[test]
+fn chunks_with_late_video() {
+    chunk_case("chunks_late", VideoCodec::X264, "x264", 0.3);
+}
+
+#[test]
+fn auto_quality_is_reported() {
+    let Some(c) = ctx("auto_quality", &["x264"]) else { return };
+    let src = make(&c, "src.mkv", &Spec { frames: 360, subs: false, chapters: false, ..Default::default() });
+    let out_dir = c.dir.join("out");
+    let mut o = opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mkv, &out_dir);
+    o.auto_quality = true;
+    let (_, note) = done(run(&c, &job(&c, &src), &o, &[]));
+    assert!(note.contains("Auto quality: CRF "), "{note}");
+    no_temp(&out_dir);
 }
 
 // ------------------------------------------------------------------ measurements (cargo test -- --ignored --nocapture)
