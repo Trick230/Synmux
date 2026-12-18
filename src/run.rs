@@ -1255,7 +1255,7 @@ impl<'a> Runner<'a> {
             let t = &media.tracks[i];
             act[i] = match t.kind {
                 Kind::Video if enc_video => Act::Video,
-                Kind::Audio if !encode::audio_is_target(&t.codec, o.audio) => Act::Audio,
+                Kind::Audio if !encode::audio_is_target(&t.codec, o.audio_for(t).0) => Act::Audio,
                 _ => Act::Copy,
             };
             if mp4 && act[i] == Act::Copy {
@@ -1308,9 +1308,14 @@ impl<'a> Runner<'a> {
             }
         }
         if kept.iter().any(|&i| act[i] == Act::Audio) {
-            let exe = if o.audio == AudioCodec::Opus { &tl.opusenc } else { &tl.qaac };
-            if !exe.exists() {
-                return Err(Fail::msg(format!("{} not found", exe.file_name().unwrap_or_default().to_string_lossy())));
+            for codec in [AudioCodec::Opus, AudioCodec::Aac] {
+                if !kept.iter().any(|&i| act[i] == Act::Audio && o.audio_for(&media.tracks[i]).0 == codec) {
+                    continue;
+                }
+                let exe = if codec == AudioCodec::Opus { &tl.opusenc } else { &tl.qaac };
+                if !exe.exists() {
+                    return Err(Fail::msg(format!("{} not found", exe.file_name().unwrap_or_default().to_string_lossy())));
+                }
             }
             for &i in &kept {
                 if act[i] == Act::Audio && encode::layout_for(media.tracks[i].channels).is_none() {
@@ -1496,11 +1501,12 @@ impl<'a> Runner<'a> {
                 }
                 Act::Audio => {
                     an += 1;
-                    let ext = encode::audio_ext(o.audio);
+                    let (codec, kb) = o.audio_for(&t);
+                    let ext = encode::audio_ext(codec);
                     let name = format!("a{}.{ext}", an - 1);
                     let dec = encode::audio_decoder_args(&src, t.index, t.channels);
-                    let kbps = encode::audio_bitrate(o.bitrate, t.channels, o.audio);
-                    let (exe, enc) = if o.audio == AudioCodec::Opus {
+                    let kbps = encode::audio_bitrate(kb, t.channels, codec);
+                    let (exe, enc) = if codec == AudioCodec::Opus {
                         (tl.opusenc.clone(), encode::opus_args(kbps, &name))
                     } else {
                         (tl.qaac.clone(), encode::qaac_args(kbps, &name))

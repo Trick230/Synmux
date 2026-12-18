@@ -50,15 +50,18 @@ fn keys(tracks: &[Track]) -> Vec<Option<Key>> {
         .collect()
 }
 
-/// "Apply to all": `to` keeps a track iff `from` keeps one with the same key; the flags are copied.
-/// External tracks of `to` are left alone.
+/// "Apply to all": `to` keeps a track iff `from` keeps one with the same key; the flags and each audio track's own
+/// format are copied (a track with no match keeps its own format). External tracks of `to` are left alone.
 pub fn apply_to_all(from: &Job, to: &mut Job) {
-    let kept: Vec<Key> =
-        keys(&from.media.tracks).into_iter().zip(&from.media.tracks).filter(|(_, t)| t.keep).filter_map(|(k, _)| k).collect();
+    let src = keys(&from.media.tracks);
+    let kept: Vec<Key> = src.iter().zip(&from.media.tracks).filter(|(_, t)| t.keep).filter_map(|(k, _)| k.clone()).collect();
     let own = keys(&to.media.tracks);
     for (k, t) in own.into_iter().zip(to.media.tracks.iter_mut()) {
         if let Some(k) = k {
             t.keep = kept.contains(&k);
+            if let Some(f) = src.iter().position(|s| s.as_ref() == Some(&k)) {
+                t.audio = from.media.tracks[f].audio;
+            }
         }
     }
     to.keep_chapters = from.keep_chapters;
@@ -69,7 +72,7 @@ pub fn apply_to_all(from: &Job, to: &mut Job) {
 mod tests {
     use super::*;
     use std::time::Instant;
-    use synmux::model::Media;
+    use synmux::model::{AudioCodec, Media};
 
     fn track(kind: Kind, lang: &str, keep: bool, file: Option<&str>) -> Track {
         Track {
@@ -86,6 +89,7 @@ mod tests {
             video: None,
             duration: 0.0,
             keep,
+            audio: None,
         }
     }
 
@@ -136,7 +140,7 @@ mod tests {
 
     #[test]
     fn apply_to_all_follows_kind_language_and_ordinal() {
-        let from = job(
+        let mut from = job(
             vec![
                 track(Kind::Video, "und", true, None),
                 track(Kind::Audio, "jpn", true, None),
@@ -145,6 +149,8 @@ mod tests {
             ],
             false,
         );
+        from.media.tracks[1].audio = Some((AudioCodec::Opus, 128));
+        from.media.tracks[2].audio = Some((AudioCodec::Aac, 192));
         let mut to = job(
             vec![
                 track(Kind::Video, "und", false, None),
@@ -157,11 +163,17 @@ mod tests {
             ],
             true,
         );
+        to.media.tracks[1].audio = Some((AudioCodec::Aac, 96));
+        to.media.tracks[4].audio = Some((AudioCodec::Aac, 96));
         apply_to_all(&from, &mut to);
         let keep: Vec<bool> = to.media.tracks.iter().map(|t| t.keep).collect();
         // video kept; eng audio absent in `from`; first jpn kept, second not, third has no match;
         // the external subtitle is left alone; the own eng subtitle is kept
         assert_eq!(keep, vec![true, false, true, false, false, false, true]);
+        // own formats follow the matching track; a track with no match keeps its own
+        let own: Vec<_> = to.media.tracks.iter().map(|t| t.audio).collect();
+        let (opus, aac96) = (Some((AudioCodec::Opus, 128)), Some((AudioCodec::Aac, 96)));
+        assert_eq!(own, vec![None, aac96, opus, Some((AudioCodec::Aac, 192)), aac96, None, None]);
         assert!(!to.keep_chapters && !to.keep_attachments);
     }
 }

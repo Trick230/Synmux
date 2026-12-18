@@ -35,7 +35,7 @@ Windows is the tested platform. The Linux code paths exist but have never been b
 | --- | --- |
 | NVENC AV1, 1500-frame 1080p test pattern, RTX 4060, 24 threads | ~400 fps end to end (decode alone ~2390 fps); measured at 36a5baa with the older, lighter settings, not re-measured with the average cap |
 | A/V onset of a test beep, Opus and AAC, MKV and MP4, audio starting 0.5 s late | within 0.1 ms of the source (measured at 36a5baa) |
-| Tests passing | lib 58, bin 41; pipeline 54 passed (plus `nvenc_auto_quality_is_capped`, run by hand: NVENC, synthetic clip) |
+| Tests passing | lib 59, bin 41; pipeline 56 passed (plus `nvenc_auto_quality_is_capped`, run by hand: NVENC, synthetic clip) |
 
 Method: the NVENC job is the ignored `nvenc_throughput_over_the_pipe` test in `tests/pipeline.rs`, two interleaved runs; the onset cases are the `late_audio_*` tests, using generated clips with a 1 kHz beep.
 
@@ -82,7 +82,7 @@ Start the app with `build/app/synmux.exe`, add sources, choose the options, and 
 | Auto quality | on | Short samples are encoded and compared with the source by VMAF to choose the number. For NVENC AV1 the samples are also checked for banding (CAMBI), and the whole track is then encoded once with an average bitrate cap: 3900 kb/s at 1080p, scaled with the picture size and never above the source video's own average. The cap also applies when the search is skipped (HDR, short file); with Auto quality off, or a rate set in the extra arguments, there is no cap. Its peak bitrate is capped at 40 Mb/s up to 1920x1200 and 60 Mb/s above; `--max-bitrate` in the extra arguments overrides the peak, not the average cap (which stays below it). A note is shown when the new video is at least 85% of the source's size. Skipped for HDR, unknown length, files under 10 s, or extra arguments that set the rate (a note says why) |
 | 10-bit | on for x265, SVT-AV1, NVENC | Encode at 10 bits |
 | Audio | Copy | Copy, Opus (opusenc), AAC (qaac); a source already in the target codec is copied |
-| Bitrate | 160 kb/s | Stereo rate, 96 to 320 kb/s, scaled by channel count |
+| Bitrate | 160 kb/s | Stereo rate, 96 to 320 kb/s, scaled by channel count. In the Tracks list each audio track can have its own format and bitrate (default: as set here); Apply to all copies them to the matching tracks of the other sources, not to external files |
 | Container | MKV | MKV or MP4 |
 
 Each source can pick its tracks, chapters and attachments. External audio and subtitle files whose names match the source are attached automatically, with the language taken from the file name.
