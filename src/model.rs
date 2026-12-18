@@ -140,10 +140,10 @@ impl VideoCodec {
     pub fn defaults(self) -> VideoOptions {
         let (quality, preset, ten_bit) = match self {
             VideoCodec::Copy => (0, 0, false),
-            VideoCodec::X264 => (18, 6, false),
-            VideoCodec::X265 => (20, 6, true),
-            VideoCodec::SvtAv1 => (28, 4, true),
-            VideoCodec::NvencAv1 => (28, 6, true),
+            VideoCodec::X264 => (15, 8, false),
+            VideoCodec::X265 => (13, 7, true),
+            VideoCodec::SvtAv1 => (18, 2, true),
+            VideoCodec::NvencAv1 => (24, 6, true),
         };
         VideoOptions { quality, preset, ten_bit, extra: String::new() }
     }
@@ -170,6 +170,26 @@ impl AudioCodec {
     }
 }
 
+/// What the picture is, for the encoder's fine tuning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Content {
+    Anime,
+    Film,
+    Grain,
+}
+
+impl Content {
+    pub const ALL: [Content; 3] = [Content::Anime, Content::Film, Content::Grain];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Content::Anime => "Anime",
+            Content::Film => "Film",
+            Content::Grain => "Grain",
+        }
+    }
+}
+
 /// Stereo bitrates offered, kb/s; other layouts scale from it.
 pub const BITRATES: [u32; 6] = [96, 128, 160, 192, 256, 320];
 
@@ -187,6 +207,9 @@ pub struct Options {
     pub video: VideoCodec,
     /// One set per encoder, in VideoCodec::ALL order, so switching encoders keeps each one's choices.
     pub video_options: [VideoOptions; 5],
+    pub content: Content,
+    /// The quality is found by measuring samples; the encoder's own number is used when that is not possible.
+    pub auto_quality: bool,
     pub audio: AudioCodec,
     pub bitrate: u32, // stereo, kb/s
     pub container: Container,
@@ -199,6 +222,8 @@ impl Default for Options {
             mode: Mode::Convert,
             video: VideoCodec::Copy,
             video_options: VideoCodec::ALL.map(VideoCodec::defaults),
+            content: Content::Anime,
+            auto_quality: true,
             audio: AudioCodec::Copy,
             bitrate: 160,
             container: Container::Mkv,

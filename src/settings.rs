@@ -3,7 +3,7 @@
 // Unknown keys and invalid values fall back to the defaults; presets are saved by name.
 use std::path::PathBuf;
 
-use synmux::model::{AudioCodec, Container, Mode, Options, VideoCodec, BITRATES};
+use synmux::model::{AudioCodec, Container, Content, Mode, Options, VideoCodec, BITRATES};
 
 const CODECS: [(VideoCodec, &str); 5] = [
     (VideoCodec::Copy, "copy"),
@@ -12,6 +12,8 @@ const CODECS: [(VideoCodec, &str); 5] = [
     (VideoCodec::SvtAv1, "svtav1"),
     (VideoCodec::NvencAv1, "nvencav1"),
 ];
+
+const CONTENTS: [(Content, &str); 3] = [(Content::Anime, "anime"), (Content::Film, "film"), (Content::Grain, "grain")];
 
 fn path() -> Option<PathBuf> {
     let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
@@ -56,6 +58,8 @@ pub fn render(o: &Options) -> String {
     put("bitrate", &o.bitrate.to_string());
     put("container", if o.container == Container::Mp4 { "mp4" } else { "mkv" });
     put("out_dir", &o.out_dir);
+    put("content", CONTENTS.iter().find(|(c, _)| *c == o.content).map_or("anime", |(_, k)| *k));
+    put("auto_quality", if o.auto_quality { "1" } else { "0" });
     for (c, key) in CODECS.iter().filter(|(c, _)| *c != VideoCodec::Copy) {
         let i = VideoCodec::ALL.iter().position(|v| v == c).unwrap_or(0);
         let v = &o.video_options[i];
@@ -100,6 +104,16 @@ pub fn parse(text: &str) -> Options {
                 _ => {}
             },
             "out_dir" => o.out_dir = v.to_string(),
+            "content" => {
+                if let Some((c, _)) = CONTENTS.iter().find(|(_, k)| *k == v) {
+                    o.content = *c;
+                }
+            }
+            "auto_quality" => match v {
+                "1" => o.auto_quality = true,
+                "0" => o.auto_quality = false,
+                _ => {}
+            },
             key => {
                 let Some((name, field)) = key.split_once('.') else { continue };
                 let Some((c, _)) = CODECS.iter().find(|(c, n)| *n == name && *c != VideoCodec::Copy) else { continue };
@@ -141,6 +155,8 @@ mod tests {
         o.bitrate = 256;
         o.container = Container::Mp4;
         o.out_dir = "D:\\Out dir".into();
+        o.content = Content::Grain;
+        o.auto_quality = false;
         o.vo_mut().quality = 17;
         o.vo_mut().preset = 8;
         o.vo_mut().ten_bit = false;
@@ -161,10 +177,18 @@ mod tests {
 
     #[test]
     fn unknown_or_invalid_values_fall_back_to_the_defaults() {
-        let text = "mode=sideways\nvideo=vp9\nbitrate=161\ncontainer=avi\nx264.quality=99\nx264.preset=nope\nx264.ten_bit=maybe\n\
+        let text = "mode=sideways\nvideo=vp9\nbitrate=161\ncontainer=avi\ncontent=cartoon\nauto_quality=maybe\nx264.quality=99\nx264.preset=nope\nx264.ten_bit=maybe\n\
                     bogus=1\nno equals sign\nx265.nothing=3\ncopy.quality=3\n";
         assert_eq!(parse(text), Options::default());
         assert_eq!(parse(""), Options::default());
+    }
+
+    #[test]
+    fn old_files_keep_their_values_and_get_the_new_defaults() {
+        let p = parse("video=x264\nx264.quality=18\nx264.preset=slow\n");
+        assert_eq!((p.vo().quality, p.vo().preset), (18, 6));
+        assert_eq!((p.content, p.auto_quality), (Content::Anime, true));
+        assert_eq!(parse("content=film\nauto_quality=0").content, Content::Film);
     }
 
     #[test]

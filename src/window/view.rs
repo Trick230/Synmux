@@ -5,7 +5,7 @@ use gpui::{
     div, prelude::*, px, relative, App, Context, ElementId, Entity, ExternalPaths, IntoElement, KeyDownEvent, MouseButton, Render, Role,
     SharedString, Window,
 };
-use synmux::model::{AudioCodec, Container, Job, Mode, State, Track, VideoCodec, BITRATES};
+use synmux::model::{AudioCodec, Container, Content, Job, Mode, State, Track, VideoCodec, BITRATES};
 
 use super::{text, Dialog, MainWindow, Tab, TabPrev};
 use crate::theme::{self, Colors};
@@ -426,7 +426,7 @@ impl Render for MainWindow {
                         d.child(cap("Quality"))
                             .child(
                                 Stepper::new("quality", "Quality", vo.quality, lo, hi)
-                                    .enabled(!running)
+                                    .enabled(!running && !o.auto_quality)
                                     .on_change(act1(&this, |t, v: i32, _, _| t.options.vo_mut().quality = v)),
                             )
                             .child(cap("Preset"))
@@ -445,7 +445,24 @@ impl Render for MainWindow {
             );
             if encoding {
                 self.extra_box.update(cx, |t, _| t.configure("Extra encoder arguments".into(), "Extra encoder arguments".into(), !running));
-                output = output.child(row().child(div().flex_none().w(px(LEAD))).child(self.extra_box.clone()));
+                let contents: Vec<SharedString> = Content::ALL.iter().map(|k| SharedString::from(k.label())).collect();
+                output = output.child(
+                    row()
+                        .child(div().flex_none().w(px(LEAD)))
+                        .child(cap("Content"))
+                        .child(
+                            Dropdown::new("content", "Content", contents, Content::ALL.iter().position(|k| *k == o.content).unwrap_or(0))
+                                .width(90.)
+                                .enabled(!running)
+                                .on_select(act1(&this, |t, i: usize, _, _| t.options.content = Content::ALL[i])),
+                        )
+                        .child(
+                            CheckBox::new("auto-quality", "Auto quality", o.auto_quality)
+                                .enabled(!running)
+                                .on_change(act1(&this, |t, on: bool, _, _| t.options.auto_quality = on)),
+                        )
+                        .child(self.extra_box.clone()),
+                );
             }
             let audios: Vec<SharedString> = AudioCodec::ALL.iter().map(|a| SharedString::from(a.label())).collect();
             let bitrates: Vec<SharedString> = BITRATES.iter().map(|b| SharedString::from(format!("{b} kb/s stereo"))).collect();
