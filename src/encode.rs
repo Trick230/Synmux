@@ -139,19 +139,8 @@ impl Source<'_> {
     pub fn scan_args(&self, crc: &str, cuts: &str) -> Vec<OsString> {
         let mut a = self.input(None);
         self.output(&mut a, &filters(self.info), None, &["-c:v", "rawvideo", "-f", "framecrc", crc]);
-        self.cuts_output(&mut a, cuts);
-        a
-    }
-
-    fn cuts_output(&self, a: &mut Vec<OsString>, cuts: &str) {
-        push(a, &["-map", &format!("0:{}", self.index), "-an", "-sn", "-dn", "-vf"]);
-        push(a, &[&format!("scale=640:-2,scdet,metadata=mode=print:file={cuts}"), "-fps_mode", "passthrough", "-f", "null", "-"]);
-    }
-
-    /// The scan's `cuts` alone.
-    pub fn cuts_args(&self, cuts: &str) -> Vec<OsString> {
-        let mut a = self.input(None);
-        self.cuts_output(&mut a, cuts);
+        push(&mut a, &["-map", &format!("0:{}", self.index), "-an", "-sn", "-dn", "-vf"]);
+        push(&mut a, &[&format!("scale=640:-2,scdet,metadata=mode=print:file={cuts}"), "-fps_mode", "passthrough", "-f", "null", "-"]);
         a
     }
 
@@ -349,7 +338,7 @@ fn profile_args(codec: VideoCodec, content: Content, fps: (u32, u32), tune: bool
 
 /// The encoder's command line (without the program). The picture arrives on stdin as YUV4MPEG; the result goes
 /// to `out`, a name relative to the encoder's working folder. `share`: what limits it when several run at once,
-/// or NVENC's bitrate ceiling and zones.
+/// or NVENC's bitrate ceiling and average cap.
 pub fn encoder_args(
     codec: VideoCodec,
     vo: &VideoOptions,
@@ -852,6 +841,16 @@ mod tests {
     }
 
     #[test]
+    fn nvenc_cap_overrides_qvbr() {
+        let vo = VC::NvencAv1.defaults();
+        let mut share = crate::scenes::max_bitrate_args(40_000);
+        share.extend(crate::scenes::cap_args(3900, 24));
+        let s = strs(&encoder_args(VC::NvencAv1, &vo, Content::Anime, &hdr(), FPS, &share, "v.ivf")).join(" ");
+        let at = |p: &str| s.find(p).unwrap_or_else(|| panic!("{p} in {s}"));
+        assert!(at("--qvbr 24") < at("--vbr 3900") && at("--vbr 3900") < at("--vbr-quality 24"), "{s}");
+    }
+
+    #[test]
     fn profiles_per_codec_and_content() {
         let x264 = "--aq-mode 3 --rc-lookahead 60 --keyint 240 --min-keyint 24";
         let x265 = "--no-sao --aq-mode 3 --qcomp 0.7 --rd 4 --no-strong-intra-smoothing --rc-lookahead 60 --keyint 240 --min-keyint 24";
@@ -926,8 +925,6 @@ mod tests {
         let t = strs(&s.scan_args("s.crc", "s.txt")).join(" ");
         assert!(t.contains(&format!("-vf scale=out_range=tv {pic} -c:v rawvideo -f framecrc s.crc -map 0:1")));
         assert!(t.ends_with("-vf scale=640:-2,scdet,metadata=mode=print:file=s.txt -fps_mode passthrough -f null -"));
-        let t = strs(&s.cuts_args("s.txt")).join(" ");
-        assert!(t.ends_with("-i a.mkv -map 0:1 -an -sn -dn -vf scale=640:-2,scdet,metadata=mode=print:file=s.txt -fps_mode passthrough -f null -"));
         let t = strs(&s.packet_args("p.crc")).join(" ");
         assert!(t.ends_with("-i a.mkv -map 0:1 -c copy -f framecrc p.crc"));
     }
