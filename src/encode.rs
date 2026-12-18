@@ -139,8 +139,26 @@ impl Source<'_> {
     pub fn scan_args(&self, crc: &str, cuts: &str) -> Vec<OsString> {
         let mut a = self.input(None);
         self.output(&mut a, &filters(self.info), None, &["-c:v", "rawvideo", "-f", "framecrc", crc]);
-        push(&mut a, &["-map", &format!("0:{}", self.index), "-an", "-sn", "-dn", "-vf"]);
-        push(&mut a, &[&format!("scale=640:-2,scdet,metadata=mode=print:file={cuts}"), "-fps_mode", "passthrough", "-f", "null", "-"]);
+        self.cuts_output(&mut a, cuts);
+        a
+    }
+
+    fn cuts_output(&self, a: &mut Vec<OsString>, cuts: &str) {
+        push(a, &["-map", &format!("0:{}", self.index), "-an", "-sn", "-dn", "-vf"]);
+        push(a, &[&format!("scale=640:-2,scdet,metadata=mode=print:file={cuts}"), "-fps_mode", "passthrough", "-f", "null", "-"]);
+    }
+
+    /// The scan's `cuts` alone.
+    pub fn cuts_args(&self, cuts: &str) -> Vec<OsString> {
+        let mut a = self.input(None);
+        self.cuts_output(&mut a, cuts);
+        a
+    }
+
+    /// The time and size of each of the track's packets in the file `to`; nothing is decoded.
+    pub fn packet_args(&self, to: &str) -> Vec<OsString> {
+        let mut a = self.input(None);
+        push(&mut a, &["-map", &format!("0:{}", self.index), "-c", "copy", "-f", "framecrc", to]);
         a
     }
 }
@@ -330,7 +348,8 @@ fn profile_args(codec: VideoCodec, content: Content, fps: (u32, u32), tune: bool
 }
 
 /// The encoder's command line (without the program). The picture arrives on stdin as YUV4MPEG; the result goes
-/// to `out`, a name relative to the encoder's working folder. `share`: what limits it when several run at once.
+/// to `out`, a name relative to the encoder's working folder. `share`: what limits it when several run at once,
+/// or NVENC's bitrate ceiling and zones.
 pub fn encoder_args(
     codec: VideoCodec,
     vo: &VideoOptions,
@@ -907,6 +926,10 @@ mod tests {
         let t = strs(&s.scan_args("s.crc", "s.txt")).join(" ");
         assert!(t.contains(&format!("-vf scale=out_range=tv {pic} -c:v rawvideo -f framecrc s.crc -map 0:1")));
         assert!(t.ends_with("-vf scale=640:-2,scdet,metadata=mode=print:file=s.txt -fps_mode passthrough -f null -"));
+        let t = strs(&s.cuts_args("s.txt")).join(" ");
+        assert!(t.ends_with("-i a.mkv -map 0:1 -an -sn -dn -vf scale=640:-2,scdet,metadata=mode=print:file=s.txt -fps_mode passthrough -f null -"));
+        let t = strs(&s.packet_args("p.crc")).join(" ");
+        assert!(t.ends_with("-i a.mkv -map 0:1 -c copy -f framecrc p.crc"));
     }
 
     #[test]

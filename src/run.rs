@@ -16,6 +16,7 @@ use crate::files;
 use crate::model::{AudioCodec, Container, Job, Kind, Mode, Options, State, Track, VideoCodec, VideoOptions};
 use crate::probe::{self, MkAttachment};
 use crate::quality;
+use crate::scenes;
 use crate::tools::{self, Tools};
 
 /// A Windows Job Object that kills what is in it when its handle is closed.
@@ -514,6 +515,16 @@ struct Scan {
     damaged: bool,
 }
 
+/// A finished encode of a whole track.
+struct Encoded {
+    name: String,
+    prog: Prog,
+    size: u64,
+    qualities: Vec<i32>,
+    /// Scenes below the target and by how much; None: not measured.
+    failed: Option<(usize, u64)>,
+}
+
 const DAMAGED: &str = "Source damaged or incomplete";
 
 /// The check for samples.
@@ -1006,26 +1017,191 @@ impl<'a> Runner<'a> {
         Ok(Ok(()))
     }
 
-    /// The quality number to use, or why it could not be found.
-    fn find_quality(&mut self, s: &Source, vo: &VideoOptions, exe: &Path, dur: f64) -> R<Result<i32, String>> {
-        match self.search_quality(s, vo, exe, dur) {
-            Ok(q) => Ok(Ok(q)),
+    /// Only a cancel ends the job; any other failure to measure becomes its reason.
+    fn measured<T>(&self, r: Result<T, Stop>) -> R<Result<T, String>> {
+        match r {
+            Ok(v) => Ok(Ok(v)),
             Err(Stop::Fail(Fail::Cancelled)) => Err(Fail::Cancelled),
-            Err(Stop::Fail(Fail::Msg(m)) | Stop::Encoder(m) | Stop::Pictures(m)) => Ok(Err(m)),
+            Err(Stop::Fail(Fail::Msg(m)) | Stop::Encoder(m) | Stop::Pictures(m)) => {
+                self.check()?;
+                Ok(Err(m))
+            }
         }
     }
 
-    fn search_quality(&mut self, s: &Source, vo: &VideoOptions, exe: &Path, dur: f64) -> Result<i32, Stop> {
+    /// The bytes of the track's packets, and where the samples for its quality start (empty: no idea).
+    fn packets(&mut self, s: &Source, dur: f64) -> Result<(u64, Vec<f64>), Stop> {
+        const LIST: &str = "packets.crc";
+        let ff = self.tools.ffmpeg.clone();
+        let p = self.run_tool("ffmpeg", &ff, &s.packet_args(LIST), Flavor::Ffmpeg, dur)?;
+        let list = self.tmp.join(LIST);
+        let found = std::fs::File::open(&list).ok().and_then(|f| scenes::parse_packets(BufReader::new(f)));
+        let _ = std::fs::remove_file(&list);
+        match found {
+            Some(v) if p.ok() => Ok((v.iter().map(|x| x.1).sum(), scenes::samples(&v, dur))),
+            _ => Err(Stop::Pictures("the packets cannot be read".into())),
+        }
+    }
+
+    /// The scene changes of the track as frame numbers.
+    fn cuts(&mut self, s: &Source, dur: f64) -> Result<Vec<u64>, Stop> {
+        const LIST: &str = "scan.txt";
+        let ff = self.tools.ffmpeg.clone();
+        let p = self.run_tool("ffmpeg", &ff, &s.cuts_args(LIST), Flavor::Ffmpeg, dur)?;
+        let list = self.tmp.join(LIST);
+        let some = std::fs::metadata(&list).is_ok_and(|m| m.len() > 0);
+        let seen = std::fs::File::open(&list).ok().filter(|_| some).map(|f| chunk::parse_cuts(BufReader::new(f)));
+        let _ = std::fs::remove_file(&list);
+        if !p.ok() {
+            return Err(Stop::Pictures(p.error_line()));
+        }
+        let Some((first, cuts)) = seen else { return Err(Stop::Pictures("the scan cannot be read".into())) };
+        let fps = s.fps.0 as f64 / s.fps.1 as f64;
+        Ok(chunk::cut_frames(&cuts, chunk::phase(first, fps), fps))
+    }
+
+    /// Deletes an encode that is not wanted; an antivirus may hold it for a moment.
+    fn discard(&self, name: &str) -> bool {
+        let p = self.tmp.join(name);
+        for _ in 0..15 {
+            if std::fs::remove_file(&p).is_ok() || !p.exists() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        false
+    }
+
+    /// Encodes the whole track up to `scenes::PASSES` times, starting at `vo.quality`; each pass corrects the
+    /// scenes' qualities by what the one before lost. Returns the best encode. Files are named after `stem`.
+    fn passes(&mut self, s: &Source, vo: &VideoOptions, exe: &Path, cuts: &[u64], stem: &str, dur: f64) -> R<Encoded> {
+        let codec = self.o.video;
+        let ff = self.tools.ffmpeg.clone();
+        let dec = encode::decoder_args(s.path, s.index, s.info, s.ten_bit, s.fps);
+        let color = encode::effective_color(s.info);
+        let most = scenes::max_bitrate(s.info.width, s.info.height, &vo.extra);
+        let (_, top) = quality::range(codec, self.o.content);
+        let mut zones: Vec<scenes::Zone> = Vec::new(); // known once a pass has counted the frames
+        let mut frames = 0;
+        let mut source = Vec::new(); // its pictures against themselves
+        let mut best: Option<Encoded> = None;
+        let mut stopped = None;
+        let mut done = 0;
+        for pass in 1..=scenes::PASSES {
+            let name = format!("{stem}p{pass}.{}", encode::video_ext(codec));
+            self.begin(&format!("Video (pass {pass})"));
+            let mut limits = scenes::max_bitrate_args(most);
+            limits.extend(scenes::zone_args(&zones, vo.quality));
+            let enc = encode::encoder_args(codec, vo, self.o.content, &color, s.fps, &limits, &name);
+            let prog = match self.pipeline((&ff, dec.clone()), (exe, enc), &name, dur) {
+                Ok(p) => p,
+                Err(Fail::Msg(m)) if best.is_some() => {
+                    self.check()?;
+                    self.discard(&name);
+                    stopped = Some(format!("pass {pass} failed: {m}"));
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+            done = pass;
+            if pass == 1 {
+                frames = prog.frames;
+                zones = scenes::zones(frames, cuts, s.fps.0 as f64 / s.fps.1 as f64, vo.quality);
+            }
+            self.begin("Checking");
+            let seen = if prog.frames == frames {
+                self.losses(s, &dec, &name, frames, &zones, &mut source)
+            } else {
+                Err(Stop::Pictures("the passes' frame counts differ".into()))
+            };
+            let seen = self.measured(seen)?;
+            let size = std::fs::metadata(self.tmp.join(&name)).map_or(0, |m| m.len());
+            let failed = seen.as_ref().ok().map(|l| scenes::failures(&zones, l));
+            // an encode that could not be measured never replaces one that was
+            let wins = match (&best, failed) {
+                (None, _) => true,
+                (Some(b), Some(n)) => scenes::better((n, size), (b.failed.unwrap_or((usize::MAX, 0)), b.size)),
+                (Some(_), None) => false,
+            };
+            let new = Encoded { name, prog, size, qualities: zones.iter().map(|z| z.q).collect(), failed };
+            let loser = if wins { best.replace(new) } else { Some(new) };
+            let gone = match loser {
+                Some(l) => self.discard(&l.name),
+                None => true,
+            };
+            match seen {
+                Err(why) => {
+                    stopped = Some(why);
+                    break;
+                }
+                Ok(l) => {
+                    if pass == scenes::PASSES || !scenes::advance(&mut zones, &l, pass, top) {
+                        break;
+                    }
+                }
+            }
+            if !gone {
+                stopped = Some("an earlier encode cannot be deleted".into());
+                break;
+            }
+        }
+        let best = best.ok_or_else(|| Fail::msg("No encode was finished"))?;
+        self.notes.push(scenes::note(&best.qualities, done, best.failed.map(|f| f.0), stopped.as_deref()));
+        Ok(best)
+    }
+
+    /// What the encode `name` loses in each zone. `source` is measured the first time and kept.
+    fn losses(
+        &mut self,
+        s: &Source,
+        dec: &[OsString],
+        name: &str,
+        frames: u64,
+        zones: &[scenes::Zone],
+        source: &mut Vec<scenes::Picture>,
+    ) -> Result<Vec<scenes::Loss>, Stop> {
+        let mut span = (0.0, 1.0);
+        if source.is_empty() {
+            *source = self.pictures(s, dec, None, frames, (0.0, 0.5))?;
+            span = (0.5, 0.5);
+        }
+        let encode = self.pictures(s, dec, Some(name), frames, span)?;
+        Ok(scenes::losses(zones, source, &encode, s.fps.0 as f64 / s.fps.1 as f64))
+    }
+
+    /// The scores of all the track's `frames` pictures, in an encode of it or (None) in the source itself.
+    fn pictures(&mut self, s: &Source, dec: &[OsString], encode: Option<&str>, frames: u64, span: (f32, f32)) -> Result<Vec<scenes::Picture>, Stop> {
+        let (sent, log) = self.compare(s, dec, encode, frames, span)?;
+        let found = std::fs::File::open(&log).ok().and_then(|f| scenes::parse_pictures(BufReader::new(f)));
+        let _ = std::fs::remove_file(&log);
+        match found {
+            Some(v) if sent == frames && v.len() as u64 == frames => Ok(v),
+            Some(_) => Err(Stop::Pictures("the frame counts differ".into())),
+            None => Err(Stop::Pictures("no score for every picture".into())),
+        }
+    }
+
+    /// The quality number to use, or why it could not be found.
+    fn find_quality(&mut self, s: &Source, vo: &VideoOptions, exe: &Path, starts: &[f64]) -> R<Result<i32, String>> {
+        let r = self.search_quality(s, vo, exe, starts);
+        self.measured(r)
+    }
+
+    fn search_quality(&mut self, s: &Source, vo: &VideoOptions, exe: &Path, starts: &[f64]) -> Result<i32, Stop> {
         let codec = self.o.video;
         let frames = quality::sample_frames(s.fps.0 as f64 / s.fps.1 as f64);
-        let decs: Vec<Vec<OsString>> = quality::starts(dur).iter().map(|t| s.sample_args(Some(*t), frames)).collect();
+        let decs: Vec<Vec<OsString>> = starts.iter().map(|t| s.sample_args(Some(*t), frames)).collect();
         let workers = if codec == VideoCodec::NvencAv1 { 1 } else { chunk::workers(s.info.width, s.info.height, chunk::free_ram()) };
-        let share = chunk::share(codec, workers, cores());
+        let share = if codec == VideoCodec::NvencAv1 {
+            scenes::max_bitrate_args(scenes::max_bitrate(s.info.width, s.info.height, &vo.extra))
+        } else {
+            chunk::share(codec, workers, cores())
+        };
         let color = encode::effective_color(s.info);
         let (lo, hi) = quality::range(codec, self.o.content);
         // the stage in equal parts: the ceilings, then encoding and scoring for every number tried
         let part = 1.0 / (1 + 2 * quality::steps(lo, hi)) as f32;
-        let small = part / quality::SAMPLES as f32;
+        let small = part / decs.len() as f32;
         let mut ceilings = Vec::new();
         for (i, d) in decs.iter().enumerate() {
             ceilings.push(self.score(s, d, None, frames, (small * i as f32, small))?);
@@ -1047,11 +1223,11 @@ impl<'a> Runner<'a> {
             let sent = self.pairs(&jobs, workers, (at, part), &some_pictures)?;
             let mut good = true;
             for (i, d) in decs.iter().enumerate() {
-                let (n, score) = self.score(s, d, Some(&name(i)), frames, (at + part + small * i as f32, small))?;
+                let (n, score, cambi) = self.score(s, d, Some(&name(i)), frames, (at + part + small * i as f32, small))?;
                 if n != sent[i] || n != ceilings[i].0 {
                     return Err(Stop::Pictures("the samples' frame counts differ".into()));
                 }
-                if !quality::good(score, ceilings[i].1) {
+                if !quality::good(score, ceilings[i].1) || !scenes::banding_ok(cambi, ceilings[i].2) {
                     good = false;
                     break;
                 }
@@ -1064,23 +1240,31 @@ impl<'a> Runner<'a> {
         })
     }
 
-    /// VMAF of a sample (None: of the source itself) against the pictures `dec` sends; with their number.
-    fn score(&mut self, s: &Source, dec: &[OsString], sample: Option<&str>, frames: u64, span: (f32, f32)) -> Result<(u64, f64), Stop> {
+    /// Number, VMAF and banding (NVENC only, else 0) of a sample's pictures (None: the source's own) against those
+    /// `dec` sends.
+    fn score(&mut self, s: &Source, dec: &[OsString], sample: Option<&str>, frames: u64, span: (f32, f32)) -> Result<(u64, f64, f64), Stop> {
+        let (sent, log) = self.compare(s, dec, sample, frames, span)?;
+        match std::fs::read_to_string(&log).ok().and_then(|t| quality::parse_score(&t)) {
+            Some((n, ..)) if n != sent => Err(Stop::Pictures("the samples' frame counts differ".into())),
+            Some((_, _, None)) if self.o.video == VideoCodec::NvencAv1 => Err(Stop::Pictures("no banding score".into())),
+            Some((n, v, cambi)) => Ok((n, v, cambi.unwrap_or(0.0))),
+            None => Err(Stop::Pictures("no score".into())),
+        }
+    }
+
+    /// libvmaf over the pictures `dec` sends: how many those were, and the log.
+    fn compare(&mut self, s: &Source, dec: &[OsString], sample: Option<&str>, frames: u64, span: (f32, f32)) -> Result<(u64, PathBuf), Stop> {
         const LOG: &str = "score.json";
         let log = self.tmp.join(LOG);
         let _ = std::fs::remove_file(&log);
         let job = Pair {
             dec: dec.to_vec(),
             exe: self.tools.ffmpeg.clone(),
-            enc: quality::score_args(sample, s.info.height, s.fps, cores(), LOG),
+            enc: quality::score_args(sample, s.info.height, s.fps, cores(), self.o.video == VideoCodec::NvencAv1, LOG),
             frames,
         };
         let sent = self.pairs(&[job], 1, span, &some_pictures)?;
-        match std::fs::read_to_string(&log).ok().and_then(|t| quality::parse_score(&t)) {
-            Some((n, v)) if n == sent[0] => Ok((n, v)),
-            Some(_) => Err(Stop::Pictures("the samples' frame counts differ".into())),
-            None => Err(Stop::Pictures("no score".into())),
-        }
+        Ok((sent[0], log))
     }
 
     /// One tool to the end, e.g. mkvmerge. Returns it for its exit code and warnings.
@@ -1311,12 +1495,24 @@ impl<'a> Runner<'a> {
                         w.push(left * 0.05);
                         left *= 0.95;
                     }
+                    let by_scene = o.video == VideoCodec::NvencAv1 && o.auto_quality && skip.is_none();
+                    if by_scene {
+                        w.extend([left * 0.01, left * 0.04]);
+                        left *= 0.95;
+                    }
                     if o.auto_quality && skip.is_none() {
                         let part = left * (60.0 / (60.0 + dur)) as f32;
                         w.push(part);
                         left -= part;
                     }
-                    w.push(left);
+                    if by_scene {
+                        // the first check also measures the source
+                        let part = left / (2 * scenes::PASSES + 1) as f32;
+                        w.extend([part, part * 2.0]);
+                        w.extend([part; 2 * (scenes::PASSES - 1)]);
+                    } else {
+                        w.push(left);
+                    }
                     ways.push((scan, skip));
                 }
                 Act::Audio => w.push(3.0),
@@ -1353,7 +1549,8 @@ impl<'a> Runner<'a> {
                     if assumed {
                         self.notes.push("Frame rate unknown, 25 fps assumed".into());
                     }
-                    let name = format!("v{vn}.{}", encode::video_ext(o.video));
+                    let stem = format!("v{vn}");
+                    let mut name = format!("{stem}.{}", encode::video_ext(o.video));
                     let (scan, skip) = ways[vn];
                     vn += 1;
                     let dec = encode::decoder_args(&src, t.index, &v, vo.ten_bit, fps);
@@ -1373,24 +1570,53 @@ impl<'a> Runner<'a> {
                     } else {
                         None
                     };
+                    let by_scene = o.video == VideoCodec::NvencAv1 && o.auto_quality && skip.is_none();
+                    // packets, scene changes, samples, then two for each pass
+                    let last_stage = self.stages.idx + 3 + 2 * scenes::PASSES as isize;
+                    let mut starts = quality::starts(dur).to_vec();
+                    let mut source_bytes = 0;
+                    let mut cuts = None;
+                    if by_scene {
+                        self.begin("Analysing");
+                        let r = self.packets(&source, dur);
+                        if let Ok((bytes, hard)) = self.measured(r)? {
+                            source_bytes = bytes;
+                            if !hard.is_empty() {
+                                starts = hard;
+                            }
+                        }
+                        self.begin("Analysing");
+                        let r = self.cuts(&source, dur);
+                        cuts = Some(self.measured(r)?);
+                    }
+                    let mut scene_cuts = None;
                     if o.auto_quality {
                         let found = match skip {
                             Some(why) => Err(why.to_string()),
                             None => {
                                 self.begin("Finding quality");
-                                self.find_quality(&source, &vo, &exe, dur)?
+                                self.find_quality(&source, &vo, &exe, &starts)?
                             }
                         };
                         let scale = quality::scale_name(o.video);
-                        self.notes.push(match found {
+                        match found {
                             Ok(q) => {
                                 vo.quality = q;
-                                format!("Auto quality: {scale} {q}")
+                                match cuts {
+                                    Some(Ok(c)) => scene_cuts = Some(c), // the passes say how it went
+                                    Some(Err(why)) => {
+                                        self.notes.push(format!("Scene changes not found ({why}); checked in equal parts"));
+                                        scene_cuts = Some(Vec::new());
+                                    }
+                                    None => self.notes.push(format!("Auto quality: {scale} {q}")),
+                                }
                             }
-                            Err(why) => format!("Auto quality not used ({why}): {scale} {}", vo.quality),
-                        });
+                            Err(why) => self.notes.push(format!("Auto quality not used ({why}): {scale} {}", vo.quality)),
+                        }
                     }
-                    self.begin("Video");
+                    if scene_cuts.is_none() {
+                        self.begin("Video");
+                    }
                     let mut p = Prog::default();
                     let mut chunked = false;
                     if let Some(scan) = scan {
@@ -1413,9 +1639,22 @@ impl<'a> Runner<'a> {
                             }
                         }
                     }
-                    if !chunked {
-                        let enc = encode::encoder_args(o.video, &vo, o.content, &color, fps, &[], &name);
+                    if let Some(c) = scene_cuts {
+                        let best = self.passes(&source, &vo, &exe, &c, &stem, dur)?;
+                        (name, p) = (best.name, best.prog);
+                    } else if !chunked {
+                        let limits = if o.video == VideoCodec::NvencAv1 {
+                            scenes::max_bitrate_args(scenes::max_bitrate(v.width, v.height, &vo.extra))
+                        } else {
+                            Vec::new()
+                        };
+                        let enc = encode::encoder_args(o.video, &vo, o.content, &color, fps, &limits, &name);
                         p = self.pipeline((&tl.ffmpeg, dec), (&exe, enc), &name, dur)?;
+                    }
+                    if by_scene {
+                        self.stages.idx = last_stage; // some passes may not have been needed
+                        let size = std::fs::metadata(self.tmp.join(&name)).map_or(0, |m| m.len());
+                        self.notes.extend(scenes::size_note(size, source_bytes));
                     }
                     if p.dup > 0 || p.drop > 0 {
                         self.notes.push(format!("Frame rate converted: {} frame(s) repeated, {} dropped", p.dup, p.drop));

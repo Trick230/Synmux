@@ -6,4 +6,5 @@ pub mod model;
 pub mod probe;
 pub mod quality;
 pub mod run;
+pub mod scenes;
 pub mod tools;
