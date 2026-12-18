@@ -627,6 +627,36 @@ fn order_flags_and_titles_survive() {
 }
 
 #[test]
+fn each_audio_track_has_its_own_format() {
+    let Some(c) = ctx("own_audio", &["opusenc", "qaac"]) else { return };
+    let src = make(&c, "src.mkv", &Spec { second_audio: true, acodec: "ac3", subs: false, ..Default::default() });
+    let mut j = job(&c, &src);
+    j.media.tracks[1].audio = Some((AudioCodec::Opus, 128));
+    j.media.tracks[2].audio = Some((AudioCodec::Aac, 192));
+    for (cont, ext) in [(Container::Mkv, "mkv"), (Container::Mp4, "mp4")] {
+        let d = c.dir.join(format!("out-{ext}"));
+        let (out, _) = done(run(&c, &j, &opts(VideoCodec::Copy, false, AudioCodec::Copy, cont, &d), &[]));
+        let m = probe::probe(&c.t, &out).unwrap();
+        let a: Vec<(&str, &str)> = m.tracks.iter().filter(|t| t.kind == Kind::Audio).map(|t| (t.codec.as_str(), t.lang.as_str())).collect();
+        assert_eq!(a, vec![("opus", "jpn"), ("aac", "eng")], "{ext}");
+        no_temp(&d);
+    }
+}
+
+#[test]
+fn an_audio_track_set_to_copy_keeps_its_codec_under_another_output_format() {
+    let Some(c) = ctx("own_audio_copy", &["qaac"]) else { return };
+    let src = make(&c, "src.mkv", &Spec { second_audio: true, acodec: "ac3", subs: false, ..Default::default() });
+    let mut j = job(&c, &src);
+    j.media.tracks[2].audio = Some((AudioCodec::Copy, 160));
+    let d = c.dir.join("out");
+    let (out, _) = done(run(&c, &j, &opts(VideoCodec::Copy, false, AudioCodec::Aac, Container::Mkv, &d), &[]));
+    let m = probe::probe(&c.t, &out).unwrap();
+    let a: Vec<(&str, &str)> = m.tracks.iter().filter(|t| t.kind == Kind::Audio).map(|t| (t.codec.as_str(), t.lang.as_str())).collect();
+    assert_eq!(a, vec![("aac", "jpn"), ("ac3", "eng")]);
+}
+
+#[test]
 fn unselected_tracks_are_left_out_and_nothing_selected_fails() {
     let Some(c) = ctx("select", &[]) else { return };
     let src = make(&c, "src.mkv", &Spec { second_audio: true, ..Default::default() });

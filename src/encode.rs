@@ -1012,6 +1012,7 @@ mod tests {
             video: None,
             duration: 0.0,
             keep: true,
+            audio: None,
         };
         assert_eq!(extract_name("ep1", &t), "ep1.track3.pt-BR.srt");
         assert_eq!(extract_ext("pcm_s16le"), "wav");

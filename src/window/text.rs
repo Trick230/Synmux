@@ -181,6 +181,7 @@ mod tests {
             video: None,
             duration: 0.0,
             keep: true,
+            audio: None,
         }
     }
 

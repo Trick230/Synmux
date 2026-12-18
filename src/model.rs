@@ -64,6 +64,8 @@ pub struct Track {
     pub duration: f64,
     /// Goes to the output.
     pub keep: bool,
+    /// An audio track's own format and stereo kb/s; None: as the options say.
+    pub audio: Option<(AudioCodec, u32)>,
 }
 
 /// A source as probed.
@@ -241,6 +243,11 @@ impl Options {
         &self.video_options[self.slot()]
     }
 
+    /// The format and stereo kb/s for an audio track: its own choice, else the Output section's.
+    pub fn audio_for(&self, t: &Track) -> (AudioCodec, u32) {
+        t.audio.unwrap_or((self.audio, self.bitrate))
+    }
+
     pub fn vo_mut(&mut self) -> &mut VideoOptions {
         let i = self.slot();
         &mut self.video_options[i]
@@ -268,4 +275,33 @@ pub enum State {
 
 pub fn stem(p: &Path) -> String {
     p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_audio_track_follows_the_options_unless_it_has_its_own_format() {
+        let o = Options { audio: AudioCodec::Aac, bitrate: 192, ..Options::default() };
+        let mut t = Track {
+            kind: Kind::Audio,
+            index: 1,
+            mkv_id: Some(1),
+            file: None,
+            codec: "ac3".into(),
+            lang: "jpn".into(),
+            title: String::new(),
+            channels: 2,
+            default: false,
+            forced: false,
+            video: None,
+            duration: 0.0,
+            audio: None,
+            keep: true,
+        };
+        assert_eq!(o.audio_for(&t), (AudioCodec::Aac, 192));
+        t.audio = Some((AudioCodec::Opus, 96));
+        assert_eq!(o.audio_for(&t), (AudioCodec::Opus, 96));
+    }
 }

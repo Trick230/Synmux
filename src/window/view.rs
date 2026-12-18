@@ -5,7 +5,7 @@ use gpui::{
     div, prelude::*, px, relative, App, Context, ElementId, Entity, ExternalPaths, IntoElement, KeyDownEvent, MouseButton, Render, Role,
     SharedString, Window,
 };
-use synmux::model::{AudioCodec, Container, Content, Job, Mode, State, Track, VideoCodec, BITRATES};
+use synmux::model::{AudioCodec, Container, Content, Job, Kind, Mode, State, Track, VideoCodec, BITRATES};
 
 use super::{text, Dialog, MainWindow, Tab, TabPrev};
 use crate::theme::{self, Colors};
@@ -90,14 +90,18 @@ struct Snap {
     done: usize,   // of them done
     failed: usize, // of them failed
     overall: f32,
+    own_audio: bool, // a kept audio track of some source has its own format other than Copy
 }
 
 impl MainWindow {
     fn snapshot(&self) -> Snap {
         let l = self.list.lock().unwrap();
-        let mut snap = Snap { rows: vec![], picked: None, runs: 0, done: 0, failed: 0, overall: 0. };
+        let mut snap = Snap { rows: vec![], picked: None, runs: 0, done: 0, failed: 0, overall: 0., own_audio: false };
         let mut sum = 0.;
         for e in l.iter() {
+            if let Some(j) = &e.job {
+                snap.own_audio |= j.media.tracks.iter().any(|t| t.keep && t.audio.is_some_and(|(c, _)| c != AudioCodec::Copy));
+            }
             let name = e.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let (summary, summary_warn) = match (&e.job, &e.error) {
                 (Some(j), _) => (text::summary(&j.media), false),
@@ -235,7 +239,7 @@ fn file_row(r: Row, pos: usize, total: usize, c: Colors, this: &Me) -> impl Into
         })
 }
 
-fn track_row(i: usize, t: &Track, id: u64, locked: bool, this: &Me) -> impl IntoElement {
+fn track_row(i: usize, t: &Track, id: u64, locked: bool, (convert, bitrate): (bool, u32), this: &Me) -> impl IntoElement {
     let mut label = text::track_label(t);
     if let Some(name) = t.file.as_ref().and_then(|f| f.file_name()) {
         label = format!("{label} \u{00b7} {}", name.to_string_lossy());
@@ -259,6 +263,31 @@ fn track_row(i: usize, t: &Track, id: u64, locked: bool, this: &Me) -> impl Into
                     .on_change(act1(this, move |t, on: bool, _, _| t.set_keep(id, i, on))),
             ),
         )
+        .when(convert && t.kind == Kind::Audio, |d| {
+            let mut formats: Vec<SharedString> = vec!["Same as output".into()];
+            formats.extend(AudioCodec::ALL.iter().map(|a| SharedString::from(a.label())));
+            let at = t.audio.map_or(0, |(c, _)| 1 + AudioCodec::ALL.iter().position(|a| *a == c).unwrap_or(0));
+            let enabled = !locked && t.keep;
+            let own_kb = t.audio.map(|(_, k)| k);
+            d.child(
+                Dropdown::new(format!("audio-{id}-{i}"), "Audio format", formats, at)
+                    .width(140.)
+                    .enabled(enabled)
+                    .on_select(act1(this, move |t, to: usize, _, _| {
+                        let to = if to == 0 { None } else { Some((AudioCodec::ALL[to - 1], own_kb.unwrap_or(bitrate))) };
+                        t.set_audio(id, i, to)
+                    })),
+            )
+            .when_some(t.audio.filter(|(c, _)| *c != AudioCodec::Copy), |d, (c, kb)| {
+                let rates: Vec<SharedString> = BITRATES.iter().map(|b| SharedString::from(format!("{b} kb/s stereo"))).collect();
+                d.child(
+                    Dropdown::new(format!("audio-kbps-{id}-{i}"), "Audio bitrate", rates, BITRATES.iter().position(|b| *b == kb).unwrap_or(0))
+                        .width(140.)
+                        .enabled(enabled)
+                        .on_select(act1(this, move |t, to: usize, _, _| t.set_audio(id, i, Some((c, BITRATES[to]))))),
+                )
+            })
+        })
         .when(t.file.is_some(), |d| {
             d.child(
                 Dropdown::new(format!("lang-{id}-{i}"), "Language", items, at)
@@ -373,7 +402,7 @@ impl Render for MainWindow {
                 let (id, locked) = (*id, *locked);
                 let mut rows: Vec<gpui::AnyElement> = vec![];
                 for (i, t) in job.media.tracks.iter().enumerate() {
-                    rows.push(track_row(i, t, id, locked, &this).into_any_element());
+                    rows.push(track_row(i, t, id, locked, (o.mode == Mode::Convert, o.bitrate), &this).into_any_element());
                 }
                 if job.media.chapters > 0 {
                     rows.push(
@@ -519,7 +548,7 @@ impl Render for MainWindow {
                 s.push_str(&format!(" \u{00b7} {} failed", snap.failed));
             }
             (s, false)
-        } else if o.mode == Mode::Convert && o.video == VideoCodec::Copy && o.audio == AudioCodec::Copy {
+        } else if o.mode == Mode::Convert && o.video == VideoCodec::Copy && o.audio == AudioCodec::Copy && !snap.own_audio {
             ("Copies the tracks without re-encoding".to_string(), false)
         } else {
             (String::new(), false)
