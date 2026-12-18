@@ -33,11 +33,13 @@ Windows is the tested platform. The Linux code paths exist but have never been b
 
 | Case | Result |
 | --- | --- |
-| NVENC AV1, 1500-frame 1080p test pattern, RTX 4060, 24 threads | ~400 fps end to end (decode alone ~2390 fps) |
-| A/V onset of a test beep, Opus and AAC, MKV and MP4, audio starting 0.5 s late | within 0.1 ms of the source |
-| Tests passing | lib 31, bin 40, pipeline 49 |
+| NVENC AV1, 1500-frame 1080p test pattern, RTX 4060, 24 threads | ~400 fps end to end (decode alone ~2390 fps); measured at 36a5baa with the older, lighter settings, not re-measured since scene-level quality |
+| A/V onset of a test beep, Opus and AAC, MKV and MP4, audio starting 0.5 s late | within 0.1 ms of the source (measured at 36a5baa) |
+| Tests passing | lib 64, bin 41; pipeline tests compile but were not run on this version (49 passed at 36a5baa) |
 
 Method: the NVENC job is the ignored `nvenc_throughput_over_the_pipe` test in `tests/pipeline.rs`, two interleaved runs; the onset cases are the `late_audio_*` tests, using generated clips with a 1 kHz beep.
+
+Content profiles, automatic quality and chunked encoding have not yet been validated on real video; no speed, size or quality gain is claimed for them.
 
 ## Installation
 
@@ -77,7 +79,7 @@ Start the app with `build/app/synmux.exe`, add sources, choose the options, and 
 | Video | Copy | Copy, H.264 (x264), HEVC (x265), AV1 (SVT-AV1), AV1 (NVENC, NVIDIA GPU) |
 | Quality | per encoder | Lower is better; the start values are 15 (x264), 13 (x265), 18 (SVT-AV1), 24 (NVENC), used when Auto quality is off or not possible |
 | Content | Anime | Anime, Film or Grain: sets the encoder profile and the range the automatic quality searches |
-| Auto quality | on | Short samples are encoded and compared with the source by VMAF to choose the number. Skipped for HDR, unknown length, files under 10 s, or extra arguments that set the rate (a note says why) |
+| Auto quality | on | Short samples are encoded and compared with the source by VMAF to choose the number. NVENC AV1 works per scene instead: up to 4 whole encodes, each compared with the source by VMAF and banding (CAMBI) over the whole track, so it takes several times longer than one encode; with Auto quality off there is one encode. Its peak bitrate is capped at 40 Mb/s up to 1920x1200 and 60 Mb/s above; `--max-bitrate` in the extra arguments overrides the cap. A note is shown when the new video is at least 85% of the source's size. Skipped for HDR, unknown length, files under 10 s, or extra arguments that set the rate (a note says why) |
 | 10-bit | on for x265, SVT-AV1, NVENC | Encode at 10 bits |
 | Audio | Copy | Copy, Opus (opusenc), AAC (qaac); a source already in the target codec is copied |
 | Bitrate | 160 kb/s | Stereo rate, 96 to 320 kb/s, scaled by channel count |
@@ -91,7 +93,7 @@ The settings are kept in `%APPDATA%\Synmux\settings.txt` (else `$XDG_CONFIG_HOME
 
 1. **Probe:** the source is read with mkvmerge -J and FFmpeg, for tracks, chapters, attachments and HDR side data.
 2. **Plan:** each track is copied or encoded, and the job is written to a temporary folder next to the output.
-3. **Encode:** the encoders run as child processes inside a Windows Job Object, so cancel or a crash ends them all. x264, x265 and SVT-AV1 encode longer tracks in parallel chunks (not NVENC); each chunk's pictures are checked against a scan of the source, and if they do not match, the track is encoded whole and a note says why.
+3. **Encode:** the encoders run as child processes inside a Windows Job Object, so cancel or a crash ends them all. x264, x265 and SVT-AV1 encode longer tracks in parallel chunks (not NVENC, which is always encoded whole and, with Auto quality on, runs its scene-level passes over the whole track); each chunk's pictures are checked against a scan of the source, and if they do not match, the track is encoded whole and a note says why.
 4. **Mux:** mkvmerge assembles the result; tracks it cannot read go through FFmpeg first.
 5. **Verify:** the output is checked for its tracks and frame count before it is moved to its final name.
 
