@@ -17,7 +17,7 @@ pub fn range(codec: VideoCodec, content: Content) -> (i32, i32) {
         VideoCodec::X264 => (12, 17),
         VideoCodec::X265 => (11, 15),
         VideoCodec::SvtAv1 => (12, 22),
-        _ => (16, 27),
+        _ => (20, 27),
     };
     (lo, match content {
         Content::Anime => hi,
@@ -57,16 +57,20 @@ pub fn skip_reason(codec: VideoCodec, color: &Color, dur: f64, extra: &str) -> O
     if dur < 10.0 {
         return Some("too short");
     }
-    const RATE: &[&str] = &[
-        "--crf", "--qp", "--bitrate", "--lossless", "--rc", "--tbr", "--cqp", "--cbr", "--vbr", "--qvbr", "--vbr-quality",
-    ];
-    if uses(extra, RATE, &["-q", "-B"])
-        || (codec == VideoCodec::SvtAv1 && uses(extra, &["--config"], &["-c"]))
-        || (codec == VideoCodec::NvencAv1 && uses(extra, &["--dynamic-rc"], &[]))
-    {
+    if own_rate(codec, extra) {
         return Some("set by the extra arguments");
     }
     None
+}
+
+/// Whether the extra arguments set the rate themselves.
+pub fn own_rate(codec: VideoCodec, extra: &str) -> bool {
+    const RATE: &[&str] = &[
+        "--crf", "--qp", "--bitrate", "--lossless", "--rc", "--tbr", "--cqp", "--cbr", "--vbr", "--qvbr", "--vbr-quality", "--cbrhq", "--vbrhq",
+    ];
+    uses(extra, RATE, &["-q", "-B"])
+        || (codec == VideoCodec::SvtAv1 && uses(extra, &["--config"], &["-c"]))
+        || (codec == VideoCodec::NvencAv1 && uses(extra, &["--dynamic-rc"], &[]))
 }
 
 /// Where the samples start (seconds), spread over 10..90 % of the length.
@@ -158,7 +162,7 @@ mod tests {
         assert_eq!(range(VideoCodec::X264, Content::Anime), (12, 17));
         assert_eq!(range(VideoCodec::X265, Content::Film), (11, 16));
         assert_eq!(range(VideoCodec::SvtAv1, Content::Grain), (12, 21));
-        assert_eq!(range(VideoCodec::NvencAv1, Content::Anime), (16, 27));
+        assert_eq!(range(VideoCodec::NvencAv1, Content::Anime), (20, 27));
     }
 
     #[test]
@@ -182,7 +186,7 @@ mod tests {
         for s in ["--tbr 900", "--rc 1", "--config a.cfg", "-c a.cfg"] {
             assert!(skips(VideoCodec::SvtAv1, s), "{s}");
         }
-        for s in ["--dynamic-rc 0:9,qvbr=20", "--qvbr 20", "--cqp 30"] {
+        for s in ["--dynamic-rc 0:9,qvbr=20", "--qvbr 20", "--cqp 30", "--cbrhq 1", "--vbrhq 1"] {
             assert!(skips(VideoCodec::NvencAv1, s), "{s}");
         }
         assert!(!skips(VideoCodec::NvencAv1, "--max-bitrate 9000 --vbv-bufsize 9000"));
