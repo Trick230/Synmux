@@ -5,7 +5,10 @@ use gpui::{
     div, prelude::*, px, relative, App, Context, Div, ElementId, Entity, ExternalPaths, IntoElement, KeyDownEvent, MouseButton, Render, Role,
     SharedString, Window,
 };
-use synmux::model::{AudioCodec, Container, Content, Job, Kind, Mode, State, Track, VideoCodec, BITRATES};
+use synmux::model::{
+    Aa, AudioCodec, Container, Content, Crop, Deband, Deint, Denoise, Field, Job, Kind, Kernel, Mode, State, Strength, Track, VideoCodec, BITRATES, CROP_MAX,
+    HEIGHTS,
+};
 
 use super::filters::Op;
 use super::{text, Dialog, MainWindow, Tab, TabPrev};
@@ -18,6 +21,7 @@ type Me = Entity<MainWindow>;
 const LANGS: [&str; 9] = ["und", "eng", "por", "pt-BR", "jpn", "spa", "fre", "ger", "ita"];
 
 const LEAD: f32 = 64.; // the width of a row's caption
+const FILTER_LEAD: f32 = 84.; // the same in the filters' rows
 
 /// A handler for a button: runs on the window and repaints it.
 fn act(this: &Me, f: impl Fn(&mut MainWindow, &mut Window, &mut Context<MainWindow>) + 'static) -> impl Fn(&mut Window, &mut App) + 'static {
@@ -44,6 +48,61 @@ fn act1<A: 'static>(
         })
         .ok();
     }
+}
+
+/// A dropdown that sets one of the filters; `all` are the choices with their names.
+fn choice<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    label: &'static str,
+    all: Vec<(T, SharedString)>,
+    current: T,
+    this: &Me,
+    set: impl Fn(&mut synmux::model::Filters, T) + 'static,
+) -> Dropdown {
+    let at = all.iter().position(|(v, _)| *v == current).unwrap_or(0);
+    let (values, names): (Vec<T>, Vec<SharedString>) = all.into_iter().unzip();
+    Dropdown::new(id, label, names, at).on_select(act1(this, move |t, i: usize, _, _| {
+        if values[i] != current {
+            set(&mut t.options.filters, values[i]);
+        }
+    }))
+}
+
+/// The choices that can be taken: without the engine those that need it are only shown while chosen.
+fn allowed<T: Copy + PartialEq>(all: &[T], current: T, engine: bool, needs: impl Fn(T) -> bool, name: impl Fn(T) -> SharedString) -> Vec<(T, SharedString)> {
+    all.iter().filter(|v| engine || **v == current || !needs(**v)).map(|v| (*v, name(*v))).collect()
+}
+
+/// A strength's profile and value.
+fn strength(
+    row: Div,
+    ids: (&'static str, &'static str),
+    s: Strength,
+    value: u32,
+    enabled: bool,
+    this: &Me,
+    set: fn(&mut synmux::model::Filters, u32),
+) -> Div {
+    let mut names: Vec<SharedString> = vec!["Light".into(), "Medium".into(), "Strong".into()];
+    let at = s.profiles.iter().position(|p| *p == value).unwrap_or(3);
+    if at == 3 {
+        names.push("Custom".into());
+    }
+    row.child(
+        Dropdown::new(ids.0, "Profile", names, at)
+            .width(100.)
+            .enabled(enabled)
+            .on_select(act1(this, move |t, i: usize, _, _| {
+                if let Some(v) = s.profiles.get(i) {
+                    set(&mut t.options.filters, *v);
+                }
+            })),
+    )
+    .child(
+        Stepper::new(ids.1, "Strength", value as i32, 1, s.max as i32)
+            .enabled(enabled)
+            .on_change(act1(this, move |t, v: i32, _, _| set(&mut t.options.filters, v as u32))),
+    )
 }
 
 fn open_dir(dir: &Path) {
@@ -348,6 +407,158 @@ impl MainWindow {
             )
         })
     }
+
+    /// The button that shows the video filters and, when shown, a row for each.
+    fn filter_rows(&self, c: Colors, this: &Me) -> Vec<Div> {
+        let f = &self.options.filters;
+        let engine = self.filters.installed.is_some();
+        let free = !self.running;
+        let row = |t: &'static str| {
+            let lead = div().flex_none().w(px(FILTER_LEAD)).text_color(c.dim).child(t);
+            div().flex().flex_row().items_center().gap(px(8.)).child(lead)
+        };
+        let cap = |t: &'static str| div().flex_none().text_color(c.dim).child(t);
+        let on_off = |on: bool| allowed(&[false, true], on, engine, |v| v, |v| if v { "On".into() } else { "Off".into() });
+        // a list of one choice has nothing to pick
+        let pick = |d: Dropdown, n: usize| d.width(140.).enabled(free && n > 1);
+
+        let active: Vec<&str> = [
+            (f.crop != Crop::Off, "Crop"),
+            (f.deint != Deint::Auto, "Deinterlace"),
+            (f.denoise != Denoise::Off, "Denoise"),
+            (f.dehalo, "Dehalo"),
+            (f.aa != Aa::Off, "Anti-aliasing"),
+            (f.height > 0, "Resize"),
+            (f.deband != Deband::Off, "Deband"),
+            (f.grain, "Grain"),
+        ]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect();
+        let toggle = if self.show_filters { "Hide filters" } else { "Show filters" };
+        let mut rows = vec![div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(div().flex_none().w(px(LEAD)))
+            .child(Btn::new("show-filters", toggle).on_click(act(this, |t, _, _| t.show_filters = !t.show_filters)))
+            .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(c.dim).child(active.join(", ")))];
+        if !self.show_filters {
+            return rows;
+        }
+
+        let items = allowed(&Crop::ALL, f.crop, engine, |v| v != Crop::Off, |v| v.label().into());
+        let n = items.len();
+        let mut crop = row("Crop").child(pick(choice("crop", "Crop", items, f.crop, this, |f, v| f.crop = v), n));
+        if f.crop == Crop::Custom {
+            for (i, (id, name)) in [("crop-left", "Left"), ("crop-top", "Top"), ("crop-right", "Right"), ("crop-bottom", "Bottom")].into_iter().enumerate() {
+                let now = f.crop_px[i] as i32;
+                crop = crop.child(cap(name)).child(
+                    Stepper::new(id, name, now, 0, CROP_MAX as i32)
+                        .enabled(free && engine)
+                        // to the next even number in the direction of the step
+                        .on_change(act1(this, move |t, v: i32, _, _| {
+                            t.options.filters.crop_px[i] = (if v > now { v + 1 } else { v } & !1) as u32;
+                        })),
+                );
+            }
+        }
+        rows.push(crop);
+
+        let items = allowed(&Deint::ALL, f.deint, engine, Deint::needs_engine, |v| v.label().into());
+        let n = items.len();
+        let mut deint = row("Deinterlace").child(pick(choice("deint", "Deinterlace", items, f.deint, this, |f, v| f.deint = v), n));
+        if f.deint.needs_engine() {
+            let items = Field::ALL.iter().map(|v| (*v, v.label().into())).collect();
+            deint = deint.child(choice("field", "Field order", items, f.field, this, |f, v| f.field = v).width(150.).enabled(free && engine));
+        }
+        rows.push(deint);
+
+        let items = allowed(&Denoise::ALL, f.denoise, engine, |v| v != Denoise::Off, |v| v.label().into());
+        let n = items.len();
+        let mut denoise = row("Denoise").child(pick(
+            choice("denoise", "Denoise", items, f.denoise, this, |f, v| {
+                f.denoise = v;
+                f.denoise_strength = v.strength().profiles[1];
+            }),
+            n,
+        ));
+        if f.denoise != Denoise::Off {
+            let ids = ("denoise-profile", "denoise-strength");
+            denoise = strength(denoise, ids, f.denoise.strength(), f.denoise_strength, free && engine, this, |f, v| f.denoise_strength = v);
+        }
+        rows.push(denoise);
+
+        let items = on_off(f.dehalo);
+        let n = items.len();
+        let mut dehalo = row("Dehalo").child(pick(
+            choice("dehalo", "Dehalo", items, f.dehalo, this, |f, v| {
+                f.dehalo = v;
+                f.dehalo_strength = Strength::DEHALO.profiles[1];
+            }),
+            n,
+        ));
+        if f.dehalo {
+            let ids = ("dehalo-profile", "dehalo-strength");
+            dehalo = strength(dehalo, ids, Strength::DEHALO, f.dehalo_strength, free && engine, this, |f, v| f.dehalo_strength = v);
+        }
+        rows.push(dehalo);
+
+        let items = allowed(&Aa::ALL, f.aa, engine, |v| v != Aa::Off, |v| v.label().into());
+        let n = items.len();
+        let mut aa = row("Anti-aliasing").child(pick(
+            choice("aa", "Anti-aliasing", items, f.aa, this, |f, v| {
+                f.aa = v;
+                f.aa_strength = Strength::AA.profiles[1];
+            }),
+            n,
+        ));
+        if f.aa != Aa::Off {
+            aa = strength(aa, ("aa-profile", "aa-strength"), Strength::AA, f.aa_strength, free && engine, this, |f, v| f.aa_strength = v);
+        }
+        rows.push(aa);
+
+        let items = allowed(&HEIGHTS, f.height, engine, |v| v > 0, |v| if v == 0 { "Off".into() } else { format!("{v}p at most").into() });
+        let n = items.len();
+        let mut resize = row("Resize").child(pick(choice("height", "Resize", items, f.height, this, |f, v| f.height = v), n));
+        if f.height > 0 {
+            let items = Kernel::ALL.iter().map(|v| (*v, v.label().into())).collect();
+            resize = resize.child(choice("kernel", "Kernel", items, f.kernel, this, |f, v| f.kernel = v).width(100.).enabled(free && engine));
+        }
+        rows.push(resize);
+
+        let items = allowed(&Deband::ALL, f.deband, engine, |v| v != Deband::Off, |v| v.label().into());
+        let n = items.len();
+        let mut deband = row("Deband").child(pick(
+            choice("deband", "Deband", items, f.deband, this, |f, v| {
+                f.deband = v;
+                f.deband_strength = v.strength().profiles[1];
+            }),
+            n,
+        ));
+        if f.deband != Deband::Off {
+            let ids = ("deband-profile", "deband-strength");
+            deband = strength(deband, ids, f.deband.strength(), f.deband_strength, free && engine, this, |f, v| f.deband_strength = v);
+        }
+        rows.push(deband);
+
+        let items = on_off(f.grain);
+        let n = items.len();
+        let mut grain = row("Grain").child(pick(
+            choice("grain", "Grain", items, f.grain, this, |f, v| {
+                f.grain = v;
+                f.grain_strength = Strength::GRAIN.profiles[1];
+            }),
+            n,
+        ));
+        if f.grain {
+            let ids = ("grain-profile", "grain-strength");
+            grain = strength(grain, ids, Strength::GRAIN, f.grain_strength, free && engine, this, |f, v| f.grain_strength = v);
+        }
+        rows.push(grain);
+        rows
+    }
 }
 
 impl Render for MainWindow {
@@ -413,7 +624,7 @@ impl Render for MainWindow {
                 }
                 cx.stop_propagation();
             }))
-            .child(body)
+            .child(div().absolute().inset_0().flex().flex_col().child(body))
             .child(
                 div()
                     .absolute()
@@ -586,6 +797,9 @@ impl Render for MainWindow {
         if o.mode == Mode::Convert && cfg!(windows) {
             output = output.child(self.filters_row(row().child(lead("Filters")), c, &this));
         }
+        if o.mode == Mode::Convert && o.video != VideoCodec::Copy {
+            output = output.children(self.filter_rows(c, &this));
+        }
 
         // ---- the footer
         let last_output = self.last_output();
@@ -661,9 +875,8 @@ impl Render for MainWindow {
             .text_color(c.text)
             .text_size(px(13.))
             .child(top)
-            .child(list)
-            .child(tracks)
-            .child(output)
+            // what is between the top row and the footer scrolls when the window is too low for it
+            .child(ScrollView::new("middle").fill(16., 12.).child(list).child(tracks).child(output))
             .child(footer)
     }
 }

@@ -3,6 +3,7 @@ pub mod chunk;
 pub mod encode;
 pub mod engine;
 pub mod files;
+pub mod filter;
 pub mod model;
 pub mod probe;
 pub mod quality;

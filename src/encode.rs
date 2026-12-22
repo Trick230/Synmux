@@ -144,6 +144,15 @@ impl Source<'_> {
         a
     }
 
+    /// The black borders of 24 pictures from `seek` on, as metadata in the file `to`.
+    pub fn crop_args(&self, seek: f64, to: &str) -> Vec<OsString> {
+        let mut a = self.input(Some(seek));
+        let mut vf = filters(self.info);
+        vf.push(format!("cropdetect=limit=0.094:round=2:reset=0,metadata=mode=print:file={to}"));
+        push(&mut a, &["-map", &format!("0:{}", self.index), "-an", "-sn", "-dn", "-vf", &vf.join(","), "-frames:v", "24", "-f", "null", "-"]);
+        a
+    }
+
     /// The time and size of each of the track's packets in the file `to`; nothing is decoded.
     pub fn packet_args(&self, to: &str) -> Vec<OsString> {
         let mut a = self.input(None);
@@ -158,6 +167,14 @@ pub fn decoder_args(src: &Path, index: u32, v: &VideoInfo, ten_bit: bool, fps: (
     let s = Source { path: src, index, info: v, ten_bit, fps };
     let mut a = s.input(None);
     s.output(&mut a, &filters(v), None, Y4M);
+    a
+}
+
+/// Stores the pictures arriving on stdin losslessly in `out`.
+pub fn ffv1_args(out: &str) -> Vec<OsString> {
+    let mut a = Vec::new();
+    push(&mut a, &["-hide_banner", "-loglevel", "error", "-nostdin", "-f", "yuv4mpegpipe", "-i", "pipe:0"]);
+    push(&mut a, &["-c:v", "ffv1", "-level", "3", "-g", "1", out]);
     a
 }
 

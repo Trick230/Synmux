@@ -14,6 +14,7 @@ encoder is driven, the notes a job can show, and the test suite.
 - [MKV and MP4](#mkv-and-mp4)
 - [Notes and errors](#notes-and-errors)
 - [Keyboard](#keyboard)
+- [Video filters](#video-filters)
 - [Filter engine](#filter-engine)
 - [Settings and environment](#settings-and-environment)
 - [Testing](#testing)
@@ -189,11 +190,82 @@ A finished job can carry a note about what was changed or left out.
 | Dropdowns | Enter, Space or Down open; Up and Down choose; Escape closes |
 | Number fields, radio buttons | Arrow keys |
 
+## Video filters
+
+In Convert mode, with a video encoder other than Copy, **Show filters** opens a row per filter. The
+names of the filters that are on are listed beside the button. All are off by default, except
+**Deinterlace**, which is Automatic. With all off, the conversion is the same as before and does not
+use the engine.
+
+The filters run in this order: deinterlace, crop, denoise, dehalo, anti-aliasing, resize, deband,
+grain. FFmpeg decodes the source, the VapourSynth script (`src/filter.py`) filters the pictures at 16
+bits, and the encoder gets the result.
+
+The choices that need VapourSynth are offered only when the [filter engine](#filter-engine) is
+installed. Without it, only Automatic, Off and BWDIF deinterlacing are offered. If the settings still
+ask for an engine choice, **Start** does not run.
+
+| Filter | Choices | Notes |
+| --- | --- | --- |
+| Deinterlace | Automatic, Off, BWDIF, QTGMC, Inverse telecine | Automatic and BWDIF use FFmpeg's bwdif; Automatic only for sources flagged interlaced. QTGMC keeps the frame rate. |
+| Field order | Automatic, top first, bottom first | Only for QTGMC and inverse telecine |
+| Crop | Off, Automatic, Custom | Custom takes left, top, right and bottom in pixels: even numbers, up to 2000 |
+| Denoise | Off, DFTTest, NLMeans, BM3D | Strength below |
+| Dehalo | Off, On | Strength below |
+| Anti-aliasing | Off, NNEDI3, EEDI3 | Works on the luma only, along the edges |
+| Resize | Off, or a maximum height of 2160, 1440, 1080, 900, 720, 576, 540 or 480 | Never enlarges. Pixels become square. Kernel: Neutral (Spline36), Soft (Hermite) or Sharp (Lanczos) |
+| Deband | Off, f3kdb, Placebo | Strength below |
+| Grain | Off, On | Strength below |
+
+- **Automatic crop** looks at nine places over the video and crops only the border that all of them
+  share. Black pictures are ignored. It is skipped, with a note, when the length is unknown. A result
+  that leaves less than 64 pixels in width or height is not used.
+- **Inverse telecine** works on sources at 29.97 fps (29.9 to 30.1 accepted): 29.97 becomes 23.976
+  and 30 becomes 24. Other rates are skipped, with a note.
+- **Strength:** denoise, dehalo, anti-aliasing, deband and grain each offer Light, Medium, Strong, or
+  Custom with a free number from 1 to the maximum below. A filter that is switched on starts at
+  Medium.
+
+| Strength | Light | Medium | Strong | Custom range |
+| --- | --- | --- | --- | --- |
+| Denoise, DFTTest | 20 | 60 | 150 | 1 to 500 |
+| Denoise, NLMeans | 8 | 20 | 35 | 1 to 100 |
+| Denoise, BM3D | 20 | 40 | 80 | 1 to 200 |
+| Dehalo | 50 | 80 | 100 | 1 to 100 |
+| Anti-aliasing | 35 | 65 | 100 | 1 to 100 |
+| Deband, f3kdb | 96 | 160 | 255 | 1 to 512 |
+| Deband, Placebo | 10 | 20 | 40 | 1 to 100 |
+| Grain | 5 | 10 | 20 | 1 to 100 |
+
+**Auto quality** on a filtered video encodes its samples through the filters and compares them with
+the filtered picture, not with the source. A video that uses the engine is encoded in one piece; see
+[Parallel chunks](#parallel-chunks).
+
+Filters help sources with noise, banding or halos, and may take detail from clean ones. They can make
+a conversion much slower: BM3D is by far the slowest, and several filters together add up.
+
+**Limits**
+
+- Windows only, like the engine.
+- Every source is decoded to 4:2:0 before the filters, so the colour of 4:2:2 sources is reduced
+  first. With QTGMC or inverse telecine this can blur colour between the fields.
+
+**Filter messages**
+
+| Message | Meaning |
+| --- | --- |
+| The filters need VapourSynth: install it in the Filters row | A choice that needs the engine is set and the engine is not installed. Install it, or turn those filters off |
+| The crop leaves no picture | A custom crop leaves less than 64 pixels in width or height. Make it smaller |
+| The filters lost pictures (N of M) | The script gave N pictures where M were expected. The job fails |
+| Filters: input: the decoder gives WxH instead of WxH | The decoder's picture size is not the probed one. The job fails |
+| Automatic crop skipped: the length is unknown | No crop detection; the picture is not cropped |
+| Inverse telecine skipped: the source is not 29.97 fps | The deinterlacing is left out for this source |
+
 ## Filter engine
 
 The Filters row appears in Convert mode, on Windows only. It installs an isolated Python 3.14 with
 VapourSynth and filter plugins into `<tools folder>/filters`. Nothing is installed in or changed on
-the system. Conversions do not use the engine yet: filters come in a later version.
+the system. Only the video filters that need VapourSynth use it; see [Video filters](#video-filters).
 
 **Requirements**
 

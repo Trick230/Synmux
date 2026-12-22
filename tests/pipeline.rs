@@ -7,6 +7,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+use synmux::engine::Engine;
 use synmux::model::*;
 use synmux::probe;
 use synmux::run::{place, run_job, Control};
@@ -1432,4 +1433,168 @@ fn attachments_that_cannot_be_read_are_reported() {
     j.keep_chapters = false;
     let err = failed(run(&c, &j, &o, &[]));
     assert!(err.contains("Attachments left out"), "{err}");
+}
+
+// ------------------------------------------------------------------ filters
+
+/// A context for a test that runs the filter engine; None (after saying so) without one.
+fn filter_ctx(name: &str) -> Option<Ctx> {
+    let c = ctx(name, &["x264"])?;
+    if Engine::find(&c.t).is_none() {
+        eprintln!("SKIP {name}: the filter engine is not installed");
+        return None;
+    }
+    Some(c)
+}
+
+/// A video-only clip from a lavfi graph.
+fn filter_clip(c: &Ctx, graph: &str, extra: &[&str]) -> PathBuf {
+    let out = c.dir.join("src.mkv");
+    let mut a = vec!["-f", "lavfi", "-i", graph, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "12", "-pix_fmt", "yuv420p"];
+    a.extend_from_slice(extra);
+    let mut r: Vec<&dyn AsRef<OsStr>> = a.iter().map(|s| s as &dyn AsRef<OsStr>).collect();
+    r.push(&out);
+    ff(&c.t, &r);
+    out
+}
+
+fn filter_opts(out: &Path, filters: Filters) -> Options {
+    let mut o = opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mkv, out);
+    o.filters = filters;
+    o
+}
+
+fn video_of(c: &Ctx, p: &Path) -> VideoInfo {
+    probe::probe(&c.t, p).unwrap().tracks[0].video.clone().unwrap()
+}
+
+#[test]
+fn automatic_crop_ignores_a_black_scene() {
+    let Some(c) = filter_ctx("filter_crop") else { return };
+    // letterboxed, black during the first two seconds
+    let graph = "testsrc2=size=320x132:rate=24:duration=8,pad=320:180:0:24:black,drawbox=color=black:t=fill:enable='lt(t,2)'";
+    let src = filter_clip(&c, graph, &[]);
+    let d = c.dir.join("out");
+    let f = Filters { crop: Crop::Auto, ..Default::default() };
+    let (out, note) = done(run(&c, &job(&c, &src), &filter_opts(&d, f), &[]));
+    assert!(note.contains("Cropped to 320x132"), "{note}");
+    let v = video_of(&c, &out);
+    assert_eq!((v.width, v.height), (320, 132));
+    assert_eq!(frames_of(&c, &out), 192);
+    no_temp(&d);
+}
+
+#[test]
+fn crop_and_resize_set_the_output_size() {
+    let Some(c) = filter_ctx("filter_resize") else { return };
+    let src = filter_clip(&c, "testsrc2=size=960x720:rate=24:duration=1", &[]);
+    let d = c.dir.join("out");
+    let f = Filters { crop: Crop::Custom, crop_px: [0, 90, 0, 90], height: 540, ..Default::default() };
+    let (out, _) = done(run(&c, &job(&c, &src), &filter_opts(&d, f), &[]));
+    let v = video_of(&c, &out);
+    assert_eq!((v.width, v.height), (720, 406));
+    assert_eq!(frames_of(&c, &out), 24);
+}
+
+#[test]
+fn inverse_telecine_gives_film_frames() {
+    let Some(c) = filter_ctx("filter_ivtc") else { return };
+    let graph = "testsrc2=size=320x240:rate=24000/1001,telecine=pattern=23";
+    let src = filter_clip(&c, graph, &["-frames:v", "60", "-flags", "+ilme+ildct", "-x264-params", "tff=1"]);
+    let d = c.dir.join("out");
+    let f = Filters { deint: Deint::Ivtc, ..Default::default() };
+    let (out, _) = done(run(&c, &job(&c, &src), &filter_opts(&d, f), &[]));
+    assert_eq!(video_of(&c, &out).fps, Some((24000, 1001)));
+    assert_eq!(frames_of(&c, &out), 48);
+}
+
+#[test]
+fn a_failing_filter_says_why() {
+    let Some(c) = filter_ctx("filter_fails") else { return };
+    // NLMeans cannot search a picture this small
+    let src = filter_clip(&c, "testsrc2=size=8x8:rate=24:duration=1", &[]);
+    let d = c.dir.join("out");
+    let f = Filters { denoise: Denoise::Nlmeans, denoise_strength: 20, ..Default::default() };
+    let e = failed(run(&c, &job(&c, &src), &filter_opts(&d, f), &[]));
+    assert!(e.starts_with("Filters: denoise: ") && e.contains("NLMeans"), "{e}");
+    no_temp(&d);
+}
+
+/// The processes whose command line names `what`.
+fn processes_naming(what: &str) -> String {
+    let script = format!(
+        "Get-CimInstance Win32_Process | Where-Object {{ $_.Name -match '^(python|ffmpeg|x264)\\.exe$' -and $_.CommandLine -like '*{what}*' }} | ForEach-Object Name"
+    );
+    let o = Command::new("powershell").args(["-NoProfile", "-Command", &script]).output().unwrap();
+    assert!(o.status.success());
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+#[test]
+fn cancel_during_filtering_leaves_nothing() {
+    let Some(c) = filter_ctx("filter_cancel") else { return };
+    let src = filter_clip(&c, "testsrc2=size=640x360:rate=24:duration=60", &[]);
+    let d = c.dir.join("out");
+    let j = job(&c, &src);
+    let o = filter_opts(&d, Filters { denoise: Denoise::Nlmeans, denoise_strength: 20, ..Default::default() });
+    let ctl = Control::new();
+    let (c2, t) = (ctl.clone(), c.t.clone());
+    let seen = std::sync::Arc::new(Mutex::new(0.0f32));
+    let seen2 = seen.clone();
+    let h = std::thread::spawn(move || run_job(&t, &j, &o, &[], &c2, &mut |_, p, _| *seen2.lock().unwrap() = p));
+    let start = std::time::Instant::now();
+    while *seen.lock().unwrap() <= 0.0 && !h.is_finished() {
+        assert!(start.elapsed().as_secs() < 60, "no progress");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // the script's path lies in the job's temp folder
+    let dir = c.dir.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(processes_naming(&dir).contains("python.exe"), "the script is not running");
+    ctl.cancel();
+    let st = h.join().unwrap();
+    assert!(matches!(st, State::Cancelled), "{st:?}");
+    assert_eq!(processes_naming(&dir), "");
+    no_temp(&d);
+}
+
+#[test]
+fn auto_quality_reads_filtered_samples() {
+    let Some(c) = filter_ctx("filter_quality") else { return };
+    let src = make(&c, "src.mkv", &Spec { frames: 360, subs: false, chapters: false, ..Default::default() });
+    let d = c.dir.join("out");
+    let mut o = filter_opts(&d, Filters { crop: Crop::Custom, crop_px: [0, 10, 0, 10], ..Default::default() });
+    o.auto_quality = true;
+    let (out, note) = done(run(&c, &job(&c, &src), &o, &[]));
+    assert!(note.contains("Auto quality: CRF "), "{note}");
+    assert_eq!(video_of(&c, &out).height, 160);
+    assert_eq!(frames_of(&c, &out), 360);
+    no_temp(&d);
+}
+
+#[test]
+fn a_failing_encoder_is_not_blamed_on_the_filters() {
+    let Some(c) = filter_ctx("filter_encoder_fails") else { return };
+    let src = filter_clip(&c, "testsrc2=size=320x180:rate=24:duration=2", &[]);
+    let d = c.dir.join("out");
+    let mut o = filter_opts(&d, Filters { grain: true, grain_strength: 5, ..Default::default() });
+    o.vo_mut().extra = "--no-such-option".into();
+    let e = failed(run(&c, &job(&c, &src), &o, &[]));
+    assert!(e.starts_with("x264") && e.contains("no-such-option"), "{e}");
+    no_temp(&d);
+}
+
+#[test]
+fn a_turned_clip_is_resized_as_it_is_seen() {
+    let Some(c) = filter_ctx("filter_turned") else { return };
+    let flat = filter_clip(&c, "testsrc2=size=960x720:rate=24:duration=1", &[]);
+    let src = c.dir.join("turned.mp4");
+    ff(&c.t, &[&"-display_rotation", &"90", &"-i", &flat, &"-c", &"copy", &src]);
+    let j = job(&c, &src);
+    let seen = j.media.tracks[0].video.as_ref().unwrap();
+    assert_eq!((seen.width, seen.height), (720, 960), "{}", ff_text(&c.t, &src));
+    let d = c.dir.join("out");
+    let (out, _) = done(run(&c, &j, &filter_opts(&d, Filters { height: 540, ..Default::default() }), &[]));
+    let v = video_of(&c, &out);
+    assert_eq!((v.width, v.height), (406, 540));
+    assert_eq!(frames_of(&c, &out), 24);
 }

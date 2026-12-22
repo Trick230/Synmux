@@ -1,0 +1,317 @@
+// The video filters: what comes out of them, what filter.py is asked for and what the crop detection says.
+// Pure logic: no process is started here.
+use crate::encode;
+use crate::model::{Aa, Crop, Deband, Deint, Denoise, Field, Filters, Kernel, VideoInfo};
+
+pub struct Plan {
+    /// What comes out of the filters.
+    pub info: VideoInfo,
+    pub fps: (u32, u32),
+    /// filter.py's arguments.
+    pub args: Vec<String>,
+    /// What ffmpeg is told about the source.
+    pub decoded: VideoInfo,
+}
+
+/// Inverse telecine only undoes a 29.97 fps source's pulldown.
+fn telecined(fps: (u32, u32)) -> bool {
+    (29.9..=30.1).contains(&(fps.0 as f64 / fps.1 as f64))
+}
+
+/// The source as ffmpeg is told about it: its own deinterlacer runs when `interlaced` is set.
+pub fn decoded(v: &VideoInfo, fps: (u32, u32), f: &Filters) -> VideoInfo {
+    let interlaced = match f.deint {
+        Deint::Auto => v.interlaced,
+        Deint::Ivtc if !telecined(fps) => v.interlaced,
+        Deint::Bwdif => true,
+        Deint::Off | Deint::Qtgmc | Deint::Ivtc => false,
+    };
+    VideoInfo { interlaced, ..v.clone() }
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
+}
+
+/// The fraction in lowest terms; halved, when needed, until both numbers fit.
+fn reduced(n: u64, d: u64) -> (u32, u32) {
+    let g = gcd(n, d).max(1);
+    let (mut n, mut d) = (n / g, d / g);
+    while n > u32::MAX as u64 || d > u32::MAX as u64 {
+        (n, d) = ((n / 2).max(1), (d / 2).max(1));
+    }
+    (n as u32, d as u32)
+}
+
+fn nearest_even(x: f64) -> u32 {
+    ((x / 2.0).round() as u32 * 2).max(2)
+}
+
+/// `crop`: what the detection found, used when the crop is automatic.
+pub fn plan(v: &VideoInfo, fps: (u32, u32), f: &Filters, crop: Option<[u32; 4]>, gpu: bool, notes: &mut Vec<String>) -> Result<Plan, String> {
+    let ivtc = f.deint == Deint::Ivtc && telecined(fps);
+    if f.deint == Deint::Ivtc && !ivtc {
+        notes.push("Inverse telecine skipped: the source is not 29.97 fps".into());
+    }
+    let out_fps = if ivtc { reduced(fps.0 as u64 * 4, fps.1 as u64 * 5) } else { reduced(fps.0 as u64, fps.1 as u64) };
+    let (w, h) = (v.width & !1, v.height & !1);
+    let cut = match f.crop {
+        Crop::Off => None,
+        Crop::Auto => crop,
+        Crop::Custom => Some(f.crop_px),
+    }
+    .map(|c| c.map(|n| n & !1));
+    let [left, top, right, bottom] = cut.unwrap_or_default();
+    let (mut cw, mut ch) = (w.saturating_sub(left.saturating_add(right)), h.saturating_sub(top.saturating_add(bottom)));
+    // a detection that leaves next to nothing is not followed
+    if f.crop == Crop::Auto && (cw < 64 || ch < 64) {
+        (cw, ch) = (w, h);
+    }
+    let cropped = (cw, ch) != (w, h);
+    if cropped && (cw < 64 || ch < 64) {
+        return Err("The crop leaves no picture".into());
+    }
+    if cropped && f.crop == Crop::Auto {
+        notes.push(format!("Cropped to {cw}x{ch}"));
+    }
+    let size = (f.height > 0 && h > f.height).then(|| {
+        let s = f.height as f64 / h as f64;
+        let aspect = v.dar.map_or(1.0, |(n, d)| (n as f64 * h as f64) / (d as f64 * w as f64));
+        (nearest_even(cw as f64 * aspect * s), nearest_even(ch as f64 * s))
+    });
+    let (width, height) = size.unwrap_or((cw, ch));
+    let dar = match v.dar {
+        _ if size.is_some() => None,
+        Some((n, d)) if cropped => Some(reduced(n as u64 * cw as u64 * h as u64, d as u64 * ch as u64 * w as u64)),
+        dar => dar,
+    };
+    let color = encode::effective_color(v);
+    let info = VideoInfo { width, height, dar, fps: Some(out_fps), interlaced: false, color: color.clone(), ..v.clone() };
+
+    let mut args = Vec::new();
+    let mut arg = |k: &str, value: String| args.push(format!("{k}={value}"));
+    if gpu {
+        arg("gpu", "1".into());
+    }
+    for (key, code) in [("matrix", color.matrix), ("transfer", color.transfer), ("primaries", color.primaries)] {
+        if let Some(n) = code.filter(|n| *n != 0 && *n != 2) {
+            arg(key, n.to_string());
+        }
+    }
+    if ivtc || f.deint == Deint::Qtgmc {
+        arg("deint", if ivtc { "ivtc" } else { "qtgmc" }.into());
+        match f.field {
+            Field::Auto => {}
+            Field::Top => arg("field", "tff".into()),
+            Field::Bottom => arg("field", "bff".into()),
+        }
+    }
+    if cropped {
+        arg("crop", format!("{left},{top},{right},{bottom}"));
+    }
+    let denoise = match f.denoise {
+        Denoise::Off => None,
+        Denoise::Dfttest => Some("dfttest"),
+        Denoise::Nlmeans => Some("nlmeans"),
+        Denoise::Bm3d => Some("bm3d"),
+    };
+    if let Some(way) = denoise {
+        arg("denoise", way.into());
+        arg("denoise_strength", f.denoise_strength.to_string());
+    }
+    if f.dehalo {
+        arg("dehalo", f.dehalo_strength.to_string());
+    }
+    if f.aa != Aa::Off {
+        arg("aa", if f.aa == Aa::Eedi3 { "eedi3" } else { "nnedi3" }.into());
+        arg("aa_strength", f.aa_strength.to_string());
+    }
+    if let Some((w, h)) = size {
+        arg("size", format!("{w}x{h}"));
+        match f.kernel {
+            Kernel::Neutral => {}
+            Kernel::Soft => arg("kernel", "soft".into()),
+            Kernel::Sharp => arg("kernel", "sharp".into()),
+        }
+    }
+    if f.deband != Deband::Off {
+        arg("deband", if f.deband == Deband::Placebo { "placebo" } else { "f3k" }.into());
+        arg("deband_strength", f.deband_strength.to_string());
+    }
+    if f.grain {
+        arg("grain", f.grain_strength.to_string());
+    }
+    arg("source", format!("{w}x{h}"));
+    arg("expect", format!("{width}x{height}@{}:{}", out_fps.0, out_fps.1));
+    Ok(Plan { info, fps: out_fps, args, decoded: decoded(v, fps, f) })
+}
+
+/// The last x, y, w, h that cropdetect wrote.
+pub fn parse_crop(text: &str) -> Option<[i64; 4]> {
+    let mut last = [None; 4];
+    for line in text.lines() {
+        let Some((key, v)) = line.trim().split_once('=') else { continue };
+        let at = ["x", "y", "w", "h"].iter().position(|k| key.strip_prefix("lavfi.cropdetect.") == Some(*k));
+        if let (Some(i), Ok(n)) = (at, v.parse::<i64>()) {
+            last[i] = Some(n);
+        }
+    }
+    let [x, y, w, h] = last;
+    Some([x?, y?, w?, h?])
+}
+
+/// What every picture that shows something agrees is border (left, top, right, bottom); None: nothing to cut.
+pub fn merge_crop(places: &[[i64; 4]], width: u32, height: u32) -> Option<[u32; 4]> {
+    let (width, height) = (width as i64, height as i64);
+    let border = places
+        .iter()
+        .filter(|[_, _, w, h]| *w > 0 && *h > 0) // black
+        .map(|&[x, y, w, h]| [x, y, width - x - w, height - y - h])
+        .reduce(|a, b| std::array::from_fn(|i| a[i].min(b[i])))?;
+    let crop = border.map(|n| n.max(0) as u32 & !1);
+    (crop != [0; 4]).then_some(crop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Color;
+
+    const NTSC: (u32, u32) = (30000, 1001);
+    const FILM: (u32, u32) = (24000, 1001);
+
+    fn video(width: u32, height: u32, dar: Option<(u32, u32)>) -> VideoInfo {
+        VideoInfo { width, height, dar, fps: Some(FILM), ..Default::default() }
+    }
+
+    fn crop(px: [u32; 4]) -> Filters {
+        Filters { crop: Crop::Custom, crop_px: px, ..Default::default() }
+    }
+
+    fn planned(v: &VideoInfo, fps: (u32, u32), f: &Filters) -> Plan {
+        plan(v, fps, f, None, false, &mut Vec::new()).unwrap()
+    }
+
+    fn size(p: &Plan) -> (u32, u32) {
+        (p.info.width, p.info.height)
+    }
+
+    #[test]
+    fn crop_and_resize_give_even_sizes_and_never_enlarge() {
+        let v = video(1920, 1080, None);
+        let mut f = crop([0, 140, 0, 140]);
+        assert_eq!(size(&planned(&v, FILM, &f)), (1920, 800));
+        f.height = 720;
+        assert_eq!(size(&planned(&v, FILM, &f)), (1280, 534));
+        f.height = 1080;
+        assert_eq!(size(&planned(&v, FILM, &f)), (1920, 800));
+        assert!(!planned(&v, FILM, &f).args.iter().any(|a| a.starts_with("size=")));
+        let odd = planned(&video(321, 181, Some((4, 3))), FILM, &Filters::default());
+        assert_eq!((size(&odd), odd.info.dar), ((320, 180), Some((4, 3))));
+    }
+
+    #[test]
+    fn non_square_pixels_keep_their_shape() {
+        let v = video(720, 576, Some((16, 9)));
+        assert_eq!(planned(&v, FILM, &crop([0, 72, 0, 72])).info.dar, Some((64, 27)));
+        let p = planned(&v, FILM, &Filters { height: 480, ..Default::default() });
+        assert_eq!((size(&p), p.info.dar), ((854, 480), None));
+    }
+
+    #[test]
+    fn a_crop_that_leaves_nothing_is_an_error() {
+        let v = video(320, 180, None);
+        for px in [[128, 0, 130, 0], [0, 60, 0, 60], [2000, 2000, 2000, 2000]] {
+            assert_eq!(plan(&v, FILM, &crop(px), None, false, &mut Vec::new()).err().unwrap(), "The crop leaves no picture");
+        }
+        assert_eq!(size(&planned(&v, FILM, &crop([128, 58, 128, 58]))), (64, 64));
+    }
+
+    #[test]
+    fn an_automatic_crop_that_leaves_too_little_is_not_used() {
+        let v = video(320, 180, None);
+        let f = Filters { crop: Crop::Auto, ..Default::default() };
+        for px in [[130, 0, 128, 0], [0, 60, 0, 60]] {
+            let mut notes = Vec::new();
+            let p = plan(&v, FILM, &f, Some(px), false, &mut notes).unwrap();
+            assert_eq!(size(&p), (320, 180));
+            assert!(!p.args.iter().any(|a| a.starts_with("crop=")));
+            assert!(notes.is_empty(), "{notes:?}");
+        }
+        let mut notes = Vec::new();
+        plan(&v, FILM, &f, Some([0, 24, 0, 24]), false, &mut notes).unwrap();
+        assert_eq!(notes, ["Cropped to 320x132"]);
+    }
+
+    #[test]
+    fn inverse_telecine_takes_29_97_to_film_and_skips_the_rest() {
+        let mut v = video(720, 480, None);
+        v.interlaced = true;
+        let f = Filters { deint: Deint::Ivtc, field: Field::Bottom, ..Default::default() };
+        let p = planned(&v, NTSC, &f);
+        assert_eq!(p.fps, FILM);
+        assert!(!p.decoded.interlaced);
+        assert_eq!(p.args, ["deint=ivtc", "field=bff", "source=720x480", "expect=720x480@24000:1001"]);
+        let mut notes = Vec::new();
+        let p = plan(&v, (25, 1), &f, None, false, &mut notes).unwrap();
+        assert_eq!((p.fps, p.decoded.interlaced), ((25, 1), true));
+        assert_eq!(p.args, ["source=720x480", "expect=720x480@25:1"]);
+        assert_eq!(notes, ["Inverse telecine skipped: the source is not 29.97 fps"]);
+    }
+
+    #[test]
+    fn deinterlacing_choices_set_what_ffmpeg_is_told() {
+        let mut v = video(720, 480, None);
+        v.interlaced = true;
+        for (deint, expected) in [(Deint::Auto, true), (Deint::Off, false), (Deint::Bwdif, true), (Deint::Qtgmc, false)] {
+            let f = Filters { deint, ..Default::default() };
+            assert_eq!(decoded(&v, NTSC, &f).interlaced, expected, "{deint:?}");
+        }
+        assert_eq!(decoded(&v, NTSC, &Filters::default()), v);
+    }
+
+    #[test]
+    fn the_script_gets_every_filter() {
+        let mut v = video(1920, 1080, None);
+        v.color = Color { matrix: Some(1), transfer: Some(2), primaries: Some(1), ..Default::default() };
+        let f = Filters {
+            crop: Crop::Auto,
+            deint: Deint::Qtgmc,
+            field: Field::Top,
+            denoise: Denoise::Nlmeans,
+            denoise_strength: 20,
+            dehalo: true,
+            dehalo_strength: 50,
+            aa: Aa::Eedi3,
+            aa_strength: 35,
+            height: 720,
+            kernel: Kernel::Soft,
+            deband: Deband::F3k,
+            deband_strength: 32,
+            grain: true,
+            grain_strength: 5,
+            ..Default::default()
+        };
+        let p = plan(&v, NTSC, &f, Some([0, 140, 0, 140]), true, &mut Vec::new()).unwrap();
+        let expected = "gpu=1 matrix=1 primaries=1 deint=qtgmc field=tff crop=0,140,0,140 denoise=nlmeans denoise_strength=20 \
+                        dehalo=50 aa=eedi3 aa_strength=35 size=1280x534 kernel=soft deband=f3k deband_strength=32 grain=5 \
+                        source=1920x1080 expect=1280x534@30000:1001";
+        assert_eq!(p.args.join(" "), expected);
+    }
+
+    #[test]
+    fn the_crop_is_what_every_picture_calls_border() {
+        let text = "frame:2    pts:2\nlavfi.cropdetect.x1=0\nlavfi.cropdetect.w=300\nlavfi.cropdetect.h=100\nlavfi.cropdetect.x=10\n\
+                    lavfi.cropdetect.y=40\nframe:3\nlavfi.cropdetect.w=320\nlavfi.cropdetect.h=132\nlavfi.cropdetect.x=0\nlavfi.cropdetect.y=24\n";
+        assert_eq!(parse_crop(text), Some([0, 24, 320, 132]));
+        assert_eq!(parse_crop("frame:0\n"), None);
+        let black = [322, 182, -320, -180];
+        assert_eq!(merge_crop(&[[0, 24, 320, 132], black, [2, 30, 316, 124]], 320, 180), Some([0, 24, 0, 24]));
+        assert_eq!(merge_crop(&[[0, 0, 320, 180]], 320, 180), None);
+        assert_eq!(merge_crop(&[black], 320, 180), None);
+    }
+}

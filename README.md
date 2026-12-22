@@ -27,6 +27,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 - **Safe output.** Never overwrites: a taken name becomes `name (2).mkv`. Work happens in a temporary folder that is always removed.
 - **Checked results.** The output is verified after muxing (tracks present, frame count), so a damaged source is not reported as done.
 - **HDR10 kept.** Mastering and light-level metadata go to x265, SVT-AV1 and NVENC. Dolby Vision profile 5 is refused, since re-encoding it gives wrong colours.
+- **Video filters.** Deinterlace, crop, denoise, dehalo, anti-aliasing, resize, deband and grain, through the optional engine and off by default.
 
 ## Status
 
@@ -88,7 +89,7 @@ Start the app with `build/app/synmux.exe`, add sources, choose the options, and 
 
 Each source can pick its tracks, chapters and attachments. External audio and subtitle files whose names match the source are attached automatically, with the language taken from the file name.
 
-Convert mode has a **Filters** row for the optional filter engine. **Install** sets up Python 3.14, VapourSynth and filter plugins in `<tools folder>/filters`, separate from the rest of the system (about 440 MB downloaded, 1 GB on disk). It needs Windows x64, the Microsoft Visual C++ x64 runtime and FFmpeg. Conversions do not use the engine yet: filters come in a later version. Details: [Filter engine](docs/GUIDE.md#filter-engine).
+Convert mode has a **Show filters** button for any video encoder but Copy. Its rows are off by default, except deinterlace, which is automatic. They run in a fixed order, through the optional filter engine: **Install** sets up Python 3.14, VapourSynth and filter plugins in `<tools folder>/filters`, separate from the rest of the system (about 440 MB downloaded, 1 GB on disk). It needs Windows x64, the Microsoft Visual C++ x64 runtime and FFmpeg. Details: [Video filters](docs/GUIDE.md#video-filters) and [Filter engine](docs/GUIDE.md#filter-engine).
 
 The settings are kept in `%APPDATA%\Synmux\settings.txt`. Everything else, with exact limits, file names and environment variables: **[docs/GUIDE.md](docs/GUIDE.md)**.
 
@@ -120,6 +121,7 @@ The settings are kept in `%APPDATA%\Synmux\settings.txt`. Everything else, with 
 | --- | --- |
 | `src/model.rs`, `probe.rs`, `encode.rs`, `run.rs`, `files.rs`, `tools.rs` | Engine (library): options, probing, encoder arguments, the job runner, file naming, tool lookup |
 | `src/engine.rs` | Filter engine (library): install, checks, self-test and rollback of its own Python folder |
+| `src/filter.rs`, `src/filter.py` | Video filters: the plan and script arguments, crop detection; the VapourSynth script that runs the filters |
 | `src/main.rs`, `window.rs`, `window/`, `widgets/`, `editor.rs`, `queue.rs`, `theme.rs`, `settings.rs` | Window: the GPUI front end, lists, widgets, themes, settings file |
 | `tests/pipeline.rs` | End-to-end tests with the real tools on generated clips |
 | `tests/engine.rs` | Filter engine tests with fake tools and no network; the real install is ignored by default |
@@ -127,7 +129,9 @@ The settings are kept in `%APPDATA%\Synmux\settings.txt`. Everything else, with 
 ## Limitations
 
 - Linux is untested: the code is there, but it has never been built or run.
-- The filter engine is not used by conversions yet.
+- The filter engine is Windows only.
+- Every source is decoded to 4:2:0 before the filters, so 4:2:2 colour is reduced first; with QTGMC or inverse telecine this can blur colour between fields.
+- A video that uses the engine is encoded in one piece, never in chunks.
 - Attachments of a source that mkvmerge cannot read (WMV, for example) are left out, with a note.
 - Picture subtitles (PGS, VobSub, DVB) and attachments are dropped for MP4.
 - There is no detailed media info view (the equivalent of ffprobe output).
