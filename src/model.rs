@@ -1,6 +1,7 @@
 // What the window and the pipeline share: the files, their tracks, the options and a job's state.
 // No GUI code and no process code in here.
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,6 +413,10 @@ pub struct Filters {
     pub deband_strength: u32,
     pub grain: bool,
     pub grain_strength: u32,
+    /// The user's own script (absolute), in place of the rows from denoise on.
+    pub script: Option<PathBuf>,
+    /// Its text as read at Start or for the preview; not saved.
+    pub script_text: Option<Arc<[u8]>>,
 }
 
 impl Default for Filters {
@@ -433,6 +438,8 @@ impl Default for Filters {
             deband_strength: Strength::F3K.profiles[1],
             grain: false,
             grain_strength: Strength::GRAIN.profiles[1],
+            script: None,
+            script_text: None,
         }
     }
 }
@@ -440,7 +447,8 @@ impl Default for Filters {
 impl Filters {
     /// Whether VapourSynth is needed; the other choices only change ffmpeg's own filter.
     pub fn needs_engine(&self) -> bool {
-        self.crop != Crop::Off
+        self.script.is_some()
+            || self.crop != Crop::Off
             || self.deint.needs_engine()
             || self.denoise != Denoise::Off
             || self.dehalo

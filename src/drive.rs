@@ -5,12 +5,14 @@
 //   text:STRING (typed through the focused text box's input handler; no ";")  dblclick:X,Y
 //   drag:X1,Y1,X2,Y2 (button down, moves, up, with a frame between)  resize:W,H
 //   close (WM_CLOSE to the window, as the title bar's X does; Windows only)
+//   pick:PATH (the answer of the next script dialog, Choose... or Save as script..., which is not opened)
 //   to:main / to:preview (the window the later steps go to; the main one at first)
 //   shot:NAME (writes that window's HWND, decimal, in DIR/NAME.req, then waits for DIR/NAME.ack: the
 //   caller takes the screenshot)  and, after the last step, DIR/done. Positions are logical pixels in
 //   the window.
 // The clipboard is never touched: no ctrl-c, ctrl-x or ctrl-v in a script.
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use gpui::{
@@ -18,6 +20,7 @@ use gpui::{
     Point, ScrollDelta, ScrollEvent, Window,
 };
 
+pub static PICK: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 fn down(position: Point<gpui::Pixels>, count: usize) -> PlatformInput {
     PlatformInput::MouseDown(MouseDownEvent {
@@ -129,6 +132,7 @@ pub fn start(window: &mut Window, cx: &mut App) {
                             None => eprintln!("drive: no window {arg}"),
                         }
                     }
+                    "pick" => *PICK.lock().unwrap() = Some(arg.into()),
                     "shot" => {
                         let hwnd = cx.update_window(target, |_, window, _| handle_text(window)).unwrap_or_default();
                         let _ = std::fs::write(dir.join(format!("{arg}.req")), hwnd);
