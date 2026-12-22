@@ -28,6 +28,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 - **Checked results.** The output is verified after muxing (tracks present, frame count), so a damaged source is not reported as done.
 - **HDR10 kept.** Mastering and light-level metadata go to x265, SVT-AV1 and NVENC. Dolby Vision profile 5 is refused, since re-encoding it gives wrong colours.
 - **Video filters.** Deinterlace, crop, denoise, dehalo, anti-aliasing, resize, deband and grain, through the optional engine and off by default. Or a VapourSynth script of your own in their place.
+- **Scripts as sources.** Convert `.vpy` and `.avs` scripts like any video, with VapourSynth from the filter engine and optional AviSynth+.
 - **Tools kept current.** Updates FFmpeg, MKVToolNix and the encoders from their sources, each new version tested before use; your own files are never changed.
 
 ## Status
@@ -36,7 +37,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 | --- | --- |
 | NVENC AV1, 1500-frame 1080p test pattern, RTX 4060, 24 threads | ~400 fps end to end (decode alone ~2390 fps); measured at 36a5baa with the older, lighter settings, not re-measured with the average cap |
 | A/V onset of a test beep, Opus and AAC, MKV and MP4, audio starting 0.5 s late | within 0.1 ms of the source (measured at 36a5baa) |
-| Tests passing | lib 84, bin 48, updates 25, engine 14, pipeline 76 (5 more are ignored by default: they need an NVIDIA GPU or large downloads) |
+| Tests passing | lib 89, bin 48, updates 31, engine 14, pipeline 99 (6 more are ignored by default: they need an NVIDIA GPU or large downloads) |
 
 Method: the NVENC job is the ignored `nvenc_throughput_over_the_pipe` test in `tests/pipeline.rs`, two interleaved runs; the onset cases are the `late_audio_*` tests, using generated clips with a 1 kHz beep.
 
@@ -66,6 +67,8 @@ tools/
 ├── Video/NVEncC/NVEncC64.exe
 ├── Audio/qaac/qaac64.exe
 ├── Audio/opus/opusenc.exe
+├── avisynth/AviSynth.dll        optional, for .avs scripts
+├── bestsource/BestSource.dll    optional, so that .avs scripts can open videos
 ├── updates/                 tools installed or updated by the app, from the Tools row
 └── filters/                 the optional filter engine, installed from the Filters row
 ```
@@ -124,6 +127,7 @@ The settings are kept in `%APPDATA%\Synmux\settings.txt`. Everything else, with 
 | `src/engine.rs` | Filter engine (library): install, checks, self-test and rollback of its own Python folder |
 | `src/updates.rs` | Tool updates (library): sources, checks, self-tests and rollback of the command-line tools |
 | `src/filter.rs`, `src/filter.py` | Video filters: the plan and script arguments, crop detection; the VapourSynth script that runs the filters |
+| `src/script.rs`, `src/source.py` | Scripts as sources: how an `.avs` is opened and a `.vpy` is read |
 | `src/preview.rs`, `src/window/preview.rs` | Filter preview: the one-picture request and its arithmetic; the preview window |
 | `src/main.rs`, `window.rs`, `window/`, `widgets/`, `editor.rs`, `queue.rs`, `theme.rs`, `settings.rs` | Window: the GPUI front end, lists, widgets, themes, settings file |
 | `tests/pipeline.rs` | End-to-end tests with the real tools on generated clips |
@@ -148,6 +152,7 @@ The settings are kept in `%APPDATA%\Synmux\settings.txt`. Everything else, with 
 - [SVT-AV1](https://gitlab.com/AOMediaCodec/SVT-AV1) for AV1
 - [NVEncC](https://github.com/rigaya/NVEnc) for NVENC AV1
 - [qaac](https://github.com/nu774/qaac) for AAC
+- [VapourSynth](https://www.vapoursynth.com), [AviSynth+](https://github.com/AviSynth/AviSynthPlus) and [BestSource](https://github.com/vapoursynth/bestsource) for scripts
 - [Opus tools](https://opus-codec.org) for Opus
 
 ## License

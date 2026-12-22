@@ -47,6 +47,7 @@ struct Entry {
     state: State,
     queued: bool, // the worker still has to take it
     in_run: bool, // part of the current or the last run: what the footer counts
+    read: Control, // cancelled when the source leaves the list: a script's reading ends with it
 }
 
 type List = Arc<Mutex<Vec<Entry>>>;
@@ -235,6 +236,10 @@ impl MainWindow {
 
     // ---- adding and reading
 
+    fn cancel_reads(&self) {
+        self.list.lock().unwrap().iter().for_each(|e| e.read.cancel());
+    }
+
     fn add_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if paths.is_empty() {
             return;
@@ -247,6 +252,11 @@ impl MainWindow {
             this.update(cx, |t, cx| {
                 t.adding -= 1;
                 t.added(found.0, found.1, cx);
+                match found.2 {
+                    0 => {}
+                    1 => t.message = "1 script in the folder left out: add it directly".into(),
+                    n => t.message = format!("{n} scripts in the folder left out: add them directly"),
+                }
             })
             .ok();
         })
@@ -270,6 +280,7 @@ impl MainWindow {
                 state: State::Waiting,
                 queued: live,
                 in_run: live,
+                read: Control::new(),
             });
             self.work.push(Work::Video { id, path });
             if self.selected.is_none() {
@@ -312,10 +323,12 @@ impl MainWindow {
             let Some(at) = self.work.iter().position(ready) else { break };
             match self.work.remove(at) {
                 Work::Video { id, path } => {
+                    let read = self.list.lock().unwrap().iter().find(|e| e.id == id).map(|e| e.read.clone());
+                    let Some(read) = read else { continue };
                     self.probing += 1;
                     let tools = self.tools.clone();
                     cx.spawn(async move |this, cx| {
-                        let found = cx.background_executor().spawn(async move { probe::probe(&tools, &path) }).await;
+                        let found = cx.background_executor().spawn(async move { probe::probe_with(&tools, &path, &read) }).await;
                         this.update(cx, |t, cx| {
                             t.probing -= 1;
                             t.probed(id, found);
@@ -396,7 +409,7 @@ impl MainWindow {
         cx.spawn_in(window, async move |this, cx| {
             let picked: Vec<PathBuf> = match what {
                 Dialog::Files => {
-                    let exts: Vec<&str> = files::VIDEO_EXT.iter().chain(files::EXTRA_EXT.iter()).copied().collect();
+                    let exts: Vec<&str> = files::VIDEO_EXT.iter().chain(files::EXTRA_EXT.iter()).chain(&["vpy", "avs"]).copied().collect();
                     dialog.add_filter("Video, audio and subtitles", &exts[..]).add_filter("All files", &["*"]).pick_files().await
                 }
                 Dialog::Track(_) => {
@@ -465,7 +478,7 @@ impl MainWindow {
         if running(&l[i]) {
             return;
         }
-        l.remove(i);
+        l.remove(i).read.cancel();
         if self.selected == Some(id) {
             self.selected = l.get(i).or(l.last()).map(|e| e.id);
         }
@@ -481,6 +494,7 @@ impl MainWindow {
     /// Everything but the source that is running.
     fn clear(&mut self, cx: &mut Context<Self>) {
         let mut l = self.list.lock().unwrap();
+        l.iter().filter(|e| !running(e)).for_each(|e| e.read.cancel());
         l.retain(running);
         self.selected = l.first().map(|e| e.id);
         self.message.clear();
@@ -737,6 +751,7 @@ pub fn run(hidden: bool) {
                     saved.update(cx, |t, cx| {
                         t.save();
                         t.cancel();
+                        t.cancel_reads();
                         t.filters.closing = true;
                         t.filters.cancel();
                         t.close_preview(cx);
@@ -751,6 +766,7 @@ pub fn run(hidden: bool) {
                         quit_view.read(cx).save();
                         // cancelled first, so both stop at once
                         quit_view.read(cx).filters.cancel();
+                        quit_view.read(cx).cancel_reads();
                         shutdown(&quit_slot, Duration::from_secs(3));
                         shutdown(&engine_slot, Duration::from_secs(3));
                         shutdown(&preview_slot, Duration::from_secs(3));

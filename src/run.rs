@@ -20,6 +20,7 @@ use crate::preview::{self, Picture, Request, Shown};
 use crate::probe::{self, MkAttachment};
 use crate::quality;
 use crate::scenes;
+use crate::script::{self, Host};
 use crate::tools::{self, Tools};
 
 /// Why a job (and a Start) with filters cannot run without the engine.
@@ -331,6 +332,16 @@ struct Proc {
     prog: Arc<Mutex<Prog>>,
     readers: Vec<JoinHandle<()>>,
     status: Option<ExitStatus>,
+    /// The wrapper, when this is the ffmpeg of an .avs.
+    hosted: Option<PathBuf>,
+    /// What reads a .vpy into this ffmpeg.
+    feeder: Option<Box<Proc>>,
+    /// When this process ended before its feeder did.
+    enough: Option<Instant>,
+    /// A feeder that was stopped because its pictures were no longer wanted.
+    unwanted: bool,
+    #[cfg(windows)]
+    scope: Option<winjob::Job>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -440,7 +451,16 @@ fn reader<S: Read + Send + 'static>(mut s: S, flavor: Flavor, tail: Arc<Mutex<Ve
 impl Proc {
     /// The one line worth showing when this child failed.
     fn error_line(&self) -> String {
+        if let Some(m) = self.feeder.as_ref().and_then(|f| f.feeding_failed()) {
+            return m;
+        }
         let t = lock(&self.tail);
+        if let Some(w) = &self.hosted {
+            let said = t.iter().map(String::as_str).collect::<Vec<_>>().join("\n");
+            if let Some(m) = script::error_of(&said, w) {
+                return m;
+            }
+        }
         let key = ["error", "fail", "invalid", "cannot", "unable", "not found", "no such", "denied"];
         let pick = t.iter().rev().find(|l| {
             let s = l.to_lowercase();
@@ -463,7 +483,21 @@ impl Proc {
     }
 
     fn ok(&self) -> bool {
-        self.status.is_some_and(|s| s.success())
+        self.status.is_some_and(|s| s.success()) && self.feeder.as_ref().is_none_or(|f| f.feeding_failed().is_none())
+    }
+
+    /// Why a script's pictures stopped; ffmpeg only sees their end. source.py's own last line must say that all were
+    /// sent (0) or that ffmpeg had enough of them (1).
+    fn feeding_failed(&self) -> Option<String> {
+        let said = |line: &str| lock(&self.tail).iter().any(|l| l == line);
+        match self.code() {
+            _ if self.unwanted => None,
+            Some(0) if said("Script: sent") => None,
+            Some(1) if said("Script: left") => None,
+            Some(2) => Some(self.last_line()),
+            Some(c) => Some(format!("Script: crashed with exit code {c}")),
+            None => Some("Script: stopped".into()),
+        }
     }
 
     fn code(&self) -> Option<i32> {
@@ -471,19 +505,68 @@ impl Proc {
     }
 
     fn kill(&mut self) {
+        if let Some(f) = &mut self.feeder {
+            f.kill();
+        }
         self.ctl.kill_wait(&mut self.child);
+        self.close_scope();
         join_readers(&mut self.readers);
     }
 
-    /// Takes the exit status once there is one, and then the rest of the output.
-    fn poll(&mut self) -> R<bool> {
+    /// A kill scope of its own.
+    fn supervise(&mut self) -> R<()> {
+        #[cfg(windows)]
+        {
+            let job = winjob::Job::new().and_then(|j| j.assign(&self.child).map(|()| j));
+            self.scope = Some(job.map_err(|e| Fail::msg(format!("Cannot supervise {}: {e}", self.name)))?);
+        }
+        Ok(())
+    }
+
+    /// What a script left behind ends with it.
+    fn close_scope(&mut self) {
+        #[cfg(windows)]
+        drop(self.scope.take());
+    }
+
+    /// Takes the exit status once there is one.
+    fn ended(&mut self) -> R<bool> {
+        let fed = match &mut self.feeder {
+            Some(f) => f.ended()?,
+            None => true,
+        };
         if self.status.is_none() {
             self.status = self.ctl.try_wait(&mut self.child).map_err(|e| Fail::msg(format!("{}: {e}", self.name)))?;
             if self.status.is_some() {
-                join_readers(&mut self.readers);
+                self.close_scope();
             }
         }
-        Ok(self.status.is_some())
+        // ffmpeg ended without waiting for the pictures' end; the script may be long at the next one
+        if let (false, true, Some(f)) = (fed, self.status.is_some(), &mut self.feeder) {
+            if self.enough.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(2) {
+                return Ok(false);
+            }
+            f.kill();
+            f.unwanted = true;
+            return f.ended();
+        }
+        Ok(fed && self.status.is_some())
+    }
+
+    /// The rest of the output of a child that ended.
+    fn join(&mut self) {
+        if let Some(f) = &mut self.feeder {
+            f.join();
+        }
+        join_readers(&mut self.readers);
+    }
+
+    fn poll(&mut self) -> R<bool> {
+        let ended = self.ended()?;
+        if ended {
+            self.join();
+        }
+        Ok(ended)
     }
 }
 
@@ -561,6 +644,60 @@ fn run_task(ctl: &Control, mut cmd: Command, answer: &Path, limit: Duration) -> 
     }
     let said = lock(&tail).back().map(|l| l.chars().take(240).collect());
     Ok((status.code(), std::fs::read_to_string(answer).unwrap_or_default(), said))
+}
+
+/// Runs what reads a script to its end, in a kill scope of its own, keeping what it wrote.
+pub(crate) fn capture_scoped(ctl: &Control, mut cmd: Command) -> Result<probe::Captured, String> {
+    // the end of it: a script that prints for ever must not fill the memory
+    fn drain(mut s: impl Read + Send + 'static) -> JoinHandle<String> {
+        std::thread::spawn(move || {
+            let (mut kept, mut buf) = (Vec::new(), [0u8; 8192]);
+            while let Ok(n @ 1..) = s.read(&mut buf) {
+                kept.extend_from_slice(&buf[..n]);
+                if kept.len() > 2 << 20 {
+                    kept.drain(..kept.len() - (1 << 20));
+                }
+            }
+            String::from_utf8_lossy(&kept).into_owned()
+        })
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let cancelled = || "Cancelled".to_string();
+    let mut child = match ctl.spawn(cmd, "Script") {
+        Ok(c) => c,
+        Err(Fail::Cancelled) => return Err(cancelled()),
+        Err(Fail::Msg(m)) => return Err(m),
+    };
+    #[cfg(windows)]
+    let scope = match winjob::Job::new().and_then(|j| j.assign(&child).map(|()| j)) {
+        Ok(j) => j,
+        Err(e) => {
+            ctl.kill_wait(&mut child);
+            return Err(format!("Cannot supervise the script: {e}"));
+        }
+    };
+    let (out, err) = (child.stdout.take().map(drain), child.stderr.take().map(drain));
+    let status = loop {
+        match ctl.try_wait(&mut child) {
+            Ok(Some(s)) => break Ok(s),
+            Ok(None) if ctl.cancelled() => break Err(cancelled()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(30)),
+            Err(e) => break Err(format!("Script: {e}")),
+        }
+    };
+    #[cfg(windows)]
+    drop(scope);
+    if status.is_err() {
+        ctl.kill_wait(&mut child);
+    }
+    // the scope closed every copy of the pipes
+    let said = |t: Option<JoinHandle<String>>| t.and_then(|t| t.join().ok()).unwrap_or_default();
+    let (stdout, stderr) = (said(out), said(err));
+    let status = status?;
+    if ctl.cancelled() {
+        return Err(cancelled());
+    }
+    Ok(probe::Captured { stdout, stderr, code: status.code().unwrap_or(-1) })
 }
 
 /// Writes the rows as a script of the user's own to `path`, which is replaced.
@@ -732,6 +869,8 @@ struct Runner<'a> {
     stages: Stages,
     /// The part of the current stage that a tool's own progress covers.
     span: (f32, f32),
+    /// The source is a script: what reads it.
+    host: Option<Host>,
 }
 
 static TMP_N: AtomicU32 = AtomicU32::new(0);
@@ -814,9 +953,29 @@ impl<'a> Runner<'a> {
     }
 
     fn start(&self, name: &str, exe: &Path, args: &[OsString], flavor: Flavor, stdin: Stdio, stdout: Option<Stdio>) -> R<Proc> {
-        let mut cmd = tools::command(exe);
-        cmd.args(args).current_dir(&self.tmp);
-        self.launch(name, cmd, flavor, stdin, stdout)
+        // the one place a script's source is put in place
+        let host = self.host.as_ref().filter(|h| exe == self.tools.ffmpeg && h.reads(args));
+        let Some(h) = host else {
+            let mut cmd = tools::command(exe);
+            cmd.args(args).current_dir(&self.tmp);
+            return self.launch(name, cmd, flavor, stdin, stdout);
+        };
+        if let Some((args, feeder)) = h.feed(args) {
+            let (r, w) = make_pipe().map_err(|e| Fail::msg(format!("Cannot make a pipe: {e}")))?;
+            let mut cmd = tools::command(exe);
+            cmd.args(args).current_dir(&self.tmp);
+            let mut p = self.launch(name, cmd, flavor, r, stdout)?;
+            let mut f = self.launch("Script", feeder, Flavor::Plain, Stdio::null(), Some(w))?;
+            f.supervise()?;
+            p.feeder = Some(Box::new(f));
+            return Ok(p);
+        }
+        let mut cmd = h.command(args);
+        cmd.current_dir(&self.tmp);
+        let mut p = self.launch(name, cmd, flavor, stdin, stdout)?;
+        p.hosted = h.wrapper().map(Path::to_path_buf);
+        p.supervise()?;
+        Ok(p)
     }
 
     fn launch(&self, name: &str, mut cmd: Command, flavor: Flavor, stdin: Stdio, stdout: Option<Stdio>) -> R<Proc> {
@@ -836,7 +995,22 @@ impl<'a> Runner<'a> {
                 readers.push(reader(o, flavor, tail.clone(), prog.clone()));
             }
         }
-        Ok(Proc { name: name.to_string(), flavor, child, ctl: self.ctl.clone(), tail, prog, readers, status: None })
+        Ok(Proc {
+            name: name.to_string(),
+            flavor,
+            child,
+            ctl: self.ctl.clone(),
+            tail,
+            prog,
+            readers,
+            status: None,
+            hosted: None,
+            feeder: None,
+            enough: None,
+            unwanted: false,
+            #[cfg(windows)]
+            scope: None,
+        })
     }
 
     /// Waits for every process, reporting progress from `procs[main]`; `dur` is the length (s) the
@@ -845,14 +1019,11 @@ impl<'a> Runner<'a> {
         loop {
             let mut all = true;
             for p in procs.iter_mut() {
-                if p.status.is_none() {
-                    match p.ctl.try_wait(&mut p.child) {
-                        Ok(Some(s)) => p.status = Some(s),
-                        Ok(None) => all = false,
-                        Err(e) => {
-                            p.kill();
-                            return Err(Fail::msg(format!("{}: {e}", p.name)));
-                        }
+                match p.ended() {
+                    Ok(e) => all &= e,
+                    Err(e) => {
+                        p.kill();
+                        return Err(e);
                     }
                 }
             }
@@ -873,7 +1044,7 @@ impl<'a> Runner<'a> {
             std::thread::sleep(Duration::from_millis(60));
         }
         for p in procs.iter_mut() {
-            join_readers(&mut p.readers);
+            p.join();
         }
         self.check()
     }
@@ -968,7 +1139,9 @@ impl<'a> Runner<'a> {
         }
         let short = dur > 0.0 && (dur - g.out_us as f64 / 1e6) > 1.0;
         let n = DAMAGED.to_string();
-        if (short || !lock(&decp.tail).is_empty()) && !self.notes.contains(&n) {
+        // the ffmpeg of an .avs also carries what the script prints
+        let said = decp.hosted.is_none() && !lock(&decp.tail).is_empty();
+        if (short || said) && !self.notes.contains(&n) {
             self.notes.push(n);
         }
         Ok(Prog { out_us: g.out_us, fps: g.fps, frames, own_frames: false, dup: g.dup, drop: g.drop, pct: g.pct, warnings: Vec::new() })
@@ -1032,6 +1205,49 @@ impl<'a> Runner<'a> {
             Ok(()) => {
                 let files: Vec<PathBuf> = (0..starts.len()).map(|i| self.tmp.join(name(i))).collect();
                 let sample = |i: usize| Source { path: &files[i], index: 0, info: &plan.info, ten_bit: s.ten_bit, fps: plan.fps };
+                let decs = (0..files.len()).map(|i| sample(i).sample_args(None, frames)).collect();
+                let r = self.search_quality(&sample(0), decs, vo, exe);
+                self.measured(r)
+            }
+            Err(e) => self.measured(Err(Stop::Fail(e))),
+        };
+        for i in 0..starts.len() {
+            let _ = std::fs::remove_file(self.tmp.join(name(i)));
+        }
+        found
+    }
+
+    /// Auto quality on a script: seeking in one runs it again, so every sample is read once into a lossless file that
+    /// the search then reads like a source.
+    fn find_script_quality(&mut self, s: &Source, vo: &VideoOptions, exe: &Path, starts: &[f64]) -> R<Result<i32, String>> {
+        let ff = self.tools.ffmpeg.clone();
+        let name = |i: usize| format!("f{i}.mkv");
+        let frames = quality::sample_frames(s.fps.0 as f64 / s.fps.1 as f64);
+        let notes = self.notes.len();
+        let mut made = Ok(());
+        for (i, t) in starts.iter().enumerate() {
+            self.span = (i as f32 / starts.len() as f32, 1.0 / starts.len() as f32);
+            let dur = frames as f64 * s.fps.1 as f64 / s.fps.0 as f64;
+            made = self.pipeline((&ff, s.sample_args(Some(*t), frames)), None, (&ff, encode::ffv1_args(&name(i))), &name(i), dur).map(|_| ());
+            if made.is_err() {
+                break;
+            }
+        }
+        self.span = WHOLE;
+        self.notes.truncate(notes); // the whole encode judges the source
+        self.begin("Finding quality");
+        let found = match made {
+            Ok(()) => {
+                // what the sample holds needs no filters
+                let info = VideoInfo {
+                    width: s.info.width & !1,
+                    height: s.info.height & !1,
+                    interlaced: false,
+                    color: encode::effective_color(s.info),
+                    ..s.info.clone()
+                };
+                let files: Vec<PathBuf> = (0..starts.len()).map(|i| self.tmp.join(name(i))).collect();
+                let sample = |i: usize| Source { path: &files[i], index: 0, info: &info, ten_bit: s.ten_bit, fps: s.fps };
                 let decs = (0..files.len()).map(|i| sample(i).sample_args(None, frames)).collect();
                 let r = self.search_quality(&sample(0), decs, vo, exe);
                 self.measured(r)
@@ -1287,6 +1503,10 @@ impl<'a> Runner<'a> {
     /// The bytes of the track's packets, the seconds they cover and where the samples for its quality start (empty: no idea).
     fn packets(&mut self, s: &Source, dur: f64) -> Result<(u64, Option<f64>, Vec<f64>), Stop> {
         const LIST: &str = "packets.crc";
+        if self.host.is_some() {
+            // only copying them would run the whole script
+            return Err(Stop::Pictures("a script has no packets".into()));
+        }
         let ff = self.tools.ffmpeg.clone();
         let p = self.run_tool("ffmpeg", &ff, &s.packet_args(LIST), Flavor::Ffmpeg, dur)?;
         let list = self.tmp.join(LIST);
@@ -1478,7 +1698,8 @@ impl<'a> Runner<'a> {
                     args.extend([os(&format!("-c:{k}")), os("srt")]);
                 }
             }
-            args.push(os(&name));
+            // an .avs may leave its ffmpeg in another folder
+            args.push(if self.host.is_some() { self.tmp.join(&name).into_os_string() } else { os(&name) });
             self.begin_hold("Muxing");
             let ff = self.tools.ffmpeg.clone();
             let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, 0.0)?;
@@ -1815,7 +2036,9 @@ impl<'a> Runner<'a> {
                     let dur = if t.duration > 0.0 { t.duration } else { media.duration };
                     let whole = chunk::needs_whole_file(o.video, &vo.extra);
                     // a deinterlacer looks at the pictures before the first one, which a chunk does not have
+                    // every worker would load a script again
                     let scan = engine.is_none()
+                        && self.host.is_none()
                         && o.video != VideoCodec::NvencAv1
                         && !filter::decoded(&v, v.fps.unwrap_or((25, 1)), &o.filters).interlaced
                         && !chunk::one_piece(o.video, &vo.extra)
@@ -1839,8 +2062,8 @@ impl<'a> Runner<'a> {
                     }
                     if o.auto_quality && skip.is_none() {
                         let part = left * (60.0 / (60.0 + dur)) as f32;
-                        if engine.is_some() {
-                            // the samples are filtered first
+                        if engine.is_some() || self.host.is_some() {
+                            // the samples are filtered first (a script's: read first)
                             w.push(part * 0.3);
                             w.push(part * 0.7);
                         } else {
@@ -1950,6 +2173,7 @@ impl<'a> Runner<'a> {
                                 self.begin("Finding quality");
                                 match (&script, &plan) {
                                     (Some(f), Some(p)) => self.find_filtered_quality(&source, f, p, &vo, &exe, &starts)?,
+                                    _ if self.host.is_some() => self.find_script_quality(&source, &vo, &exe, &starts)?,
                                     _ => self.find_quality(&source, &vo, &exe, &starts)?,
                                 }
                             }
@@ -2335,16 +2559,42 @@ fn run_inner(tools: &Tools, job: &Job, o: &Options, taken: &[PathBuf], ctl: &Con
     if !tools.ffmpeg.exists() || !tools.mkvmerge.exists() {
         return Err(Fail::msg("ffmpeg or mkvmerge not found"));
     }
+    let script = files::script_format(&job.media.path).is_some();
+    let copies_video = o.mode == Mode::Extract || o.video == VideoCodec::Copy;
+    if script && copies_video && job.media.tracks.iter().any(|t| t.keep && t.file.is_none() && t.kind == Kind::Video) {
+        return Err(Fail::msg("A script's video cannot be copied: choose a video codec"));
+    }
     let dir = a(&files::out_folder(job, o));
     std::fs::create_dir_all(&dir).map_err(|e| Fail::msg(format!("Cannot create the output folder: {e}")))?;
     let tmp = make_tmp(&dir).map_err(|e| Fail::msg(format!("Cannot make a temporary folder: {e}")))?;
-    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE };
+    let host = match script.then(|| open_script(&tools, job, &tmp, ctl)).transpose() {
+        Ok(h) => h,
+        Err(e) => {
+            remove_tmp(&tmp);
+            return Err(if ctl.cancelled() { Fail::Cancelled } else { Fail::Msg(e) });
+        }
+    };
+    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host };
     let res = match o.mode {
         Mode::Convert => r.convert(taken),
         Mode::Extract => r.extract(),
     };
     remove_tmp(&tmp);
     res
+}
+
+/// What reads the script for a job, once it still gives what was listed.
+fn open_script(tools: &Tools, job: &Job, tmp: &Path, ctl: &Control) -> Result<Host, String> {
+    let host = Host::open(tools, &job.media.path, Some(tmp))?;
+    let now = probe::script_media(&host, ctl)?;
+    let own = |m: &Media| -> Vec<_> {
+        let shape = |v: &VideoInfo| (v.width, v.height, v.fps);
+        m.tracks.iter().filter(|t| t.file.is_none()).map(|t| (t.index, t.kind, t.video.as_ref().map(shape))).collect()
+    };
+    if own(&now) != own(&job.media) || (now.duration - job.media.duration).abs() >= 0.001 {
+        return Err(script::CHANGED.into());
+    }
+    Ok(host)
 }
 
 /// One picture of a source before and after the filters, on the calling thread. Writes nothing next to the source.
@@ -2366,13 +2616,24 @@ fn preview_inner(tools: &Tools, req: &Request, ctl: &Control) -> R<Shown> {
     if !tools.ffmpeg.exists() {
         return Err(Fail::msg("ffmpeg not found"));
     }
+    let script = files::script_format(&req.path).is_some();
+    if script && !script::as_listed(&req.path) {
+        return Err(Fail::msg(script::CHANGED));
+    }
     let tmp = make_tmp(&std::env::temp_dir()).map_err(|e| Fail::msg(format!("Cannot make a temporary folder: {e}")))?;
+    let host = match script.then(|| Host::open(&tools, &req.path, Some(&tmp))).transpose() {
+        Ok(h) => h,
+        Err(e) => {
+            remove_tmp(&tmp);
+            return Err(Fail::Msg(e));
+        }
+    };
     // the runner wants a job and options; the preview reads neither
     let media = Media { path: req.path.clone(), matroska: false, duration: req.duration, start: 0.0, tracks: Vec::new(), attachments: 0, chapters: 0 };
     let job = Job { media, keep_chapters: false, keep_attachments: false };
     let o = Options::default();
     let mut report = |_: String, _: f32, _: f32| {};
-    let mut r = Runner { tools, job: &job, o: &o, ctl, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE };
+    let mut r = Runner { tools, job: &job, o: &o, ctl, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host };
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.preview(req)));
     remove_tmp(&tmp);
     res.unwrap_or_else(|_| Err(Fail::msg("Internal error")))

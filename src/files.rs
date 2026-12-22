@@ -14,6 +14,15 @@ fn ext_of(p: &Path) -> String {
     p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
 
+/// The kind of a script used as a source, from its extension.
+pub fn script_format(p: &Path) -> Option<&'static str> {
+    match ext_of(p).as_str() {
+        "vpy" => Some("vpy"),
+        "avs" => Some("avs"),
+        _ => None,
+    }
+}
+
 /// Natural order: digit runs compare as numbers (ep2 before ep10), the rest ignores case.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
@@ -45,9 +54,10 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     (a.len() - i).cmp(&(b.len() - j))
 }
 
-/// Videos and extras in `paths`; a folder counts one level deep. Everything else is ignored.
-pub fn expand(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let (mut videos, mut extras) = (Vec::new(), Vec::new());
+/// Videos and extras in `paths`; a folder counts one level deep. Everything else is ignored. A script is a program:
+/// it is a video only when named itself, never for being in a folder. The last value counts the scripts left out.
+pub fn expand(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>, usize) {
+    let (mut videos, mut extras, mut scripts) = (Vec::new(), Vec::new(), 0);
     let add = |p: PathBuf, videos: &mut Vec<PathBuf>, extras: &mut Vec<PathBuf>| {
         let e = ext_of(&p);
         let list = if VIDEO_EXT.contains(&e.as_str()) {
@@ -68,13 +78,18 @@ pub fn expand(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
                 .unwrap_or_default();
             files.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
             for f in files {
+                scripts += usize::from(script_format(&f).is_some());
                 add(f, &mut videos, &mut extras);
             }
         } else if p.is_file() {
-            add(p.clone(), &mut videos, &mut extras);
+            if script_format(p).is_none() {
+                add(p.clone(), &mut videos, &mut extras);
+            } else if !videos.contains(p) {
+                videos.push(p.clone());
+            }
         }
     }
-    (videos, extras)
+    (videos, extras, scripts)
 }
 
 fn lower_stem(p: &Path) -> String {

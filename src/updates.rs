@@ -16,6 +16,7 @@ use crate::engine::{
 use crate::model::{Color, Content, VideoCodec};
 use crate::probe;
 use crate::run::Control;
+use crate::script;
 use crate::tools::{self, Tools};
 
 const MARKER: &str = "synmux-tool.txt";
@@ -32,6 +33,9 @@ const TEST_TIME: Duration = Duration::from_secs(5 * 60);
 const FRAMES: usize = 24;
 const NO_GPU: &str = "NVEncC cannot be tested without an NVIDIA GPU";
 const NOT_AVAILABLE: &str = "Tool updates are not available on this system";
+const NO_DEMUXER: &str = "The FFmpeg in use cannot open AviSynth scripts: update it first";
+const NO_AVISYNTH: &str = "AviSynth+ is needed to test BestSource: install it first";
+const ACCENTS: &str = "AviSynth scripts need Synmux's tools in a folder without accents";
 
 /// What the app asks of an ffmpeg.
 const FILTERS: &[&str] = &[
@@ -51,6 +55,8 @@ pub enum Tool {
     SvtAv1,
     Nvencc,
     Qaac,
+    Avisynth,
+    Bestsource,
 }
 
 struct Spec {
@@ -68,7 +74,7 @@ struct Spec {
     gap: u64,
 }
 
-const SPECS: [Spec; 7] = [
+const SPECS: [Spec; 9] = [
     Spec {
         name: "FFmpeg",
         dir: "ffmpeg",
@@ -139,11 +145,46 @@ const SPECS: [Spec; 7] = [
         prefix: "qaac ",
         gap: 7,
     },
+    Spec {
+        name: "AviSynth+",
+        dir: "avisynth",
+        repo: "AviSynth/AviSynthPlus",
+        per_page: 20,
+        tar: &["--strip-components", "2", "*/x64/AviSynth.dll"],
+        probe: "",
+        prefix: "",
+        gap: 7,
+    },
+    Spec {
+        name: "BestSource",
+        dir: "bestsource",
+        repo: "vapoursynth/bestsource",
+        per_page: 20,
+        // named after its version: renamed once unpacked
+        tar: &["BestSource-*.dll"],
+        probe: "",
+        prefix: "",
+        gap: 7,
+    },
 ];
 
 impl Tool {
-    pub const ALL: [Tool; 7] =
-        [Tool::Ffmpeg, Tool::Mkvtoolnix, Tool::X264, Tool::X265, Tool::SvtAv1, Tool::Nvencc, Tool::Qaac];
+    pub const ALL: [Tool; 9] = [
+        Tool::Ffmpeg,
+        Tool::Mkvtoolnix,
+        Tool::X264,
+        Tool::X265,
+        Tool::SvtAv1,
+        Tool::Nvencc,
+        Tool::Qaac,
+        Tool::Avisynth,
+        Tool::Bestsource,
+    ];
+
+    /// A library for script sources: no program to start, no version to read from it, no file of the user's own.
+    fn is_dll(self) -> bool {
+        matches!(self, Tool::Avisynth | Tool::Bestsource)
+    }
 
     pub fn name(self) -> &'static str {
         self.spec().name
@@ -171,6 +212,8 @@ impl Tool {
             Tool::SvtAv1 => vec![&mut tools.svtav1],
             Tool::Nvencc => vec![&mut tools.nvencc],
             Tool::Qaac => vec![&mut tools.qaac],
+            Tool::Avisynth => vec![&mut tools.avisynth],
+            Tool::Bestsource => vec![&mut tools.bestsource],
         }
     }
 
@@ -258,7 +301,7 @@ fn originals(tools: &Tools) -> Tools {
 /// Size and time of the user's own file; "" when a program of the tool is not there.
 fn stamp(tool: Tool, originals: &Tools) -> String {
     let files = tool.files(originals);
-    if !files.iter().all(|p| p.is_file()) {
+    if tool.is_dll() || !files.iter().all(|p| p.is_file()) {
         return String::new();
     }
     let Ok(m) = std::fs::metadata(&files[0]) else { return String::new() };
@@ -516,6 +559,11 @@ fn asset(tool: Tool, name: &str) -> Option<&str> {
         .then_some(""),
         Tool::Nvencc => between("NVEncC_", "_x64.7z").filter(dotted).map(|_| ""),
         Tool::Qaac => between("qaac_", ".zip").filter(dotted).map(|_| ""),
+        Tool::Avisynth => {
+            let (v, day) = between("AviSynthPlus_", "-filesonly.7z")?.split_once('_')?;
+            (number(v).is_some() && digits(day)).then_some(v)
+        }
+        Tool::Bestsource => between("BestSource-R", "-win64-msvc.zip").filter(|v| digits(v)),
         Tool::Mkvtoolnix => None,
     }
 }
@@ -627,7 +675,7 @@ fn cannot(what: &str, e: std::io::Error) -> Error {
 }
 
 /// No links or junctions anywhere below `dir`.
-fn no_links(dir: &Path) -> bool {
+pub(crate) fn no_links(dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else { return false };
     entries.into_iter().all(|e| {
         let Ok(path) = e.map(|e| e.path()) else { return false };
@@ -715,6 +763,26 @@ impl Op<'_> {
         }
     }
 
+    /// Whether it starts; a DLL has nothing to start, so its self-test is run instead.
+    fn starts(&self, tool: Tool, tools: &Tools) -> Result<bool, Error> {
+        if !tool.is_dll() {
+            return Ok(self.probe(tool, &tool.exe(tools))?.1);
+        }
+        let work = new_dir(&self.tmp()?, MARKER, "test")?;
+        match self.test(tool, tools, &work.0.join("tmp")) {
+            Ok(()) => Ok(true),
+            Err(Error::Cancelled) => Err(Error::Cancelled),
+            Err(Error::Failed(_)) => Ok(false),
+        }
+    }
+
+    fn has_avisynth_demuxer(&self, ffmpeg: &Path) -> Result<bool, Error> {
+        let mut c = tools::command(ffmpeg);
+        c.args(["-hide_banner", "-h", "demuxer=avisynth"]);
+        // its exit code is 0 either way
+        Ok(self.ok(c, &self.tmp()?, "ffmpeg", MIN)?.stdout.starts_with("Demuxer "))
+    }
+
     fn fetch(&self, url: &str, work: &Path, to: &Path, max: u64, timeout: Duration) -> Result<(), Error> {
         let mut c = curl(work, to, timeout);
         c.args(["--globoff", "--max-filesize", &max.to_string()]).arg(url);
@@ -775,7 +843,9 @@ impl Op<'_> {
 
     /// A hash per picture (or packet of sound) of `file`, as ffmpeg decodes it; the pictures must be 320x240.
     fn hashes(&self, tools: &Tools, work: &Path, file: &str, video: bool) -> Result<Vec<String>, Error> {
-        self.ffmpeg(tools, work, &["-i", file, "-fps_mode", "passthrough", "-f", "framemd5", "frames.md5"])?;
+        let mut a = if file.ends_with(".avs") { vec!["-f", "avisynth"] } else { Vec::new() };
+        a.extend(["-i", file, "-fps_mode", "passthrough", "-f", "framemd5", "frames.md5"]);
+        self.ffmpeg(tools, work, &a)?;
         let path = work.join("frames.md5");
         let text = std::fs::read_to_string(&path).map_err(|e| Error::Failed(format!("{file} does not decode: {e}")))?;
         let _ = std::fs::remove_file(path);
@@ -796,7 +866,52 @@ impl Op<'_> {
             Tool::SvtAv1 => self.test_encoder(VideoCodec::SvtAv1, &tools.svtav1, tools, work),
             Tool::Nvencc => self.test_encoder(VideoCodec::NvencAv1, &tools.nvencc, tools, work),
             Tool::Qaac => self.test_qaac(tools, work),
+            Tool::Avisynth => self.test_avisynth(tools, work),
+            Tool::Bestsource => self.test_bestsource(tools, work),
         }
+    }
+
+    /// Puts ffmpeg and AviSynth.dll side by side in `work`, which is what opens an .avs; `tools` with that ffmpeg.
+    fn beside(&self, tools: &Tools, work: &Path) -> Result<Tools, Error> {
+        for (from, name) in [(&tools.ffmpeg, "ffmpeg.exe"), (&tools.avisynth, "AviSynth.dll")] {
+            let to = work.join(name);
+            std::fs::hard_link(from, &to)
+                .or_else(|e| if to.exists() { Err(e) } else { std::fs::copy(from, &to).map(drop) })
+                .map_err(|e| cannot("prepare the test", e))?;
+        }
+        let mut linked = tools.clone();
+        linked.ffmpeg = work.join("ffmpeg.exe");
+        Ok(linked)
+    }
+
+    fn test_avisynth(&self, tools: &Tools, work: &Path) -> Result<(), Error> {
+        let tools = self.beside(tools, work)?;
+        let script = format!(
+            "BlankClip(length={FRAMES}, width=320, height=240, pixel_type=\"YV12\", fps=24, audio_rate=0)\nShowFrameNumber()\n"
+        );
+        std::fs::write(work.join("test.avs"), script).map_err(|e| cannot("write the script", e))?;
+        let h = self.hashes(&tools, work, "test.avs", true)?;
+        if h.len() != FRAMES || h.iter().all(|x| *x == h[0]) {
+            return Err(Error::Failed("AviSynth+ does not give the pictures of its script".into()));
+        }
+        Ok(())
+    }
+
+    fn test_bestsource(&self, tools: &Tools, work: &Path) -> Result<(), Error> {
+        let plugin = script::plain(&tools.bestsource).ok_or_else(|| Error::Failed(ACCENTS.into()))?;
+        let tools = self.beside(tools, work)?;
+        self.clip(&tools, work, false, &["-c:v", "ffv1", "clip.mkv"])?;
+        let text = format!("LoadPlugin(\"{plugin}\")\nBSVideoSource(\"clip.mkv\", cachemode=0)\n");
+        std::fs::write(work.join("test.avs"), text).map_err(|e| cannot("write the script", e))?;
+        let (from, to) = (self.hashes(&tools, work, "clip.mkv", true)?, self.hashes(&tools, work, "test.avs", true)?);
+        if from.len() != FRAMES || from != to {
+            return Err(Error::Failed("BestSource does not give the pictures back".into()));
+        }
+        let index = |e: std::fs::DirEntry| e.file_name().to_string_lossy().ends_with(".bsindex");
+        if std::fs::read_dir(work).map_err(|e| cannot("read the test folder", e))?.flatten().any(index) {
+            return Err(Error::Failed("BestSource left an index file".into()));
+        }
+        Ok(())
     }
 
     fn test_encoder(&self, codec: VideoCodec, exe: &Path, tools: &Tools, work: &Path) -> Result<(), Error> {
@@ -987,7 +1102,8 @@ impl Op<'_> {
             return Ok(if used == Use::Nothing { Outcome::NotInstalled } else { Outcome::UpToDate });
         }
         // useless without Apple's DLLs, which cannot be fetched
-        if used == Use::Nothing && tool == Tool::Qaac {
+        // and the libraries for scripts only by their own click
+        if used == Use::Nothing && (tool == Tool::Qaac || (tool.is_dll() && !matches!(kind, Kind::One(_)))) {
             return Ok(Outcome::NotInstalled);
         }
         if has(&dir, tool, &s.current) || (s.current == ORIGINAL && !s.original_stamp.is_empty()) {
@@ -1054,6 +1170,18 @@ impl Op<'_> {
         if tool == Tool::Nvencc && !exists && !self.steps.nvenc() {
             return Err(Why::Pc(NO_GPU.into()));
         }
+        if tool.is_dll() && !self.has_avisynth_demuxer(&in_use.ffmpeg)? {
+            return Err(Why::Pc(NO_DEMUXER.into()));
+        }
+        if tool.is_dll() && script::shared(&in_use.ffmpeg) {
+            return Err(Why::Pc(script::SHARED.into()));
+        }
+        if tool == Tool::Bestsource && !in_use.avisynth.is_file() {
+            return Err(Why::Pc(NO_AVISYNTH.into()));
+        }
+        if tool == Tool::Bestsource && script::plain(&self.root).is_none() {
+            return Err(Why::Pc(ACCENTS.into()));
+        }
         if free_space(&self.root).is_some_and(|n| n < FREE_NEEDED) {
             return Err(Why::Pc("Updating the tools needs 3 GB of free disk space".into()));
         }
@@ -1091,6 +1219,10 @@ impl Op<'_> {
                 || !self.run(tar, &bin, "Unpacking", MIN)?.stdout.contains("liblzma");
             return Err(if pc { Why::Pc(why) } else { Why::Bad(why) });
         }
+        if tool == Tool::Bestsource {
+            // if it is not there, the check below says so
+            let _ = std::fs::rename(bin.join(format!("BestSource-R{}-win64-msvc.dll", c.version)), bin.join("BestSource.dll"));
+        }
         let mut new_tools = in_use.clone();
         tool.set(&mut new_tools, &bin);
         let regular = |p: &PathBuf| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && !reparse(&m));
@@ -1108,14 +1240,20 @@ impl Op<'_> {
         if tool == Tool::Nvencc && !exists {
             self.has_gpu(&new_tools.nvencc)?;
         }
-        let started = Instant::now();
-        let (version, _) = self.probe(tool, &tool.exe(&new_tools))?;
-        if version.as_deref().and_then(number).as_ref() != Some(&c.number) {
-            // nothing read, and nothing from the current one either: the PC's fault
-            let pc = version.is_none()
-                && (started.elapsed() >= MIN || (exists && self.probe(tool, &tool.exe(&in_use))?.0.is_none()));
-            let why = format!("its version reads {}, not {}", version.unwrap_or_else(|| "nothing".into()), c.version);
-            return Err(if pc { Why::Pc(why) } else { Why::Bad(why) });
+        if !tool.is_dll() {
+            let started = Instant::now();
+            let (version, _) = self.probe(tool, &tool.exe(&new_tools))?;
+            if version.as_deref().and_then(number).as_ref() != Some(&c.number) {
+                // nothing read, and nothing from the current one either: the PC's fault
+                let pc = version.is_none()
+                    && (started.elapsed() >= MIN || (exists && self.probe(tool, &tool.exe(&in_use))?.0.is_none()));
+                let why = format!("its version reads {}, not {}", version.unwrap_or_else(|| "nothing".into()), c.version);
+                return Err(if pc { Why::Pc(why) } else { Why::Bad(why) });
+            }
+        }
+        // asked of a new one only: the one in use may be the user's own
+        if tool == Tool::Ffmpeg && !self.has_avisynth_demuxer(&new_tools.ffmpeg)? {
+            return Err(Why::Bad("it cannot open AviSynth scripts".into()));
         }
         match self.test(tool, &new_tools, &tmp.join("new")) {
             Ok(()) => {}
@@ -1138,7 +1276,7 @@ impl Op<'_> {
 
         stage("Finishing", 0.95);
         // a current one that does not start is not something to go back to
-        let keep = exists && self.probe(tool, &tool.exe(&in_use))?.1;
+        let keep = exists && self.starts(tool, &in_use)?;
         // a scanner may hold a new file for a moment
         let mut tries = 0;
         while let Err(e) = std::fs::remove_dir_all(&tmp) {
@@ -1184,18 +1322,16 @@ impl Op<'_> {
         if to == used.id() {
             return Ok(());
         }
-        let exe = match to.as_str() {
-            ORIGINAL => tool.exe(&self.originals),
-            id => {
-                let mut t = self.originals.clone();
-                tool.set(&mut t, &dir.join(id).join("bin"));
-                tool.exe(&t)
-            }
-        };
-        if !self.probe(tool, &exe)?.1 {
+        let in_use = overlay(self.originals.clone());
+        let mut back = in_use.clone();
+        match to.as_str() {
+            ORIGINAL => tool.exes(&mut back).into_iter().zip(tool.files(&self.originals)).for_each(|(p, own)| *p = own),
+            id => tool.set(&mut back, &dir.join(id).join("bin")),
+        }
+        if !self.starts(tool, &back)? {
             return Err(Error::Failed(format!("The {name} to go back to does not start")));
         }
-        let keep = used != Use::Nothing && self.probe(tool, &tool.exe(&overlay(self.originals.clone())))?.1;
+        let keep = used != Use::Nothing && self.starts(tool, &in_use)?;
         if let Use::Update(id) = &used {
             s.skip = passed(&dir, id, "sha256");
         }
