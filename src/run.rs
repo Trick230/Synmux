@@ -122,7 +122,7 @@ impl Control {
     }
 
     /// try_wait under the lock, so a pid leaves the list before cancel() could see it reused.
-    fn try_wait(&self, child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
+    pub(crate) fn try_wait(&self, child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
         #[allow(unused_mut, unused_variables)]
         let mut g = self.lock();
         let r = child.try_wait();
@@ -134,7 +134,7 @@ impl Control {
     }
 
     /// Kills and reaps a child under the lock, for the same reason.
-    fn kill_wait(&self, child: &mut Child) {
+    pub(crate) fn kill_wait(&self, child: &mut Child) {
         #[allow(unused_mut, unused_variables)]
         let mut g = self.lock();
         let _ = child.kill();
@@ -149,7 +149,7 @@ impl Control {
 
     /// Checks the flag, starts the child and puts it in the job, all under the lock. `cmd` is dropped here, so
     /// the parent's copies of the pipe ends are closed and EOF can come.
-    fn spawn(&self, mut cmd: Command, name: &str) -> Result<Child, Fail> {
+    pub(crate) fn spawn(&self, mut cmd: Command, name: &str) -> Result<Child, Fail> {
         #[allow(unused_mut)]
         let mut g = self.lock();
         if g.cancelled {
@@ -178,7 +178,7 @@ impl Control {
 }
 
 #[derive(Debug)]
-enum Fail {
+pub(crate) enum Fail {
     Cancelled,
     Msg(String),
 }

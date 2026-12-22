@@ -14,6 +14,7 @@ encoder is driven, the notes a job can show, and the test suite.
 - [MKV and MP4](#mkv-and-mp4)
 - [Notes and errors](#notes-and-errors)
 - [Keyboard](#keyboard)
+- [Filter engine](#filter-engine)
 - [Settings and environment](#settings-and-environment)
 - [Testing](#testing)
 
@@ -188,6 +189,63 @@ A finished job can carry a note about what was changed or left out.
 | Dropdowns | Enter, Space or Down open; Up and Down choose; Escape closes |
 | Number fields, radio buttons | Arrow keys |
 
+## Filter engine
+
+The Filters row appears in Convert mode, on Windows only. It installs an isolated Python 3.14 with
+VapourSynth and filter plugins into `<tools folder>/filters`. Nothing is installed in or changed on
+the system. Conversions do not use the engine yet: filters come in a later version.
+
+**Requirements**
+
+- Windows x64.
+- The Microsoft Visual C++ x64 runtime; the install stops with a message when it is missing.
+- FFmpeg in the tools folder: the self-test uses it.
+- About 440 MB downloaded and 1 GB on disk, with 3 GB free on the drive of the engine folder.
+- A tools folder path of at most 100 characters.
+
+**Install**
+
+Nothing is downloaded until **Install** is clicked. Then:
+
+- Python comes from python.org, as the embeddable amd64 zip.
+- pip and the packages come from PyPI. Packages are resolved with a dry run, and only those
+  published at least 3 days earlier are used. They are installed with the SHA-256 hashes PyPI lists.
+- `vapoursynth-vszip` is held below version 25 until vsjetpack supports it.
+- Every download is checked against its published SHA-256 before it is used.
+- The engine is built in a new folder and must pass a self-test. Only then does it become the
+  engine in use. The previous one is kept.
+
+**Updates**
+
+With **Update automatically** on (the default, setting `auto_update=1`), Synmux looks for updates
+at start and when a run ends, at most once a day, and never during a run. An automatic check never
+does the first install, and **Start** cancels a check that is running.
+
+- **Update** installs the newest engine at once. It also retries a version that an automatic check
+  skipped.
+- **Go back** returns to the previous engine. The engine left behind is not installed again by the
+  automatic check.
+- A failed update leaves the current engine in place. Automatic attempts then wait 7 days.
+- A version whose self-test failed is not retried by the automatic check.
+
+To stop the automatic check, clear **Update automatically** in the Filters row, or set
+`auto_update=0` in the settings file.
+
+**Network**
+
+The engine contacts python.org and PyPI only, with the system's `curl.exe` and with pip. Behind a
+proxy set `HTTPS_PROXY`. No video or file name is sent.
+
+**Messages**
+
+| Message | Meaning |
+| --- | --- |
+| The filter engine needs 3 GB of free disk space | Free space on the drive of the engine folder is short |
+| The Microsoft Visual C++ x64 runtime is needed | Install it, then try again |
+| The tools folder path is longer than 100 characters | Move the tools folder to a shorter path |
+| ffmpeg not found: it is needed to test the engine | Put FFmpeg in the tools folder |
+| Behind a proxy, set HTTPS_PROXY | Added to a failed download message; set the variable and try again |
+
 ## Settings and environment
 
 The options are saved when the window closes, as a `key=value` text file. Unknown keys and invalid
@@ -199,6 +257,7 @@ values fall back to the defaults.
 | `SYNMUX_SETTINGS` | Settings file to use, instead of `%APPDATA%\Synmux\settings.txt` |
 | `SYNMUX_SCHEME` | `light` or `dark`; otherwise the system's theme |
 | `SYNMUX_TOOLCHAIN` | Build only: the toolchain folder used by `build.ps1` |
+| `HTTPS_PROXY` | Read by `curl.exe` and pip, for the filter engine's downloads behind a proxy |
 
 ## Testing
 
@@ -206,6 +265,8 @@ values fall back to the defaults.
 ./build.ps1 test                        # everything
 ./build.ps1 test --test pipeline        # end to end, with the real tools
 ./build.ps1 test --test pipeline -- --ignored --nocapture   # GPU and speed measurements
+./build.ps1 test --test engine          # filter engine, with fake tools and no network
+./build.ps1 test --test engine -- --ignored --nocapture     # real install, about 440 MB download
 ```
 
 The pipeline tests generate their own clips with FFmpeg and need the tools in place. A test whose

@@ -36,7 +36,7 @@ Windows is the tested platform. The Linux code paths exist but have never been b
 | --- | --- |
 | NVENC AV1, 1500-frame 1080p test pattern, RTX 4060, 24 threads | ~400 fps end to end (decode alone ~2390 fps); measured at 36a5baa with the older, lighter settings, not re-measured with the average cap |
 | A/V onset of a test beep, Opus and AAC, MKV and MP4, audio starting 0.5 s late | within 0.1 ms of the source (measured at 36a5baa) |
-| Tests passing | lib 59, bin 41; pipeline 62 passed (plus `nvenc_auto_quality_is_capped`, run by hand: NVENC, synthetic clip) |
+| Tests passing | lib 70, bin 42, engine 14; pipeline 62 passed (plus `nvenc_auto_quality_is_capped`, run by hand: NVENC, synthetic clip) |
 
 Method: the NVENC job is the ignored `nvenc_throughput_over_the_pipe` test in `tests/pipeline.rs`, two interleaved runs; the onset cases are the `late_audio_*` tests, using generated clips with a 1 kHz beep.
 
@@ -65,7 +65,8 @@ tools/
 ├── Video/Av1/SvtAv1EncApp.exe
 ├── Video/NVEncC/NVEncC64.exe
 ├── Audio/qaac/qaac64.exe
-└── Audio/opus/opusenc.exe
+├── Audio/opus/opusenc.exe
+└── filters/                 the optional filter engine, installed from the Filters row
 ```
 
 An encoder that is missing only disables its own choice. ffprobe is not needed.
@@ -87,6 +88,8 @@ Start the app with `build/app/synmux.exe`, add sources, choose the options, and 
 
 Each source can pick its tracks, chapters and attachments. External audio and subtitle files whose names match the source are attached automatically, with the language taken from the file name.
 
+Convert mode has a **Filters** row for the optional filter engine. **Install** sets up Python 3.14, VapourSynth and filter plugins in `<tools folder>/filters`, separate from the rest of the system (about 440 MB downloaded, 1 GB on disk). It needs Windows x64, the Microsoft Visual C++ x64 runtime and FFmpeg. Conversions do not use the engine yet: filters come in a later version. Details: [Filter engine](docs/GUIDE.md#filter-engine).
+
 The settings are kept in `%APPDATA%\Synmux\settings.txt`. Everything else, with exact limits, file names and environment variables: **[docs/GUIDE.md](docs/GUIDE.md)**.
 
 ## How it works
@@ -99,27 +102,32 @@ The settings are kept in `%APPDATA%\Synmux\settings.txt`. Everything else, with 
 
 ## Security and data
 
-- Nothing is sent over the network by the app: its dependencies have no HTTP client, and every encoder runs locally.
-- Tools are never bundled: the user supplies them, and the app runs only the files it finds in the lookup order above.
+- The conversions make no network connection: every encoder runs locally.
+- The filter engine is the one exception. Install, and the automatic check (on by default), contact python.org and PyPI only; behind a proxy, set `HTTPS_PROXY`. No video or file name is sent. Switch the check off with **Update automatically** in the Filters row.
+- Tools are never bundled: the user supplies them, and the app runs only the files it finds in the lookup order above. Filter engine packages are downloaded, never bundled, and each download is checked against its published SHA-256.
 - `build/` (build output) and `runtime/` (your tools) are git-ignored and are never committed.
 
 ## Development
 
 ```pwsh
 ./build.ps1 check                       # cargo check
-./build.ps1 test                        # all tests (lib, bin, pipeline)
+./build.ps1 test                        # all tests (lib, bin, pipeline, engine)
 ./build.ps1 test --test pipeline        # the pipeline tests, with the real tools
+./build.ps1 test --test engine          # the filter engine, with fake tools
 ```
 
 | Path | Contents |
 | --- | --- |
 | `src/model.rs`, `probe.rs`, `encode.rs`, `run.rs`, `files.rs`, `tools.rs` | Engine (library): options, probing, encoder arguments, the job runner, file naming, tool lookup |
+| `src/engine.rs` | Filter engine (library): install, checks, self-test and rollback of its own Python folder |
 | `src/main.rs`, `window.rs`, `window/`, `widgets/`, `editor.rs`, `queue.rs`, `theme.rs`, `settings.rs` | Window: the GPUI front end, lists, widgets, themes, settings file |
 | `tests/pipeline.rs` | End-to-end tests with the real tools on generated clips |
+| `tests/engine.rs` | Filter engine tests with fake tools and no network; the real install is ignored by default |
 
 ## Limitations
 
 - Linux is untested: the code is there, but it has never been built or run.
+- The filter engine is not used by conversions yet.
 - Attachments of a source that mkvmerge cannot read (WMV, for example) are left out, with a note.
 - Picture subtitles (PGS, VobSub, DVB) and attachments are dropped for MP4.
 - There is no detailed media info view (the equivalent of ffprobe output).

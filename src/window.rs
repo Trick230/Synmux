@@ -20,8 +20,10 @@ use crate::queue;
 use crate::settings;
 use crate::theme::{self, Theme};
 use crate::widgets::{self, TextBox, TextBoxEvent};
+use filters::Filters;
 use worker::{shutdown, work};
 
+mod filters;
 mod text;
 mod view;
 mod worker;
@@ -58,6 +60,15 @@ struct RunHandle {
 /// The run that is live or was the last one: the window, the logoff hook and the code after run() share it.
 type Slot = Arc<Mutex<Option<RunHandle>>>;
 
+/// Sets a worker's `finished` on any exit, a panic included.
+struct Done(Arc<AtomicBool>);
+
+impl Drop for Done {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Something to read in the background; it waits its turn in `MainWindow::work`.
 enum Work {
     Video { id: u64, path: PathBuf },
@@ -89,6 +100,7 @@ struct MainWindow {
     message: String,
     slot: Slot,
     running: bool,
+    filters: Filters,
     sig: u64, // what the list looked like when the window last changed because of the worker
     poll: Option<Task<()>>, // dropping it stops the polling
     focus: FocusHandle,
@@ -112,7 +124,7 @@ fn running(e: &Entry) -> bool {
 }
 
 impl MainWindow {
-    fn new(options: Options, tools: Tools, slot: Slot, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(options: Options, tools: Tools, slot: Slot, engine_slot: Slot, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let list_focus = cx.focus_handle().tab_stop(true);
@@ -140,7 +152,9 @@ impl MainWindow {
                 }
             }),
         ];
+        let filters = Filters::new(&tools, engine_slot);
         MainWindow {
+            filters,
             missing: tools.missing(),
             blocked: !tools.missing_required().is_empty(),
             tools,
@@ -189,7 +203,7 @@ impl MainWindow {
     }
 
     fn can_start(&self) -> bool {
-        !self.running && !self.blocked && !self.busy() && self.todo() > 0
+        !self.running && !self.blocked && !self.busy() && !self.filters.clicked() && self.todo() > 0
     }
 
     // ---- adding and reading
@@ -519,19 +533,14 @@ impl MainWindow {
                 l[i].in_run = true;
             }
         }
+        // only an automatic check can be live here: it makes way, without being waited for
+        self.filters.cancel();
         self.message.clear();
         let control = Control::new();
         let finished = Arc::new(AtomicBool::new(false));
         *self.slot.lock().unwrap() = Some(RunHandle { control: control.clone(), finished: finished.clone() });
         let (list, tools, options) = (self.list.clone(), self.tools.clone(), self.options.clone());
         std::thread::spawn(move || {
-            // set on any exit, a panic included
-            struct Done(Arc<AtomicBool>);
-            impl Drop for Done {
-                fn drop(&mut self) {
-                    self.0.store(true, Ordering::SeqCst);
-                }
-            }
             let _done = Done(finished);
             work(&list, &tools, &options, &control);
         });
@@ -585,6 +594,7 @@ impl MainWindow {
         let sig = self.signature();
         if over {
             self.running = false;
+            self.auto_check(cx);
         }
         if over || sig != self.sig {
             self.sig = sig;
@@ -618,6 +628,8 @@ pub fn run(hidden: bool) {
     let tools = Tools::find();
     let slot: Slot = Arc::default();
     let after = slot.clone();
+    let engine_slot: Slot = Arc::default();
+    let engine_after = engine_slot.clone();
     application().run(move |cx: &mut App| {
         cx.bind_keys([KeyBinding::new("tab", Tab, None), KeyBinding::new("shift-tab", TabPrev, None)]);
         widgets::bind_keys(cx);
@@ -646,7 +658,8 @@ pub fn run(hidden: bool) {
                         crate::winapi::move_off(window);
                     }
                 }
-                let view = cx.new(|cx| MainWindow::new(options, tools, slot.clone(), window, cx));
+                let view = cx.new(|cx| MainWindow::new(options, tools, slot.clone(), engine_slot.clone(), window, cx));
+                view.update(cx, |t, cx| t.auto_check(cx));
                 // the options are saved when the window is asked to close, and a live run is stopped
                 // (the code after run() waits for it)
                 let saved = view.clone();
@@ -654,6 +667,8 @@ pub fn run(hidden: bool) {
                     saved.update(cx, |t, _| {
                         t.save();
                         t.cancel();
+                        t.filters.closing = true;
+                        t.filters.cancel();
                     });
                     true
                 });
@@ -663,7 +678,10 @@ pub fn run(hidden: bool) {
                 cx.on_app_quit(move |cx| {
                     if !cx.windows().is_empty() {
                         quit_view.read(cx).save();
+                        // cancelled first, so both stop at once
+                        quit_view.read(cx).filters.cancel();
                         shutdown(&quit_slot, Duration::from_secs(3));
+                        shutdown(&engine_slot, Duration::from_secs(3));
                     }
                     async {}
                 })
@@ -710,6 +728,7 @@ pub fn run(hidden: bool) {
     });
     // closing the window while a run is live stops it too, and waits for its temp files to go
     shutdown(&after, Duration::from_secs(10));
+    shutdown(&engine_after, Duration::from_secs(10));
     if FAILED.load(Ordering::Relaxed) {
         std::process::exit(1);
     }
