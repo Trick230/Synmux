@@ -9,8 +9,9 @@ use std::sync::{Mutex, MutexGuard};
 
 use synmux::engine::Engine;
 use synmux::model::*;
+use synmux::preview::{Request, Shown};
 use synmux::probe;
-use synmux::run::{place, run_job, Control};
+use synmux::run::{place, preview, run_job, Control};
 use synmux::tools::Tools;
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -1597,4 +1598,116 @@ fn a_turned_clip_is_resized_as_it_is_seen() {
     let v = video_of(&c, &out);
     assert_eq!((v.width, v.height), (406, 540));
     assert_eq!(frames_of(&c, &out), 24);
+}
+
+// ------------------------------------------------------------------ preview
+
+fn request(c: &Ctx, src: &Path, filters: Filters, frame: u64) -> Request {
+    let m = job(c, src).media;
+    let t = &m.tracks[0];
+    let duration = if t.duration > 0.0 { t.duration } else { m.duration };
+    let video = t.video.clone().unwrap();
+    Request { path: src.to_path_buf(), index: t.index, video, duration, filters, ten_bit: false, frame, crop: None, before: true }
+}
+
+/// Runs a preview and checks that its temporary folder went with it.
+fn previewed(c: &Ctx, r: &Request, ctl: &Control) -> Result<Shown, synmux::preview::Error> {
+    let shown = preview(&c.t, r, ctl);
+    let ours = format!(".synmux-{}-", std::process::id());
+    let left: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&ours))
+        .collect();
+    assert!(left.is_empty(), "temp folder left behind: {left:?}");
+    shown
+}
+
+fn shown(c: &Ctx, r: &Request) -> Shown {
+    previewed(c, r, &Control::new()).unwrap_or_else(|e| panic!("preview: {e:?}"))
+}
+
+const PREVIEW_CLIP: &str = "testsrc2=size=320x180:rate=24000/1001:duration=2";
+
+#[test]
+fn a_preview_without_filters_shows_the_same_twice() {
+    let Some(c) = ctx("preview_plain", &[]) else { return };
+    let src = filter_clip(&c, PREVIEW_CLIP, &[]);
+    // the first picture, one in the middle and the last
+    for frame in [0, 30, 47] {
+        let s = shown(&c, &request(&c, &src, Filters::default(), frame));
+        let before = s.before.unwrap();
+        assert_eq!((before.width, before.height, before.bgra.len()), (320, 180, 320 * 180 * 4));
+        assert_eq!((s.after.width, s.after.height, s.kept), (320, 180, [0; 4]));
+        assert!(before.bgra == s.after.bgra, "picture {frame} differs");
+    }
+    let mut r = request(&c, &src, Filters::default(), 30);
+    let one = shown(&c, &r).after.bgra;
+    r.frame = 31;
+    r.before = false;
+    let next = shown(&c, &r);
+    assert!(next.before.is_none() && next.after.bgra != one);
+}
+
+#[test]
+fn a_preview_of_a_late_video_shows_the_same_twice() {
+    let Some(c) = ctx("preview_late", &[]) else { return };
+    let video = filter_clip(&c, PREVIEW_CLIP, &["-qp", "0"]);
+    let src = c.dir.join("late.mkv");
+    // the audio starts the file, the video half a picture later; only a stream copy keeps that offset
+    ff(&c.t, &[&"-itsoffset", &"0.021", &"-i", &video, &"-f", &"lavfi", &"-i", &"sine=duration=2", &"-map", &"0:v", &"-map", &"1:a",
+        &"-c:v", &"copy", &"-c:a", &"flac", &src]);
+    let s = shown(&c, &request(&c, &src, Filters::default(), 30));
+    assert!(s.before.unwrap().bgra == s.after.bgra, "before and after are different pictures");
+}
+
+#[test]
+fn a_preview_past_the_end_says_so() {
+    let Some(c) = ctx("preview_end", &[]) else { return };
+    let src = filter_clip(&c, PREVIEW_CLIP, &[]);
+    let none = synmux::preview::Error::Failed("No picture at this position".into());
+    let mut r = request(&c, &src, Filters::default(), 48);
+    assert_eq!(previewed(&c, &r, &Control::new()).err(), Some(none));
+    // a length that promises more than the track holds
+    r.duration = 10.0;
+    for frame in [50, 100] {
+        r.frame = frame;
+        let e = previewed(&c, &r, &Control::new()).err();
+        assert_eq!(e, Some(synmux::preview::Error::Failed("No picture at this position".into())), "{frame}");
+    }
+}
+
+#[test]
+fn a_filtered_preview_past_the_end_says_so() {
+    let Some(c) = filter_ctx("preview_end_filtered") else { return };
+    let src = filter_clip(&c, PREVIEW_CLIP, &[]);
+    let mut r = request(&c, &src, Filters { crop: Crop::Custom, crop_px: [2, 2, 2, 2], ..Filters::default() }, 100);
+    r.duration = 10.0;
+    let e = previewed(&c, &r, &Control::new()).err();
+    assert_eq!(e, Some(synmux::preview::Error::Failed("No picture at this position".into())));
+}
+
+#[test]
+fn a_cancelled_preview_is_not_a_failure() {
+    let Some(c) = ctx("preview_cancel", &[]) else { return };
+    let src = filter_clip(&c, PREVIEW_CLIP, &[]);
+    let ctl = Control::new();
+    ctl.cancel();
+    let e = previewed(&c, &request(&c, &src, Filters::default(), 10), &ctl).err();
+    assert_eq!(e, Some(synmux::preview::Error::Cancelled));
+}
+
+#[test]
+fn a_preview_shows_what_the_filters_do() {
+    let Some(c) = filter_ctx("preview_filters") else { return };
+    let src = filter_clip(&c, &format!("{PREVIEW_CLIP},noise=alls=4:allf=t"), &[]);
+    let crop = Filters { crop: Crop::Custom, crop_px: [2, 10, 4, 20], ..Default::default() };
+    let s = shown(&c, &request(&c, &src, crop, 20));
+    assert_eq!((s.after.width, s.after.height, s.kept), (314, 150, [2, 10, 4, 20]));
+    let denoise = Filters { denoise: Denoise::Nlmeans, denoise_strength: 20, ..Default::default() };
+    for frame in [20, 47] {
+        let s = shown(&c, &request(&c, &src, denoise.clone(), frame));
+        assert_eq!((s.after.width, s.after.height), (320, 180));
+        assert!(s.after.bgra != s.before.unwrap().bgra, "picture {frame} is not denoised");
+    }
 }

@@ -28,11 +28,17 @@ pub struct Btn {
     enabled: bool,
     primary: bool,
     on_click: Option<OnClick>,
+    min_width: Option<f32>,
 }
 
 impl Btn {
     pub fn new(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Self {
-        Btn { id: id.into(), text: text.into(), enabled: true, primary: false, on_click: None }
+        Btn { id: id.into(), text: text.into(), enabled: true, primary: false, on_click: None, min_width: None }
+    }
+
+    pub fn min_width(mut self, width: f32) -> Self {
+        self.min_width = Some(width);
+        self
     }
 
     pub fn enabled(mut self, enabled: bool) -> Self {
@@ -54,7 +60,7 @@ impl Btn {
 impl RenderOnce for Btn {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = theme::colors(cx);
-        let Btn { id, text, enabled, primary, on_click } = self;
+        let Btn { id, text, enabled, primary, on_click, min_width } = self;
         let focus = focus_of(&id, None, enabled, window, cx);
         let ring = enabled && focus.is_focused(window) && super::keyboard(cx);
         let press = move |window: &mut Window, cx: &mut App| {
@@ -70,7 +76,7 @@ impl RenderOnce for Btn {
             .relative()
             .flex_none()
             .h(px(30.))
-            .min_w(px(if primary { 96. } else { 80. }))
+            .min_w(px(min_width.unwrap_or(if primary { 96. } else { 80. })))
             .px(px(12.))
             .rounded(px(4.))
             .flex()

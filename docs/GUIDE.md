@@ -15,6 +15,7 @@ encoder is driven, the notes a job can show, and the test suite.
 - [Notes and errors](#notes-and-errors)
 - [Keyboard](#keyboard)
 - [Video filters](#video-filters)
+- [Preview](#preview)
 - [Filter engine](#filter-engine)
 - [Settings and environment](#settings-and-environment)
 - [Testing](#testing)
@@ -260,6 +261,33 @@ a conversion much slower: BM3D is by far the slowest, and several filters togeth
 | Filters: input: the decoder gives WxH instead of WxH | The decoder's picture size is not the probed one. The job fails |
 | Automatic crop skipped: the length is unknown | No crop detection; the picture is not cropped |
 | Inverse telecine skipped: the source is not 29.97 fps | The deinterlacing is left out for this source |
+| No filters on: both are the same | No filter is on, so the before and after pictures are identical (preview status line) |
+| No picture at this position | The position is past the last picture, or the decoder gave none there (preview) |
+
+## Preview
+
+In Convert mode, with a video encoder other than Copy, **Preview...** beside **Show filters** opens a
+second window with one picture of the selected source, before and after the filters. It is disabled
+while a job runs. Without a selected video that is re-encoded, the window says so. Dolby Vision
+profile 5 is refused, as in a conversion.
+
+The window follows the options of the main window: after a change, the picture is made again 0.25 s
+after the last change. One picture typically takes about 0.4 to 1.4 s at 1080p on an RTX 4060
+(synthetic clips). This is not real-time playback.
+
+- **Views:** Split (a draggable divider, before on the left), Before or After.
+- **Zoom:** Fit, 100% or 200%; drag to pan. At 100% each row of the after picture takes one screen
+  pixel row, and with a resize the before picture is scaled to match.
+- **Position:** the seek bar, **-1 s**, **<**, **>** and **+1 s**. Left and Right move one picture,
+  Shift+Left and Shift+Right one second, Space swaps before and after. After Tab, Space presses the
+  focused button.
+- **While converting:** the window says "Paused while converting". **Start** cancels a preview in
+  progress.
+- **Scope:** it shows the effect of the filters only, not the encoder's loss. Grain and placebo
+  deband are random, so their exact pattern differs from the conversion. BM3D can differ by about 1
+  level in 1023. With inverse telecine, the after picture is the one nearest in time.
+- **Files:** temporary files go to the system temp folder and are always removed; nothing is written
+  next to the source.
 
 ## Filter engine
 

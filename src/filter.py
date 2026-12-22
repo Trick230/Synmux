@@ -187,13 +187,14 @@ def main():
     opt = options(sys.argv[1:])
     step = "input"
     src = Input(sys.stdin.buffer)
+    src.read()
     planned = opt("source")  # WxH, what the sizes were worked out from
     if planned and planned != f"{src.w}x{src.h}":
         raise RuntimeError(f"the decoder gives {src.w}x{src.h} instead of {planned}")
     clip = graph(src, opt)
     want = opt("expect")  # WxH@num:den, what the encoder is told
     got = f"{clip.width}x{clip.height}@{clip.fps.numerator}:{clip.fps.denominator}"
-    if want and want != got:
+    if want and want != got and src.end != 0:  # a header with no picture after it may lie
         raise RuntimeError(f"the filters give {got} instead of {want}")
     step = "filters"
     np, out = src.np, sys.stdout.buffer
@@ -209,9 +210,6 @@ def main():
     send(f"YUV4MPEG2 W{clip.width} H{clip.height} F{clip.fps.numerator}:{clip.fps.denominator} Ip A{aspect} C{chroma}\n".encode())
     ratio = clip.fps / src.num * src.den
     n, start, last = 0, time.monotonic(), 0.0
-    with src.lock:
-        if src.end is None and src.next == 0:
-            src.read()
     if src.end == 0:
         raise BadInput(src.error or "no picture arrived")
     for f in clip.frames(prefetch=int(opt("ahead", 16)), backlog=32, close=True):

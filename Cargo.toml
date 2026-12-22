@@ -21,6 +21,8 @@ unicode-segmentation = "1"
 rfd = { version = "=0.18.0", default-features = false }
 # mkvmerge -J output and the mkvmerge @option file
 serde_json = "1"
+# the preview's pictures, as gpui takes them (already in Cargo.lock, through gpui)
+image = { version = "0.25", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"

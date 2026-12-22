@@ -5,6 +5,7 @@ pub mod engine;
 pub mod files;
 pub mod filter;
 pub mod model;
+pub mod preview;
 pub mod probe;
 pub mod quality;
 pub mod run;

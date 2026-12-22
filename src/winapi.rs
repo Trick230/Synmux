@@ -9,6 +9,11 @@ fn hwnd(window: &Window) -> Option<HWND> {
     Some(h.hwnd.get() as _)
 }
 
+/// The handle as a number, for whoever takes the screenshot.
+pub fn number(window: &Window) -> Option<usize> {
+    hwnd(window).map(|h| h as usize)
+}
+
 /// What the title bar's X does: WM_CLOSE to the window itself.
 pub fn post_close(window: &Window) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};

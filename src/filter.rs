@@ -11,6 +11,8 @@ pub struct Plan {
     pub args: Vec<String>,
     /// What ffmpeg is told about the source.
     pub decoded: VideoInfo,
+    /// Left, top, right, bottom taken off by the crop, in source pixels.
+    pub kept: [u32; 4],
 }
 
 /// Inverse telecine only undoes a 29.97 fps source's pulldown.
@@ -147,7 +149,8 @@ pub fn plan(v: &VideoInfo, fps: (u32, u32), f: &Filters, crop: Option<[u32; 4]>,
     }
     arg("source", format!("{w}x{h}"));
     arg("expect", format!("{width}x{height}@{}:{}", out_fps.0, out_fps.1));
-    Ok(Plan { info, fps: out_fps, args, decoded: decoded(v, fps, f) })
+    let kept = if cropped { [left, top, right, bottom] } else { [0; 4] };
+    Ok(Plan { info, fps: out_fps, args, decoded: decoded(v, fps, f), kept })
 }
 
 /// The last x, y, w, h that cropdetect wrote.

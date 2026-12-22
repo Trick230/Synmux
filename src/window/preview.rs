@@ -1,0 +1,858 @@
+// The preview's window: one picture of the selected source before and after the filters. It follows the main
+// window's options; the picture is made on its own thread, one at a time.
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gpui::{
+    canvas, div, fill, point, prelude::*, px, relative, rgb, size, App, Bounds, ContentMask, Context, Corners, Entity, FocusHandle, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, DispatchPhase, Pixels, Point, Render, RenderImage, SharedString,
+    Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowOptions,
+};
+use synmux::filter;
+use synmux::model::{Deint, Kind, Mode, VideoCodec};
+use synmux::preview::{self, Error, Picture, Request, Shown};
+use synmux::run::{self, Control};
+use synmux::tools::Tools;
+
+use super::{Done, MainWindow, RunHandle, Slot, Tab, TabPrev};
+use crate::theme::{self, Theme};
+use crate::widgets::{self, Btn};
+
+/// A change waits this long before a new picture is asked for.
+const PAUSE: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum View {
+    Split,
+    Before,
+    After,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Zoom {
+    Fit,
+    One,
+    Two,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+/// Where the pictures go, from the area's corner, and the pan that is in force.
+struct Place {
+    canvas: Rect,
+    after: Rect,
+    pan: (f32, f32),
+}
+
+/// One direction: centred when it fits, else panned without leaving the area.
+fn axis(area: f32, len: f32, pan: f32) -> (f32, f32) {
+    let centre = (area - len) / 2.;
+    if len <= area {
+        return (centre, 0.);
+    }
+    let at = (centre + pan).clamp(area - len, 0.);
+    (at, at - centre)
+}
+
+/// The canvas is the whole source picture at its display aspect; the after picture lies inside it, `kept`
+/// taken off each side. `scale`: device pixels per logical one.
+fn place(
+    area: (f32, f32),
+    scale: f32,
+    source: (u32, u32),
+    dar: Option<(u32, u32)>,
+    kept: [u32; 4],
+    after: (u32, u32),
+    zoom: Zoom,
+    pan: (f32, f32),
+) -> Place {
+    let (sw, sh) = (source.0.max(1) as f32, source.1.max(1) as f32);
+    let [left, top, right, bottom] = kept.map(|n| n as f32);
+    let aspect = dar.map_or(sw / sh, |(n, d)| n as f32 / d.max(1) as f32);
+    let (fx, fy) = (((sw - left - right) / sw).max(0.001), ((sh - top - bottom) / sh).max(0.001));
+    // a row of the after picture on a row of the screen
+    let full = after.1 as f32 / scale / fy;
+    let h = match zoom {
+        Zoom::Fit => full.min(area.1).min(area.0 / aspect),
+        Zoom::One => full,
+        Zoom::Two => full * 2.,
+    };
+    let w = h * aspect;
+    let ((x, pan_x), (y, pan_y)) = (axis(area.0, w, pan.0), axis(area.1, h, pan.1));
+    let canvas = Rect { x, y, w, h };
+    let after = Rect { x: x + w * left / sw, y: y + h * top / sh, w: w * fx, h: h * fy };
+    Place { canvas, after, pan: (pan_x, pan_y) }
+}
+
+fn time(seconds: f64) -> String {
+    let ms = (seconds * 1000.).round() as u64;
+    format!("{}:{:02}:{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+}
+
+/// What the pictures should show. A new engine version is a new picture too.
+#[derive(Clone, PartialEq)]
+struct Wanted {
+    request: Request,
+    engine: Option<String>,
+}
+
+type End = Arc<Mutex<Option<Result<Shown, Error>>>>;
+
+struct Live {
+    request: Request,
+    handle: RunHandle,
+    end: End,
+}
+
+/// What belongs to the pictures on screen.
+struct Info {
+    source: (u32, u32),
+    after: (u32, u32),
+    kept: [u32; 4],
+    dar_before: Option<(u32, u32)>,
+    notes: Vec<String>,
+    unfiltered: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Drag {
+    Pan { from: Point<Pixels>, pan: (f32, f32) },
+    Divider,
+    Rail,
+}
+
+/// What the picture before the filters depends on.
+fn before_key(r: &Request) -> Request {
+    Request { filters: Default::default(), duration: 0., crop: None, before: false, ..r.clone() }
+}
+
+fn image(p: Picture) -> Option<Arc<RenderImage>> {
+    // gpui takes the bytes as BGRA
+    let pixels = image::RgbaImage::from_raw(p.width, p.height, p.bgra)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
+}
+
+fn replace(slot: &mut Option<Arc<RenderImage>>, new: Option<Arc<RenderImage>>, window: &mut Window) {
+    if let Some(old) = std::mem::replace(slot, new) {
+        let _ = window.drop_image(old);
+    }
+}
+
+pub struct PreviewWindow {
+    main: Entity<MainWindow>,
+    tools: Tools,
+    slot: Slot,
+    source: Option<(PathBuf, u32)>,
+    frame: u64,
+    frames: u64,
+    fps: f64,
+    crop: Option<Option<[u32; 4]>>,
+    deint: Option<Deint>, // what the crop was looked for with
+    wanted: Option<Wanted>, // None: nothing to ask for
+    asked: Option<Wanted>,
+    due: bool, // the pause after the last change is over
+    paused: bool,
+    closed: bool,
+    live: Option<Live>,
+    since: Option<Instant>, // when the work on screen began
+    before: Option<Arc<RenderImage>>,
+    before_of: Option<Request>,
+    after: Option<Arc<RenderImage>>,
+    info: Option<Info>,
+    error: Option<String>,
+    view: View,
+    zoom: Zoom,
+    pan: (f32, f32),
+    split: f32, // of the area's width
+    drag: Option<Drag>,
+    area: Rc<Cell<Bounds<Pixels>>>,
+    rail: Rc<Cell<Bounds<Pixels>>>,
+    focus: FocusHandle,
+    rail_focus: FocusHandle,
+    pause: Option<Task<()>>,
+    poll: Option<Task<()>>,
+    _subscriptions: [Subscription; 2],
+}
+
+impl PreviewWindow {
+    fn new(main: Entity<MainWindow>, tools: Tools, slot: Slot, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let subscriptions = [
+            cx.observe_in(&main, window, |this, _, window, cx| this.refresh(window, cx)),
+            cx.observe_window_appearance(window, |_, window, cx| {
+                Theme::system_changed(window, cx);
+                window.defer(cx, |window, cx| theme::apply_caption(window, cx));
+                cx.notify();
+            }),
+        ];
+        let mut this = PreviewWindow {
+            main,
+            tools,
+            slot,
+            source: None,
+            frame: 0,
+            frames: 1,
+            fps: 25.,
+            crop: None,
+            deint: None,
+            wanted: None,
+            asked: None,
+            due: false,
+            paused: false,
+            closed: false,
+            live: None,
+            since: None,
+            before: None,
+            before_of: None,
+            after: None,
+            info: None,
+            error: None,
+            view: View::Split,
+            zoom: Zoom::Fit,
+            pan: (0., 0.),
+            split: 0.5,
+            drag: None,
+            area: Rc::default(),
+            rail: Rc::default(),
+            focus,
+            rail_focus: cx.focus_handle().tab_stop(true),
+            pause: None,
+            poll: None,
+            _subscriptions: subscriptions,
+        };
+        this.refresh(window, cx);
+        this
+    }
+
+    fn cancel(&self) {
+        if let Some(l) = &self.live {
+            l.handle.control.cancel();
+        }
+    }
+
+    /// The window goes: the worker is stopped (not waited for) and the pictures are released.
+    fn shut(&mut self, window: &mut Window) {
+        self.closed = true;
+        self.cancel();
+        (self.live, self.pause, self.poll) = (None, None, None);
+        replace(&mut self.before, None, window);
+        replace(&mut self.after, None, window);
+    }
+
+    /// Something may have changed: a different picture is asked for after a pause.
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closed {
+            return;
+        }
+        let main = self.main.read(cx);
+        let paused = self.paused;
+        self.paused = main.running;
+        let found = if self.paused { None } else { main.preview_source() };
+        let engine = main.filters.installed.as_ref().map(|e| e.version.clone());
+        let Some(mut request) = found else {
+            self.cancel();
+            let changed = self.wanted.is_some() || self.paused != paused;
+            (self.wanted, self.asked, self.pause) = (None, None, None);
+            if changed {
+                cx.notify();
+            }
+            return;
+        };
+        let source = Some((request.path.clone(), request.index));
+        let (n, d) = request.video.fps.unwrap_or((25, 1));
+        self.fps = n as f64 / d.max(1) as f64;
+        self.frames = preview::frames(request.duration, self.fps);
+        if self.source != source {
+            self.source = source;
+            self.frame = self.frames / 10;
+            (self.crop, self.error) = (None, None);
+        }
+        // the crop is looked for on the deinterlaced source
+        if self.deint != Some(request.filters.deint) {
+            (self.deint, self.crop) = (Some(request.filters.deint), None);
+        }
+        self.frame = self.frame.min(self.frames - 1);
+        request.frame = self.frame;
+        let wanted = Some(Wanted { request, engine });
+        if self.wanted == wanted {
+            return;
+        }
+        self.wanted = wanted;
+        self.due = false;
+        self.pause = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(PAUSE).await;
+            this.update_in(cx, |t, window, cx| t.ask(window, cx)).ok();
+        }));
+        cx.notify();
+    }
+
+    /// The pause is over (or is not wanted): the picture is made, once the live one has ended.
+    fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.due = true;
+        self.dispatch(cx);
+        if self.poll.is_none() && self.busy() {
+            self.poll = Some(cx.spawn_in(window, async move |this, cx| loop {
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+                match this.update_in(cx, |t, window, cx| t.tick(window, cx)) {
+                    Ok(true) => {}
+                    _ => break,
+                }
+            }));
+        }
+        cx.notify();
+    }
+
+    /// A worker is live, or one is waiting for its turn.
+    fn busy(&self) -> bool {
+        self.live.is_some() || (self.due && self.wanted.is_some() && self.wanted != self.asked)
+    }
+
+    /// Starts the wanted picture; a live worker is cancelled first, so there are never two.
+    fn dispatch(&mut self, cx: &mut Context<Self>) {
+        if !self.due || self.wanted == self.asked {
+            return;
+        }
+        let Some(wanted) = self.wanted.clone() else { return };
+        self.since.get_or_insert_with(Instant::now);
+        // the slot may hold the worker of a preview window closed before this one
+        if let Some(r) = self.slot.lock().unwrap().as_ref().filter(|r| !r.finished.load(Ordering::SeqCst)) {
+            r.control.cancel();
+            return;
+        }
+        if self.live.is_some() {
+            return;
+        }
+        let mut request = wanted.request.clone();
+        request.crop = self.crop;
+        request.before = self.before_of.as_ref() != Some(&before_key(&request));
+        self.asked = Some(wanted);
+
+        let control = Control::new();
+        let finished = Arc::new(AtomicBool::new(false));
+        let handle = RunHandle { control: control.clone(), finished: finished.clone() };
+        *self.slot.lock().unwrap() = Some(handle.clone());
+        let end = End::default();
+        let (tools, asked, result) = (self.tools.clone(), request.clone(), end.clone());
+        std::thread::spawn(move || {
+            let _done = Done(finished);
+            let r = run::preview(&tools, &asked, &control);
+            *result.lock().unwrap() = Some(r);
+        });
+        self.live = Some(Live { request, handle, end });
+        cx.notify();
+    }
+
+    /// The 50 ms timer of the work. False: there is nothing left to wait for.
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.live.as_ref().is_some_and(|l| l.handle.finished.load(Ordering::SeqCst)) {
+            if let Some(live) = self.live.take() {
+                let end = live.end.lock().ok().and_then(|mut e| e.take());
+                self.finish(live.request, end.unwrap_or_else(|| Err(Error::Failed("Internal error".into()))), window);
+                cx.notify();
+            }
+        }
+        self.dispatch(cx);
+        let busy = self.busy();
+        if !busy {
+            (self.since, self.poll) = (None, None);
+        }
+        // "Working..." appears a moment after the work began
+        cx.notify();
+        busy
+    }
+
+    fn finish(&mut self, request: Request, end: Result<Shown, Error>, window: &mut Window) {
+        // another source was selected meanwhile
+        let stale = self.source.as_ref() != Some(&(request.path.clone(), request.index));
+        match end {
+            Err(Error::Cancelled) => self.asked = None,
+            _ if stale => {}
+            Err(Error::Failed(m)) => self.error = Some(m.lines().collect::<Vec<_>>().join(" ")),
+            Ok(shown) => {
+                let v = &request.video;
+                let fps = v.fps.unwrap_or((25, 1));
+                self.info = Some(Info {
+                    source: (v.width & !1, v.height & !1),
+                    after: (shown.after.width, shown.after.height),
+                    kept: shown.kept,
+                    dar_before: shown.dar_before,
+                    notes: shown.notes,
+                    unfiltered: !request.filters.needs_engine() && !filter::decoded(v, fps, &request.filters).interlaced,
+                });
+                if self.deint == Some(request.filters.deint) {
+                    self.crop = shown.crop;
+                }
+                self.error = None;
+                if let Some(p) = shown.before {
+                    replace(&mut self.before, image(p), window);
+                    self.before_of = Some(before_key(&request));
+                }
+                replace(&mut self.after, image(shown.after), window);
+            }
+        }
+    }
+
+    fn seek(&mut self, frame: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.frame = frame.min(self.frames - 1);
+        self.refresh(window, cx);
+        cx.notify();
+    }
+
+    fn step(&mut self, pictures: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.seek(self.frame.saturating_add_signed(pictures), window, cx);
+    }
+
+    fn second(&self) -> i64 {
+        (self.fps.round() as i64).max(1)
+    }
+
+    fn swap(&mut self, cx: &mut Context<Self>) {
+        self.view = if self.view == View::Before { View::After } else { View::Before };
+        cx.notify();
+    }
+
+    fn place(&self, scale: f32) -> Option<Place> {
+        let i = self.info.as_ref()?;
+        let a = self.area.get().size;
+        // the canvas has the source's aspect; a resize only changes how sharp the after picture is
+        Some(place((a.width.as_f32(), a.height.as_f32()), scale, i.source, i.dar_before, i.kept, i.after, self.zoom, self.pan))
+    }
+
+    fn seek_rail(&mut self, x: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        let b = self.rail.get();
+        let at = ((x - b.origin.x) / b.size.width.max(px(1.))).clamp(0., 1.);
+        self.seek((at as f64 * (self.frames - 1) as f64).round() as u64, window, cx);
+    }
+
+    fn drag_to(&mut self, p: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        match self.drag {
+            Some(Drag::Pan { from, pan }) => self.pan = (pan.0 + (p.x - from.x).as_f32(), pan.1 + (p.y - from.y).as_f32()),
+            Some(Drag::Divider) => {
+                let b = self.area.get();
+                self.split = ((p.x - b.origin.x) / b.size.width.max(px(1.))).clamp(0., 1.);
+            }
+            Some(Drag::Rail) => self.seek_rail(p.x, window, cx),
+            None => return,
+        }
+        cx.notify();
+    }
+
+    fn drop_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.drag.take(), Some(Drag::Rail)) && self.wanted != self.asked {
+            self.pause = None;
+            self.ask(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The status line, and whether it is a warning.
+    fn status(&self) -> (String, bool) {
+        if self.paused {
+            return ("Paused while converting".into(), false);
+        }
+        if self.wanted.is_none() {
+            return ("Select a video that is re-encoded".into(), false);
+        }
+        if self.since.is_some_and(|s| s.elapsed() > Duration::from_millis(300)) {
+            return ("Working...".into(), false);
+        }
+        if let Some(e) = &self.error {
+            return (e.clone(), true);
+        }
+        let Some(i) = &self.info else { return (String::new(), false) };
+        let mut s = format!("{}x{}", i.source.0, i.source.1);
+        if i.after != i.source {
+            s.push_str(&format!(" -> {}x{}", i.after.0, i.after.1));
+        }
+        for n in &i.notes {
+            s.push_str(&format!(" \u{00b7} {n}"));
+        }
+        if i.unfiltered {
+            s.push_str(" \u{00b7} No filters on: both are the same");
+        }
+        (s, false)
+    }
+
+    fn picture_area(&self, this: &Entity<Self>, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = theme::colors(cx);
+        let scale = window.scale_factor();
+        let area = self.area.clone();
+        let painter = this.clone();
+        let paint = canvas(
+            move |b, _, _| area.set(b),
+            move |b, _, window, cx| {
+                let t = painter.read(cx);
+                let (view, split, dragging) = (t.view, t.split, t.drag.is_some());
+                if let Some(p) = t.place(scale) {
+                    let at = |r: Rect| Bounds::new(b.origin + point(px(r.x), px(r.y)), size(px(r.w), px(r.h)));
+                    let cut = b.size.width * split;
+                    let left = Bounds::new(b.origin, size(cut, b.size.height));
+                    let right = Bounds::new(b.origin + point(cut, px(0.)), size(b.size.width - cut, b.size.height));
+                    let before = (view != View::After).then(|| (t.before.clone(), at(p.canvas), if view == View::Split { left } else { b }));
+                    let after = (view != View::Before).then(|| (t.after.clone(), at(p.after), if view == View::Split { right } else { b }));
+                    for (picture, rect, clip) in [before, after].into_iter().flatten() {
+                        let Some(picture) = picture else { continue };
+                        window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                            let _ = window.paint_image(rect, rect, Corners::default(), picture, 0, false);
+                        });
+                    }
+                }
+                if !dragging {
+                    return;
+                }
+                // a drag goes on outside what it began on
+                let (moved, up) = (painter.clone(), painter.clone());
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        moved.update(cx, |t, cx| {
+                            if e.pressed_button == Some(MouseButton::Left) {
+                                t.drag_to(e.position, window, cx);
+                            } else {
+                                t.drop_drag(window, cx); // the release came unseen
+                            }
+                        });
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        up.update(cx, |t, cx| t.drop_drag(window, cx));
+                    }
+                });
+            },
+        )
+        .size_full();
+
+        div()
+            .id("preview-area")
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .bg(rgb(0x161616))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|t, e: &MouseDownEvent, window, cx| {
+                    widgets::set_keyboard(false, cx);
+                    let pan = t.place(window.scale_factor()).map_or((0., 0.), |p| p.pan);
+                    t.drag = Some(Drag::Pan { from: e.position, pan });
+                    cx.notify();
+                }),
+            )
+            .child(paint)
+            .when(self.view == View::Split, |d| {
+                d.child(
+                    div()
+                        .id("preview-divider")
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(relative(self.split))
+                        .ml(px(-6.))
+                        .w(px(12.))
+                        .cursor_col_resize()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|t, _: &MouseDownEvent, _, cx| {
+                                widgets::set_keyboard(false, cx);
+                                t.drag = Some(Drag::Divider);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .child(div().absolute().top_0().bottom_0().left(px(5.)).w(px(2.)).bg(c.accent)),
+                )
+            })
+    }
+
+    fn seek_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = theme::colors(cx);
+        let ring = self.rail_focus.is_focused(window) && widgets::keyboard(cx);
+        let at = if self.frames > 1 { self.frame as f32 / (self.frames - 1) as f32 } else { 0. };
+        let rail = self.rail.clone();
+        let paint = canvas(
+            move |b, _, _| rail.set(b),
+            move |b, _, window, _| {
+                let line = Bounds::new(b.origin + point(px(0.), b.size.height / 2. - px(2.)), size(b.size.width, px(4.)));
+                window.paint_quad(fill(line, c.track).corner_radii(px(2.)));
+                window.paint_quad(fill(Bounds::new(line.origin, size(line.size.width * at, px(4.))), c.accent).corner_radii(px(2.)));
+                let thumb = Bounds::new(b.origin + point(b.size.width * at - px(5.), b.size.height / 2. - px(8.)), size(px(10.), px(16.)));
+                window.paint_quad(fill(thumb, c.accent).corner_radii(px(4.)));
+            },
+        )
+        .size_full();
+        div()
+            .id("preview-rail")
+            .track_focus(&self.rail_focus)
+            .relative()
+            .flex_1()
+            .min_w(px(60.))
+            .h(px(30.))
+            .px(px(5.))
+            .rounded(px(4.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|t, e: &MouseDownEvent, window, cx| {
+                    widgets::set_keyboard(false, cx);
+                    t.drag = Some(Drag::Rail);
+                    t.seek_rail(e.position.x, window, cx);
+                }),
+            )
+            .child(div().size_full().child(paint))
+            .when(ring, |d| d.child(div().absolute().inset_0().rounded(px(4.)).border_2().border_color(c.accent)))
+    }
+}
+
+impl Render for PreviewWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = theme::colors(cx);
+        let this = cx.entity();
+        let row = || div().flex().flex_row().flex_none().items_center().gap(px(8.)).px(px(12.));
+
+        let button = |id: &'static str, text: &'static str, f: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            let t = this.downgrade();
+            Btn::new(id, text).min_width(48.).on_click(move |window, cx| {
+                t.update(cx, |t, cx| f(t, window, cx)).ok();
+            })
+        };
+        let view = |id, text, v: View, f| button(id, text, f).primary(self.view == v);
+        let zoom = |id, text, z: Zoom, f| button(id, text, f).primary(self.zoom == z);
+        let (status, warn) = self.status();
+        let choices = row()
+            .child(view("view-split", "Split", View::Split, |t, _, cx| {
+                t.view = View::Split;
+                cx.notify();
+            }))
+            .child(view("view-before", "Before", View::Before, |t, _, cx| {
+                t.view = View::Before;
+                cx.notify();
+            }))
+            .child(view("view-after", "After", View::After, |t, _, cx| {
+                t.view = View::After;
+                cx.notify();
+            }))
+            .child(div().w(px(8.)))
+            .child(zoom("zoom-fit", "Fit", Zoom::Fit, |t, _, cx| {
+                (t.zoom, t.pan) = (Zoom::Fit, (0., 0.));
+                cx.notify();
+            }))
+            .child(zoom("zoom-one", "100%", Zoom::One, |t, _, cx| {
+                t.zoom = Zoom::One;
+                cx.notify();
+            }))
+            .child(zoom("zoom-two", "200%", Zoom::Two, |t, _, cx| {
+                t.zoom = Zoom::Two;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("preview-status")
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_right()
+                    .text_color(if warn { c.warn } else { c.dim })
+                    .aria_label(SharedString::from(status.clone()))
+                    .child(status),
+            );
+        let seek = row()
+            .child(self.seek_bar(window, cx))
+            .child(button("back-second", "-1 s", |t, window, cx| t.step(-t.second(), window, cx)))
+            .child(button("back", "<", |t, window, cx| t.step(-1, window, cx)))
+            .child(button("on", ">", |t, window, cx| t.step(1, window, cx)))
+            .child(button("on-second", "+1 s", |t, window, cx| t.step(t.second(), window, cx)))
+            .child(div().flex_none().child(time(self.frame as f64 / self.fps)))
+            .child(div().flex_none().text_color(c.dim).child(format!("#{}", self.frame)));
+
+        div()
+            .id("preview-root")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|_, _: &Tab, window, cx| {
+                widgets::set_keyboard(true, cx);
+                window.focus_next(cx);
+            }))
+            .on_action(cx.listener(|_, _: &TabPrev, window, cx| {
+                widgets::set_keyboard(true, cx);
+                window.focus_prev(cx);
+            }))
+            // after a click the button keeps the focus, and Space still swaps; after Tab it presses the button
+            // the arrows never reach a button: its key handler would turn keyboard focus mode on
+            .capture_key_down(cx.listener(|t, e: &KeyDownEvent, window, cx| {
+                let one = if e.keystroke.modifiers.shift { t.second() } else { 1 };
+                match e.keystroke.key.as_str() {
+                    "left" => t.step(-one, window, cx),
+                    "right" => t.step(one, window, cx),
+                    "space" if !widgets::keyboard(cx) => t.swap(cx),
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
+            .on_key_down(cx.listener(|t, e: &KeyDownEvent, _, cx| {
+                if e.keystroke.key == "space" {
+                    t.swap(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .pb(px(12.))
+            .bg(c.window)
+            .text_color(c.text)
+            .text_size(px(13.))
+            .child(self.picture_area(&this, window, cx))
+            .child(choices)
+            .child(seek)
+    }
+}
+
+impl MainWindow {
+    /// What the preview shows of the selected source; None: it has no video that gets re-encoded.
+    pub(super) fn preview_source(&self) -> Option<Request> {
+        if self.options.mode != Mode::Convert || self.options.video == VideoCodec::Copy {
+            return None;
+        }
+        let l = self.list.lock().unwrap();
+        let job = l.iter().find(|e| Some(e.id) == self.selected)?.job.as_ref()?;
+        let t = job.media.tracks.iter().find(|t| t.kind == Kind::Video && t.keep)?;
+        Some(Request {
+            path: t.file.clone().unwrap_or_else(|| job.media.path.clone()),
+            index: t.index,
+            video: t.video.clone().unwrap_or_default(),
+            duration: if t.duration > 0.0 { t.duration } else { job.media.duration },
+            filters: self.options.filters.clone(),
+            ten_bit: self.options.vo().ten_bit,
+            frame: 0,
+            crop: None,
+            before: false,
+        })
+    }
+
+    /// Opens the preview window, or brings the open one forward.
+    pub(super) fn open_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = self.preview {
+            if open.update(cx, |_, window, _| window.activate_window()).is_ok() {
+                return;
+            }
+            self.preview = None;
+        }
+        if self.preview_opening {
+            return;
+        }
+        self.preview_opening = true;
+        #[cfg(feature = "drive")]
+        let hidden = std::env::var_os("SYNMUX_HIDDEN").is_some();
+        #[cfg(not(feature = "drive"))]
+        let hidden = false;
+        let (main, tools, slot) = (cx.entity(), self.tools.clone(), self.preview_slot.clone());
+        let bounds = Bounds::centered(None, size(px(960.), px(640.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(560.), px(400.))),
+            focus: !hidden,
+            titlebar: Some(TitlebarOptions { title: Some("Synmux preview".into()), ..Default::default() }),
+            ..Default::default()
+        };
+        let open = cx.open_window(options, move |window, cx| {
+            Theme::install(window, cx);
+            #[cfg(all(windows, feature = "drive"))]
+            {
+                if hidden {
+                    crate::winapi::move_off(window);
+                }
+            }
+            let view = cx.new(|cx| PreviewWindow::new(main, tools, slot, window, cx));
+            let closing = view.clone();
+            window.on_window_should_close(cx, move |window, cx: &mut App| {
+                closing.update(cx, |t, _| t.shut(window));
+                true
+            });
+            window.defer(cx, |window, cx| theme::apply_caption(window, cx));
+            view
+        });
+        cx.spawn(async move |this, cx| {
+            let opened = open.await;
+            this.update(cx, |t, cx| {
+                t.preview_opening = false;
+                match opened {
+                    Ok(window) => t.preview = Some(window),
+                    Err(e) => t.message = format!("Cannot open the preview: {e:#}"),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The main window goes: the preview goes with it.
+    pub(super) fn close_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = self.preview.take() {
+            open.update(cx, |t, window, _| {
+                t.shut(window);
+                window.remove_window();
+            })
+            .ok();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect { x, y, w, h }
+    }
+
+    #[test]
+    fn fit_shrinks_to_the_area_and_never_enlarges() {
+        let p = place((960., 600.), 1., (1920, 1080), None, [0; 4], (1920, 1080), Zoom::Fit, (50., 50.));
+        assert_eq!((p.canvas, p.after, p.pan), (rect(0., 30., 960., 540.), rect(0., 30., 960., 540.), (0., 0.)));
+        let p = place((960., 600.), 1., (320, 180), None, [0; 4], (320, 180), Zoom::Fit, (0., 0.));
+        assert_eq!(p.canvas, rect(320., 210., 320., 180.));
+    }
+
+    #[test]
+    fn a_crop_and_a_resize_line_up_with_the_source() {
+        let p = place((2000., 2000.), 1., (400, 200), None, [40, 20, 40, 20], (320, 160), Zoom::One, (0., 0.));
+        assert_eq!((p.canvas, p.after), (rect(800., 900., 400., 200.), rect(840., 920., 320., 160.)));
+        // half the size: one pixel of the after picture is still one of the screen
+        let p = place((2000., 2000.), 1., (400, 200), None, [0; 4], (200, 100), Zoom::One, (0., 0.));
+        assert_eq!(p.canvas, rect(900., 950., 200., 100.));
+        let p = place((2000., 2000.), 1., (720, 576), Some((16, 9)), [0; 4], (720, 576), Zoom::One, (0., 0.));
+        assert_eq!((p.canvas.w, p.canvas.h), (1024., 576.));
+    }
+
+    #[test]
+    fn zooms_count_device_pixels_and_the_pan_stays_inside() {
+        let p = place((400., 300.), 1.5, (1920, 1080), None, [0; 4], (1920, 1080), Zoom::One, (0., 0.));
+        assert_eq!((p.canvas.w, p.canvas.h), (1280., 720.));
+        let p = place((400., 300.), 1.5, (1920, 1080), None, [0; 4], (1920, 1080), Zoom::Two, (0., 0.));
+        assert_eq!((p.canvas.w, p.canvas.h), (2560., 1440.));
+        for (pan, at, kept) in [((9999., 9999.), (0., 0.), (440., 210.)), ((-9999., -9999.), (-880., -420.), (-440., -210.))] {
+            let p = place((400., 300.), 1.5, (1920, 1080), None, [0; 4], (1920, 1080), Zoom::One, pan);
+            assert_eq!(((p.canvas.x, p.canvas.y), p.pan), (at, kept));
+        }
+    }
+
+    #[test]
+    fn the_time_has_milliseconds() {
+        assert_eq!(time(0.), "0:00:00.000");
+        assert_eq!(time(754.5678), "0:12:34.568");
+        assert_eq!(time(3600.), "1:00:00.000");
+    }
+}
