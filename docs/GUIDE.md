@@ -1,0 +1,215 @@
+# Synmux guide
+
+The full reference behind the [README](../README.md): adding files, every option, how each
+encoder is driven, the notes a job can show, and the test suite.
+
+- [Adding files](#adding-files)
+- [Tracks](#tracks)
+- [Convert](#convert)
+- [Extract](#extract)
+- [Video options](#video-options)
+- [Auto quality](#auto-quality)
+- [Parallel chunks](#parallel-chunks)
+- [Audio](#audio)
+- [MKV and MP4](#mkv-and-mp4)
+- [Notes and errors](#notes-and-errors)
+- [Keyboard](#keyboard)
+- [Settings and environment](#settings-and-environment)
+- [Testing](#testing)
+
+## Adding files
+
+Use **Add files**, **Add folder**, or drop files and folders on the list. A folder is read one
+level deep, in natural order (`ep2` before `ep10`).
+
+| Kind | Extensions |
+| --- | --- |
+| Sources | mkv, mp4, m4v, mov, webm, avi, ts, m2ts, mts, mpg, mpeg, vob, wmv, flv, ogv |
+| External tracks | mka, m4a, aac, ac3, eac3, dts, thd, flac, opus, ogg, mp3, wav, srt, ass, ssa, sup, vtt, idx |
+
+An external file goes to a source by itself when its name is the source's name, alone or
+followed by `.`, `-`, `_`, a space, `[` or `(`: `Show 01.eng.srt` goes with `Show 01.mkv`, and
+`Show 010.srt` does not. The language comes from the rest of the name, as a code or an English
+word (`en`, `eng`, `English`, `pt-BR`), and can be changed in the list. **Add track** adds one
+by hand.
+
+One source in the list is a single job; several are a batch, done one after the other.
+
+## Tracks
+
+The Tracks section shows the selected source. Each track, the chapters and the attachments have
+a checkbox. An audio track can also have its own format and bitrate; without them it follows the
+Output section.
+
+**Apply to all** copies these choices to the matching tracks of the other sources. Their external
+files are left alone.
+
+## Convert
+
+Encodes what the Output section says and muxes everything into one file. With Video and Audio
+both on Copy, nothing is encoded and the job is a remux.
+
+- The result is `<source name>.mkv` or `.mp4`, next to the source or in the chosen folder. A
+  taken name becomes `name (2).mkv`; an existing file is never replaced.
+- Work happens in a temporary folder next to the output, removed at the end, also after a cancel
+  or an error.
+- The muxed MKV is read back before it gets its name: every track must be there, and the video
+  must have every frame that was sent to the encoder.
+
+## Extract
+
+Writes each kept track to its own file, without encoding.
+
+| Output | Name |
+| --- | --- |
+| Track | `<source>.track<N>.<language>.<ext>`, for example `ep1.track2.eng.srt` |
+| Chapters | `<source>.chapters.xml` (Matroska chapter XML) |
+| Attachments | `<source> attachments/`, with their own names, cleaned of paths and refused characters |
+
+- Chapters and attachments can be extracted alone, with no track selected.
+- Cover art of an MP4 counts as an attachment.
+- The extension follows the codec: `264`, `265`, `ivf` (AV1), `aac`, `ac3`, `eac3`, `dts`, `thd`,
+  `flac`, `opus`, `ogg`, `mp3`, `wav`, `srt`, `ass`, `vtt`, `sup`, `idx` with its `sub`. Any other
+  codec gets `bin`.
+- MP4 timed text is written as SRT.
+
+## Video options
+
+| Encoder | Quality scale | Start value | Presets | Start preset | 10-bit |
+| --- | --- | --- | --- | --- | --- |
+| H.264 (x264) | 1 to 51 | 15 | ultrafast to placebo | veryslow | off |
+| HEVC (x265) | 1 to 51 | 13 | ultrafast to placebo | slower | on |
+| AV1 (SVT-AV1) | 1 to 70 | 18 | 0 to 13 | 2 | on |
+| AV1 (NVENC) | 1 to 63 | 24 | P1 to P7 | P7 | on |
+
+Lower quality numbers are better. Each encoder keeps its own choices when you switch. The quality
+number is used when Auto quality is off or cannot be used.
+
+**Content** (Anime, Film, Grain) sets the encoder's fine tuning and the range Auto quality may
+choose from. With x264 and x265, a `--tune` in the extra arguments replaces most of that tuning.
+
+**Extra arguments** go to the encoder as typed. Spaces separate, single and double quotes group,
+and a backslash is plain, so Windows paths work.
+
+HDR10 mastering and light-level data are passed on to x265, SVT-AV1 and NVENC.
+
+## Auto quality
+
+Short samples are encoded and compared with the source by VMAF; the highest number whose samples
+all stay within 1 point of the source's score against itself is used, or the lowest of the range
+when none does.
+
+| Encoder | Anime | Film | Grain |
+| --- | --- | --- | --- |
+| x264 | 12 to 17 | 12 to 18 | 12 to 16 |
+| x265 | 11 to 15 | 11 to 16 | 11 to 14 |
+| SVT-AV1 | 12 to 22 | 12 to 23 | 12 to 21 |
+| NVENC AV1 | 20 to 27 | 20 to 28 | 20 to 26 |
+
+It is skipped, with a note saying why, for HDR, an unknown length, files under 10 seconds, and
+extra arguments that set the rate (`--crf`, `--qp`, `--bitrate`, `--vbr` and similar).
+
+**x264, x265 and SVT-AV1** use five samples of 3 seconds spread over the file. There is no size
+limit.
+
+**NVENC AV1** takes up to five samples: the three heaviest places of the source and two usual ones.
+Banding is measured too (CAMBI, at most 0.5 above the source). The track is then encoded once,
+with two limits:
+
+- **Average:** 3900 kb/s at 1920x1080, scaled with the picture size and never above the source
+  video's own average. It also applies when the samples are skipped. It does not apply with Auto
+  quality off or with a rate in the extra arguments.
+- **Peak:** 40 Mb/s up to 1920x1200, 60 Mb/s above. `--max-bitrate` in the extra arguments
+  replaces it.
+
+A note says so when the new video is at least 85% of the source's size.
+
+## Parallel chunks
+
+x264, x265 and SVT-AV1 encode tracks longer than 30 seconds in pieces of about 10 to 40 seconds, cut at
+scene changes. Up to three encoders run at once at 1920x1200 or below, two up to 2560x1440 and one
+above that; fewer when free memory is short (about 2.5 GB each at 1080p, with 2 GB left free).
+
+Every piece's pictures are compared, by checksum, with a scan of the source. If they do not match
+or the pieces cannot be joined, the track is encoded whole and a note says why. Interlaced video,
+and extra arguments that only make sense for the whole file (`--pass`, `--zones`, `--bitrate`,
+an endless `--keyint`), are always encoded whole. So is NVENC.
+
+## Audio
+
+Opus uses opusenc and AAC uses qaac. A track already in the chosen format is copied. The bitrate is
+the stereo rate (96, 128, 160, 192, 256 or 320 kb/s) and scales with the channels:
+
+| Channels | Factor | At 160 kb/s |
+| --- | --- | --- |
+| 1 | 0.6 | 96 |
+| 2 | 1 | 160 |
+| 3 or 4 | 1.75 | 280 |
+| 5 or 6 | 2.5 | 400 |
+| 7 or 8 | 3.25 | 520 |
+
+Audio that starts late is padded with silence, so it stays in sync. More than 8 channels cannot be
+re-encoded.
+
+## MKV and MP4
+
+An MP4 is made from a finished MKV, by FFmpeg, without encoding again.
+
+| In MP4 | Accepted |
+| --- | --- |
+| Copied video | H.264, HEVC, AV1, VP9, MPEG-4, MPEG-2 |
+| Copied audio | AAC, AC-3, E-AC-3, MP3, MP2, Opus, FLAC, ALAC, DTS |
+| Subtitles | SRT, ASS, SSA and WebVTT, turned into MP4 timed text (ASS styling is lost) |
+
+Picture subtitles and attachments are left out, with a note. Any other copied video or audio codec
+stops the job with an error.
+
+## Notes and errors
+
+A finished job can carry a note about what was changed or left out.
+
+| Note | Meaning |
+| --- | --- |
+| Auto quality: ... | The number that was chosen |
+| Auto quality not used (...) | The reason, and the number used instead |
+| Encoded in one piece (...) | Chunks were not possible for this track |
+| Source damaged or incomplete | The source could not be read in full; check the result |
+| Frame rate converted: ... | Variable frame rate made constant; frames repeated and dropped |
+| Frame rate unknown, 25 fps assumed | The source does not say its rate |
+| Dolby Vision layer dropped | The video was re-encoded without it. Profile 5 is refused instead |
+
+## Keyboard
+
+| Where | Keys |
+| --- | --- |
+| Anywhere | Tab and Shift+Tab move the focus |
+| Source list | Up and Down select, Delete removes the source |
+| Buttons, checkboxes | Space (buttons also Enter) |
+| Dropdowns | Enter, Space or Down open; Up and Down choose; Escape closes |
+| Number fields, radio buttons | Arrow keys |
+
+## Settings and environment
+
+The options are saved when the window closes, as a `key=value` text file. Unknown keys and invalid
+values fall back to the defaults.
+
+| Variable | Effect |
+| --- | --- |
+| `SYNMUX_TOOLS` | Folder with the tools; wins over every other place |
+| `SYNMUX_SETTINGS` | Settings file to use, instead of `%APPDATA%\Synmux\settings.txt` |
+| `SYNMUX_SCHEME` | `light` or `dark`; otherwise the system's theme |
+| `SYNMUX_TOOLCHAIN` | Build only: the toolchain folder used by `build.ps1` |
+
+## Testing
+
+```pwsh
+./build.ps1 test                        # everything
+./build.ps1 test --test pipeline        # end to end, with the real tools
+./build.ps1 test --test pipeline -- --ignored --nocapture   # GPU and speed measurements
+```
+
+The pipeline tests generate their own clips with FFmpeg and need the tools in place. A test whose
+tool or GPU is missing is skipped.
+
+The `drive` cargo feature, off in normal builds, plays a script of input into the window for
+automated interface checks; `src/drive.rs` lists its steps.
