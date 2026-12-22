@@ -15,7 +15,8 @@ use crate::encode::{self, EncodedVideo, MuxInput, MuxTrack, Source};
 use crate::engine::{self, Engine};
 use crate::files;
 use crate::filter;
-use crate::model::{AudioCodec, Container, Crop, Job, Kind, Mode, Options, State, Track, VideoCodec, VideoInfo, VideoOptions};
+use crate::model::{AudioCodec, Container, Crop, Job, Kind, Media, Mode, Options, State, Track, VideoCodec, VideoInfo, VideoOptions};
+use crate::preview::{self, Picture, Request, Shown};
 use crate::probe::{self, MkAttachment};
 use crate::quality;
 use crate::scenes;
@@ -23,6 +24,8 @@ use crate::tools::{self, Tools};
 
 /// Why a job (and a Start) with filters cannot run without the engine.
 pub const NO_ENGINE: &str = "The filters need VapourSynth: install it in the Filters row";
+const DOVI_5: &str = "Dolby Vision profile 5 cannot be re-encoded without wrong colours";
+const FPS_ASSUMED: &str = "Frame rate unknown, 25 fps assumed";
 
 /// A Windows Job Object that kills what is in it when its handle is closed.
 #[cfg(windows)]
@@ -831,7 +834,9 @@ impl<'a> Runner<'a> {
             return Err(Fail::msg(decp.error_line()));
         }
         if !encp.ok() {
-            return Err(Fail::msg(encp.error_line()));
+            // no picture for the script is none for the encoder, which fails for that
+            let empty = midp.as_ref().filter(|p| decp.ok() && p.code() == Some(3));
+            return Err(Fail::msg(empty.map_or_else(|| encp.error_line(), |p| p.last_line())));
         }
         if !decp.ok() {
             return Err(Fail::msg(decp.error_line()));
@@ -1433,6 +1438,109 @@ impl<'a> Runner<'a> {
         Ok(Some(Group { path: side, primary: true, matroska: false, start: 0.0, chapters: chapters && info.chapters > 0, tids: Vec::new(), attachments }))
     }
 
+    /// The installed engine, with the filter script written for it.
+    fn load_engine(&self) -> R<Engine> {
+        let engine = Engine::find(&self.tools).ok_or_else(|| Fail::msg(NO_ENGINE))?;
+        std::fs::write(self.tmp.join(SCRIPT), include_str!("filter.py")).map_err(|e| Fail::msg(format!("Cannot write the filter script: {e}")))?;
+        Ok(engine)
+    }
+
+    // ----- preview -----
+
+    fn preview(&mut self, req: &Request) -> R<Shown> {
+        let path = a(&req.path);
+        let v = &req.video;
+        if v.dovi_profile == Some(5) {
+            return Err(Fail::msg(DOVI_5));
+        }
+        if v.fps.is_none() {
+            self.notes.push(FPS_ASSUMED.into());
+        }
+        let fps = v.fps.unwrap_or((25, 1));
+        let rate = fps.0 as f64 / fps.1 as f64;
+        if req.duration > 0.0 && req.frame >= preview::frames(req.duration, rate) {
+            return Err(Fail::msg(preview::NO_PICTURE));
+        }
+        let engine = if req.filters.needs_engine() { Some(self.load_engine()?) } else { None };
+        let seen = filter::decoded(v, fps, &req.filters);
+        let source = Source { path: &path, index: req.index, info: &seen, ten_bit: req.ten_bit, fps };
+        let mut crop = req.crop;
+        let plan = match &engine {
+            Some(e) => {
+                let mut found = None;
+                if req.filters.crop == Crop::Auto {
+                    if crop.is_none() {
+                        if req.duration > 0.0 {
+                            crop = Some(self.detect_crop(&source, req.duration)?);
+                        } else {
+                            self.notes.push("Automatic crop skipped: the length is unknown".into());
+                        }
+                    }
+                    found = crop.flatten();
+                }
+                Some(filter::plan(v, fps, &req.filters, found, e.gpu, &mut self.notes)?)
+            }
+            None => None,
+        };
+        // what the pipeline notes about a short window says nothing about the source
+        let notes = self.notes.clone();
+        let matrix = preview::matrix(v);
+        let even = (v.width & !1, v.height & !1);
+
+        let ivtc = plan.as_ref().is_some_and(|p| p.args.iter().any(|a| a == "deint=ivtc"));
+        let (first, count, offset) = preview::window(req.frame, ivtc);
+        let decoded = Source { info: plan.as_ref().map_or(&seen, |p| &p.decoded), ..source };
+        let dec = decoded.sample_args(chunk::seek_to(first, 0.0, rate), count);
+        let script = engine.as_ref().zip(plan.as_ref()).map(|(e, p)| Script { engine: e, args: p.args.clone(), rates: (fps, p.fps) });
+        let size = plan.as_ref().map_or(even, |p| (p.info.width, p.info.height));
+        let after = self.picture(dec, script.as_ref(), (offset, matrix), "after.raw", size, count as f64 / rate)?;
+
+        let before = if req.before {
+            let info = VideoInfo { interlaced: false, ..v.clone() };
+            let untouched = Source { path: &path, index: req.index, info: &info, ten_bit: req.ten_bit, fps };
+            // from the same seek as "after": another one can land on another source picture (late or VFR video)
+            let (count, at) = (req.frame - first + 1, req.frame - first);
+            let dec = untouched.sample_args(chunk::seek_to(first, 0.0, rate), count);
+            Some(self.picture(dec, None, (at, matrix), "before.raw", even, count as f64 / rate)?)
+        } else {
+            None
+        };
+        Ok(Shown {
+            before,
+            after,
+            kept: plan.as_ref().map_or([0; 4], |p| p.kept),
+            dar_before: v.dar,
+            crop,
+            notes,
+        })
+    }
+
+    /// Picture `offset` of what comes out of the pipeline, in BGRA.
+    fn picture(
+        &mut self,
+        dec: Vec<OsString>,
+        script: Option<&Script>,
+        (offset, matrix): (u64, u8),
+        out: &str,
+        (width, height): (u32, u32),
+        dur: f64,
+    ) -> R<Picture> {
+        let ff = self.tools.ffmpeg.clone();
+        let none = || Fail::msg(preview::NO_PICTURE);
+        if let Err(e) = self.pipeline((&ff, dec), script, (&ff, preview::bgra_args(offset, matrix, out)), out, dur) {
+            return Err(match e {
+                // the position lies past the last picture: nothing was selected
+                Fail::Msg(m) if m.ends_with(" wrote nothing") || m.ends_with("no picture arrived") => none(),
+                e => e,
+            });
+        }
+        let bgra = std::fs::read(self.tmp.join(out)).map_err(|_| none())?;
+        if bgra.len() as u64 != width as u64 * height as u64 * 4 {
+            return Err(none());
+        }
+        Ok(Picture { width, height, bgra })
+    }
+
     // ----- convert -----
 
     fn convert(&mut self, taken: &[PathBuf]) -> R<Outcome> {
@@ -1500,7 +1608,7 @@ impl<'a> Runner<'a> {
             for &i in &kept {
                 if act[i] == Act::Video {
                     match media.tracks[i].video.as_ref().and_then(|v| v.dovi_profile) {
-                        Some(5) => return Err(Fail::msg("Dolby Vision profile 5 cannot be re-encoded without wrong colours")),
+                        Some(5) => return Err(Fail::msg(DOVI_5)),
                         Some(_) => {
                             let n = "Dolby Vision layer dropped".to_string();
                             if !self.notes.contains(&n) {
@@ -1530,13 +1638,7 @@ impl<'a> Runner<'a> {
         }
 
         // held for the whole job: its folder cannot be removed meanwhile
-        let engine = if o.filters.needs_engine() && act.contains(&Act::Video) {
-            let engine = Engine::find(&tl).ok_or_else(|| Fail::msg(NO_ENGINE))?;
-            std::fs::write(self.tmp.join(SCRIPT), include_str!("filter.py")).map_err(|e| Fail::msg(format!("Cannot write the filter script: {e}")))?;
-            Some(engine)
-        } else {
-            None
-        };
+        let engine = if o.filters.needs_engine() && act.contains(&Act::Video) { Some(self.load_engine()?) } else { None };
 
         // stage weights: video 90, each audio 3, the remux steps 1, muxing 3, MP4 2
         let n_video = kept.iter().filter(|&&i| act[i] == Act::Video).count();
@@ -1623,7 +1725,7 @@ impl<'a> Runner<'a> {
                         None => ((25, 1), true),
                     };
                     if assumed {
-                        self.notes.push("Frame rate unknown, 25 fps assumed".into());
+                        self.notes.push(FPS_ASSUMED.into());
                     }
                     let name = format!("v{vn}.{}", encode::video_ext(o.video));
                     let (scan, skip) = ways[vn];
@@ -2084,6 +2186,37 @@ fn run_inner(tools: &Tools, job: &Job, o: &Options, taken: &[PathBuf], ctl: &Con
     };
     remove_tmp(&tmp);
     res
+}
+
+/// One picture of a source before and after the filters, on the calling thread. Writes nothing next to the source.
+pub fn preview(tools: &Tools, req: &Request, ctl: &Control) -> Result<Shown, preview::Error> {
+    let res = preview_inner(tools, req, ctl);
+    match res {
+        _ if ctl.cancelled() => Err(preview::Error::Cancelled),
+        Ok(shown) => Ok(shown),
+        Err(Fail::Cancelled) => Err(preview::Error::Cancelled),
+        Err(Fail::Msg(m)) => Err(preview::Error::Failed(m)),
+    }
+}
+
+fn preview_inner(tools: &Tools, req: &Request, ctl: &Control) -> R<Shown> {
+    if !req.path.is_file() {
+        return Err(Fail::msg("Source file not found"));
+    }
+    let tools = tools.absolute();
+    if !tools.ffmpeg.exists() {
+        return Err(Fail::msg("ffmpeg not found"));
+    }
+    let tmp = make_tmp(&std::env::temp_dir()).map_err(|e| Fail::msg(format!("Cannot make a temporary folder: {e}")))?;
+    // the runner wants a job and options; the preview reads neither
+    let media = Media { path: req.path.clone(), matroska: false, duration: req.duration, start: 0.0, tracks: Vec::new(), attachments: 0, chapters: 0 };
+    let job = Job { media, keep_chapters: false, keep_attachments: false };
+    let o = Options::default();
+    let mut report = |_: String, _: f32, _: f32| {};
+    let mut r = Runner { tools, job: &job, o: &o, ctl, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE };
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.preview(req)));
+    remove_tmp(&tmp);
+    res.unwrap_or_else(|_| Err(Fail::msg("Internal error")))
 }
 
 #[cfg(test)]

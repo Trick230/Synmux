@@ -443,6 +443,7 @@ impl MainWindow {
             .gap(px(8.))
             .child(div().flex_none().w(px(LEAD)))
             .child(Btn::new("show-filters", toggle).on_click(act(this, |t, _, _| t.show_filters = !t.show_filters)))
+            .child(Btn::new("preview", "Preview...").enabled(!self.running && self.preview_source().is_some()).on_click(act(this, |t, _, cx| t.open_preview(cx))))
             .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(c.dim).child(active.join(", ")))];
         if !self.show_filters {
             return rows;

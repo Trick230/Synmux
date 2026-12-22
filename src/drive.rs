@@ -5,14 +5,16 @@
 //   text:STRING (typed through the focused text box's input handler; no ";")  dblclick:X,Y
 //   drag:X1,Y1,X2,Y2 (button down, moves, up, with a frame between)  resize:W,H
 //   close (WM_CLOSE to the window, as the title bar's X does; Windows only)
-//   shot:NAME (writes DIR/NAME.req, then waits for DIR/NAME.ack: the caller takes
-//   the screenshot)  and, after the last step, DIR/done. Positions are logical pixels in the window.
+//   to:main / to:preview (the window the later steps go to; the main one at first)
+//   shot:NAME (writes that window's HWND, decimal, in DIR/NAME.req, then waits for DIR/NAME.ack: the
+//   caller takes the screenshot)  and, after the last step, DIR/done. Positions are logical pixels in
+//   the window.
 // The clipboard is never touched: no ctrl-c, ctrl-x or ctrl-v in a script.
 use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    point, px, size, App, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+    point, px, size, AnyWindowHandle, App, AppContext, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
     Point, ScrollDelta, ScrollEvent, Window,
 };
 
@@ -90,18 +92,46 @@ fn play(name: &str, arg: &str, n: &[f32], window: &mut Window, cx: &mut App) {
     }
 }
 
+/// The window's HWND for the caller's screenshot; nothing where there is none.
+fn handle_text(window: &Window) -> String {
+    #[cfg(windows)]
+    return crate::winapi::number(window).map(|n| n.to_string()).unwrap_or_default();
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        String::new()
+    }
+}
+
 pub fn start(window: &mut Window, cx: &mut App) {
     let Ok(script) = std::env::var("SYNMUX_DRIVE") else { return };
     let dir = PathBuf::from(std::env::var("SYNMUX_DRIVE_DIR").unwrap_or_default());
     window
         .spawn(cx, async move |cx| {
+            let main: AnyWindowHandle = match cx.update(|window, _| window.window_handle()) {
+                Ok(h) => h,
+                Err(_) => return,
+            };
+            let mut target = main;
             for step in script.split(';') {
                 let (name, arg) = step.split_once(':').unwrap_or((step, ""));
                 let n: Vec<f32> = arg.split(',').filter_map(|v| v.parse().ok()).collect();
                 match name {
                     "wait" => cx.background_executor().timer(Duration::from_millis(n[0] as u64)).await,
+                    "to" => {
+                        let found = match arg {
+                            "main" => Some(main),
+                            "preview" => cx.update(|_, cx| cx.windows().into_iter().find(|w| *w != main)).ok().flatten(),
+                            _ => None,
+                        };
+                        match found {
+                            Some(w) => target = w,
+                            None => eprintln!("drive: no window {arg}"),
+                        }
+                    }
                     "shot" => {
-                        let _ = std::fs::write(dir.join(format!("{arg}.req")), "");
+                        let hwnd = cx.update_window(target, |_, window, _| handle_text(window)).unwrap_or_default();
+                        let _ = std::fs::write(dir.join(format!("{arg}.req")), hwnd);
                         while !dir.join(format!("{arg}.ack")).exists() {
                             cx.background_executor().timer(Duration::from_millis(50)).await;
                         }
@@ -112,12 +142,12 @@ pub fn start(window: &mut Window, cx: &mut App) {
                         let mid = point((a.x + b.x) / 2., (a.y + b.y) / 2.);
                         let steps = [moved(a, false), down(a, 1), moved(mid, true), moved(b, true), up(b, 1)];
                         for ev in steps {
-                            cx.update(|window, cx| window.dispatch_event(ev, cx)).ok();
+                            cx.update_window(target, |_, window, cx| window.dispatch_event(ev, cx)).ok();
                             cx.background_executor().timer(Duration::from_millis(200)).await;
                         }
                     }
                     _ => {
-                        cx.update(|window, cx| play(name, arg, &n, window, cx)).ok();
+                        cx.update_window(target, |_, window, cx| play(name, arg, &n, window, cx)).ok();
                         cx.background_executor().timer(Duration::from_millis(250)).await;
                     }
                 }

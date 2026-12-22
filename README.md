@@ -31,8 +31,6 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 
 ## Status
 
-Windows is the tested platform. The Linux code paths exist but have never been built (see [Limitations](#limitations)).
-
 | Case | Result |
 | --- | --- |
 | NVENC AV1, 1500-frame 1080p test pattern, RTX 4060, 24 threads | ~400 fps end to end (decode alone ~2390 fps); measured at 36a5baa with the older, lighter settings, not re-measured with the average cap |
@@ -89,7 +87,7 @@ Start the app with `build/app/synmux.exe`, add sources, choose the options, and 
 
 Each source can pick its tracks, chapters and attachments. External audio and subtitle files whose names match the source are attached automatically, with the language taken from the file name.
 
-Convert mode has a **Show filters** button for any video encoder but Copy. Its rows are off by default, except deinterlace, which is automatic. They run in a fixed order, through the optional filter engine: **Install** sets up Python 3.14, VapourSynth and filter plugins in `<tools folder>/filters`, separate from the rest of the system (about 440 MB downloaded, 1 GB on disk). It needs Windows x64, the Microsoft Visual C++ x64 runtime and FFmpeg. Details: [Video filters](docs/GUIDE.md#video-filters) and [Filter engine](docs/GUIDE.md#filter-engine).
+Convert mode has a **Show filters** button for any video encoder but Copy. Its rows are off by default, except deinterlace, which is automatic. They run in a fixed order, through the optional filter engine: **Install** sets up Python 3.14, VapourSynth and filter plugins in `<tools folder>/filters`, separate from the rest of the system (about 440 MB downloaded, 1 GB on disk). It needs Windows x64, the Microsoft Visual C++ x64 runtime and FFmpeg. **Preview...** shows one picture before and after the filters. Details: [Video filters](docs/GUIDE.md#video-filters), [Preview](docs/GUIDE.md#preview) and [Filter engine](docs/GUIDE.md#filter-engine).
 
 The settings are kept in `%APPDATA%\Synmux\settings.txt`. Everything else, with exact limits, file names and environment variables: **[docs/GUIDE.md](docs/GUIDE.md)**.
 
@@ -122,6 +120,7 @@ The settings are kept in `%APPDATA%\Synmux\settings.txt`. Everything else, with 
 | `src/model.rs`, `probe.rs`, `encode.rs`, `run.rs`, `files.rs`, `tools.rs` | Engine (library): options, probing, encoder arguments, the job runner, file naming, tool lookup |
 | `src/engine.rs` | Filter engine (library): install, checks, self-test and rollback of its own Python folder |
 | `src/filter.rs`, `src/filter.py` | Video filters: the plan and script arguments, crop detection; the VapourSynth script that runs the filters |
+| `src/preview.rs`, `src/window/preview.rs` | Filter preview: the one-picture request and its arithmetic; the preview window |
 | `src/main.rs`, `window.rs`, `window/`, `widgets/`, `editor.rs`, `queue.rs`, `theme.rs`, `settings.rs` | Window: the GPUI front end, lists, widgets, themes, settings file |
 | `tests/pipeline.rs` | End-to-end tests with the real tools on generated clips |
 | `tests/engine.rs` | Filter engine tests with fake tools and no network; the real install is ignored by default |

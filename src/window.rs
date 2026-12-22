@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use gpui::{
     actions, px, size, App, AppContext, Bounds, Context, Entity, FocusHandle, KeyBinding, Subscription, Task, TitlebarOptions, Window,
-    WindowBounds, WindowOptions,
+    WindowBounds, WindowHandle, WindowOptions,
 };
 use gpui_platform::application;
 use synmux::files;
@@ -24,6 +24,7 @@ use filters::Filters;
 use worker::{shutdown, work};
 
 mod filters;
+mod preview;
 mod text;
 mod view;
 mod worker;
@@ -102,6 +103,9 @@ struct MainWindow {
     running: bool,
     filters: Filters,
     show_filters: bool, // the video filters' rows
+    preview: Option<WindowHandle<preview::PreviewWindow>>,
+    preview_opening: bool,
+    preview_slot: Slot, // the preview's worker
     sig: u64, // what the list looked like when the window last changed because of the worker
     poll: Option<Task<()>>, // dropping it stops the polling
     focus: FocusHandle,
@@ -125,7 +129,15 @@ fn running(e: &Entry) -> bool {
 }
 
 impl MainWindow {
-    fn new(options: Options, tools: Tools, slot: Slot, engine_slot: Slot, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        options: Options,
+        tools: Tools,
+        slot: Slot,
+        engine_slot: Slot,
+        preview_slot: Slot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let list_focus = cx.focus_handle().tab_stop(true);
@@ -157,6 +169,9 @@ impl MainWindow {
         MainWindow {
             filters,
             show_filters: false,
+            preview: None,
+            preview_opening: false,
+            preview_slot,
             missing: tools.missing(),
             blocked: !tools.missing_required().is_empty(),
             tools,
@@ -542,6 +557,10 @@ impl MainWindow {
         }
         // only an automatic check can be live here: it makes way, without being waited for
         self.filters.cancel();
+        // the preview's worker too
+        if let Some(r) = self.preview_slot.lock().unwrap().as_ref() {
+            r.control.cancel();
+        }
         self.message.clear();
         let control = Control::new();
         let finished = Arc::new(AtomicBool::new(false));
@@ -637,6 +656,8 @@ pub fn run(hidden: bool) {
     let after = slot.clone();
     let engine_slot: Slot = Arc::default();
     let engine_after = engine_slot.clone();
+    let preview_slot: Slot = Arc::default();
+    let preview_after = preview_slot.clone();
     application().run(move |cx: &mut App| {
         cx.bind_keys([KeyBinding::new("tab", Tab, None), KeyBinding::new("shift-tab", TabPrev, None)]);
         widgets::bind_keys(cx);
@@ -665,17 +686,19 @@ pub fn run(hidden: bool) {
                         crate::winapi::move_off(window);
                     }
                 }
-                let view = cx.new(|cx| MainWindow::new(options, tools, slot.clone(), engine_slot.clone(), window, cx));
+                let view =
+                    cx.new(|cx| MainWindow::new(options, tools, slot.clone(), engine_slot.clone(), preview_slot.clone(), window, cx));
                 view.update(cx, |t, cx| t.auto_check(cx));
                 // the options are saved when the window is asked to close, and a live run is stopped
                 // (the code after run() waits for it)
                 let saved = view.clone();
                 window.on_window_should_close(cx, move |_, cx| {
-                    saved.update(cx, |t, _| {
+                    saved.update(cx, |t, cx| {
                         t.save();
                         t.cancel();
                         t.filters.closing = true;
                         t.filters.cancel();
+                        t.close_preview(cx);
                     });
                     true
                 });
@@ -689,6 +712,7 @@ pub fn run(hidden: bool) {
                         quit_view.read(cx).filters.cancel();
                         shutdown(&quit_slot, Duration::from_secs(3));
                         shutdown(&engine_slot, Duration::from_secs(3));
+                        shutdown(&preview_slot, Duration::from_secs(3));
                     }
                     async {}
                 })
@@ -736,6 +760,7 @@ pub fn run(hidden: bool) {
     // closing the window while a run is live stops it too, and waits for its temp files to go
     shutdown(&after, Duration::from_secs(10));
     shutdown(&engine_after, Duration::from_secs(10));
+    shutdown(&preview_after, Duration::from_secs(10));
     if FAILED.load(Ordering::Relaxed) {
         std::process::exit(1);
     }
