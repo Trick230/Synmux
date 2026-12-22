@@ -17,16 +17,24 @@ struct State {
 
 /// A vertical scroll view that fills the room it is given. Its bar is drawn in the margin right
 /// of it (the parent's padding), only when the content does not fit, and can be dragged.
+/// With `fill`, the content is at least as high as the view and the view takes that margin in,
+/// so that the bars of views inside it are not clipped.
 #[derive(IntoElement)]
 pub struct ScrollView {
     id: SharedString,
     children: Vec<AnyElement>,
     on_content: Option<Rc<dyn Fn(Pixels, &mut Window, &mut App)>>,
+    fill: Option<(Pixels, Pixels)>, // the parent's right padding and the gap between the children
 }
 
 impl ScrollView {
     pub fn new(id: impl Into<SharedString>) -> Self {
-        ScrollView { id: id.into(), children: vec![], on_content: None }
+        ScrollView { id: id.into(), children: vec![], on_content: None, fill: None }
+    }
+
+    pub fn fill(mut self, margin: f32, gap: f32) -> Self {
+        self.fill = Some((px(margin), px(gap)));
+        self
     }
 }
 
@@ -117,7 +125,7 @@ impl RenderOnce for ScrollView {
             .absolute()
             .top_0()
             .bottom_0()
-            .right(px(-(BAR + 3.)))
+            .right(if self.fill.is_some() { px(1.) } else { px(-(BAR + 3.)) })
             .w(px(BAR))
         };
 
@@ -138,16 +146,32 @@ impl RenderOnce for ScrollView {
         .left_0()
         .size_full();
 
+        let fill = self.fill;
+        // gpui's scroll listener lets the wheel through to the views around this one
+        let moved = {
+            let (handle, at) = (handle.clone(), handle.offset().y);
+            move |cx: &mut App| {
+                // the offset is only clamped at the next layout
+                let clamped = |y: Pixels| y.clamp(-handle.max_offset().y, px(0.));
+                if clamped(handle.offset().y) != clamped(at) {
+                    cx.stop_propagation();
+                }
+            }
+        };
         div()
+            // runs after the inner element's listener, which was registered later
+            .on_scroll(move |_, _, cx| moved(cx))
             .relative()
             .flex_1()
             .min_h(px(120.))
+            .when_some(fill, |d, (margin, _)| d.min_h(px(0.)).mr(-margin))
             .child(
                 div()
                     .id(ElementId::from(self.id.clone()))
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&handle)
+                    .when(fill.is_some(), |d| d.flex().flex_col())
                     .child(
                         div()
                             .relative()
@@ -156,6 +180,7 @@ impl RenderOnce for ScrollView {
                             .flex_none()
                             .w_full()
                             .gap(px(8.))
+                            .when_some(fill, |d, (margin, gap)| d.flex_grow_1().pr(margin).gap(gap))
                             .children(self.children)
                             .child(measure),
                     ),

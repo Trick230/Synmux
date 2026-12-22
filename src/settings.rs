@@ -3,7 +3,10 @@
 // Unknown keys and invalid values fall back to the defaults; presets are saved by name.
 use std::path::PathBuf;
 
-use synmux::model::{AudioCodec, Container, Content, Mode, Options, VideoCodec, BITRATES};
+use synmux::model::{
+    Aa, AudioCodec, Container, Content, Crop, Deband, Deint, Denoise, Field, Filters, Kernel, Mode, Options, Strength, VideoCodec, BITRATES, CROP_MAX,
+    HEIGHTS,
+};
 
 const CODECS: [(VideoCodec, &str); 5] = [
     (VideoCodec::Copy, "copy"),
@@ -14,6 +17,55 @@ const CODECS: [(VideoCodec, &str); 5] = [
 ];
 
 const CONTENTS: [(Content, &str); 3] = [(Content::Anime, "anime"), (Content::Film, "film"), (Content::Grain, "grain")];
+
+const CROPS: [(Crop, &str); 3] = [(Crop::Off, "off"), (Crop::Auto, "auto"), (Crop::Custom, "custom")];
+const DEINTS: [(Deint, &str); 5] =
+    [(Deint::Auto, "auto"), (Deint::Off, "off"), (Deint::Bwdif, "bwdif"), (Deint::Qtgmc, "qtgmc"), (Deint::Ivtc, "ivtc")];
+const FIELDS: [(Field, &str); 3] = [(Field::Auto, "auto"), (Field::Top, "top"), (Field::Bottom, "bottom")];
+const DENOISES: [(Denoise, &str); 4] =
+    [(Denoise::Off, "off"), (Denoise::Dfttest, "dfttest"), (Denoise::Nlmeans, "nlmeans"), (Denoise::Bm3d, "bm3d")];
+const AAS: [(Aa, &str); 3] = [(Aa::Off, "off"), (Aa::Nnedi3, "nnedi3"), (Aa::Eedi3, "eedi3")];
+const KERNELS: [(Kernel, &str); 3] = [(Kernel::Neutral, "neutral"), (Kernel::Soft, "soft"), (Kernel::Sharp, "sharp")];
+const DEBANDS: [(Deband, &str); 3] = [(Deband::Off, "off"), (Deband::F3k, "f3k"), (Deband::Placebo, "placebo")];
+
+fn name<T: PartialEq>(all: &[(T, &'static str)], v: T) -> &'static str {
+    all.iter().find(|(x, _)| *x == v).map_or("", |(_, k)| *k)
+}
+
+fn set<T: Copy>(all: &[(T, &str)], v: &str, to: &mut T) {
+    if let Some((x, _)) = all.iter().find(|(_, k)| *k == v) {
+        *to = *x;
+    }
+}
+
+fn flag(v: &str, to: &mut bool) {
+    match v {
+        "1" => *to = true,
+        "0" => *to = false,
+        _ => {}
+    }
+}
+
+fn number(v: &str, to: &mut u32) {
+    if let Ok(n) = v.parse() {
+        *to = n;
+    }
+}
+
+/// Strengths the chosen method does not take go back to the default.
+fn check_strengths(f: &mut Filters) {
+    for (v, s) in [
+        (&mut f.denoise_strength, f.denoise.strength()),
+        (&mut f.dehalo_strength, Strength::DEHALO),
+        (&mut f.aa_strength, Strength::AA),
+        (&mut f.deband_strength, f.deband.strength()),
+        (&mut f.grain_strength, Strength::GRAIN),
+    ] {
+        if !(1..=s.max).contains(v) {
+            *v = s.profiles[1];
+        }
+    }
+}
 
 fn path() -> Option<PathBuf> {
     let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
@@ -69,6 +121,23 @@ pub fn render(o: &Options) -> String {
         put(&format!("{key}.ten_bit"), if v.ten_bit { "1" } else { "0" });
         put(&format!("{key}.extra"), &v.extra);
     }
+    let f = &o.filters;
+    put("crop", name(&CROPS, f.crop));
+    put("crop_px", &f.crop_px.map(|n| n.to_string()).join(","));
+    put("deint", name(&DEINTS, f.deint));
+    put("field", name(&FIELDS, f.field));
+    put("denoise", name(&DENOISES, f.denoise));
+    put("denoise_strength", &f.denoise_strength.to_string());
+    put("dehalo", if f.dehalo { "1" } else { "0" });
+    put("dehalo_strength", &f.dehalo_strength.to_string());
+    put("aa", name(&AAS, f.aa));
+    put("aa_strength", &f.aa_strength.to_string());
+    put("height", &f.height.to_string());
+    put("kernel", name(&KERNELS, f.kernel));
+    put("deband", name(&DEBANDS, f.deband));
+    put("deband_strength", &f.deband_strength.to_string());
+    put("grain", if f.grain { "1" } else { "0" });
+    put("grain_strength", &f.grain_strength.to_string());
     s
 }
 
@@ -120,6 +189,32 @@ pub fn parse(text: &str) -> Options {
                 "0" => o.auto_update = false,
                 _ => {}
             },
+            "crop" => set(&CROPS, v, &mut o.filters.crop),
+            "crop_px" => {
+                let px: Vec<u32> = v.split(',').filter_map(|n| n.parse().ok()).filter(|n| *n <= CROP_MAX && n % 2 == 0).collect();
+                match <[u32; 4]>::try_from(px) {
+                    Ok(px) if v.split(',').count() == 4 => o.filters.crop_px = px,
+                    _ => {}
+                }
+            }
+            "deint" => set(&DEINTS, v, &mut o.filters.deint),
+            "field" => set(&FIELDS, v, &mut o.filters.field),
+            "denoise" => set(&DENOISES, v, &mut o.filters.denoise),
+            "denoise_strength" => number(v, &mut o.filters.denoise_strength),
+            "dehalo" => flag(v, &mut o.filters.dehalo),
+            "dehalo_strength" => number(v, &mut o.filters.dehalo_strength),
+            "aa" => set(&AAS, v, &mut o.filters.aa),
+            "aa_strength" => number(v, &mut o.filters.aa_strength),
+            "height" => {
+                if let Some(h) = v.parse().ok().filter(|h| HEIGHTS.contains(h)) {
+                    o.filters.height = h;
+                }
+            }
+            "kernel" => set(&KERNELS, v, &mut o.filters.kernel),
+            "deband" => set(&DEBANDS, v, &mut o.filters.deband),
+            "deband_strength" => number(v, &mut o.filters.deband_strength),
+            "grain" => flag(v, &mut o.filters.grain),
+            "grain_strength" => number(v, &mut o.filters.grain_strength),
             key => {
                 let Some((name, field)) = key.split_once('.') else { continue };
                 let Some((c, _)) = CODECS.iter().find(|(c, n)| *n == name && *c != VideoCodec::Copy) else { continue };
@@ -148,6 +243,7 @@ pub fn parse(text: &str) -> Options {
             }
         }
     }
+    check_strengths(&mut o.filters);
     o
 }
 
@@ -168,7 +264,38 @@ mod tests {
         o.vo_mut().preset = 8;
         o.vo_mut().ten_bit = false;
         o.vo_mut().extra = "--aq-mode 3 --x=y".into();
+        o.filters = Filters {
+            crop: Crop::Custom,
+            crop_px: [2, 140, 0, 2000],
+            deint: Deint::Ivtc,
+            field: Field::Bottom,
+            denoise: Denoise::Bm3d,
+            denoise_strength: 200,
+            dehalo: true,
+            dehalo_strength: 1,
+            aa: Aa::Eedi3,
+            aa_strength: 100,
+            height: 576,
+            kernel: Kernel::Sharp,
+            deband: Deband::Placebo,
+            deband_strength: 40,
+            grain: true,
+            grain_strength: 7,
+        };
         assert_eq!(parse(&render(&o)), o);
+    }
+
+    #[test]
+    fn filter_values_out_of_range_fall_back_to_the_defaults() {
+        let text = "crop=half\ncrop_px=2,3,4,6\ndeint=yadif\nfield=both\ndenoise=nlmeans\ndenoise_strength=101\ndehalo=yes\n\
+                    dehalo_strength=0\naa_strength=101\nheight=700\nkernel=x\ndeband_strength=513\ngrain_strength=-1\n";
+        let expected = Filters { denoise: Denoise::Nlmeans, denoise_strength: 20, ..Filters::default() };
+        assert_eq!(parse(text).filters, expected);
+        assert_eq!(parse("deband=placebo\ndeband_strength=101").filters.deband_strength, 20);
+        assert_eq!(parse("crop_px=2,4,6").filters, Filters::default());
+        assert_eq!(parse("crop_px=2,4,6,2002").filters, Filters::default());
+        // the method may come after its strength
+        assert_eq!(parse("denoise_strength=150\ndenoise=dfttest").filters.denoise_strength, 150);
     }
 
     #[test]

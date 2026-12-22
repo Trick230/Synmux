@@ -11,9 +11,9 @@ use gpui::{
 };
 use gpui_platform::application;
 use synmux::files;
-use synmux::model::{AudioCodec, Job, Kind, Options, State, Track};
+use synmux::model::{AudioCodec, Job, Kind, Mode, Options, State, Track, VideoCodec};
 use synmux::probe;
-use synmux::run::Control;
+use synmux::run::{Control, NO_ENGINE};
 use synmux::tools::Tools;
 
 use crate::queue;
@@ -101,6 +101,7 @@ struct MainWindow {
     slot: Slot,
     running: bool,
     filters: Filters,
+    show_filters: bool, // the video filters' rows
     sig: u64, // what the list looked like when the window last changed because of the worker
     poll: Option<Task<()>>, // dropping it stops the polling
     focus: FocusHandle,
@@ -155,6 +156,7 @@ impl MainWindow {
         let filters = Filters::new(&tools, engine_slot);
         MainWindow {
             filters,
+            show_filters: false,
             missing: tools.missing(),
             blocked: !tools.missing_required().is_empty(),
             tools,
@@ -515,6 +517,11 @@ impl MainWindow {
     /// one at a time on a worker thread. The options are the ones of this moment.
     fn start(&mut self, cx: &mut Context<Self>) {
         if !self.can_start() {
+            return;
+        }
+        let o = &self.options;
+        if o.mode == Mode::Convert && o.video != VideoCodec::Copy && o.filters.needs_engine() && self.filters.installed.is_none() {
+            self.message = NO_ENGINE.into();
             return;
         }
         {

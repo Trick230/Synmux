@@ -203,6 +203,254 @@ pub struct VideoOptions {
     pub extra: String, // more encoder arguments, split like a shell does (quotes)
 }
 
+/// A strength's Light, Medium and Strong values, and its largest one (the smallest is 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Strength {
+    pub profiles: [u32; 3],
+    pub max: u32,
+}
+
+impl Strength {
+    pub const DFTTEST: Strength = Strength { profiles: [20, 60, 150], max: 500 };
+    pub const NLMEANS: Strength = Strength { profiles: [8, 20, 35], max: 100 };
+    pub const BM3D: Strength = Strength { profiles: [20, 40, 80], max: 200 };
+    pub const DEHALO: Strength = Strength { profiles: [50, 80, 100], max: 100 };
+    pub const AA: Strength = Strength { profiles: [35, 65, 100], max: 100 };
+    pub const F3K: Strength = Strength { profiles: [96, 160, 255], max: 512 };
+    pub const PLACEBO: Strength = Strength { profiles: [10, 20, 40], max: 100 };
+    pub const GRAIN: Strength = Strength { profiles: [5, 10, 20], max: 100 };
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Crop {
+    #[default]
+    Off,
+    Auto,
+    Custom,
+}
+
+impl Crop {
+    pub const ALL: [Crop; 3] = [Crop::Off, Crop::Auto, Crop::Custom];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Crop::Off => "Off",
+            Crop::Auto => "Automatic",
+            Crop::Custom => "Custom",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Deint {
+    /// ffmpeg's bwdif when the source is flagged interlaced.
+    #[default]
+    Auto,
+    Off,
+    Bwdif,
+    Qtgmc,
+    Ivtc,
+}
+
+impl Deint {
+    pub const ALL: [Deint; 5] = [Deint::Auto, Deint::Off, Deint::Bwdif, Deint::Qtgmc, Deint::Ivtc];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Deint::Auto => "Automatic",
+            Deint::Off => "Off",
+            Deint::Bwdif => "BWDIF",
+            Deint::Qtgmc => "QTGMC",
+            Deint::Ivtc => "Inverse telecine",
+        }
+    }
+
+    pub fn needs_engine(self) -> bool {
+        matches!(self, Deint::Qtgmc | Deint::Ivtc)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Field {
+    #[default]
+    Auto,
+    Top,
+    Bottom,
+}
+
+impl Field {
+    pub const ALL: [Field; 3] = [Field::Auto, Field::Top, Field::Bottom];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Field::Auto => "Auto field order",
+            Field::Top => "Top field first",
+            Field::Bottom => "Bottom field first",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Denoise {
+    #[default]
+    Off,
+    Dfttest,
+    Nlmeans,
+    Bm3d,
+}
+
+impl Denoise {
+    pub const ALL: [Denoise; 4] = [Denoise::Off, Denoise::Dfttest, Denoise::Nlmeans, Denoise::Bm3d];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Denoise::Off => "Off",
+            Denoise::Dfttest => "DFTTest",
+            Denoise::Nlmeans => "NLMeans",
+            Denoise::Bm3d => "BM3D",
+        }
+    }
+
+    pub fn strength(self) -> Strength {
+        match self {
+            Denoise::Off | Denoise::Dfttest => Strength::DFTTEST,
+            Denoise::Nlmeans => Strength::NLMEANS,
+            Denoise::Bm3d => Strength::BM3D,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Aa {
+    #[default]
+    Off,
+    Nnedi3,
+    Eedi3,
+}
+
+impl Aa {
+    pub const ALL: [Aa; 3] = [Aa::Off, Aa::Nnedi3, Aa::Eedi3];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Aa::Off => "Off",
+            Aa::Nnedi3 => "NNEDI3",
+            Aa::Eedi3 => "EEDI3",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kernel {
+    #[default]
+    Neutral,
+    Soft,
+    Sharp,
+}
+
+impl Kernel {
+    pub const ALL: [Kernel; 3] = [Kernel::Neutral, Kernel::Soft, Kernel::Sharp];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Kernel::Neutral => "Neutral",
+            Kernel::Soft => "Soft",
+            Kernel::Sharp => "Sharp",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Deband {
+    #[default]
+    Off,
+    F3k,
+    Placebo,
+}
+
+impl Deband {
+    pub const ALL: [Deband; 3] = [Deband::Off, Deband::F3k, Deband::Placebo];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Deband::Off => "Off",
+            Deband::F3k => "f3kdb",
+            Deband::Placebo => "Placebo",
+        }
+    }
+
+    pub fn strength(self) -> Strength {
+        match self {
+            Deband::Off | Deband::F3k => Strength::F3K,
+            Deband::Placebo => Strength::PLACEBO,
+        }
+    }
+}
+
+/// The heights the picture can be brought down to (0: as it is).
+pub const HEIGHTS: [u32; 9] = [0, 2160, 1440, 1080, 900, 720, 576, 540, 480];
+
+/// The largest crop of one side.
+pub const CROP_MAX: u32 = 2000;
+
+/// The video filters; the default is all off.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Filters {
+    pub crop: Crop,
+    pub crop_px: [u32; 4], // left, top, right, bottom of a custom crop, even
+    pub deint: Deint,
+    pub field: Field, // for QTGMC and inverse telecine
+    pub denoise: Denoise,
+    pub denoise_strength: u32,
+    pub dehalo: bool,
+    pub dehalo_strength: u32,
+    pub aa: Aa,
+    pub aa_strength: u32,
+    pub height: u32, // one of HEIGHTS
+    pub kernel: Kernel,
+    pub deband: Deband,
+    pub deband_strength: u32,
+    pub grain: bool,
+    pub grain_strength: u32,
+}
+
+impl Default for Filters {
+    fn default() -> Self {
+        Filters {
+            crop: Crop::Off,
+            crop_px: [0; 4],
+            deint: Deint::Auto,
+            field: Field::Auto,
+            denoise: Denoise::Off,
+            denoise_strength: Strength::DFTTEST.profiles[1],
+            dehalo: false,
+            dehalo_strength: Strength::DEHALO.profiles[1],
+            aa: Aa::Off,
+            aa_strength: Strength::AA.profiles[1],
+            height: 0,
+            kernel: Kernel::Neutral,
+            deband: Deband::Off,
+            deband_strength: Strength::F3K.profiles[1],
+            grain: false,
+            grain_strength: Strength::GRAIN.profiles[1],
+        }
+    }
+}
+
+impl Filters {
+    /// Whether VapourSynth is needed; the other choices only change ffmpeg's own filter.
+    pub fn needs_engine(&self) -> bool {
+        self.crop != Crop::Off
+            || self.deint.needs_engine()
+            || self.denoise != Denoise::Off
+            || self.dehalo
+            || self.aa != Aa::Off
+            || self.height > 0
+            || self.deband != Deband::Off
+            || self.grain
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
     pub mode: Mode,
@@ -210,6 +458,7 @@ pub struct Options {
     /// One set per encoder, in VideoCodec::ALL order, so switching encoders keeps each one's choices.
     pub video_options: [VideoOptions; 5],
     pub content: Content,
+    pub filters: Filters,
     /// The quality is found by measuring samples; the encoder's own number is used when that is not possible.
     pub auto_quality: bool,
     /// The filter engine is checked for updates on its own.
@@ -227,6 +476,7 @@ impl Default for Options {
             video: VideoCodec::Copy,
             video_options: VideoCodec::ALL.map(VideoCodec::defaults),
             content: Content::Anime,
+            filters: Filters::default(),
             auto_quality: true,
             auto_update: true,
             audio: AudioCodec::Copy,

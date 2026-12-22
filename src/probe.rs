@@ -326,6 +326,14 @@ pub fn parse_ffmpeg(text: &str) -> FfInfo {
                 let s = &mut info.streams[i];
                 if let Some(v) = s.video.as_mut() {
                     parse_side_data(t, &mut v.color);
+                    // ffmpeg's decoder turns the picture
+                    let turn = t.strip_prefix("Display Matrix: rotation of ").or_else(|| t.strip_prefix("displaymatrix: rotation of "));
+                    if let Some(a) = turn.and_then(|r| r.split_whitespace().next()?.parse::<f64>().ok()) {
+                        if (a.abs() % 180.0 - 90.0).abs() < 1.0 {
+                            (v.width, v.height) = (v.height, v.width);
+                            v.dar = v.dar.map(|(n, d)| (d, n));
+                        }
+                    }
                     if let Some(p) = t.strip_prefix("DOVI configuration record") {
                         if let Some(n) = p.split("profile:").nth(1) {
                             v.dovi_profile = n.trim().split(|c: char| !c.is_ascii_digit()).next().and_then(|d| d.parse().ok());
@@ -856,6 +864,31 @@ At least one output file must be specified
         let pic = &i.streams[3];
         assert!(pic.attached_pic);
         assert!(pic.video.as_ref().unwrap().color.full_range);
+    }
+
+    #[test]
+    fn a_quarter_turn_swaps_the_size_and_the_aspect() {
+        let turned = |name: &str, degrees: &str| {
+            let text = format!(
+                "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'turned.mp4':
+  Duration: 00:00:01.00, start: 0.000000, bitrate: 100 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(progressive), 720x480 [SAR 8:9 DAR 4:3], 90 kb/s, 25 fps, 25 tbr, 12800 tbn (default)
+    Metadata:
+      handler_name    : VideoHandler
+    Side data:
+      {name}: rotation of {degrees} degrees
+"
+            );
+            let v = parse_ffmpeg(&text).streams[0].video.clone().unwrap();
+            (v.width, v.height, v.dar)
+        };
+        for degrees in ["-90.00", "90.00", "270.00", "-270.00", "89.99"] {
+            assert_eq!(turned("Display Matrix", degrees), (480, 720, Some((3, 4))), "{degrees}");
+        }
+        assert_eq!(turned("displaymatrix", "-90.00"), (480, 720, Some((3, 4))));
+        for degrees in ["180.00", "-180.00", "0.00", "45.00"] {
+            assert_eq!(turned("Display Matrix", degrees), (720, 480, Some((4, 3))), "{degrees}");
+        }
     }
 
     #[test]

@@ -12,12 +12,17 @@ use std::time::{Duration, Instant};
 
 use crate::chunk;
 use crate::encode::{self, EncodedVideo, MuxInput, MuxTrack, Source};
+use crate::engine::{self, Engine};
 use crate::files;
-use crate::model::{AudioCodec, Container, Job, Kind, Mode, Options, State, Track, VideoCodec, VideoOptions};
+use crate::filter;
+use crate::model::{AudioCodec, Container, Crop, Job, Kind, Mode, Options, State, Track, VideoCodec, VideoInfo, VideoOptions};
 use crate::probe::{self, MkAttachment};
 use crate::quality;
 use crate::scenes;
 use crate::tools::{self, Tools};
+
+/// Why a job (and a Start) with filters cannot run without the engine.
+pub const NO_ENGINE: &str = "The filters need VapourSynth: install it in the Filters row";
 
 /// A Windows Job Object that kills what is in it when its handle is closed.
 #[cfg(windows)]
@@ -425,6 +430,14 @@ impl Proc {
         format!("{}: {}", self.name, line)
     }
 
+    /// The last line it wrote: the filter script's says why it failed.
+    fn last_line(&self) -> String {
+        match lock(&self.tail).back() {
+            Some(l) => l.chars().take(240).collect(),
+            None => format!("{}: exit code {}", self.name, self.code().unwrap_or(-1)),
+        }
+    }
+
     fn ok(&self) -> bool {
         self.status.is_some_and(|s| s.success())
     }
@@ -461,6 +474,26 @@ impl Drop for Proc {
             self.kill();
         }
     }
+}
+
+// ---------- the filter script between them ----------
+
+/// filter.py's name in the job's temp folder.
+const SCRIPT: &str = "filter.py";
+
+/// The whole of the current stage.
+const WHOLE: (f32, f32) = (0.0, 1.0);
+
+struct Script<'a> {
+    engine: &'a Engine,
+    args: Vec<String>,
+    /// The source's frame rate and the filtered one.
+    rates: ((u32, u32), (u32, u32)),
+}
+
+/// How many pictures at `to` fps last as long as `frames` at `from` fps, rounded up.
+fn converted(frames: u64, from: (u32, u32), to: (u32, u32)) -> u64 {
+    (frames as u128 * to.0 as u128 * from.1 as u128).div_ceil(to.1 as u128 * from.0 as u128) as u64
 }
 
 // ---------- decoder and encoder pairs, several at once ----------
@@ -592,6 +625,8 @@ struct Runner<'a> {
     tmp: PathBuf,
     notes: Vec<String>,
     stages: Stages,
+    /// The part of the current stage that a tool's own progress covers.
+    span: (f32, f32),
 }
 
 static TMP_N: AtomicU32 = AtomicU32::new(0);
@@ -661,7 +696,7 @@ impl<'a> Runner<'a> {
     }
 
     fn tick(&mut self, frac: f32, fps: f32) {
-        let v = self.stages.overall(frac);
+        let v = self.stages.overall(self.span.0 + self.span.1 * frac.clamp(0.0, 1.0));
         (self.report)(self.stages.name.clone(), v, fps);
     }
 
@@ -674,9 +709,14 @@ impl<'a> Runner<'a> {
     }
 
     fn start(&self, name: &str, exe: &Path, args: &[OsString], flavor: Flavor, stdin: Stdio, stdout: Option<Stdio>) -> R<Proc> {
-        self.check()?;
         let mut cmd = tools::command(exe);
-        cmd.args(args).current_dir(&self.tmp).stdin(stdin).stderr(Stdio::piped());
+        cmd.args(args).current_dir(&self.tmp);
+        self.launch(name, cmd, flavor, stdin, stdout)
+    }
+
+    fn launch(&self, name: &str, mut cmd: Command, flavor: Flavor, stdin: Stdio, stdout: Option<Stdio>) -> R<Proc> {
+        self.check()?;
+        cmd.stdin(stdin).stderr(Stdio::piped());
         let piped = stdout.is_none();
         cmd.stdout(stdout.unwrap_or_else(Stdio::piped));
         let mut child = self.ctl.spawn(cmd, name)?;
@@ -735,10 +775,27 @@ impl<'a> Runner<'a> {
         self.check()
     }
 
-    /// Decoder into encoder. Returns the decoder's final numbers.
-    fn pipeline(&mut self, dec: (&Path, Vec<OsString>), enc: (&Path, Vec<OsString>), out: &str, dur: f64) -> R<Prog> {
-        let (r, w) = make_pipe().map_err(|e| Fail::msg(format!("Cannot make a pipe: {e}")))?;
+    /// Decoder into encoder, through the filter script when there is one. Returns the decoder's final numbers,
+    /// with the script's picture count.
+    fn pipeline(&mut self, dec: (&Path, Vec<OsString>), mid: Option<&Script>, enc: (&Path, Vec<OsString>), out: &str, dur: f64) -> R<Prog> {
+        let pipe = || make_pipe().map_err(|e| Fail::msg(format!("Cannot make a pipe: {e}")));
+        let (mut r, w) = pipe()?;
+        // the script's end of the decoder's pipe and its own pipe into the encoder
+        let mut ends = None;
+        if mid.is_some() {
+            let (r2, w2) = pipe()?;
+            ends = Some((std::mem::replace(&mut r, r2), w2));
+        }
         let mut encp = self.start(&exe_name(enc.0), enc.0, &enc.1, Flavor::Plain, r, None)?;
+        // an early return drops what was started, which kills it
+        let mut midp = match (mid, ends) {
+            (Some(m), Some((input, output))) => {
+                let mut cmd = engine::engine_command(&m.engine.dir, &m.engine.python);
+                cmd.arg(self.tmp.join(SCRIPT)).args(&m.args);
+                Some(self.launch("Filters", cmd, Flavor::Ffmpeg, input, Some(output))?)
+            }
+            _ => None,
+        };
         let mut decp = match self.start("ffmpeg", dec.0, &dec.1, Flavor::Ffmpeg, Stdio::null(), Some(w)) {
             Ok(p) => p,
             Err(e) => {
@@ -746,11 +803,24 @@ impl<'a> Runner<'a> {
                 return Err(e);
             }
         };
-        let res = self.wait(&mut [&mut decp, &mut encp], 0, dur);
+        let mut procs = vec![&mut decp, &mut encp];
+        procs.extend(midp.as_mut());
+        let res = self.wait(&mut procs, 0, dur);
         if let Err(e) = res {
             decp.kill();
             encp.kill();
+            if let Some(p) = &mut midp {
+                p.kill();
+            }
             return Err(e);
+        }
+        // the script failed or crashed; 1 (the encoder left) and 3 (bad input) are judged after the others
+        if let Some(p) = midp.as_ref().filter(|p| !matches!(p.code(), Some(0 | 1 | 3))) {
+            return Err(Fail::msg(match p.code() {
+                Some(2) => p.last_line(),
+                Some(c) => format!("{}: crashed with exit code {c}", p.name),
+                None => format!("{}: stopped", p.name),
+            }));
         }
         // a decoder that never produced a picture is the root cause; the encoder then only lacked input
         let produced = {
@@ -766,17 +836,90 @@ impl<'a> Runner<'a> {
         if !decp.ok() {
             return Err(Fail::msg(decp.error_line()));
         }
+        if let Some(p) = midp.as_ref().filter(|p| !p.ok()) {
+            return Err(Fail::msg(match p.code() {
+                Some(3) => p.last_line(),
+                _ => format!("{}: stopped before the end (exit code 1)", p.name),
+            }));
+        }
         let size = std::fs::metadata(self.tmp.join(out)).map(|m| m.len()).unwrap_or(0);
         if size == 0 {
             return Err(Fail::msg(format!("{} wrote nothing", encp.name)));
         }
         let g = lock(&decp.prog);
+        let mut frames = g.frames;
+        if let (Some(m), Some(p)) = (mid, &midp) {
+            frames = lock(&p.prog).frames;
+            let expected = converted(g.frames, m.rates.0, m.rates.1);
+            if frames != expected {
+                return Err(Fail::msg(format!("The filters lost pictures ({frames} of {expected})")));
+            }
+        }
         let short = dur > 0.0 && (dur - g.out_us as f64 / 1e6) > 1.0;
         let n = DAMAGED.to_string();
         if (short || !lock(&decp.tail).is_empty()) && !self.notes.contains(&n) {
             self.notes.push(n);
         }
-        Ok(Prog { out_us: g.out_us, fps: g.fps, frames: g.frames, dup: g.dup, drop: g.drop, pct: g.pct, warnings: Vec::new() })
+        Ok(Prog { out_us: g.out_us, fps: g.fps, frames, dup: g.dup, drop: g.drop, pct: g.pct, warnings: Vec::new() })
+    }
+
+    /// The borders of the picture, judged by places all over the track.
+    fn detect_crop(&mut self, s: &Source, dur: f64) -> R<Option<[u32; 4]>> {
+        const PLACES: usize = 9;
+        let ff = self.tools.ffmpeg.clone();
+        let mut found = Vec::new();
+        for i in 0..PLACES {
+            let file = format!("crop{i}.txt");
+            let at = dur * (0.08 + 0.84 * i as f64 / (PLACES - 1) as f64);
+            self.span = (i as f32 / PLACES as f32, 1.0 / PLACES as f32);
+            let p = self.run_tool("ffmpeg", &ff, &s.crop_args(at, &file), Flavor::Ffmpeg, 0.0);
+            self.span = WHOLE;
+            let path = self.tmp.join(&file);
+            if p?.ok() {
+                found.extend(std::fs::read_to_string(&path).ok().and_then(|t| filter::parse_crop(&t)));
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+        Ok(filter::merge_crop(&found, s.info.width & !1, s.info.height & !1))
+    }
+
+    /// Auto quality on a filtered track: every sample goes through the filters once, into a lossless file that the
+    /// search then reads like a source.
+    fn find_filtered_quality(&mut self, s: &Source, script: &Script, plan: &filter::Plan, vo: &VideoOptions, exe: &Path, starts: &[f64]) -> R<Result<i32, String>> {
+        let ff = self.tools.ffmpeg.clone();
+        let name = |i: usize| format!("f{i}.mkv");
+        let (from, to) = script.rates;
+        let frames = quality::sample_frames(plan.fps.0 as f64 / plan.fps.1 as f64);
+        // as many source pictures as give that many filtered ones
+        let sources = converted(frames, to, from);
+        let notes = self.notes.len();
+        let mut made = Ok(());
+        for (i, t) in starts.iter().enumerate() {
+            self.span = (i as f32 / starts.len() as f32, 1.0 / starts.len() as f32);
+            let dec = s.sample_args(Some(*t), sources);
+            let dur = sources as f64 * from.1 as f64 / from.0 as f64;
+            made = self.pipeline((&ff, dec), Some(script), (&ff, encode::ffv1_args(&name(i))), &name(i), dur).map(|_| ());
+            if made.is_err() {
+                break;
+            }
+        }
+        self.span = WHOLE;
+        self.notes.truncate(notes); // the whole encode judges the source
+        self.begin("Finding quality");
+        let found = match made {
+            Ok(()) => {
+                let files: Vec<PathBuf> = (0..starts.len()).map(|i| self.tmp.join(name(i))).collect();
+                let sample = |i: usize| Source { path: &files[i], index: 0, info: &plan.info, ten_bit: s.ten_bit, fps: plan.fps };
+                let decs = (0..files.len()).map(|i| sample(i).sample_args(None, frames)).collect();
+                let r = self.search_quality(&sample(0), decs, vo, exe);
+                self.measured(r)
+            }
+            Err(e) => self.measured(Err(Stop::Fail(e))),
+        };
+        for i in 0..starts.len() {
+            let _ = std::fs::remove_file(self.tmp.join(name(i)));
+        }
+        found
     }
 
     fn start_pair(&self, k: usize, j: &Pair) -> R<Active> {
@@ -1035,14 +1178,16 @@ impl<'a> Runner<'a> {
 
     /// The quality number to use, or why it could not be found.
     fn find_quality(&mut self, s: &Source, vo: &VideoOptions, exe: &Path, starts: &[f64]) -> R<Result<i32, String>> {
-        let r = self.search_quality(s, vo, exe, starts);
+        let frames = quality::sample_frames(s.fps.0 as f64 / s.fps.1 as f64);
+        let decs = starts.iter().map(|t| s.sample_args(Some(*t), frames)).collect();
+        let r = self.search_quality(s, decs, vo, exe);
         self.measured(r)
     }
 
-    fn search_quality(&mut self, s: &Source, vo: &VideoOptions, exe: &Path, starts: &[f64]) -> Result<i32, Stop> {
+    /// `decs`: each sample's decoder arguments; `s` says what their pictures are.
+    fn search_quality(&mut self, s: &Source, decs: Vec<Vec<OsString>>, vo: &VideoOptions, exe: &Path) -> Result<i32, Stop> {
         let codec = self.o.video;
         let frames = quality::sample_frames(s.fps.0 as f64 / s.fps.1 as f64);
-        let decs: Vec<Vec<OsString>> = starts.iter().map(|t| s.sample_args(Some(*t), frames)).collect();
         let workers = if codec == VideoCodec::NvencAv1 { 1 } else { chunk::workers(s.info.width, s.info.height, chunk::free_ram()) };
         let share = if codec == VideoCodec::NvencAv1 {
             scenes::max_bitrate_args(scenes::max_bitrate(s.info.width, s.info.height, &vo.extra))
@@ -1384,6 +1529,15 @@ impl<'a> Runner<'a> {
             }
         }
 
+        // held for the whole job: its folder cannot be removed meanwhile
+        let engine = if o.filters.needs_engine() && act.contains(&Act::Video) {
+            let engine = Engine::find(&tl).ok_or_else(|| Fail::msg(NO_ENGINE))?;
+            std::fs::write(self.tmp.join(SCRIPT), include_str!("filter.py")).map_err(|e| Fail::msg(format!("Cannot write the filter script: {e}")))?;
+            Some(engine)
+        } else {
+            None
+        };
+
         // stage weights: video 90, each audio 3, the remux steps 1, muxing 3, MP4 2
         let n_video = kept.iter().filter(|&&i| act[i] == Act::Video).count();
         let n_audio = kept.iter().filter(|&&i| act[i] == Act::Audio).count();
@@ -1400,8 +1554,9 @@ impl<'a> Runner<'a> {
                     let dur = if t.duration > 0.0 { t.duration } else { media.duration };
                     let whole = chunk::needs_whole_file(o.video, &vo.extra);
                     // a deinterlacer looks at the pictures before the first one, which a chunk does not have
-                    let scan = o.video != VideoCodec::NvencAv1
-                        && !v.interlaced
+                    let scan = engine.is_none()
+                        && o.video != VideoCodec::NvencAv1
+                        && !filter::decoded(&v, v.fps.unwrap_or((25, 1)), &o.filters).interlaced
                         && !chunk::one_piece(o.video, &vo.extra)
                         && dur > chunk::WORTH
                         && chunk::workers(v.width, v.height, chunk::free_ram()) > 1;
@@ -1412,6 +1567,10 @@ impl<'a> Runner<'a> {
                         w.push(left * 0.05);
                         left *= 0.95;
                     }
+                    if engine.is_some() && o.filters.crop == Crop::Auto {
+                        w.push(left * 0.02);
+                        left *= 0.98;
+                    }
                     let capped = o.video == VideoCodec::NvencAv1 && o.auto_quality && !quality::own_rate(o.video, &vo.extra);
                     if capped {
                         w.push(left * 0.01);
@@ -1419,7 +1578,13 @@ impl<'a> Runner<'a> {
                     }
                     if o.auto_quality && skip.is_none() {
                         let part = left * (60.0 / (60.0 + dur)) as f32;
-                        w.push(part);
+                        if engine.is_some() {
+                            // the samples are filtered first
+                            w.push(part * 0.3);
+                            w.push(part * 0.7);
+                        } else {
+                            w.push(part);
+                        }
                         left -= part;
                     }
                     w.push(left);
@@ -1444,6 +1609,7 @@ impl<'a> Runner<'a> {
         // encode
         let mut enc_files: Vec<(usize, String, Option<(u32, u32)>)> = Vec::new(); // (track idx, file, fps)
         let mut frames: Vec<(usize, u64)> = Vec::new();
+        let mut filtered: Vec<(usize, VideoInfo)> = Vec::new(); // what came out of the filters, by track
         let mut vn = 0;
         let mut an = 0;
         for &i in &kept {
@@ -1462,16 +1628,35 @@ impl<'a> Runner<'a> {
                     let name = format!("v{vn}.{}", encode::video_ext(o.video));
                     let (scan, skip) = ways[vn];
                     vn += 1;
-                    let dec = encode::decoder_args(&src, t.index, &v, vo.ten_bit, fps);
-                    let color = encode::effective_color(&v);
+                    let dur = if t.duration > 0.0 { t.duration } else { media.duration };
+                    let seen = filter::decoded(&v, fps, &o.filters);
+                    let source = Source { path: &src, index: t.index, info: &seen, ten_bit: vo.ten_bit, fps };
+                    let plan = match &engine {
+                        Some(e) => {
+                            let mut crop = None;
+                            if o.filters.crop == Crop::Auto {
+                                self.begin("Analysing");
+                                if dur > 0.0 {
+                                    crop = self.detect_crop(&source, dur)?;
+                                } else {
+                                    self.notes.push("Automatic crop skipped: the length is unknown".into());
+                                }
+                            }
+                            Some(filter::plan(&v, fps, &o.filters, crop, e.gpu, &mut self.notes)?)
+                        }
+                        None => None,
+                    };
+                    let script = engine.as_ref().zip(plan.as_ref()).map(|(e, p)| Script { engine: e, args: p.args.clone(), rates: (fps, p.fps) });
+                    let dec = encode::decoder_args(&src, t.index, plan.as_ref().map_or(&seen, |p| &p.decoded), vo.ten_bit, fps);
+                    // what the encoder gets
+                    let (out, out_fps) = plan.as_ref().map_or((&v, fps), |p| (&p.info, p.fps));
+                    let color = encode::effective_color(out);
                     let exe = match o.video {
                         VideoCodec::X264 => tl.x264.clone(),
                         VideoCodec::X265 => tl.x265.clone(),
                         VideoCodec::SvtAv1 => tl.svtav1.clone(),
                         _ => tl.nvencc.clone(),
                     };
-                    let dur = if t.duration > 0.0 { t.duration } else { media.duration };
-                    let source = Source { path: &src, index: t.index, info: &v, ten_bit: vo.ten_bit, fps };
                     let mut vo = vo.clone();
                     let scan = if scan {
                         self.begin("Analysing");
@@ -1493,8 +1678,8 @@ impl<'a> Runner<'a> {
                         }
                     }
                     let cap = capped.then(|| {
-                        let most = scenes::max_bitrate(v.width, v.height, &vo.extra);
-                        scenes::average_cap(v.width, v.height, source_bytes, source_span.unwrap_or(dur)).min(most).max(1)
+                        let most = scenes::max_bitrate(out.width, out.height, &vo.extra);
+                        scenes::average_cap(out.width, out.height, source_bytes, source_span.unwrap_or(dur)).min(most).max(1)
                     });
                     let at_most = cap.map(|c| format!(", at most {c} kb/s on average")).unwrap_or_default();
                     if o.auto_quality {
@@ -1502,7 +1687,10 @@ impl<'a> Runner<'a> {
                             Some(why) => Err(why.to_string()),
                             None => {
                                 self.begin("Finding quality");
-                                self.find_quality(&source, &vo, &exe, &starts)?
+                                match (&script, &plan) {
+                                    (Some(f), Some(p)) => self.find_filtered_quality(&source, f, p, &vo, &exe, &starts)?,
+                                    _ => self.find_quality(&source, &vo, &exe, &starts)?,
+                                }
                             }
                         };
                         let scale = quality::scale_name(o.video);
@@ -1539,15 +1727,15 @@ impl<'a> Runner<'a> {
                     }
                     if !chunked {
                         let mut limits = if o.video == VideoCodec::NvencAv1 {
-                            scenes::max_bitrate_args(scenes::max_bitrate(v.width, v.height, &vo.extra))
+                            scenes::max_bitrate_args(scenes::max_bitrate(out.width, out.height, &vo.extra))
                         } else {
                             Vec::new()
                         };
                         if let Some(c) = cap {
                             limits.extend(scenes::cap_args(c, vo.quality));
                         }
-                        let enc = encode::encoder_args(o.video, &vo, o.content, &color, fps, &limits, &name);
-                        p = self.pipeline((&tl.ffmpeg, dec), (&exe, enc), &name, dur)?;
+                        let enc = encode::encoder_args(o.video, &vo, o.content, &color, out_fps, &limits, &name);
+                        p = self.pipeline((&tl.ffmpeg, dec), script.as_ref(), (&exe, enc), &name, dur)?;
                     }
                     if capped {
                         let size = std::fs::metadata(self.tmp.join(&name)).map_or(0, |m| m.len());
@@ -1557,7 +1745,10 @@ impl<'a> Runner<'a> {
                         self.notes.push(format!("Frame rate converted: {} frame(s) repeated, {} dropped", p.dup, p.drop));
                     }
                     frames.push((i, p.frames));
-                    enc_files.push((i, name, Some(fps)));
+                    enc_files.push((i, name, Some(out_fps)));
+                    if let Some(p) = plan {
+                        filtered.push((i, p.info));
+                    }
                 }
                 Act::Audio => {
                     an += 1;
@@ -1573,7 +1764,7 @@ impl<'a> Runner<'a> {
                     };
                     self.begin(&if n_audio > 1 { format!("Audio {an}/{n_audio}") } else { "Audio".to_string() });
                     let dur = if t.duration > 0.0 { t.duration } else { media.duration };
-                    self.pipeline((&tl.ffmpeg, dec), (&exe, enc), &name, dur)?;
+                    self.pipeline((&tl.ffmpeg, dec), None, (&exe, enc), &name, dur)?;
                     enc_files.push((i, name, None));
                 }
                 _ => {}
@@ -1615,7 +1806,8 @@ impl<'a> Runner<'a> {
             let t = &media.tracks[*i];
             let video = match (t.kind, fps) {
                 (Kind::Video, Some(f)) => {
-                    let v = t.video.clone().unwrap_or_default();
+                    let seen = filtered.iter().find(|(x, _)| x == i).map(|(_, v)| v.clone());
+                    let v = seen.or_else(|| t.video.clone()).unwrap_or_default();
                     Some(EncodedVideo { fps: *f, dar: v.dar, color: encode::effective_color(&v) })
                 }
                 _ => None,
@@ -1885,7 +2077,7 @@ fn run_inner(tools: &Tools, job: &Job, o: &Options, taken: &[PathBuf], ctl: &Con
     let dir = a(&files::out_folder(job, o));
     std::fs::create_dir_all(&dir).map_err(|e| Fail::msg(format!("Cannot create the output folder: {e}")))?;
     let tmp = make_tmp(&dir).map_err(|e| Fail::msg(format!("Cannot make a temporary folder: {e}")))?;
-    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]) };
+    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE };
     let res = match o.mode {
         Mode::Convert => r.convert(taken),
         Mode::Extract => r.extract(),
