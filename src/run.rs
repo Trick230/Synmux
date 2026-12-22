@@ -1169,6 +1169,12 @@ impl<'a> Runner<'a> {
         if (want_chapters || want_attach) && !order.contains(&None) && primary_readable && !(force_mkv && !media.matroska) {
             order.insert(0, None);
         }
+        // ffmpeg cannot carry every chapter and cover of a non-Matroska source, so what its group will not
+        // bring comes from a side file; chapters stay with remuxed tracks, to share their timeline
+        let absent = !order.contains(&None);
+        let remuxed = !absent && (force_mkv || copied.iter().any(|&i| media.tracks[i].file.is_none() && media.tracks[i].mkv_id.is_none()));
+        let side_chapters = !media.matroska && want_chapters && absent;
+        let side_attach = !media.matroska && want_attach && (absent || remuxed);
         let mut out = Vec::new();
         for (gi, f) in order.into_iter().enumerate() {
             let primary = f.is_none();
@@ -1193,7 +1199,7 @@ impl<'a> Runner<'a> {
             for &i in &idxs {
                 args.extend([os("-map"), os(&format!("0:{}", media.tracks[i].index))]);
             }
-            if primary && want_attach {
+            if primary && want_attach && media.matroska {
                 args.extend([os("-map"), os("0:t?")]);
             }
             if !(primary && want_chapters) {
@@ -1218,14 +1224,68 @@ impl<'a> Runner<'a> {
                 return Err(Fail::msg("The remuxed tracks do not match"));
             }
             let tids = idxs.iter().zip(&re.tracks).map(|(&i, t)| (i, t.mkv_id.unwrap_or(0))).collect();
-            let attachments = if primary && want_attach {
+            let attachments = if primary && want_attach && media.matroska {
                 probe::mkv_info(&self.tools, &a(&rm)).map(|m| m.attachments).unwrap_or_default()
             } else {
                 Vec::new()
             };
             out.push(Group { path: a(&rm), primary, matroska: true, start: re.start, chapters: primary && want_chapters && re.chapters > 0, tids, attachments });
         }
+        if side_chapters || side_attach {
+            // mkvmerge may read the file and still list none of its tracks
+            let readable = primary_readable || probe::mkv_info(&self.tools, &a(&media.path)).is_some();
+            out.extend(self.side_group(side_chapters, side_attach, readable)?);
+        }
         Ok(out)
+    }
+
+    /// The source's chapters and attachments in a Matroska file of their own, with no track to use.
+    fn side_group(&mut self, chapters: bool, attach: bool, readable: bool) -> R<Option<Group>> {
+        let src = a(&self.job.media.path);
+        let side = a(&self.tmp.join("side.mkv"));
+        if readable {
+            let mut args: Vec<OsString> =
+                ["--gui-mode", "--ui-language", "en", "-o", "side.mkv", "--no-audio", "--no-video", "--no-subtitles", "--no-buttons", "--no-track-tags", "--no-global-tags"]
+                    .iter()
+                    .map(|s| os(s))
+                    .collect();
+            if !chapters {
+                args.push(os("--no-chapters"));
+            }
+            if !attach {
+                args.push(os("--no-attachments"));
+            }
+            let mut input = os("=");
+            input.push(&src);
+            args.push(input);
+            self.begin_hold("Muxing");
+            let mm = self.tools.mkvmerge.clone();
+            let p = self.run_tool("mkvmerge", &mm, &args, Flavor::Mkv, 0.0)?;
+            if !matches!(p.code(), Some(0) | Some(1)) {
+                return Err(Fail::msg(p.error_line()));
+            }
+        } else {
+            if attach {
+                self.notes.push("Attachments left out (they cannot be read from this file)".into());
+            }
+            if !chapters {
+                return Ok(None);
+            }
+            // a moment of silence, because ffmpeg writes no file without a stream
+            let mut args: Vec<OsString> =
+                ["-hide_banner", "-loglevel", "error", "-nostdin", "-progress", "pipe:2", "-nostats", "-i"].iter().map(|s| os(s)).collect();
+            args.push(src.into_os_string());
+            args.extend(["-f", "lavfi", "-t", "0.1", "-i", "anullsrc", "-map", "1:a", "-map_chapters", "0", "-c", "copy", "side.mkv"].iter().map(|s| os(s)));
+            self.begin_hold("Muxing");
+            let ff = self.tools.ffmpeg.clone();
+            let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, 0.0)?;
+            if !p.ok() {
+                return Err(Fail::msg(p.error_line()));
+            }
+        }
+        let info = probe::mkv_info(&self.tools, &side).ok_or_else(|| Fail::msg("Cannot read the chapters and attachments"))?;
+        let attachments = if attach { info.attachments } else { Vec::new() };
+        Ok(Some(Group { path: side, primary: true, matroska: false, start: 0.0, chapters: chapters && info.chapters > 0, tids: Vec::new(), attachments }))
     }
 
     // ----- convert -----
@@ -1679,7 +1739,7 @@ impl<'a> Runner<'a> {
         let steps: usize =
             groups.iter().map(|g| (!g.tids.is_empty()) as usize + (g.primary && g.chapters) as usize + (g.primary && !g.attachments.is_empty()) as usize).sum();
         if steps == 0 {
-            return Err(Fail::msg("Nothing to extract"));
+            return Err(Fail::msg(if self.notes.is_empty() { "Nothing to extract".to_string() } else { self.notes.join("; ") }));
         }
         self.stages = Stages::new(vec![1.0; steps.max(1)]);
         let stem = {
