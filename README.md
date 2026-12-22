@@ -36,11 +36,11 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 | --- | --- |
 | NVENC AV1, 1500-frame 1080p test pattern, RTX 4060, 24 threads | ~400 fps end to end (decode alone ~2390 fps); measured at 36a5baa with the older, lighter settings, not re-measured with the average cap |
 | A/V onset of a test beep, Opus and AAC, MKV and MP4, audio starting 0.5 s late | within 0.1 ms of the source (measured at 36a5baa) |
-| Tests passing | lib 70, bin 42, engine 14; pipeline 62 passed (plus `nvenc_auto_quality_is_capped`, run by hand: NVENC, synthetic clip) |
+| Tests passing | lib 84, bin 48, updates 25, engine 14, pipeline 76 (5 more are ignored by default: they need an NVIDIA GPU or large downloads) |
 
 Method: the NVENC job is the ignored `nvenc_throughput_over_the_pipe` test in `tests/pipeline.rs`, two interleaved runs; the onset cases are the `late_audio_*` tests, using generated clips with a 1 kHz beep.
 
-Content profiles, automatic quality and chunked encoding have not yet been validated on real video; no speed, size or quality gain is claimed for them.
+Content profiles, filter strengths, automatic quality and chunked encoding have not yet been validated on real video; no speed, size or quality gain is claimed for them.
 
 ## Installation
 
@@ -112,9 +112,10 @@ The settings are kept in `%APPDATA%\Synmux\settings.txt`. Everything else, with 
 
 ```pwsh
 ./build.ps1 check                       # cargo check
-./build.ps1 test                        # all tests (lib, bin, pipeline, engine)
+./build.ps1 test                        # all tests (lib, bin, updates, engine, pipeline)
 ./build.ps1 test --test pipeline        # the pipeline tests, with the real tools
 ./build.ps1 test --test engine          # the filter engine, with fake tools
+./build.ps1 test --test updates         # the tool updates, with fake downloads
 ```
 
 | Path | Contents |
@@ -126,12 +127,12 @@ The settings are kept in `%APPDATA%\Synmux\settings.txt`. Everything else, with 
 | `src/preview.rs`, `src/window/preview.rs` | Filter preview: the one-picture request and its arithmetic; the preview window |
 | `src/main.rs`, `window.rs`, `window/`, `widgets/`, `editor.rs`, `queue.rs`, `theme.rs`, `settings.rs` | Window: the GPUI front end, lists, widgets, themes, settings file |
 | `tests/pipeline.rs` | End-to-end tests with the real tools on generated clips |
-| `tests/engine.rs` | Filter engine tests with fake tools and no network; the real install is ignored by default |
+| `tests/engine.rs`, `tests/updates.rs` | Filter engine and tool update tests with fake tools and no network; the real installs are ignored by default |
 
 ## Limitations
 
 - Linux is untested: the code is there, but it has never been built or run.
-- The filter engine is Windows only.
+- The filter engine and the tool updates are Windows only.
 - Every source is decoded to 4:2:0 before the filters, so 4:2:2 colour is reduced first; with QTGMC or inverse telecine this can blur colour between fields.
 - A video that uses the engine is encoded in one piece, never in chunks.
 - Attachments of a source that mkvmerge cannot read (WMV, for example) are left out, with a note.
