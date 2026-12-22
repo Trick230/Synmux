@@ -1,0 +1,617 @@
+// The filter engine with fake curl, tar, pip, python, vspipe and ffmpeg: no network. The ignored test at the
+// end does the real install into a new folder under build/test.
+#![cfg(windows)]
+use std::cell::{Cell, RefCell};
+use std::ffi::OsStr;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use synmux::engine::*;
+use synmux::run::Control;
+use synmux::tools::Tools;
+
+static N: AtomicU32 = AtomicU32::new(0);
+
+const PIP: &[u8] = b"fake pip";
+const ZIP: &[u8] = b"fake python";
+
+const NAMES: &[&str] = &[
+    "vapoursynth", "vsjetpack", "scipy", "vapoursynth-bestsource", "vapoursynth-bm3d", "vapoursynth-znedi3", "vapoursynth-nnedi3vk",
+    "vapoursynth-eedi3vk2", "dfttest2", "vapoursynth-descale", "vapoursynth-resize2", "vapoursynth-edgemasks", "vapoursynth-hysteresis",
+    "vapoursynth-sangnom", "vapoursynth-awarp", "vapoursynth-fmtconv", "vapoursynth-mvutensils", "vapoursynth-vivtc",
+    "vapoursynth-dmetrics", "vapoursynth-bwdif", "vapoursynth-deblock", "vapoursynth-zsmooth", "vs-placebo", "vsnoise", "platformdirs",
+    "vapoursynth-vszipcu", "vapoursynth-vszip",
+];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Test {
+    Pass,
+    Report,
+    Crash,
+    Timeout,
+    VspipeFails,
+    ShortOutput,
+}
+
+struct Fake {
+    test: Cell<Test>,
+    names_ok: Cell<bool>,
+    names_timeout: Cell<bool>,
+    hold_tmp: Cell<bool>,
+    held: RefCell<Option<std::fs::File>>,
+    gpu_ok: Cell<bool>,
+    starts: Cell<bool>,
+    offline: Cell<bool>,
+    bad_zip: Cell<bool>,
+    cancel_at_install: Cell<bool>,
+    patch: Cell<u32>,
+    listed: Cell<bool>,
+    version: Cell<u32>,
+    calls: RefCell<Vec<String>>,
+}
+
+impl Fake {
+    fn new() -> Fake {
+        Fake {
+            test: Cell::new(Test::Pass),
+            names_ok: Cell::new(true),
+            names_timeout: Cell::new(false),
+            hold_tmp: Cell::new(false),
+            held: RefCell::new(None),
+            gpu_ok: Cell::new(true),
+            starts: Cell::new(true),
+            offline: Cell::new(false),
+            bad_zip: Cell::new(false),
+            cancel_at_install: Cell::new(false),
+            patch: Cell::new(11),
+            listed: Cell::new(true),
+            version: Cell::new(1),
+            calls: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn count(&self, what: &str) -> usize {
+        self.calls.borrow().iter().filter(|c| *c == what).count()
+    }
+
+    fn log(&self, what: &str) {
+        self.calls.borrow_mut().push(what.into());
+    }
+}
+
+fn y4m(path: &Path, frames: usize) {
+    let mut data = b"YUV4MPEG2 C420p10 W320 H240 F24:1 Ip A0:0\n".to_vec();
+    for _ in 0..frames {
+        data.extend_from_slice(b"FRAME\n");
+        data.resize(data.len() + 320 * 240 * 3, 0);
+    }
+    std::fs::write(path, data).unwrap();
+}
+
+fn done(code: i32, stdout: &str) -> Result<Done, Error> {
+    Ok(Done { code: Some(code), stdout: stdout.into(), stderr: if code == 0 { String::new() } else { "boom".into() } })
+}
+
+impl Steps for Fake {
+    fn pip_sha256(&self) -> String {
+        sha256_hex(PIP)
+    }
+
+    fn run(&self, cmd: Command, _: &str, _: Duration, ctl: &Control) -> Result<Done, Error> {
+        let exe = cmd.get_program().to_owned();
+        let exe = Path::new(&exe);
+        assert!(exe.is_absolute(), "{exe:?}");
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let has = |a: &str| args.iter().any(|x| x == a);
+        let after = |a: &str| args[args.iter().position(|x| x == a).unwrap() + 1].clone();
+        let env = |k: &str| cmd.get_envs().find(|(n, _)| n.eq_ignore_ascii_case(k)).and_then(|(_, v)| v).map(PathBuf::from);
+        let temp = env("TEMP").unwrap();
+        assert_eq!(env("TMP"), Some(temp.clone()));
+        match exe.file_stem().and_then(OsStr::to_str).unwrap() {
+            "curl" => {
+                assert_eq!(args[0], "-q");
+                let url = args.last().unwrap();
+                let to = PathBuf::from(after("-o"));
+                if self.offline.get() {
+                    return done(6, "");
+                }
+                let n = self.patch.get();
+                if url.contains("release_file") {
+                    self.log("api-files");
+                    let sha = if self.listed.get() { sha256_hex(ZIP) } else { String::new() };
+                    let zip = format!("https://www.python.org/ftp/python/3.14.{n}/python-3.14.{n}-embed-amd64.zip");
+                    std::fs::write(to, format!(r#"[{{"url":"{zip}","sha256_sum":"{sha}"}}]"#)).unwrap();
+                } else if url.contains("/release/") {
+                    self.log("api-releases");
+                    std::fs::write(to, format!(r#"[{{"name":"Python 3.14.{n}","resource_uri":"https://x/release/5/"}}]"#)).unwrap();
+                } else if url.ends_with(".whl") {
+                    self.log("get-pip");
+                    std::fs::write(to, PIP).unwrap();
+                } else {
+                    self.log("get-python");
+                    std::fs::write(to, if self.bad_zip.get() { b"other".as_slice() } else { ZIP }).unwrap();
+                }
+                done(0, "")
+            }
+            "tar" => {
+                self.log("tar");
+                let cwd = cmd.get_current_dir().unwrap();
+                assert!(cwd.ends_with("py"));
+                assert_eq!(args, ["-xf", "..\\tmp\\py.zip"]);
+                std::fs::write(cwd.join("python.exe"), "x").unwrap();
+                done(0, "")
+            }
+            "ffmpeg" => {
+                std::fs::write(args.last().unwrap(), "clip").unwrap();
+                done(0, "")
+            }
+            "vspipe" => {
+                self.log("vspipe");
+                y4m(Path::new(args.last().unwrap()), 8);
+                done(if self.test.get() == Test::VspipeFails { 1 } else { 0 }, "")
+            }
+            "python" => {
+                assert_eq!(args[..3], ["-X", "utf8", "-B"]);
+                if has("install") {
+                    assert!(has("--isolated") && has("--no-input"));
+                    assert_eq!(env("PIP_CONFIG_FILE"), Some("nul".into()));
+                    if has("--dry-run") {
+                        self.log("resolve");
+                        assert!(has("--ignore-installed"));
+                        assert_eq!(after("--uploaded-prior-to"), "P3D");
+                        let v = self.version.get();
+                        let items: Vec<String> = NAMES
+                            .iter()
+                            .map(|n| {
+                                format!(
+                                    r#"{{"download_info":{{"url":"https://files.pythonhosted.org/{n}.whl","archive_info":{{"hashes":{{"sha256":"{}"}}}}}},"is_direct":false,"metadata":{{"name":"{n}","version":"{v}"}}}}"#,
+                                    "c".repeat(64)
+                                )
+                            })
+                            .collect();
+                        std::fs::write(after("--report"), format!(r#"{{"install":[{}]}}"#, items.join(","))).unwrap();
+                    } else {
+                        self.log("install");
+                        assert!(has("--require-hashes") && has("--no-deps"));
+                        let dir = cmd.get_current_dir().unwrap();
+                        let site = dir.join("py/Lib/site-packages/vapoursynth");
+                        std::fs::create_dir_all(&site).unwrap();
+                        std::fs::write(site.join("vspipe.exe"), "x").unwrap();
+                        std::fs::write(site.join("a.pdb"), "x").unwrap();
+                        if self.cancel_at_install.get() {
+                            ctl.cancel();
+                            return Err(Error::Cancelled);
+                        }
+                    }
+                    return done(0, "");
+                }
+                if has("-c") {
+                    self.log("starts");
+                    return done(if self.starts.get() { 0 } else { 1 }, "");
+                }
+                if has("names") {
+                    self.log("names");
+                    if self.names_timeout.get() {
+                        return Err(Error::Failed("Checking the engine took too long".into()));
+                    }
+                    return done(0, if self.names_ok.get() { "SYNMUX-RESULT ok version=82" } else { "SYNMUX-RESULT fail plugins: x" });
+                }
+                if has("gpu") {
+                    self.log("gpu");
+                    if self.hold_tmp.get() {
+                        let mut o = std::fs::OpenOptions::new();
+                        *self.held.borrow_mut() = Some(o.write(true).create(true).share_mode(0).open(temp.join("held")).unwrap());
+                    }
+                    return if self.gpu_ok.get() { done(0, "SYNMUX-RESULT ok") } else { Err(Error::Failed("timeout".into())) };
+                }
+                self.log("selftest");
+                let out = PathBuf::from(args.last().unwrap());
+                match self.test.get() {
+                    Test::Report => done(0, "SYNMUX-RESULT fail plugins: RuntimeError: missing plugin: bm3d"),
+                    Test::Crash => done(-1073741819, ""),
+                    Test::Timeout => Err(Error::Failed("Self-test took too long".into())),
+                    t => {
+                        y4m(&out, if t == Test::ShortOutput { 3 } else { 8 });
+                        done(0, "SYNMUX-RESULT ok version=82 gpu_missing=placebo")
+                    }
+                }
+            }
+            other => panic!("unexpected {other}"),
+        }
+    }
+}
+
+fn new_folder(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("build")
+        .join("test")
+        .join(format!("{name}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A tools folder with a fake ffmpeg.
+fn tools(name: &str) -> (Tools, PathBuf) {
+    let dir = new_folder(&format!("eng-{name}"));
+    std::fs::create_dir_all(dir.join("ffmpeg")).unwrap();
+    std::fs::write(dir.join("ffmpeg/ffmpeg.exe"), "x").unwrap();
+    (Tools::at(&dir), dir.join("filters"))
+}
+
+fn up(f: &Fake, t: &Tools, kind: Kind) -> Result<Outcome, Error> {
+    update_with(f, t, kind, &Control::new(), &mut |_, _| {})
+}
+
+fn installed() -> Result<Outcome, Error> {
+    Ok(Outcome::Installed { version: "82".into() })
+}
+
+fn state(filters: &Path, key: &str) -> String {
+    let text = std::fs::read_to_string(filters.join("state.txt")).unwrap_or_default();
+    text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).unwrap_or_default().to_string()
+}
+
+fn set_state(filters: &Path, key: &str, value: &str) {
+    let text = std::fs::read_to_string(filters.join("state.txt")).unwrap();
+    let text: String =
+        text.lines().map(|l| if l.starts_with(&format!("{key}=")) { format!("{key}={value}\n") } else { format!("{l}\n") }).collect();
+    std::fs::write(filters.join("state.txt"), text).unwrap();
+}
+
+/// Makes the daily check due again.
+fn tomorrow(filters: &Path) {
+    set_state(filters, "checked", "0");
+    set_state(filters, "retry_after", "0");
+}
+
+fn folders(filters: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(filters)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn install_then_up_to_date_then_update_and_rollback() {
+    let (t, filters) = tools("flow");
+    let f = Fake::new();
+    assert!(Engine::find(&t).is_none() && !check_due(&t) && !has_previous(&t));
+    assert!(up(&f, &t, Kind::Check).is_err());
+    assert_eq!(up(&f, &t, Kind::Install), installed());
+    let first = Engine::find(&t).unwrap();
+    assert!(first.gpu && first.version == "82" && first.python.is_file() && first.vspipe.is_file());
+    assert!(!first.dir.join("tmp").exists() && !first.vspipe.with_file_name("a.pdb").exists());
+    assert!(std::fs::read_to_string(first.dir.join("passed")).unwrap().contains("gpu_missing=placebo"));
+    assert!(!check_due(&t));
+
+    // not due: nothing is run
+    let calls = f.calls.borrow().len();
+    assert_eq!(up(&f, &t, Kind::Check), Ok(Outcome::UpToDate));
+    assert_eq!(f.calls.borrow().len(), calls);
+
+    tomorrow(&filters);
+    assert!(check_due(&t));
+    assert_eq!(up(&f, &t, Kind::Check), Ok(Outcome::UpToDate));
+    assert_eq!((f.count("install"), f.count("names"), f.count("get-python")), (1, 1, 1));
+    assert_eq!(folders(&filters).len(), 1);
+
+    f.version.set(2);
+    tomorrow(&filters);
+    assert_eq!(up(&f, &t, Kind::Check), installed());
+    let second = Engine::find(&t).unwrap();
+    assert!(second.dir != first.dir && has_previous(&t));
+
+    rollback_with(&f, &t).unwrap();
+    assert_eq!(Engine::find(&t).unwrap().dir, first.dir);
+    assert_eq!(state(&filters, "skip").len(), 64);
+    // the daily check does not bring the left one back, a click does
+    tomorrow(&filters);
+    assert_eq!(up(&f, &t, Kind::Check), Ok(Outcome::Skipped));
+    assert!(!check_due(&t));
+    assert_eq!(up(&f, &t, Kind::Install), installed());
+    assert_eq!(state(&filters, "skip"), "");
+}
+
+#[test]
+fn a_hash_mismatch_refuses_before_unpacking() {
+    let (t, filters) = tools("hash");
+    let f = Fake::new();
+    f.bad_zip.set(true);
+    let e = up(&f, &t, Kind::Install).unwrap_err();
+    assert!(e.to_string().contains("sha256"), "{e}");
+    assert_eq!((f.count("tar"), f.count("resolve")), (0, 0));
+    assert!(Engine::find(&t).is_none() && folders(&filters).is_empty());
+}
+
+#[test]
+fn a_reported_self_test_failure_keeps_current_and_is_not_tried_again() {
+    for test in [Test::Report, Test::VspipeFails, Test::ShortOutput] {
+        let (t, filters) = tools("reported");
+        let f = Fake::new();
+        up(&f, &t, Kind::Install).unwrap();
+        let first = Engine::find(&t).unwrap().dir;
+        f.version.set(2);
+        f.test.set(test);
+        tomorrow(&filters);
+        let e = up(&f, &t, Kind::Check).unwrap_err().to_string();
+        assert!(e.contains("self-test"), "{test:?} {e}");
+        assert!(test != Test::Report || e.contains("missing plugin: bm3d"), "{e}");
+        assert_eq!(Engine::find(&t).unwrap().dir, first);
+        assert_eq!(folders(&filters).len(), 1);
+        assert_eq!(state(&filters, "skip").len(), 64, "{test:?}");
+        // automatic checks wait a week
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert!(state(&filters, "retry_after").parse::<u64>().unwrap() > now + 6 * 24 * 3600);
+        set_state(&filters, "checked", "0");
+        assert!(!check_due(&t));
+        let calls = f.calls.borrow().len();
+        assert_eq!(up(&f, &t, Kind::Check), Ok(Outcome::UpToDate));
+        assert_eq!(f.calls.borrow().len(), calls);
+        tomorrow(&filters);
+        assert_eq!(up(&f, &t, Kind::Check), Ok(Outcome::Skipped));
+        f.test.set(Test::Pass);
+        assert_eq!(up(&f, &t, Kind::Install), installed());
+    }
+}
+
+#[test]
+fn a_crash_or_timeout_is_not_remembered_as_a_bad_lock() {
+    for test in [Test::Crash, Test::Timeout] {
+        let (t, filters) = tools("crash");
+        let f = Fake::new();
+        f.test.set(test);
+        assert!(up(&f, &t, Kind::Install).is_err());
+        assert_eq!(state(&filters, "skip"), "", "{test:?}");
+        assert_ne!(state(&filters, "retry_after"), "0");
+        assert!(Engine::find(&t).is_none() && folders(&filters).is_empty());
+    }
+}
+
+#[test]
+fn cancel_leaves_current() {
+    let (t, filters) = tools("cancel");
+    let f = Fake::new();
+    up(&f, &t, Kind::Install).unwrap();
+    let first = Engine::find(&t).unwrap().dir;
+    f.version.set(2);
+    f.cancel_at_install.set(true);
+    assert_eq!(up(&f, &t, Kind::Install), Err(Error::Cancelled));
+    assert_eq!(Engine::find(&t).unwrap().dir, first);
+    assert_eq!(folders(&filters).len(), 1);
+    assert_eq!((state(&filters, "skip"), state(&filters, "retry_after")), (String::new(), "0".to_string()));
+}
+
+#[test]
+fn the_gpu_test_never_fails_the_install() {
+    let (t, _) = tools("gpu");
+    let f = Fake::new();
+    f.gpu_ok.set(false);
+    assert_eq!(up(&f, &t, Kind::Install), installed());
+    assert!(!Engine::find(&t).unwrap().gpu);
+}
+
+#[test]
+fn a_broken_current_engine_is_replaced() {
+    let (t, filters) = tools("broken");
+    let f = Fake::new();
+    up(&f, &t, Kind::Install).unwrap();
+    let good = Engine::find(&t).unwrap().dir;
+    f.version.set(2);
+    up(&f, &t, Kind::Install).unwrap();
+    // same lock, but a plugin is gone
+    f.names_ok.set(false);
+    tomorrow(&filters);
+    assert_eq!(up(&f, &t, Kind::Check), installed());
+    assert_eq!(filters.join(state(&filters, "previous")), good);
+    // its python does not start: resolve with a new one
+    f.names_ok.set(true);
+    f.starts.set(false);
+    f.version.set(3);
+    let downloads = f.count("get-python");
+    tomorrow(&filters);
+    assert_eq!(up(&f, &t, Kind::Check), installed());
+    assert_eq!(f.count("get-python"), downloads + 1);
+    assert_eq!(filters.join(state(&filters, "previous")), good);
+    // the good one, the broken one just replaced and the new one: the older broken one is gone
+    assert_eq!(folders(&filters).len(), 3);
+    assert!(good.join("passed").is_file());
+    // and there is no going back while the previous one does not start
+    let current = Engine::find(&t).unwrap().dir;
+    assert!(rollback_with(&f, &t).unwrap_err().contains("does not start"));
+    assert_eq!(Engine::find(&t).unwrap().dir, current);
+    f.starts.set(true);
+    rollback_with(&f, &t).unwrap();
+    assert_eq!(Engine::find(&t).unwrap().dir, good);
+    let previous = filters.join(state(&filters, "previous"));
+    std::fs::remove_file(previous.join("passed")).unwrap();
+    assert!(!has_previous(&t));
+    assert!(rollback_with(&f, &t).is_err());
+}
+
+#[test]
+fn a_health_check_that_cannot_run_is_an_error_and_replaces_nothing() {
+    let (t, filters) = tools("health");
+    let f = Fake::new();
+    up(&f, &t, Kind::Install).unwrap();
+    let first = Engine::find(&t).unwrap().dir;
+    f.names_timeout.set(true);
+    tomorrow(&filters);
+    let e = up(&f, &t, Kind::Check).unwrap_err().to_string();
+    assert!(e.contains("took too long"), "{e}");
+    assert_eq!(Engine::find(&t).unwrap().dir, first);
+    assert_eq!((f.count("install"), folders(&filters).len()), (1, 1));
+}
+
+#[test]
+fn a_failure_while_finishing_waits_a_week_and_keeps_the_state() {
+    let (t, filters) = tools("finish");
+    let f = Fake::new();
+    up(&f, &t, Kind::Install).unwrap();
+    f.version.set(2);
+    up(&f, &t, Kind::Install).unwrap();
+    let (current, previous) = (state(&filters, "current"), state(&filters, "previous"));
+    f.version.set(3);
+    f.hold_tmp.set(true);
+    tomorrow(&filters);
+    let e = up(&f, &t, Kind::Check).unwrap_err().to_string();
+    assert!(e.contains("Cannot finish"), "{e}");
+    assert_eq!((state(&filters, "current"), state(&filters, "previous")), (current, previous));
+    assert_eq!(state(&filters, "skip"), "");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    assert!(state(&filters, "retry_after").parse::<u64>().unwrap() > now + 6 * 24 * 3600);
+    f.hold_tmp.set(false);
+    f.held.take();
+    assert_eq!(up(&f, &t, Kind::Install), installed());
+}
+
+#[test]
+fn without_a_listed_python_the_current_version_stays() {
+    let (t, filters) = tools("listed");
+    let f = Fake::new();
+    f.listed.set(false);
+    assert!(up(&f, &t, Kind::Install).is_err());
+    f.listed.set(true);
+    up(&f, &t, Kind::Install).unwrap();
+    f.listed.set(false);
+    f.patch.set(12);
+    f.version.set(2);
+    tomorrow(&filters);
+    assert_eq!(up(&f, &t, Kind::Check), installed());
+    let marker = std::fs::read_to_string(Engine::find(&t).unwrap().dir.join("synmux-engine.txt")).unwrap();
+    assert!(marker.contains("python=3.14.11\n"), "{marker}");
+}
+
+#[test]
+fn an_engine_in_use_is_not_deleted_and_links_are_not_followed() {
+    let (t, filters) = tools("inuse");
+    let f = Fake::new();
+    up(&f, &t, Kind::Install).unwrap();
+    let held = Engine::find(&t).unwrap();
+    for v in [2, 3] {
+        f.version.set(v);
+        up(&f, &t, Kind::Install).unwrap();
+    }
+    // neither current nor previous now; a junction and a half-deleted folder next to it
+    let outside = filters.parent().unwrap().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("synmux-engine.txt"), "x").unwrap();
+    for link in ["20200101-000000", "20200102-000000.del"] {
+        let ok = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(filters.join(link)).arg(&outside).output().unwrap();
+        assert!(ok.status.success());
+    }
+    std::fs::create_dir_all(filters.join("20200103-000000.del/py")).unwrap();
+    up(&f, &t, Kind::Install).unwrap();
+    assert!(held.python.is_file() && held.dir.join("passed").is_file());
+    assert!(!filters.join("20200103-000000.del").exists());
+    assert!(outside.join("synmux-engine.txt").is_file());
+    let dir = held.dir.clone();
+    let copy = held.clone();
+    drop(held);
+    up(&f, &t, Kind::Install).unwrap();
+    assert!(dir.join("passed").is_file(), "a clone still holds it");
+    drop(copy);
+    up(&f, &t, Kind::Install).unwrap();
+    assert!(!dir.exists());
+    assert!(outside.join("synmux-engine.txt").is_file());
+}
+
+#[test]
+fn a_lost_state_file_keeps_the_engines() {
+    let (t, filters) = tools("lost");
+    let f = Fake::new();
+    up(&f, &t, Kind::Install).unwrap();
+    f.version.set(2);
+    up(&f, &t, Kind::Install).unwrap();
+    let newest = Engine::find(&t).unwrap().dir;
+    let both = folders(&filters);
+    std::fs::remove_file(filters.join("state.txt")).unwrap();
+    assert_eq!(Engine::find(&t).unwrap().dir, newest);
+    assert_eq!(up(&f, &t, Kind::Check), Ok(Outcome::UpToDate));
+    assert_eq!(folders(&filters), both);
+}
+
+#[test]
+fn another_operation_makes_it_busy() {
+    let (t, filters) = tools("busy");
+    let f = Fake::new();
+    up(&f, &t, Kind::Install).unwrap();
+    let lock = std::fs::OpenOptions::new().write(true).open(filters.join("busy")).unwrap();
+    lock.try_lock().unwrap();
+    let calls = f.calls.borrow().len();
+    assert_eq!(up(&f, &t, Kind::Install), Ok(Outcome::Busy));
+    assert!(rollback_with(&f, &t).unwrap_err().contains("busy"));
+    assert_eq!(f.calls.borrow().len(), calls);
+}
+
+#[test]
+fn prechecks_stop_before_any_download_and_offline_mentions_the_proxy() {
+    let (t, _) = tools("pre");
+    let f = Fake::new();
+    f.offline.set(true);
+    let e = up(&f, &t, Kind::Install).unwrap_err().to_string();
+    assert!(e.contains("HTTPS_PROXY"), "{e}");
+    f.offline.set(false);
+    std::fs::remove_file(&t.ffmpeg).unwrap();
+    let e = up(&f, &t, Kind::Install).unwrap_err().to_string();
+    assert!(e.contains("ffmpeg"), "{e}");
+    let long = new_folder("eng-long").join("x".repeat(100));
+    std::fs::create_dir_all(long.join("ffmpeg")).unwrap();
+    std::fs::write(long.join("ffmpeg/ffmpeg.exe"), "x").unwrap();
+    let e = up(&f, &Tools::at(&long), Kind::Install).unwrap_err().to_string();
+    assert!(e.contains("longer than"), "{e}");
+    assert!(f.calls.borrow().is_empty());
+}
+
+fn size(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => size(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+#[test]
+#[ignore = "downloads about 440 MB from python.org and PyPI"]
+fn real_install() {
+    let real = Tools::find();
+    assert!(real.ffmpeg.is_file(), "ffmpeg not found");
+    let dir = new_folder("eng-real");
+    let mut t = Tools::at(&dir);
+    std::fs::create_dir_all(t.ffmpeg.parent().unwrap()).unwrap();
+    std::fs::copy(&real.ffmpeg, &t.ffmpeg).unwrap();
+    t = t.absolute();
+
+    for round in ["install", "second"] {
+        let started = Instant::now();
+        let kind = if round == "install" { Kind::Install } else { Kind::Check };
+        if round == "second" {
+            set_state(&dir.join("filters"), "checked", "0");
+        }
+        let r = update(&t, kind, &Control::new(), &mut |s, p| println!("{:>7.1}s {p:.2} {s}", started.elapsed().as_secs_f32()));
+        println!("{round}: {r:?} in {:.1} s", started.elapsed().as_secs_f32());
+        match round {
+            "install" => assert!(matches!(r, Ok(Outcome::Installed { .. }))),
+            _ => assert_eq!(r, Ok(Outcome::UpToDate)),
+        }
+    }
+    let e = Engine::find(&t).unwrap();
+    println!("VapourSynth R{}, gpu={}, size {} MB", e.version, e.gpu, size(&dir.join("filters")) / 1_000_000);
+    for f in ["synmux-engine.txt", "passed", "lock.txt"] {
+        println!("--- {f}\n{}", std::fs::read_to_string(e.dir.join(f)).unwrap());
+    }
+    drop(e);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

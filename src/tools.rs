@@ -36,6 +36,11 @@ impl Tools {
         }
     }
 
+    /// The folder the tools are in (what `at` was given).
+    pub fn dir(&self) -> PathBuf {
+        self.ffmpeg.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default()
+    }
+
     /// First existing of $SYNMUX_TOOLS, <exe dir>/tools, then runtime/tools of any ancestor of the exe.
     pub fn find() -> Tools {
         if let Some(d) = std::env::var_os("SYNMUX_TOOLS").map(PathBuf::from).filter(|d| d.is_dir()) {

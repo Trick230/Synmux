@@ -212,6 +212,8 @@ pub struct Options {
     pub content: Content,
     /// The quality is found by measuring samples; the encoder's own number is used when that is not possible.
     pub auto_quality: bool,
+    /// The filter engine is checked for updates on its own.
+    pub auto_update: bool,
     pub audio: AudioCodec,
     pub bitrate: u32, // stereo, kb/s
     pub container: Container,
@@ -226,6 +228,7 @@ impl Default for Options {
             video_options: VideoCodec::ALL.map(VideoCodec::defaults),
             content: Content::Anime,
             auto_quality: true,
+            auto_update: true,
             audio: AudioCodec::Copy,
             bitrate: 160,
             container: Container::Mkv,

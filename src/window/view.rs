@@ -2,11 +2,12 @@
 use std::path::Path;
 
 use gpui::{
-    div, prelude::*, px, relative, App, Context, ElementId, Entity, ExternalPaths, IntoElement, KeyDownEvent, MouseButton, Render, Role,
+    div, prelude::*, px, relative, App, Context, Div, ElementId, Entity, ExternalPaths, IntoElement, KeyDownEvent, MouseButton, Render, Role,
     SharedString, Window,
 };
 use synmux::model::{AudioCodec, Container, Content, Job, Kind, Mode, State, Track, VideoCodec, BITRATES};
 
+use super::filters::Op;
 use super::{text, Dialog, MainWindow, Tab, TabPrev};
 use crate::theme::{self, Colors};
 use crate::widgets::{self, Btn, CheckBox, Dropdown, IconButton, Radios, ScrollView, Section, Stepper};
@@ -303,6 +304,52 @@ fn track_row(i: usize, t: &Track, id: u64, locked: bool, (convert, bitrate): (bo
         })
 }
 
+impl MainWindow {
+    /// The filter engine: not installed, installed, or being worked on.
+    fn filters_row(&self, row: Div, c: Colors, this: &Me) -> Div {
+        let f = &self.filters;
+        let running = self.running;
+        let click = |op: Op| act(this, move |t, _, cx| t.start_filters(op, cx));
+        if let Some(op) = f.op() {
+            let (stage, percent) = &f.shown;
+            // going back cannot be cancelled and has no percentage
+            let text = if op == Op::GoBack { stage.clone() } else { format!("{stage} \u{00b7} {percent}%") };
+            return row.child(div().flex_none().child(text)).when(op != Op::GoBack, |d| {
+                d.child(Btn::new("engine-cancel", "Cancel").on_click(act(this, |t, _, _| t.filters.cancel())))
+            });
+        }
+        let row = match &f.installed {
+            None => row
+                .child(div().flex_none().text_color(c.dim).child("VapourSynth is not installed (440 MB download, 1 GB on disk)"))
+                .child(Btn::new("engine-install", "Install").enabled(!running).on_click(click(Op::Install))),
+            Some(e) => {
+                let gpu = if e.gpu { " \u{00b7} GPU" } else { "" };
+                row.child(div().flex_none().child(format!("VapourSynth R{}{gpu}", e.version)))
+                    .child(
+                        CheckBox::new("auto-update", "Update automatically", self.options.auto_update)
+                            .on_change(act1(this, |t, on: bool, _, _| t.options.auto_update = on)),
+                    )
+                    .child(Btn::new("engine-update", "Update").enabled(!running).on_click(click(Op::Update)))
+                    .when(e.previous, |d| d.child(Btn::new("engine-back", "Go back").enabled(!running).on_click(click(Op::GoBack))))
+            }
+        };
+        row.when_some(f.note.clone(), |d, (note, warn)| {
+            d.child(
+                div()
+                    .id("engine-note")
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(if warn { c.warn } else { c.dim })
+                    .aria_label(SharedString::from(note.clone()))
+                    .child(note),
+            )
+        })
+    }
+}
+
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = theme::colors(cx);
@@ -535,6 +582,10 @@ impl Render for MainWindow {
                 .child(self.out_box.clone())
                 .child(Btn::new("browse", "Browse...").enabled(!running).on_click(act(&this, |t, w, cx| t.browse(Dialog::Output, w, cx)))),
         );
+
+        if o.mode == Mode::Convert && cfg!(windows) {
+            output = output.child(self.filters_row(row().child(lead("Filters")), c, &this));
+        }
 
         // ---- the footer
         let last_output = self.last_output();

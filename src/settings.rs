@@ -60,6 +60,7 @@ pub fn render(o: &Options) -> String {
     put("out_dir", &o.out_dir);
     put("content", CONTENTS.iter().find(|(c, _)| *c == o.content).map_or("anime", |(_, k)| *k));
     put("auto_quality", if o.auto_quality { "1" } else { "0" });
+    put("auto_update", if o.auto_update { "1" } else { "0" });
     for (c, key) in CODECS.iter().filter(|(c, _)| *c != VideoCodec::Copy) {
         let i = VideoCodec::ALL.iter().position(|v| v == c).unwrap_or(0);
         let v = &o.video_options[i];
@@ -114,6 +115,11 @@ pub fn parse(text: &str) -> Options {
                 "0" => o.auto_quality = false,
                 _ => {}
             },
+            "auto_update" => match v {
+                "1" => o.auto_update = true,
+                "0" => o.auto_update = false,
+                _ => {}
+            },
             key => {
                 let Some((name, field)) = key.split_once('.') else { continue };
                 let Some((c, _)) = CODECS.iter().find(|(c, n)| *n == name && *c != VideoCodec::Copy) else { continue };
@@ -157,6 +163,7 @@ mod tests {
         o.out_dir = "D:\\Out dir".into();
         o.content = Content::Grain;
         o.auto_quality = false;
+        o.auto_update = false;
         o.vo_mut().quality = 17;
         o.vo_mut().preset = 8;
         o.vo_mut().ten_bit = false;
@@ -177,7 +184,7 @@ mod tests {
 
     #[test]
     fn unknown_or_invalid_values_fall_back_to_the_defaults() {
-        let text = "mode=sideways\nvideo=vp9\nbitrate=161\ncontainer=avi\ncontent=cartoon\nauto_quality=maybe\nx264.quality=99\nx264.preset=nope\nx264.ten_bit=maybe\n\
+        let text = "mode=sideways\nvideo=vp9\nbitrate=161\ncontainer=avi\ncontent=cartoon\nauto_quality=maybe\nauto_update=maybe\nx264.quality=99\nx264.preset=nope\nx264.ten_bit=maybe\n\
                     bogus=1\nno equals sign\nx265.nothing=3\ncopy.quality=3\n";
         assert_eq!(parse(text), Options::default());
         assert_eq!(parse(""), Options::default());
@@ -189,6 +196,8 @@ mod tests {
         assert_eq!((p.vo().quality, p.vo().preset), (18, 6));
         assert_eq!((p.content, p.auto_quality), (Content::Anime, true));
         assert_eq!(parse("content=film\nauto_quality=0").content, Content::Film);
+        assert!(p.auto_update);
+        assert!(!parse("auto_update=0").auto_update);
     }
 
     #[test]
