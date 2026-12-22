@@ -29,6 +29,7 @@ level deep, in natural order (`ep2` before `ep10`).
 | Kind | Extensions |
 | --- | --- |
 | Sources | mkv, mp4, m4v, mov, webm, avi, ts, m2ts, mts, mpg, mpeg, vob, wmv, flv, ogv |
+| Scripts | vpy, avs |
 | External tracks | mka, m4a, aac, ac3, eac3, dts, thd, flac, opus, ogg, mp3, wav, srt, ass, ssa, sup, vtt, idx |
 
 An external file goes to a source by itself when its name is the source's name, alone or
@@ -38,6 +39,32 @@ word (`en`, `eng`, `English`, `pt-BR`), and can be changed in the list. **Add tr
 by hand.
 
 One source in the list is a single job; several are a batch, done one after the other.
+
+### Scripts as sources
+
+A VapourSynth (`.vpy`) or AviSynth (`.avs`) script can be a source like any video: it is converted,
+filtered and shown in **Preview...** the same way.
+
+**A script is a program.** It runs with your permissions and is not sandboxed, and it runs as soon as you
+add it, to read its size and length: only add ones you trust. That is why **Add folder** leaves scripts
+out, with a note; add them with **Add files** or drop them on the list.
+
+| | `.vpy` | `.avs` |
+| --- | --- | --- |
+| Needs | The filter engine (**Install** in the Filters row) | AviSynth+ (**Install** in the Tools list) and an FFmpeg that is one file, without DLLs beside it |
+| Gives | Video, from output 0 | Video and audio |
+| Opens videos with | `vs.core.bs.VideoSource("ep1.mkv", cachemode=0)` | `BSVideoSource("ep1.mkv", cachemode=0)`, with BestSource (**Install** in the Tools list) |
+
+- The script's folder is the current folder, so names beside it need no path. `cachemode=0` leaves no
+  index file beside the video.
+- Its picture must keep one size and format, and have a constant frame rate.
+- Its video cannot be copied: choose a video codec. Subtitles, or the audio of a `.vpy`, come from
+  **Add track**.
+- Edited it? Remove it and add it again: a script that changed since it was added is refused.
+- An error part way fails the job and shows the script's message. AviSynth+ draws the errors of its
+  runtime filters (`ConditionalFilter`, `ScriptClip`) on the picture instead, so those are not noticed.
+- `.avs` scripts need short Windows names when the tools folder has accents in its path, and BestSource
+  is not installed without them. The app says so when they are missing.
 
 ## Tracks
 
@@ -397,16 +424,18 @@ see [Tool updates](#tool-updates).
 
 The Tools row in Convert mode keeps the command-line tools current. It has **Update automatically**
 (on by default, setting `auto_update=1`), **Update**, which updates every tool now and
-installs the missing ones (except qaac), and **Show tools**.
+installs the missing ones (except qaac, AviSynth+ and BestSource), and **Show tools**.
 **Show tools** lists one line per tool, with its version, whether that version is your file or an
 update, and its buttons: **Update** or **Install**, **Go back** and **Use my own**. **Hide tools**
 closes the list.
 
-Covered: FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC and qaac. opusenc is not: it stays as you
+Covered: FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC, qaac, and AviSynth+ and BestSource for
+`.avs` scripts. opusenc is not: it stays as you
 placed it.
 
 Sources: FFmpeg from [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) releases, x264 and x265
-from Patman86's builds, SVT-AV1 from 5fish, NVEncC from rigaya and qaac from nu774, all on GitHub.
+from Patman86's builds, SVT-AV1 from 5fish, NVEncC from rigaya, qaac from nu774, and
+AviSynth+ and BestSource from their projects, all on GitHub.
 MKVToolNix comes from [mkvtoolnix.download](https://mkvtoolnix.download).
 
 **Checks**
@@ -438,6 +467,8 @@ MKVToolNix comes from [mkvtoolnix.download](https://mkvtoolnix.download).
 
 - A missing tool shows **Install**, except qaac. qaac needs Apple's DLLs: add it by hand, with the
   `QTfiles64` folder beside `qaac64.exe`. An update of qaac brings that folder along.
+- AviSynth+ and BestSource are optional: only their own **Install** adds them, AviSynth+ first. After that
+  they are updated like the rest.
 - opusenc is always added by hand.
 - Install and updates need 3 GB free on the drive of the tools folder.
 
@@ -468,6 +499,7 @@ values fall back to the defaults.
 ./build.ps1 test --test pipeline        # end to end, with the real tools
 ./build.ps1 test --test pipeline -- --ignored --nocapture   # GPU and speed measurements
 ./build.ps1 test --test engine          # filter engine, with fake tools and no network
+./build.ps1 test --test updates         # tool updates, with fake downloads
 ./build.ps1 test --test engine -- --ignored --nocapture     # real install, about 440 MB download
 ```
 

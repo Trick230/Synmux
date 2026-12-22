@@ -225,7 +225,8 @@ pub trait Steps {
     }
 }
 
-pub(crate) struct Real;
+#[doc(hidden)]
+pub struct Real;
 
 /// Kills a child and waits about 5 s for it, not holding the Control lock in between (cancel() needs it).
 fn stop(child: &mut Child, name: &str, ctl: &Control) -> Result<(), Error> {
@@ -321,7 +322,8 @@ pub fn engine_command(dir: &Path, exe: &Path) -> Command {
             c.env_remove(&name);
         }
     }
-    c.env("PYTHONNOUSERSITE", "1").current_dir(dir);
+    c.env("PYTHONNOUSERSITE", "1");
+    c.current_dir(dir);
     if exe.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("python")) {
         c.args(["-X", "utf8"]);
     }

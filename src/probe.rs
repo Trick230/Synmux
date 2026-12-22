@@ -2,7 +2,11 @@
 // the parsers are pure functions over text.
 use std::path::{Path, PathBuf};
 
+use crate::files;
+use crate::filter;
 use crate::model::{Color, Kind, Mastering, Media, Track, VideoInfo};
+use crate::run::Control;
+use crate::script::{self, Host};
 use crate::tools::{self, Tools};
 
 // ---------- ffmpeg -i ----------
@@ -691,19 +695,132 @@ fn build_track(s: &FfStream, id: Option<u32>, mk: &Option<MkInfo>, file: Option<
 
 /// Reads a source. Blocking. Err: a short message for the user.
 pub fn probe(tools: &Tools, path: &Path) -> Result<Media, String> {
-    probe_media(tools, path, true)
+    probe_media(tools, path, true, &Control::new())
+}
+
+/// Like `probe`, but cancelling `ctl` stops a script that is being read.
+pub fn probe_with(tools: &Tools, path: &Path, ctl: &Control) -> Result<Media, String> {
+    probe_media(tools, path, true, ctl)
 }
 
 /// Like `probe`, but a file without a video track is fine (a temporary remux of audio and subtitles).
 pub fn probe_any(tools: &Tools, path: &Path) -> Result<Media, String> {
-    probe_media(tools, path, false)
+    probe_media(tools, path, false, &Control::new())
 }
 
-fn probe_media(tools: &Tools, path: &Path, need_video: bool) -> Result<Media, String> {
+/// The first picture of an .avs: ffmpeg's stream line has neither its colours nor its pixels' shape. False: none came.
+fn first_picture(said: &str, v: &mut VideoInfo) -> bool {
+    let (mut seen, mut coloured) = (false, false);
+    for l in said.lines().filter(|l| l.contains("Parsed_showinfo")) {
+        let value = |key: &str| l.split(key).nth(1).and_then(|x| x.split_whitespace().next()).unwrap_or("");
+        parse_side_data(l, &mut v.color);
+        if !seen && l.contains("] n:") {
+            seen = true;
+            v.interlaced |= matches!(value(" i:"), "T" | "B");
+            if let Some((n, d)) = value(" sar:").split_once('/').and_then(|(n, d)| Some((n.parse::<u64>().ok()?, d.parse::<u64>().ok()?))) {
+                if n != d && n > 0 && d > 0 {
+                    v.dar = Some(filter::reduced(v.width as u64 * n, v.height as u64 * d));
+                }
+            }
+        }
+        if !coloured && l.contains("color_range:") {
+            coloured = true;
+            v.color.full_range = value("color_range:") == "pc";
+            // 0 is RGB: a plane taken from an RGB clip keeps saying so
+            v.color.matrix = matrix_code(value("color_space:")).filter(|m| *m != 0);
+            v.color.primaries = primaries_code(value("color_primaries:"));
+            v.color.transfer = transfer_code(value("color_trc:"));
+        }
+    }
+    seen
+}
+
+/// The only track of a .vpy and its length, from source.py's JSON.
+fn vpy_track(j: &serde_json::Value) -> Option<(Track, f64)> {
+    let int = |k: &str| j[k].as_u64().and_then(|n| u32::try_from(n).ok());
+    let prop = |k: &str| j["props"][k].as_i64();
+    // 2 is unspecified
+    let code = |k: &str| prop(k).and_then(|n| u8::try_from(n).ok()).filter(|n| *n != 2);
+    let (width, height) = (int("width")?, int("height")?);
+    let fps = (int("num")?, int("den").filter(|d| *d > 0)?);
+    let mut color = Color { primaries: code("_Primaries"), transfer: code("_Transfer"), matrix: code("_Matrix"), ..Default::default() };
+    color.full_range = prop("_Range") == Some(1) || prop("_ColorRange") == Some(0);
+    if let (Some(a), Some(b)) = (prop("ContentLightLevelMax"), prop("ContentLightLevelAverage")) {
+        color.cll = Some((a.max(0) as u32, b.max(0) as u32));
+    }
+    let m: Vec<f64> = j["props"]["mastering"].as_array().map(|a| a.iter().filter_map(|v| v.as_f64()).collect()).unwrap_or_default();
+    if let [rx, ry, gx, gy, bx, by, wx, wy, min, max] = m[..] {
+        color.mastering = Some(Mastering { r: (rx, ry), g: (gx, gy), b: (bx, by), white: (wx, wy), min, max });
+    }
+    let (n, d) = (prop("_SARNum").unwrap_or(1).max(0) as u64, prop("_SARDen").unwrap_or(1).max(0) as u64);
+    let video = VideoInfo {
+        width,
+        height,
+        fps: Some(fps),
+        dar: (n != d && n > 0 && d > 0).then(|| filter::reduced(width as u64 * n, height as u64 * d)),
+        interlaced: matches!(prop("_FieldBased"), Some(1 | 2)),
+        color,
+        dovi_profile: None,
+    };
+    let duration = j["frames"].as_u64()? as f64 * fps.1 as f64 / fps.0 as f64;
+    let s = FfStream { kind: Some(Kind::Video), codec: "script".into(), video: Some(video), ..Default::default() };
+    Some((build_track(&s, None, &None, None), duration))
+}
+
+/// A script as a source, read once through its Host. No mkvmerge: it cannot open one.
+pub(crate) fn script_media(host: &Host, ctl: &Control) -> Result<Media, String> {
+    if let Some(info) = host.info(ctl) {
+        let (track, duration) = vpy_track(&info?).ok_or("The script cannot be read")?;
+        return Ok(Media { matroska: false, path: host.script().to_path_buf(), duration, start: 0.0, tracks: vec![track], attachments: 0, chapters: 0 });
+    }
+    let mut args: Vec<std::ffi::OsString> = vec!["-hide_banner".into(), "-nostdin".into(), "-i".into(), host.script().into()];
+    args.extend(["-map", "0:v:0?", "-frames:v", "1", "-vf", "showinfo", "-f", "null", "-"].map(Into::into));
+    let said = host.capture(&args, ctl)?.stderr;
+    let why = |or: &str| host.wrapper().and_then(|w| script::error_of(&said, w)).unwrap_or_else(|| or.to_string());
+    let ff = parse_ffmpeg(&said[..said.find("Stream mapping:").unwrap_or(said.len())]);
+    if !ff.opened {
+        return Err(why("Cannot read this file"));
+    }
+    if !ff.streams.iter().any(|s| s.kind == Some(Kind::Video)) {
+        return Err("No video track".into());
+    }
+    let mut tracks = Vec::new();
+    for s in &ff.streams {
+        let mut t = build_track(s, None, &None, None);
+        if let Some(v) = t.video.as_mut() {
+            t.codec = "script".into();
+            if v.width == 0 || v.height == 0 {
+                return Err("The script's picture has no size".into());
+            }
+            if v.fps.is_none() {
+                return Err("The script has no constant frame rate".into());
+            }
+            if ff.duration <= 0.0 {
+                return Err("The script's length is unknown".into());
+            }
+            if !first_picture(&said, v) {
+                return Err(why("The script gives no picture"));
+            }
+        }
+        tracks.push(t);
+    }
+    if !host.unchanged() {
+        return Err(script::CHANGED.into());
+    }
+    Ok(Media { matroska: false, path: host.script().to_path_buf(), duration: ff.duration, start: ff.start, tracks, attachments: 0, chapters: 0 })
+}
+
+fn probe_media(tools: &Tools, path: &Path, need_video: bool, ctl: &Control) -> Result<Media, String> {
     if !path.is_file() {
         return Err("File not found".into());
     }
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if files::script_format(&path).is_some() {
+        let host = Host::open(tools, &path, None)?;
+        let media = script_media(&host, ctl)?;
+        host.listed();
+        return Ok(media);
+    }
     let ff = ffmpeg_info(tools, &path)?;
     let mk = mkv_info(tools, &path);
     let real: Vec<&FfStream> = ff.streams.iter().filter(|s| !s.attached_pic).collect();
@@ -754,6 +871,9 @@ fn probe_media(tools: &Tools, path: &Path, need_video: bool) -> Result<Media, St
 pub fn probe_external(tools: &Tools, path: &Path, lang: impl AsRef<str>) -> Result<Track, String> {
     if !path.is_file() {
         return Err("File not found".into());
+    }
+    if files::script_format(path).is_some() {
+        return Err("Add a script as a source, not as a track".into());
     }
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let ff = ffmpeg_info(tools, &path)?;

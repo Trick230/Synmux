@@ -1,5 +1,5 @@
 // The tool updates with fake curl, tar and tools: no network. A fake program is a file holding its version. The
-// ignored test at the end does a real update of a copy of runtime/tools under build/test.
+// ignored tests at the end use the real ones, under build/test.
 #![cfg(windows)]
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
@@ -8,7 +8,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use synmux::engine::{sha256_hex, Done, Error, Steps};
+use synmux::engine::{sha256_hex, Done, Error, Real, Steps};
+use synmux::probe;
 use synmux::run::Control;
 use synmux::tools::Tools;
 use synmux::updates::*;
@@ -17,7 +18,7 @@ static N: AtomicU32 = AtomicU32::new(0);
 
 const DAY: u64 = 86_400;
 /// Tool, repository, folder of the user's own file, its programs.
-const TOOLS: [(Tool, &str, &str, &[&str]); 7] = [
+const TOOLS: [(Tool, &str, &str, &[&str]); 9] = [
     (Tool::Ffmpeg, "FFmpeg-Builds/FFmpeg-Builds", "ffmpeg", &["ffmpeg.exe"]),
     (Tool::Mkvtoolnix, "", "mkvtools", &["mkvmerge.exe", "mkvextract.exe"]),
     (Tool::X264, "Patman86/x264-Mod-by-Patman", "Video/x264", &["x264.exe"]),
@@ -25,14 +26,18 @@ const TOOLS: [(Tool, &str, &str, &[&str]); 7] = [
     (Tool::SvtAv1, "5fish/SVT-AV1", "Video/Av1", &["SvtAv1EncApp.exe"]),
     (Tool::Nvencc, "rigaya/NVEnc", "Video/NVEncC", &["NVEncC64.exe"]),
     (Tool::Qaac, "nu774/qaac", "Audio/qaac", &["qaac64.exe"]),
+    (Tool::Avisynth, "AviSynth/AviSynthPlus", "avisynth", &["AviSynth.dll"]),
+    (Tool::Bestsource, "vapoursynth/bestsource", "bestsource", &["BestSource.dll"]),
 ];
+/// The programs: the user has no file of their own for the two DLLs after them.
+const PROGRAMS: usize = 7;
 
 fn original(tool: Tool) -> &'static str {
-    ["100", "102.0", "0.165.100", "4.3+1", "2.3.1", "9.35", "3.07"][tool as usize]
+    ["100", "102.0", "0.165.100", "4.3+1", "2.3.1", "9.35", "3.07", "3.7.5", "22"][tool as usize]
 }
 
 fn newer(tool: Tool) -> &'static str {
-    ["101", "104.0", "0.165.101", "4.3+2", "2.3.2", "9.44", "3.08"][tool as usize]
+    ["101", "104.0", "0.165.101", "4.3+2", "2.3.2", "9.44", "3.08", "3.7.6", "23"][tool as usize]
 }
 
 fn unix_now() -> u64 {
@@ -89,7 +94,8 @@ impl Release {
         let v = &self.version;
         self.tag.clone().unwrap_or_else(|| match tool {
             Tool::Ffmpeg => format!("autobuild-{v}"),
-            Tool::SvtAv1 | Tool::Qaac => format!("v{v}"),
+            Tool::SvtAv1 | Tool::Qaac | Tool::Avisynth => format!("v{v}"),
+            Tool::Bestsource => format!("R{v}"),
             _ => v.clone(),
         })
     }
@@ -104,6 +110,8 @@ impl Release {
             Tool::Nvencc => format!("NVEncC_{v}_x64.7z"),
             Tool::Qaac => format!("qaac_{v}.zip"),
             Tool::Mkvtoolnix => format!("mkvtoolnix-64-bit-{v}.7z"),
+            Tool::Avisynth => format!("AviSynthPlus_{v}_20261025-filesonly.7z"),
+            Tool::Bestsource => format!("BestSource-R{v}-win64-msvc.zip"),
         })
     }
 
@@ -146,7 +154,9 @@ enum At {
 }
 
 struct Fake {
-    releases: RefCell<[Vec<Release>; 7]>,
+    releases: RefCell<[Vec<Release>; 9]>,
+    /// ffmpeg versions that cannot open an .avs
+    no_demuxer: RefCell<Vec<String>>,
     offline: RefCell<Vec<Tool>>,
     tampered: Cell<bool>,
     missing_exe: Cell<bool>,
@@ -172,6 +182,7 @@ impl Fake {
     fn new() -> Fake {
         Fake {
             releases: RefCell::new(TOOLS.map(|t| vec![release(newer(t.0))])),
+            no_demuxer: RefCell::default(),
             offline: RefCell::default(),
             tampered: Cell::new(false),
             missing_exe: Cell::new(false),
@@ -308,7 +319,12 @@ impl Steps for Fake {
             }
             let v = if self.wrong_version.get() { "1.0" } else { v };
             for exe in exes.iter().skip(usize::from(self.missing_exe.get())) {
-                std::fs::write(cwd.join(exe), v).unwrap();
+                // the DLL in BestSource's archive is named after its version
+                let name = match tool {
+                    Tool::Bestsource => format!("BestSource-R{v}-win64-msvc.dll"),
+                    _ => exe.to_string(),
+                };
+                std::fs::write(cwd.join(name), v).unwrap();
             }
             return done(0, "");
         }
@@ -349,6 +365,10 @@ impl Steps for Fake {
                 std::fs::write(cwd.join("track.bin"), "x").unwrap();
                 done(0, "")
             }
+            "ffmpeg" if has("demuxer=avisynth") => {
+                let there = !self.no_demuxer.borrow().contains(&content);
+                done(0, if there { "Demuxer avisynth [AviSynth script]:" } else { "Unknown format 'avisynth'." })
+            }
             "ffmpeg" if has("-h") => {
                 let (kind, what) = args.last().unwrap().split_once('=').unwrap();
                 let heading = match kind {
@@ -364,7 +384,7 @@ impl Steps for Fake {
                     return Err(Error::Failed("ffmpeg took longer than 5 min".into()));
                 }
                 assert!(cwd.join(after("-i")).is_file());
-                let frames = "0, 0, 0, 1, 100, abc\n".repeat(24);
+                let frames: String = (0..24).map(|i| format!("0, {i}, {i}, 1, 100, abc{i}\n")).collect();
                 std::fs::write(cwd.join("frames.md5"), format!("#dimensions 0: 320x240\n{frames}")).unwrap();
                 if self.cancel.get() == Some(At::AfterTest) && cwd.ends_with("new") {
                     ctl.cancel();
@@ -440,8 +460,8 @@ impl Folder {
     fn new(name: &str) -> Folder {
         let dir = new_folder(&format!("upd-{name}"));
         let mut f = Folder { tools: Tools::at(&dir), dir, own: Vec::new() };
-        for (tool, ..) in TOOLS {
-            f.put(tool, original(tool));
+        for (tool, ..) in &TOOLS[..PROGRAMS] {
+            f.put(*tool, original(*tool));
         }
         let apple = f.dir.join("Audio/qaac/QTfiles64");
         std::fs::create_dir_all(&apple).unwrap();
@@ -477,7 +497,7 @@ impl Folder {
     }
 
     fn tool_dir(&self, tool: Tool) -> PathBuf {
-        let name = ["ffmpeg", "mkvtoolnix", "x264", "x265", "svtav1", "nvencc", "qaac"][tool as usize];
+        let name = ["ffmpeg", "mkvtoolnix", "x264", "x265", "svtav1", "nvencc", "qaac", "avisynth", "bestsource"][tool as usize];
         self.dir.join("updates").join(name)
     }
 
@@ -523,7 +543,8 @@ impl Folder {
     /// What the program in use holds.
     fn used(&self, tool: Tool) -> String {
         let t = overlay(self.tools.clone());
-        let exe = [&t.ffmpeg, &t.mkvmerge, &t.x264, &t.x265, &t.svtav1, &t.nvencc, &t.qaac][tool as usize];
+        let exe = [&t.ffmpeg, &t.mkvmerge, &t.x264, &t.x265, &t.svtav1, &t.nvencc, &t.qaac, &t.avisynth, &t.bestsource]
+            [tool as usize];
         std::fs::read_to_string(exe).unwrap()
     }
 
@@ -566,8 +587,9 @@ fn everything_updates_and_is_then_up_to_date() {
     let f = Fake::new();
     assert!(check_due(&t.tools));
     let r = t.up(&f, Kind::Check).unwrap();
-    assert_eq!(r, Report { busy: false, tools: TOOLS.iter().map(|x| (x.0, updated(x.0, newer(x.0)))).collect() });
-    for (tool, ..) in TOOLS {
+    let outcome = |i: usize, t: Tool| (t, if i < PROGRAMS { updated(t, newer(t)) } else { Outcome::NotInstalled });
+    assert_eq!(r, Report { busy: false, tools: TOOLS.iter().enumerate().map(|(i, x)| outcome(i, x.0)).collect() });
+    for &(tool, ..) in &TOOLS[..PROGRAMS] {
         assert_eq!(t.used(tool), newer(tool));
         let item = t.item(&f, tool);
         assert!(item.present && item.updated && item.own, "{item:?}");
@@ -580,7 +602,7 @@ fn everything_updates_and_is_then_up_to_date() {
     assert_eq!(t.item(&f, Tool::Nvencc).version, newer(Tool::Nvencc));
     assert!(!check_due(&t.tools));
     let downloads = f.count("download");
-    assert!(t.up(&f, Kind::All).unwrap().tools.iter().all(|x| x.1 == Outcome::UpToDate));
+    assert!(t.up(&f, Kind::All).unwrap().tools[..PROGRAMS].iter().all(|x| x.1 == Outcome::UpToDate));
     assert_eq!(f.count("download"), downloads);
     t.untouched();
 }
@@ -1038,6 +1060,183 @@ fn times_from_a_clock_that_was_ahead_are_ignored() {
     std::fs::rename(dir.join(t.state(tool, "current")), dir.join("99990101-000000")).unwrap();
     t.set_state(tool, "current", "99990101-000000");
     assert!(check_due(&t.tools));
+}
+
+#[test]
+fn the_libraries_are_installed_only_by_their_own_click() {
+    let t = Folder::new("dll");
+    let f = Fake::new();
+    let libraries = [Tool::Avisynth, Tool::Bestsource];
+    for kind in [Kind::Check, Kind::All] {
+        let r = t.up(&f, kind).unwrap();
+        assert!(r.tools[PROGRAMS..].iter().all(|x| x.1 == Outcome::NotInstalled), "{r:?}");
+    }
+    for tool in libraries {
+        assert!(!t.item(&f, tool).present && t.folders(tool).is_empty());
+        assert_eq!(t.one(&f, tool), updated(tool, newer(tool)));
+        let item = t.item(&f, tool);
+        assert!(item.updated && !item.own && item.previous.is_none() && item.version == newer(tool), "{item:?}");
+        assert_eq!(t.used(tool), newer(tool));
+        let bin = overlay(t.tools.clone());
+        let dll = if tool == Tool::Avisynth { bin.avisynth } else { bin.bestsource };
+        let names: Vec<_> = std::fs::read_dir(dll.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, [dll.file_name().unwrap()]);
+    }
+    let r = t.up(&f, Kind::All).unwrap();
+    assert!(r.tools[PROGRAMS..].iter().all(|x| x.1 == Outcome::UpToDate), "{r:?}");
+    t.untouched();
+}
+
+#[test]
+fn the_librarys_version_is_the_one_in_the_asset_name() {
+    let t = Folder::new("dll-names");
+    let f = Fake::new();
+    let others = [
+        (Tool::Avisynth, ["AviSynthPlus_3.7.6_20261025.exe", "AviSynthPlus_3.7.6-filesonly.7z"]),
+        (Tool::Bestsource, ["BestSource-R23-win64-mingw.zip", "BestSource-R23-RC1-win64-msvc.zip"]),
+    ];
+    for (tool, names) in others {
+        for name in names {
+            f.set(tool, vec![Release { name: Some(name.into()), ..release(newer(tool)) }]);
+            assert!(failed(t.one(&f, tool)).contains("No usable release"), "{name}");
+        }
+        f.set(tool, vec![Release { tag: Some("other".into()), also: Some(names[0].into()), ..release(newer(tool)) }]);
+        assert_eq!(t.one(&f, tool), updated(tool, newer(tool)));
+    }
+}
+
+#[test]
+fn a_new_ffmpeg_must_open_avisynth_scripts_the_one_in_use_need_not() {
+    let t = Folder::new("demuxer");
+    let f = Fake::new();
+    let tool = Tool::Ffmpeg;
+    f.no_demuxer.borrow_mut().push(newer(tool).into());
+    assert!(failed(t.one(&f, tool)).contains("AviSynth"));
+    assert!(!t.state(tool, "skip").is_empty() && t.used(tool) == original(tool));
+    *f.no_demuxer.borrow_mut() = vec![original(tool).into()];
+    f.set(tool, vec![release("102")]);
+    // the check tests the one in use before it downloads
+    t.set_state(tool, "retry_after", "0");
+    t.tomorrow(tool);
+    assert_eq!(t.check(&f, tool), updated(tool, "102"));
+    t.untouched();
+}
+
+#[test]
+fn bestsource_is_not_downloaded_without_avisynth() {
+    let t = Folder::new("alone");
+    let f = Fake::new();
+    assert!(failed(t.one(&f, Tool::Bestsource)).contains("install it first"));
+    assert_eq!(f.count("download"), 0);
+    assert!(t.state(Tool::Bestsource, "skip").is_empty());
+}
+
+#[test]
+fn a_library_is_updated_and_rolled_back() {
+    let t = Folder::new("dll-back");
+    let f = Fake::new();
+    for (tool, next) in [(Tool::Avisynth, "3.7.7"), (Tool::Bestsource, "24")] {
+        assert_eq!(t.one(&f, tool), updated(tool, newer(tool)));
+        f.set(tool, vec![release(next)]);
+        assert_eq!(t.one(&f, tool), updated(tool, next));
+        assert_eq!(t.item(&f, tool).previous.as_deref(), Some(newer(tool)));
+        assert!(t.back(&f, tool, Target::Original).is_err());
+        t.back(&f, tool, Target::Previous).unwrap();
+        assert_eq!(t.used(tool), newer(tool));
+        assert!(!t.state(tool, "skip").is_empty());
+        assert_eq!(t.one(&f, tool), updated(tool, next));
+    }
+}
+
+#[test]
+fn an_ffmpeg_without_the_demuxer_blocks_the_avisynth_download() {
+    let t = Folder::new("old-ffmpeg");
+    let f = Fake::new();
+    f.no_demuxer.borrow_mut().push(original(Tool::Ffmpeg).into());
+    assert!(failed(t.one(&f, Tool::Avisynth)).contains("update it first"));
+    assert_eq!(f.count("download"), 0);
+    assert!(t.state(Tool::Avisynth, "skip").is_empty());
+}
+
+/// Everything is real but the fetching, which serves the two local archives.
+struct Local {
+    /// the list's URL, the archive's URL and the archive
+    served: Vec<(String, String, String, PathBuf)>,
+}
+
+impl Steps for Local {
+    fn run(&self, cmd: Command, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
+        if Path::new(cmd.get_program()).file_stem() != Some(OsStr::new("curl")) {
+            return Real.run(cmd, name, timeout, ctl);
+        }
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let url = args.last().unwrap();
+        let to = Path::new(&args[args.iter().position(|a| a == "-o").unwrap() + 1]);
+        for (list, json, download, file) in &self.served {
+            if url == list {
+                std::fs::write(to, json).unwrap();
+                return done(0, "");
+            }
+            if url == download {
+                std::fs::copy(file, to).unwrap();
+                return done(0, "");
+            }
+        }
+        panic!("unexpected URL {url}");
+    }
+}
+
+#[test]
+#[ignore = "needs the archives in SYNMUX_TEST_AVS and SYNMUX_TEST_BS and the updated ffmpeg of runtime/tools"]
+fn real_install_of_the_libraries() {
+    let served = |var: &str, repo: &str, tag: &str| {
+        let file = PathBuf::from(std::env::var_os(var).expect(var));
+        let data = std::fs::read(&file).unwrap();
+        let name = if var == "SYNMUX_TEST_AVS" { "AviSynthPlus_3.7.6_20261025-filesonly.7z" } else { "BestSource-R23-win64-msvc.zip" };
+        let url = format!("https://github.com/{repo}/releases/download/{tag}/{name}");
+        let json = serde_json::json!([{
+            "tag_name": tag, "draft": false, "prerelease": false, "published_at": iso(10),
+            "assets": [{ "name": name, "updated_at": iso(10), "digest": format!("sha256:{}", sha256_hex(&data)),
+                         "size": data.len(), "browser_download_url": url }],
+        }]);
+        (format!("https://api.github.com/repos/{repo}/releases?per_page=20"), json.to_string(), url, file)
+    };
+    let steps = Local {
+        served: vec![
+            served("SYNMUX_TEST_AVS", "AviSynth/AviSynthPlus", "v3.7.6"),
+            served("SYNMUX_TEST_BS", "vapoursynth/bestsource", "R23"),
+        ],
+    };
+    let live = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/tools/updates/ffmpeg");
+    let ffmpeg = std::fs::read_dir(live).unwrap().flatten().map(|e| e.path().join("bin/ffmpeg.exe")).filter(|p| p.is_file()).max();
+    let accents = std::env::var_os("SYNMUX_TEST_ACCENTS").is_some();
+    let dir = new_folder(if accents { "upd-libs-Jos\u{e9}" } else { "upd-libs" });
+    println!("tools: {}", dir.display());
+    std::fs::create_dir_all(dir.join("ffmpeg")).unwrap();
+    std::fs::copy(ffmpeg.expect("no updated ffmpeg"), dir.join("ffmpeg/ffmpeg.exe")).unwrap();
+    let tools = Tools::at(&dir).absolute();
+    for tool in [Tool::Avisynth, Tool::Bestsource] {
+        let r = update_with(&steps, &tools, Kind::One(tool), &Control::new(), &mut |_, _| {}).unwrap();
+        println!("{r:?}");
+        assert!(matches!(r.tools[0].1, Outcome::Updated { .. }), "{r:?}");
+    }
+    let used = overlay(tools.clone());
+    for dll in [&used.avisynth, &used.bestsource] {
+        assert!(dll.starts_with(dir.join("updates")), "{dll:?}");
+        let names: Vec<_> = std::fs::read_dir(dll.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, [dll.file_name().unwrap()]);
+    }
+    let made = synmux::tools::command(&used.ffmpeg)
+        .current_dir(&dir)
+        .args(["-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24"])
+        .args(["-frames:v", "24", "-pix_fmt", "yuv420p", "-c:v", "ffv1", "clip.mkv"])
+        .status()
+        .unwrap();
+    assert!(made.success());
+    std::fs::write(dir.join("clip.avs"), "BSVideoSource(\"clip.mkv\", cachemode=0)\n").unwrap();
+    let media = probe::probe(&used, &dir.join("clip.avs")).unwrap();
+    let video = media.tracks.iter().find_map(|t| t.video.as_ref()).unwrap();
+    assert_eq!((video.width, video.height, video.fps), (320, 240, Some((24, 1))));
 }
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {

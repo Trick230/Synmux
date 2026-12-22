@@ -10,5 +10,6 @@ pub mod probe;
 pub mod quality;
 pub mod run;
 pub mod scenes;
+pub mod script;
 pub mod tools;
 pub mod updates;

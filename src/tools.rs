@@ -15,6 +15,9 @@ pub struct Tools {
     pub nvencc: PathBuf,
     pub qaac: PathBuf,
     pub opusenc: PathBuf,
+    /// AviSynth.dll and BestSource.dll, for script sources; they may not exist
+    pub avisynth: PathBuf,
+    pub bestsource: PathBuf,
     /// what `at` was given
     root: PathBuf,
     /// markers of the updates in use: their folders cannot be removed while a clone lives
@@ -39,6 +42,8 @@ impl Tools {
             nvencc: exe(dir, "Video/NVEncC", "NVEncC64"),
             qaac: exe(dir, "Audio/qaac", "qaac64"),
             opusenc: exe(dir, "Audio/opus", "opusenc"),
+            avisynth: dir.join("avisynth").join("AviSynth.dll"),
+            bestsource: dir.join("bestsource").join("BestSource.dll"),
             root: dir.to_path_buf(),
             held: Vec::new(),
         }
@@ -104,6 +109,8 @@ impl Tools {
             nvencc: a(&self.nvencc),
             qaac: a(&self.qaac),
             opusenc: a(&self.opusenc),
+            avisynth: a(&self.avisynth),
+            bestsource: a(&self.bestsource),
             root: a(&self.root),
             held: self.held.clone(),
         }
