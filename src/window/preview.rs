@@ -158,6 +158,7 @@ pub struct PreviewWindow {
     fps: f64,
     crop: Option<Option<[u32; 4]>>,
     deint: Option<Deint>, // what the crop was looked for with
+    script: Option<(PathBuf, Option<Arc<[u8]>>)>, // the user's script as it was read; None: it could not be
     wanted: Option<Wanted>, // None: nothing to ask for
     asked: Option<Wanted>,
     due: bool, // the pause after the last change is over
@@ -206,6 +207,7 @@ impl PreviewWindow {
             fps: 25.,
             crop: None,
             deint: None,
+            script: None,
             wanted: None,
             asked: None,
             due: false,
@@ -284,6 +286,11 @@ impl PreviewWindow {
         }
         self.frame = self.frame.min(self.frames - 1);
         request.frame = self.frame;
+        // read once, until another script is chosen
+        if self.script.as_ref().map(|s| &s.0) != request.filters.script.as_ref() {
+            self.script = request.filters.script.as_ref().map(|p| (p.clone(), run::read_script(p).ok()));
+        }
+        request.filters.script_text = self.script.as_ref().and_then(|s| s.1.clone());
         let wanted = Some(Wanted { request, engine });
         if self.wanted == wanted {
             return;
@@ -654,6 +661,14 @@ impl Render for PreviewWindow {
                 t.zoom = Zoom::Two;
                 cx.notify();
             }))
+            // after an edit of the user's script
+            .when(self.wanted.as_ref().is_some_and(|w| w.request.filters.script.is_some()), |d| {
+                d.child(div().w(px(8.))).child(button("reload", "Reload", |t, window, cx| {
+                    (t.script, t.wanted, t.asked) = (None, None, None);
+                    t.refresh(window, cx);
+                    t.main.update(cx, |m, cx| m.check_script(cx));
+                }))
+            })
             .child(
                 div()
                     .id("preview-status")

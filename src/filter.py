@@ -5,10 +5,12 @@ import os
 import sys
 import threading
 import time
+from fractions import Fraction
 
 KEEP = 64  # pictures behind the newest one that a filter may still ask for
-LENGTH = 1 << 24  # the real length is only known when the input ends
+LENGTH = 120120000  # the real length is only known when the input ends; 2^6*3*5^4*7*11*13 divides by the usual rate changes
 step = "start"
+assumed = False  # a script changed the size without saying what shape its pixels are
 
 
 class BadInput(Exception):
@@ -20,7 +22,7 @@ class EncoderLeft(Exception):
 
 
 class Input:
-    def __init__(self, f):
+    def __init__(self, f, start=0):
         import numpy
         import vapoursynth as vs
         self.np, self.f = numpy, f
@@ -40,12 +42,18 @@ class Input:
         self.dt = numpy.dtype("<u2" if ten else "u1")
         self.planes = [(self.h, self.w), (self.h // 2, self.w // 2), (self.h // 2, self.w // 2)]
         self.size = sum(a * b for a, b in self.planes) * self.dt.itemsize
-        self.have, self.next, self.end, self.error = {}, 0, None, None
+        # pictures are numbered as in the whole source: the first one here is number `start`
+        self.have, self.first, self.next, self.end, self.error = {}, start, start, None, None
         self.lock = threading.Lock()
 
     def read(self):
-        if not self.f.readline():
+        line = self.f.readline()
+        if not line:
             self.end = self.next
+            return
+        if not line.startswith(b"FRAME"):
+            self.end = self.next
+            self.error = "what arrived is not a picture"
             return
         buf = bytearray(self.size)
         if self.f.readinto(buf) != self.size:
@@ -58,13 +66,14 @@ class Input:
 
     def frame(self, n, f):
         with self.lock:
+            n = max(n, self.first)
             while n >= self.next and self.end is None:
                 self.read()
             if self.end is not None:
                 n = min(n, self.end - 1)  # past the end: the last picture again
             buf = self.have.get(n)
         if buf is None:
-            raise RuntimeError("no picture arrived" if self.end == 0 else f"picture {n} is gone")
+            raise RuntimeError("no picture arrived" if self.end == self.first else f"picture {n} is gone")
         out, at = f.copy(), 0
         for p, (h, w) in enumerate(self.planes):
             a = self.np.frombuffer(buf, self.dt, h * w, at).reshape(h, w)
@@ -78,8 +87,31 @@ def options(args):
     return lambda key, default=None: o.get(key, default)
 
 
+def fraction(text):
+    n, d = map(int, text.split(":"))
+    return Fraction(n, d) if n and d else Fraction(1)  # 0:0 is ffmpeg's "unknown"
+
+
+class Shape(Input):
+    """A probe's input: blank pictures of the given shape, nothing is read."""
+
+    def __init__(self, text, aspect):
+        import numpy
+        import vapoursynth as vs
+        size, rest = text.split("@")
+        self.w, self.h = map(int, size.split("x"))
+        self.num, self.den, depth = map(int, rest.split(":"))
+        self.fmt = vs.YUV420P10 if depth == 10 else vs.YUV420P8
+        self.dt = numpy.dtype("<u2" if depth == 10 else "u1")
+        a = fraction(aspect)
+        self.field, self.aspect = "p", f"{a.numerator}:{a.denominator}"
+
+    def frame(self, n, f):
+        return f
+
+
 def graph(src, opt):
-    """The filtered clip, in the format that came in."""
+    """The filtered clip, in the format that came in; its pixel aspect; with a script, the colours it was given."""
     global step
     step = "VapourSynth"
     import vapoursynth as vs
@@ -120,86 +152,193 @@ def graph(src, opt):
 
     clip = clip.resize.Point(format=vs.YUV420P16)
 
-    if opt("denoise"):
-        step = "denoise"
-        way, amount = opt("denoise"), int(opt("denoise_strength")) / 10
-        if way == "dfttest":
-            from vsdenoise import DFTTest
-            clip = DFTTest(backend=DFTTest.Backend.cuFFT if gpu else DFTTest.Backend.CPU).denoise(clip, amount)
-        else:
-            clip = clip.resize.Point(format=vs.YUV420PS)
-            if way == "nlmeans":
-                from vsdenoise import nl_means
-                clip = nl_means(clip, amount, tr=1, backend=nl_means.Backend.CUDA if gpu else nl_means.Backend.CPU)
-            else:
-                from vsdenoise import bm3d
-                clip = bm3d(clip, amount, tr=1, backend=bm3d.Backend.CUDA if gpu else bm3d.Backend.CPU)
-            clip = clip.resize.Point(format=vs.YUV420P16)
-
-    if opt("dehalo"):
-        step = "dehalo"
-        from vsdehalo import fine_dehalo
-        clip = fine_dehalo(clip, brightstr=int(opt("dehalo")) / 100)
-
-    if opt("aa"):
-        step = "anti-aliasing"
-        from vsaa import EEDI3, NNEDI3
-        from vsmasktools import Prewitt
-        from vstools import get_y, join
-        way = EEDI3(backend=EEDI3.Backend.VULKAN if gpu else EEDI3.Backend.CPU) if opt("aa") == "eedi3" else NNEDI3(gpu=gpu)
-        luma = get_y(clip)
-        # at the picture's own size: based_aa's supersampling leaves steps of one pixel as they are
-        done = core.std.Merge(luma, way.antialias(luma), int(opt("aa_strength")) / 100)
-        edges = Prewitt.edgemask(luma).std.Maximum().std.Maximum()
-        clip = join(core.std.MaskedMerge(luma, done, edges.std.Binarize(60 << 8)), clip)
-
-    if opt("size"):
-        step = "resize"
-        import vskernels
-        w, h = map(int, opt("size").split("x"))
-        kernel = {"soft": vskernels.Hermite, "sharp": vskernels.Lanczos}.get(opt("kernel"), vskernels.Spline36)
-        clip = kernel().scale(clip, w, h)
-
-    if opt("deband"):
-        step = "deband"
-        from vsdeband import f3k_deband, placebo_deband
-        if opt("deband") == "placebo":
-            clip = placebo_deband(clip, thr=int(opt("deband_strength")) / 10)
-        else:
-            clip = f3k_deband(clip, thr=int(opt("deband_strength")))
-
-    if opt("grain"):
-        step = "grain"
-        from vsdeband import Grainer
-        clip = Grainer.GAUSS(clip, int(opt("grain")) / 10)
+    par = fraction(opt("par") or src.aspect)
+    space = {"vs": vs, "core": core, "clip": clip, "gpu": gpu, "full_height": src.h, "par": par}
+    if opt("script"):
+        step = "script"
+        clip, aspect = script(opt("script"), opt("script_name") or opt("script"), space)
+    else:
+        for step, text in chain(opt):
+            exec(text, space)
+        clip = space["clip"]
+        aspect = "1:1" if opt("size") else opt("par") or src.aspect  # a resize squares the pixels
 
     step = "output"
-    return clip.resize.Point(format=src.fmt, dither_type="error_diffusion")
+    way = clip.resize.Point if (clip.format.subsampling_w, clip.format.subsampling_h) == (1, 1) else clip.resize.Bicubic
+    return way(format=src.fmt, dither_type="error_diffusion"), aspect, color | {"Range": 0} if opt("script") else None
 
 
-def report(n, clip, fps, end=False):
+def chain(opt):
+    """The rows after the crop, as (step, Python text) pieces that change `clip`."""
+    pieces = []
+    if opt("denoise"):
+        way, amount = opt("denoise"), int(opt("denoise_strength")) / 10
+        if way == "dfttest":
+            text = f"""from vsdenoise import DFTTest
+clip = DFTTest(backend=DFTTest.Backend.cuFFT if gpu else DFTTest.Backend.CPU).denoise(clip, {amount})"""
+        else:
+            name = "nl_means" if way == "nlmeans" else "bm3d"
+            text = f"""from vsdenoise import {name}
+clip = clip.resize.Point(format=vs.YUV420PS)
+clip = {name}(clip, {amount}, tr=1, backend={name}.Backend.CUDA if gpu else {name}.Backend.CPU)
+clip = clip.resize.Point(format=vs.YUV420P16)"""
+        pieces.append(("denoise", text))
+
+    if opt("dehalo"):
+        pieces.append(("dehalo", f"""from vsdehalo import fine_dehalo
+clip = fine_dehalo(clip, brightstr={int(opt("dehalo")) / 100})"""))
+
+    if opt("aa"):
+        way = "EEDI3(backend=EEDI3.Backend.VULKAN if gpu else EEDI3.Backend.CPU)" if opt("aa") == "eedi3" else "NNEDI3(gpu=gpu)"
+        pieces.append(("anti-aliasing", f"""from vsaa import EEDI3, NNEDI3
+from vsmasktools import Prewitt
+from vstools import get_y, join
+way = {way}
+luma = get_y(clip)
+# at the picture's own size: based_aa's supersampling leaves steps of one pixel as they are
+done = core.std.Merge(luma, way.antialias(luma), {int(opt("aa_strength")) / 100})
+edges = Prewitt.edgemask(luma).std.Maximum().std.Maximum()
+clip = join(core.std.MaskedMerge(luma, done, edges.std.Binarize(60 << 8)), clip)"""))
+
+    kernel = {"soft": "Hermite", "sharp": "Lanczos"}.get(opt("kernel"), "Spline36")
+    if opt("size"):
+        w, h = map(int, opt("size").split("x"))
+        pieces.append(("resize", f"""import vskernels
+clip = vskernels.{kernel}().scale(clip, {w}, {h})"""))
+    elif opt("height"):  # a written script: the size follows from the video it is used on
+        height = int(opt("height"))
+        pieces.append(("resize", f"""import math
+import vskernels
+if full_height > {height}:
+    s = {height} / full_height
+    w, h = (math.floor(x / 2 + 0.5) * 2 for x in (clip.width * float(par) * s, clip.height * s))
+    clip = vskernels.{kernel}().scale(clip, w, h)
+    par = 1"""))
+
+    if opt("deband"):
+        if opt("deband") == "placebo":
+            text = f"""from vsdeband import placebo_deband
+clip = placebo_deband(clip, thr={int(opt("deband_strength")) / 10})"""
+        else:
+            text = f"""from vsdeband import f3k_deband
+clip = f3k_deband(clip, thr={int(opt("deband_strength"))})"""
+        pieces.append(("deband", text))
+
+    if opt("grain"):
+        pieces.append(("grain", f"""from vsdeband import Grainer
+clip = Grainer.GAUSS(clip, {int(opt("grain")) / 10})"""))
+    return pieces
+
+
+def write(path, opt):
+    """The rows as a script of the user's own."""
+    text = """# Synmux sets: vs, core, clip (YUV420P16, after deinterlace and crop), gpu (True with a usable GPU),
+# full_height (the height before the crop), par (pixel aspect, a Fraction), __file__ (this script).
+# The result is output 0.
+"""
+    for name, piece in chain(opt):
+        text += f"\n# {name}\n{piece}\n"
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text + "\nclip.set_output()\n")
+
+
+def script(path, name, space):
+    """Runs the user's script, compiled under `name`; its video and pixel aspect."""
+    global assumed
+    import vapoursynth as vs
+    clip, par = space["clip"], space["par"]
+    folder = os.path.dirname(os.path.abspath(name))
+    space |= {"__name__": "__vapoursynth__", "__file__": name}
+    with open(path, encoding="utf-8-sig") as f:
+        text = f.read()
+    os.chdir(folder)
+    sys.path.insert(0, folder)
+    try:
+        exec(compile(text, name, "exec"), space)
+    except BaseException as e:  # leaving or interrupting is a failure too
+        line, said = None, str(e) or type(e).__name__
+        if isinstance(e, SyntaxError) and e.filename == name:
+            line, said = e.lineno, e.msg
+        else:
+            at = e.__traceback__
+            while at:  # the deepest place inside the script
+                if at.tb_frame.f_code.co_filename == name:
+                    line = at.tb_lineno
+                at = at.tb_next
+        if not isinstance(e, Exception):
+            said = f"{type(e).__name__} {e}"
+        raise RuntimeError(f"line {line}: {said}" if line else said) from e
+
+    out = vs.get_outputs().get(0)
+    if out is None:
+        done = space.get("clip")
+        if done is clip:
+            raise RuntimeError("The script sets no output")
+    elif isinstance(out, vs.VideoOutputTuple):
+        if out.alpha is not None:
+            raise RuntimeError("The script's video has alpha")
+        done = out.clip
+    else:
+        done = out
+    if not isinstance(done, vs.VideoNode):
+        raise RuntimeError("The script gives no video")
+    if done.format is None or not done.width or not done.height or not done.fps.numerator:
+        raise RuntimeError("The script's video has a variable format, size or rate")
+    if done.format.color_family != vs.YUV:
+        raise RuntimeError("The script's video is not YUV")
+    size = f"{done.width}x{done.height}"
+    if done.width % 2 or done.height % 2:
+        raise RuntimeError(f"The script's video has an odd size ({size})")
+    if done.width < 64 or done.height < 64:
+        raise RuntimeError(f"The script's video is under 64x64 ({size})")
+    if done.num_frames / done.fps != clip.num_frames / clip.fps:
+        raise RuntimeError("The script changes the duration")
+    if space.get("par") is par:  # not assigned
+        if (done.width, done.height) != (clip.width, clip.height):
+            par, assumed = Fraction(1), True
+    else:
+        par = Fraction(space["par"]).limit_denominator(1000000)
+        if par <= 0:
+            raise RuntimeError("The script's par is not a pixel aspect")
+    return done, f"{par.numerator}:{par.denominator}"
+
+
+def report(n, clip, fps, keyed, end=False):
     us = n * clip.fps.denominator * 1000000 // clip.fps.numerator
-    print(f"frame={n}\nfps={fps:.2f}\nout_time_us={us}\nprogress={'end' if end else 'continue'}", file=sys.stderr, flush=True)
+    own = f"synmux_frame={n}\n" if keyed else ""  # a script may print a frame= of its own
+    # the newline first: text printed without one must not swallow the report
+    print(f"\n{own}frame={n}\nfps={fps:.2f}\nout_time_us={us}\nprogress={'end' if end else 'continue'}", file=ERR, flush=True)
 
 
 def main():
     global step
     opt = options(sys.argv[1:])
+    if opt("write"):
+        step = "write"
+        write(opt("write"), opt)
+        return
+    if opt("probe"):
+        step = "input"
+        clip, aspect, _ = graph(Shape(opt("probe"), opt("par", "1:1")), opt)
+        OUT.write(f"{clip.width}x{clip.height}@{clip.fps.numerator}:{clip.fps.denominator} par={aspect}{' assumed' if assumed else ''}\n".encode())
+        OUT.flush()
+        return
     step = "input"
-    src = Input(sys.stdin.buffer)
+    src = Input(IN, int(opt("start", 0)))
     src.read()
     planned = opt("source")  # WxH, what the sizes were worked out from
     if planned and planned != f"{src.w}x{src.h}":
         raise RuntimeError(f"the decoder gives {src.w}x{src.h} instead of {planned}")
-    clip = graph(src, opt)
-    want = opt("expect")  # WxH@num:den, what the encoder is told
+    clip, aspect, colors = graph(src, opt)
+    want = opt("expect")  # WxH@num:den, what the encoder is told; with a script, par=n:d too
     got = f"{clip.width}x{clip.height}@{clip.fps.numerator}:{clip.fps.denominator}"
-    if want and want != got and src.end != 0:  # a header with no picture after it may lie
+    if opt("script"):
+        got += f" par={aspect}"
+    if want and want != got and src.end != src.first:  # a header with no picture after it may lie
         raise RuntimeError(f"the filters give {got} instead of {want}")
     step = "filters"
-    np, out = src.np, sys.stdout.buffer
+    np, out = src.np, OUT
     chroma = "420p10 XYSCSS=420P10" if src.dt.itemsize == 2 else "420mpeg2 XYSCSS=420MPEG2"
-    aspect = "1:1" if opt("size") else src.aspect  # a resize squares the pixels
 
     def send(data):
         try:
@@ -210,12 +349,26 @@ def main():
     send(f"YUV4MPEG2 W{clip.width} H{clip.height} F{clip.fps.numerator}:{clip.fps.denominator} Ip A{aspect} C{chroma}\n".encode())
     ratio = clip.fps / src.num * src.den
     n, start, last = 0, time.monotonic(), 0.0
-    if src.end == 0:
+    if src.end == src.first:
         raise BadInput(src.error or "no picture arrived")
-    for f in clip.frames(prefetch=int(opt("ahead", 16)), backlog=32, close=True):
-        # picture n needs input at or past it, so the end is known by now
-        if src.end is not None and n >= -(-src.end * ratio.numerator // ratio.denominator):
+    first = -(-src.first * ratio.numerator // ratio.denominator)  # the output picture at the input's first one
+    keyed = bool(opt("script"))
+    rest = clip[first:] if first else clip
+    for f in rest.frames(prefetch=int(opt("ahead", 16)), backlog=32, close=True):
+        at = first + n
+        # a script may not have asked for the input this far: read on until the end is known or lies past it
+        with src.lock:
+            while src.end is None and src.next * ratio.numerator <= at * ratio.denominator:
+                src.read()
+        if src.end is not None and at >= -(-src.end * ratio.numerator // ratio.denominator):
             break
+        if n == 0 and colors:
+            for key, value in colors.items():
+                got = f.props.get("_" + key)
+                # 2 is "unspecified", which the output conversion writes where there was nothing
+                if got is not None and got != value and (key == "Range" or got != 2):
+                    step = "script"
+                    raise RuntimeError(f"The script changes the colours ({key.lower()} {value} to {int(got)}); Synmux would label the video wrong")
         send(b"FRAME\n")
         for p in range(3):
             send(np.ascontiguousarray(np.asarray(f[p])).data)
@@ -223,24 +376,43 @@ def main():
         now = time.monotonic()
         if now - last > 0.5:
             last = now
-            report(n, clip, n / max(now - start, 1e-6))
+            report(n, clip, n / max(now - start, 1e-6), keyed)
     try:
         out.flush()
     except OSError as e:
         raise EncoderLeft from e
     if src.error:
         raise BadInput(src.error)
-    report(n, clip, n / max(time.monotonic() - start, 1e-6), True)
+    report(n, clip, n / max(time.monotonic() - start, 1e-6), keyed, True)
 
 
-code = 0
-try:
-    main()
-except EncoderLeft:
-    code = 1  # the encoder is gone; it says why
-except BaseException as e:
-    code = 3 if isinstance(e, BadInput) else 2
-    text = " ".join(str(e).split()) or type(e).__name__
-    print(f"Filters: {step}: {text}", file=sys.stderr)
-sys.stderr.flush()
-os._exit(code)  # frames may still be on their way; nothing is left to save
+# A script must not reach the pictures: they get private handles, its fd 0 is NUL, its fd 1 and sys.stdout are stderr.
+if __name__ == "__main__":  # multiprocessing in a script imports this file again
+    IN, OUT = os.fdopen(os.dup(0), "rb"), os.fdopen(os.dup(1), "wb")
+    ERR = os.fdopen(os.dup(2), "w", encoding=sys.stderr.encoding, errors=sys.stderr.errors)
+    nul = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(nul, 0)
+    os.close(nul)
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    code, failure = 0, None
+    try:
+        main()
+    except EncoderLeft:
+        code = 1  # the encoder is gone; it says why
+    except BaseException as e:
+        code = 3 if isinstance(e, BadInput) else 2
+        text = str(e).strip()  # VapourSynth puts a newline before a traceback
+        if step == "filters" and text.startswith("Traceback"):  # a script's own function, run for a picture
+            text = text.splitlines()[-1]
+        text = " ".join(text.split()) or type(e).__name__
+        failure = f"\nFilters: {step}: {text}"
+    for stream in (sys.__stdout__, sys.__stderr__, sys.stdout, sys.stderr):
+        try:
+            stream.flush()  # what a script printed goes before the line that says why
+        except Exception:
+            pass
+    if failure:
+        print(failure, file=ERR)
+    ERR.flush()
+    os._exit(code)  # frames may still be on their way; nothing is left to save

@@ -246,6 +246,49 @@ the filtered picture, not with the source. A video that uses the engine is encod
 Filters help sources with noise, banding or halos, and may take detail from clean ones. They can make
 a conversion much slower: BM3D is by far the slowest, and several filters together add up.
 
+### Your own script
+
+The **Script** row puts a VapourSynth script (`.vpy`) of your own in the place of the rows from Denoise
+to Grain. Deinterlace and Crop still run before it. The replaced rows are greyed out and keep their
+values.
+
+| Button | What it does |
+| --- | --- |
+| Choose... | Uses a script you have |
+| Save as script... | Writes the rows' filters to a `.vpy` and uses it: a starting point to edit |
+| Edit | Opens the script in Notepad |
+| Remove | Goes back to the rows |
+
+**A script is a program.** It runs with your permissions and is not sandboxed: only use ones you trust.
+It runs after **Start**, and while the preview window is open. Choosing or editing it runs nothing by
+itself.
+
+The script finds these names ready:
+
+| Name | Meaning |
+| --- | --- |
+| `clip` | The video: YUV 4:2:0 at 16 bits, after deinterlace and crop |
+| `vs`, `core` | VapourSynth |
+| `gpu` | True with a usable GPU |
+| `full_height` | The height before the crop |
+| `par` | The pixel aspect, a `Fraction`; assign it if the script changes the shape of the pixels |
+| `__file__` | The script's own path. Its folder is the current folder, so it can import modules beside it |
+
+The result is output 0 (`clip.set_output()`), or the `clip` variable without one. For example:
+
+```python
+clip = core.std.Crop(clip, top=2, bottom=2)
+clip.set_output()
+```
+
+- The script must work on `clip`: audio, subtitles and chapters come from the source as always.
+- The result must be YUV with a constant format, size and frame rate, even sizes of at least 64x64, the
+  same colour space and range, and the same duration. The frame rate may change if the duration stays.
+- With a new size and no `par`, square pixels are assumed, with a note.
+- The text is read once at **Start** and used for every file of the queue. In the preview, **Reload**
+  reads it again.
+- An error in the script fails the job and is shown with its line.
+
 **Limits**
 
 - Windows only, like the engine.
@@ -262,6 +305,7 @@ a conversion much slower: BM3D is by far the slowest, and several filters togeth
 | Filters: input: the decoder gives WxH instead of WxH | The decoder's picture size is not the probed one. The job fails |
 | Automatic crop skipped: the length is unknown | No crop detection; the picture is not cropped |
 | Inverse telecine skipped: the source is not 29.97 fps | The deinterlacing is left out for this source |
+| The script is gone: NAME | The chosen script is not there any more. Choose another or remove it |
 | No filters on: both are the same | No filter is on, so the before and after pictures are identical (preview status line) |
 | No picture at this position | The position is past the last picture, or the decoder gave none there (preview) |
 
@@ -282,6 +326,7 @@ after the last change. One picture typically takes about 0.4 to 1.4 s at 1080p o
 - **Position:** the seek bar, **-1 s**, **<**, **>** and **+1 s**. Left and Right move one picture,
   Shift+Left and Shift+Right one second, Space swaps before and after. After Tab, Space presses the
   focused button.
+- **Reload** (with a script of your own): reads the script again after an edit.
 - **While converting:** the window says "Paused while converting". **Start** cancels a preview in
   progress.
 - **Scope:** it shows the effect of the filters only, not the encoder's loss. Grain and placebo

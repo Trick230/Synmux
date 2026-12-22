@@ -138,6 +138,7 @@ pub fn render(o: &Options) -> String {
     put("deband_strength", &f.deband_strength.to_string());
     put("grain", if f.grain { "1" } else { "0" });
     put("grain_strength", &f.grain_strength.to_string());
+    put("script", &f.script.as_ref().map_or_else(String::new, |p| p.to_string_lossy().into_owned()));
     s
 }
 
@@ -215,6 +216,7 @@ pub fn parse(text: &str) -> Options {
             "deband_strength" => number(v, &mut o.filters.deband_strength),
             "grain" => flag(v, &mut o.filters.grain),
             "grain_strength" => number(v, &mut o.filters.grain_strength),
+            "script" => o.filters.script = Some(PathBuf::from(v)).filter(|p| p.is_absolute()),
             key => {
                 let Some((name, field)) = key.split_once('.') else { continue };
                 let Some((c, _)) = CODECS.iter().find(|(c, n)| *n == name && *c != VideoCodec::Copy) else { continue };
@@ -281,6 +283,8 @@ mod tests {
             deband_strength: 40,
             grain: true,
             grain_strength: 7,
+            script: Some(std::env::temp_dir().join("my script.vpy")),
+            script_text: None,
         };
         assert_eq!(parse(&render(&o)), o);
     }

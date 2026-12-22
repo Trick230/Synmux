@@ -54,15 +54,17 @@ const LEAD: u64 = 8;
 
 /// The source pictures to run through the filters for `frame`: the first, how many, and where the wanted
 /// picture is in what comes out.
-pub fn window(frame: u64, ivtc: bool) -> (u64, u64, u64) {
-    let (lead, first) = if ivtc {
-        // inverse telecine works on groups of five
-        (10, frame.saturating_sub(10) / 5 * 5)
-    } else {
-        (LEAD, frame.saturating_sub(LEAD))
-    };
-    let offset = if ivtc { (frame - first) * 4 / 5 } else { frame - first };
-    (first, frame - first + lead + 1, offset)
+/// `ratio`: filtered pictures per source picture, in lowest terms.
+pub fn window(frame: u64, ratio: (u32, u32)) -> (u64, u64, u64) {
+    // a rate change works on groups (inverse telecine: of five); one too long to read is ignored
+    let group = if ratio.1 > 60 { 1 } else { ratio.1 as u64 };
+    let lead = LEAD.next_multiple_of(group);
+    let first = frame.saturating_sub(lead) / group * group;
+    let count = frame - first + lead + 1;
+    // `first` may lie between two filtered pictures when the group is ignored
+    let (n, d) = (ratio.0 as u64, ratio.1 as u64);
+    let (from, to) = ((first * n).div_ceil(d), ((first + count) * n).div_ceil(d));
+    (first, count, (frame * n / d).saturating_sub(from).min((to - from).saturating_sub(1)))
 }
 
 /// How many pictures there are (at least 1).
@@ -102,9 +104,15 @@ mod tests {
             (63, (55, 17, 8), (50, 24, 10)),
             (67, (59, 17, 8), (55, 23, 9)),
         ] {
-            assert_eq!(window(frame, false), plain, "{frame}");
-            assert_eq!(window(frame, true), ivtc, "{frame} ivtc");
+            assert_eq!(window(frame, (1, 1)), plain, "{frame}");
+            assert_eq!(window(frame, (4, 5)), ivtc, "{frame} ivtc");
         }
+    }
+
+    #[test]
+    fn a_very_long_group_is_not_read() {
+        assert_eq!(window(5000, (1000, 1001)), (4992, 17, 7));
+        assert_eq!(window(5000, (59, 60)), (4920, 141, 78));
     }
 
     #[test]

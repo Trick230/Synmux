@@ -5,6 +5,7 @@ use gpui::{
     div, prelude::*, px, relative, App, Context, Div, ElementId, Entity, ExternalPaths, IntoElement, KeyDownEvent, MouseButton, Render, Role,
     SharedString, Window,
 };
+use synmux::engine;
 use synmux::updates::{Kind as Updates, Target, Tool};
 use synmux::model::{
     Aa, AudioCodec, Container, Content, Crop, Deband, Deint, Denoise, Field, Job, Kind, Kernel, Mode, State, Strength, Track, VideoCodec, BITRATES, CROP_MAX,
@@ -112,6 +113,11 @@ fn open_dir(dir: &Path) {
     #[cfg(not(windows))]
     let opener = "xdg-open";
     let _ = std::process::Command::new(opener).arg(dir).spawn();
+}
+
+/// Notepad, never the file association (which could run the script); not under `Control`, so it outlives a run.
+fn edit_script(path: &Path) {
+    let _ = std::process::Command::new(engine::system_dir().join("notepad.exe")).arg(path).spawn();
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -509,18 +515,22 @@ impl MainWindow {
         // a list of one choice has nothing to pick
         let pick = |d: Dropdown, n: usize| d.width(140.).enabled(free && n > 1);
 
+        // a script takes the place of the rows from denoise on
+        let own = f.script.as_ref().map(|p| format!("Script: {}", p.file_name().unwrap_or_default().to_string_lossy()));
+        let rows_used = own.is_none();
         let active: Vec<&str> = [
             (f.crop != Crop::Off, "Crop"),
             (f.deint != Deint::Auto, "Deinterlace"),
-            (f.denoise != Denoise::Off, "Denoise"),
-            (f.dehalo, "Dehalo"),
-            (f.aa != Aa::Off, "Anti-aliasing"),
-            (f.height > 0, "Resize"),
-            (f.deband != Deband::Off, "Deband"),
-            (f.grain, "Grain"),
+            (rows_used && f.denoise != Denoise::Off, "Denoise"),
+            (rows_used && f.dehalo, "Dehalo"),
+            (rows_used && f.aa != Aa::Off, "Anti-aliasing"),
+            (rows_used && f.height > 0, "Resize"),
+            (rows_used && f.deband != Deband::Off, "Deband"),
+            (rows_used && f.grain, "Grain"),
         ]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))
+        .chain(own.as_deref())
         .collect();
         let toggle = if self.show_filters { "Hide filters" } else { "Show filters" };
         let mut rows = vec![div()
@@ -535,6 +545,57 @@ impl MainWindow {
         if !self.show_filters {
             return rows;
         }
+
+        // the user's own script, in place of the rows from denoise on
+        let script = f.script.clone();
+        let name = script.as_ref().map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        let saving = self.filters.script_saving;
+        let (said, warn) = match (&self.filters.script_error, &script, name) {
+            _ if saving => ("Saving...".to_string(), false),
+            (Some(e), ..) => (e.clone(), true),
+            (None, Some(_), Some(name)) if self.filters.script_gone => (format!("The script is gone: {name}"), true),
+            (None, _, name) => (name.unwrap_or_else(|| "None".to_string()), false),
+        };
+        let engine_busy = self.filters.op().is_some_and(|op| !op.tools());
+        rows.push(
+            row("Script")
+                .child(
+                    div()
+                        .id("script-name")
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .when(warn, |d| d.text_color(c.warn))
+                        .aria_label(SharedString::from(said.clone()))
+                        .child(said),
+                )
+                .child(
+                    Btn::new("script-choose", "Choose...")
+                        .enabled(free && !saving)
+                        .on_click(act(this, |t, w, cx| t.browse(Dialog::Script, w, cx))),
+                )
+                .child(
+                    Btn::new("script-save", "Save as script...")
+                        .enabled(free && engine && !engine_busy && !saving && script.is_none())
+                        .on_click(act(this, |t, w, cx| t.browse(Dialog::SaveScript, w, cx))),
+                )
+                .child(Btn::new("script-edit", "Edit").enabled(script.is_some()).on_click({
+                    let script = script.clone();
+                    move |_, _| {
+                        if let Some(path) = &script {
+                            edit_script(path);
+                        }
+                    }
+                }))
+                .child(Btn::new("script-remove", "Remove").enabled(free && script.is_some()).on_click(act(this, |t, _, _| {
+                    t.options.filters.script = None;
+                    t.filters.script_error = None;
+                    t.forget_script_gone();
+                }))),
+        );
+        rows.push(row("").child(div().min_w(px(0.)).text_color(c.dim).child("A script is a program: only use ones you trust.")));
 
         let items = allowed(&Crop::ALL, f.crop, engine, |v| v != Crop::Off, |v| v.label().into());
         let n = items.len();
@@ -562,6 +623,10 @@ impl MainWindow {
             deint = deint.child(choice("field", "Field order", items, f.field, this, |f, v| f.field = v).width(150.).enabled(free && engine));
         }
         rows.push(deint);
+
+        // the rows from here on are replaced by a script: shown, not to be used
+        let free = free && script.is_none();
+        let pick = |d: Dropdown, n: usize| d.width(140.).enabled(free && n > 1);
 
         let items = allowed(&Denoise::ALL, f.denoise, engine, |v| v != Denoise::Off, |v| v.label().into());
         let n = items.len();

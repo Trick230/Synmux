@@ -15,7 +15,7 @@ use crate::encode::{self, EncodedVideo, MuxInput, MuxTrack, Source};
 use crate::engine::{self, Engine};
 use crate::files;
 use crate::filter;
-use crate::model::{AudioCodec, Container, Crop, Job, Kind, Media, Mode, Options, State, Track, VideoCodec, VideoInfo, VideoOptions};
+use crate::model::{AudioCodec, Container, Crop, Filters, Job, Kind, Media, Mode, Options, State, Track, VideoCodec, VideoInfo, VideoOptions};
 use crate::preview::{self, Picture, Request, Shown};
 use crate::probe::{self, MkAttachment};
 use crate::quality;
@@ -312,6 +312,8 @@ struct Prog {
     out_us: i64,
     fps: f32,
     frames: u64,
+    /// The filter script's own count arrived, so `frame=` is not looked at.
+    own_frames: bool,
     dup: u64,
     drop: u64,
     pct: f32,
@@ -338,7 +340,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 fn is_progress_key(k: &str) -> bool {
     matches!(
         k,
-        "frame" | "fps" | "bitrate" | "total_size" | "out_time_us" | "out_time_ms" | "out_time" | "dup_frames" | "drop_frames" | "speed" | "progress"
+        "frame" | "synmux_frame" | "fps" | "bitrate" | "total_size" | "out_time_us" | "out_time_ms" | "out_time" | "dup_frames" | "drop_frames" | "speed" | "progress"
     ) || k.starts_with("stream_")
 }
 
@@ -353,7 +355,12 @@ fn handle_line(flavor: Flavor, line: &str, tail: &Mutex<VecDeque<String>>, prog:
                 if is_progress_key(k) {
                     let mut p = lock(prog);
                     match k {
-                        "frame" => p.frames = v.trim().parse().unwrap_or(p.frames),
+                        "frame" if !p.own_frames => p.frames = v.trim().parse().unwrap_or(p.frames),
+                        "synmux_frame" => {
+                            if let Ok(n) = v.trim().parse() {
+                                (p.frames, p.own_frames) = (n, true);
+                            }
+                        }
                         "fps" => p.fps = v.trim().parse().unwrap_or(p.fps),
                         "out_time_us" => {
                             if let Ok(n) = v.trim().parse::<i64>() {
@@ -389,6 +396,20 @@ fn handle_line(flavor: Flavor, line: &str, tail: &Mutex<VecDeque<String>>, prog:
         t.pop_front();
     }
     t.push_back(line.to_string());
+}
+
+/// Waits for the readers of a process that has ended. A process it left behind may hold a pipe open: that one
+/// is not waited for for ever.
+fn join_readers(readers: &mut Vec<JoinHandle<()>>) {
+    let until = Instant::now() + Duration::from_secs(2);
+    for h in readers.drain(..) {
+        while !h.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if h.is_finished() {
+            let _ = h.join();
+        }
+    }
 }
 
 fn reader<S: Read + Send + 'static>(mut s: S, flavor: Flavor, tail: Arc<Mutex<VecDeque<String>>>, prog: Arc<Mutex<Prog>>) -> JoinHandle<()> {
@@ -451,9 +472,7 @@ impl Proc {
 
     fn kill(&mut self) {
         self.ctl.kill_wait(&mut self.child);
-        for h in self.readers.drain(..) {
-            let _ = h.join();
-        }
+        join_readers(&mut self.readers);
     }
 
     /// Takes the exit status once there is one, and then the rest of the output.
@@ -461,9 +480,7 @@ impl Proc {
         if self.status.is_none() {
             self.status = self.ctl.try_wait(&mut self.child).map_err(|e| Fail::msg(format!("{}: {e}", self.name)))?;
             if self.status.is_some() {
-                for h in self.readers.drain(..) {
-                    let _ = h.join();
-                }
+                join_readers(&mut self.readers);
             }
         }
         Ok(self.status.is_some())
@@ -484,6 +501,89 @@ impl Drop for Proc {
 /// filter.py's name in the job's temp folder.
 const SCRIPT: &str = "filter.py";
 
+/// The user's script's.
+const OWN_SCRIPT: &str = "script.vpy";
+
+/// How long a probe may take (a GPU's models may have to be compiled).
+const PROBE_LIMIT: Duration = Duration::from_secs(120);
+
+/// The last probe's answer and what it was for: the script's text and path, the engine and the arguments.
+type Probed = ((Arc<[u8]>, PathBuf, PathBuf, Vec<String>), String);
+static PROBED: Mutex<Option<Probed>> = Mutex::new(None);
+
+fn script_gone(path: &Path) -> String {
+    format!("The script is gone: {}", path.file_name().unwrap_or_default().to_string_lossy())
+}
+
+/// The text of the user's script, to go with the options (`Filters::script_text`).
+pub fn read_script(path: &Path) -> Result<Arc<[u8]>, String> {
+    // what it imports may have changed as well: ask it again
+    *lock(&PROBED) = None;
+    std::fs::read(path).map(Arc::from).map_err(|_| script_gone(path))
+}
+
+/// Runs a task of filter.py that takes no pictures to its end: exit code, standard output (through the file
+/// `answer`) and the last line of standard error. What it started ends with it.
+fn run_task(ctl: &Control, mut cmd: Command, answer: &Path, limit: Duration) -> R<(Option<i32>, String, Option<String>)> {
+    let out = std::fs::File::create(answer).map_err(|e| Fail::msg(format!("Filters: {e}")))?;
+    cmd.stdin(Stdio::null()).stdout(out).stderr(Stdio::piped());
+    let mut child = ctl.spawn(cmd, "Filters")?;
+    // a kill scope of its own, inside the job's
+    #[cfg(windows)]
+    let scope = match winjob::Job::new().and_then(|j| j.assign(&child).map(|()| j)) {
+        Ok(j) => j,
+        Err(e) => {
+            ctl.kill_wait(&mut child);
+            return Err(Fail::msg(format!("Cannot supervise Filters: {e}")));
+        }
+    };
+    let tail = Arc::new(Mutex::new(VecDeque::new()));
+    let mut readers: Vec<_> = child.stderr.take().map(|e| reader(e, Flavor::Ffmpeg, tail.clone(), Default::default())).into_iter().collect();
+    let started = Instant::now();
+    let status = loop {
+        match ctl.try_wait(&mut child) {
+            Ok(Some(s)) => break Ok(s),
+            Ok(None) if ctl.cancelled() => break Err(Fail::Cancelled),
+            Ok(None) if started.elapsed() >= limit => break Err(Fail::msg(format!("Filters: script: took longer than {} s and was stopped", limit.as_secs()))),
+            Ok(None) => std::thread::sleep(Duration::from_millis(30)),
+            Err(e) => break Err(Fail::msg(format!("Filters: {e}"))),
+        }
+    };
+    #[cfg(windows)]
+    drop(scope);
+    if status.is_err() {
+        ctl.kill_wait(&mut child);
+    }
+    join_readers(&mut readers);
+    let status = status?;
+    if ctl.cancelled() {
+        return Err(Fail::Cancelled);
+    }
+    let said = lock(&tail).back().map(|l| l.chars().take(240).collect());
+    Ok((status.code(), std::fs::read_to_string(answer).unwrap_or_default(), said))
+}
+
+/// Writes the rows as a script of the user's own to `path`, which is replaced.
+pub fn write_script(tools: &Tools, filters: &Filters, path: &Path) -> Result<(), String> {
+    let tools = tools.absolute();
+    let tmp = make_tmp(&std::env::temp_dir()).map_err(|e| format!("Cannot make a temporary folder: {e}"))?;
+    let res = (|| {
+        let engine = Engine::find(&tools).ok_or_else(|| Fail::msg(NO_ENGINE))?;
+        std::fs::write(tmp.join(SCRIPT), include_str!("filter.py")).map_err(|e| Fail::msg(format!("Cannot write the filter script: {e}")))?;
+        let mut cmd = engine::engine_command(&engine.dir, &engine.python);
+        cmd.arg(tmp.join(SCRIPT)).args(filter::row_args(filters)).arg(format!("write={}", a(path).display()));
+        match run_task(&Control::new(), cmd, &tmp.join("answer.txt"), PROBE_LIMIT)? {
+            (Some(0), ..) => Ok(()),
+            (code, _, said) => Err(Fail::Msg(said.unwrap_or_else(|| format!("Filters: exit code {}", code.unwrap_or(-1))))),
+        }
+    })();
+    remove_tmp(&tmp);
+    res.map_err(|e| match e {
+        Fail::Cancelled => "Cancelled".into(),
+        Fail::Msg(m) => m,
+    })
+}
+
 /// The whole of the current stage.
 const WHOLE: (f32, f32) = (0.0, 1.0);
 
@@ -492,6 +592,8 @@ struct Script<'a> {
     args: Vec<String>,
     /// The source's frame rate and the filtered one.
     rates: ((u32, u32), (u32, u32)),
+    /// The source picture filter.py is told the input starts at (`start=`).
+    start: u64,
 }
 
 /// How many pictures at `to` fps last as long as `frames` at `from` fps, rounded up.
@@ -771,9 +873,7 @@ impl<'a> Runner<'a> {
             std::thread::sleep(Duration::from_millis(60));
         }
         for p in procs.iter_mut() {
-            for h in p.readers.drain(..) {
-                let _ = h.join();
-            }
+            join_readers(&mut p.readers);
         }
         self.check()
     }
@@ -798,6 +898,12 @@ impl<'a> Runner<'a> {
                 Some(self.launch("Filters", cmd, Flavor::Ffmpeg, input, Some(output))?)
             }
             _ => None,
+        };
+        // a kill scope of its own, as a task has: what the script leaves behind ends with this pipeline
+        #[cfg(windows)]
+        let _scope = match &midp {
+            Some(p) => Some(winjob::Job::new().and_then(|j| j.assign(&p.child).map(|()| j)).map_err(|e| Fail::msg(format!("Cannot supervise Filters: {e}")))?),
+            None => None,
         };
         let mut decp = match self.start("ffmpeg", dec.0, &dec.1, Flavor::Ffmpeg, Stdio::null(), Some(w)) {
             Ok(p) => p,
@@ -855,7 +961,7 @@ impl<'a> Runner<'a> {
         let mut frames = g.frames;
         if let (Some(m), Some(p)) = (mid, &midp) {
             frames = lock(&p.prog).frames;
-            let expected = converted(g.frames, m.rates.0, m.rates.1);
+            let expected = converted(m.start + g.frames, m.rates.0, m.rates.1) - converted(m.start, m.rates.0, m.rates.1);
             if frames != expected {
                 return Err(Fail::msg(format!("The filters lost pictures ({frames} of {expected})")));
             }
@@ -865,7 +971,7 @@ impl<'a> Runner<'a> {
         if (short || !lock(&decp.tail).is_empty()) && !self.notes.contains(&n) {
             self.notes.push(n);
         }
-        Ok(Prog { out_us: g.out_us, fps: g.fps, frames, dup: g.dup, drop: g.drop, pct: g.pct, warnings: Vec::new() })
+        Ok(Prog { out_us: g.out_us, fps: g.fps, frames, own_frames: false, dup: g.dup, drop: g.drop, pct: g.pct, warnings: Vec::new() })
     }
 
     /// The borders of the picture, judged by places all over the track.
@@ -901,9 +1007,20 @@ impl<'a> Runner<'a> {
         let mut made = Ok(());
         for (i, t) in starts.iter().enumerate() {
             self.span = (i as f32 / starts.len() as f32, 1.0 / starts.len() as f32);
-            let dec = s.sample_args(Some(*t), sources);
+            let (mut seek, mut args, mut start) = (Some(*t), script.args.clone(), 0);
+            if self.o.filters.script.is_some() {
+                // filter.py is told which picture the sample starts at, one that starts a group of the rate change
+                let rate = from.0 as f64 / from.1 as f64;
+                let group = filter::reduced(to.0 as u64 * from.1 as u64, to.1 as u64 * from.0 as u64).1 as u64;
+                let first = (t * rate).round() as u64 / group * group;
+                seek = chunk::seek_to(first, 0.0, rate);
+                args.push(format!("start={first}"));
+                start = first;
+            }
+            let dec = s.sample_args(seek, sources);
             let dur = sources as f64 * from.1 as f64 / from.0 as f64;
-            made = self.pipeline((&ff, dec), Some(script), (&ff, encode::ffv1_args(&name(i))), &name(i), dur).map(|_| ());
+            let script = Script { engine: script.engine, args, rates: script.rates, start };
+            made = self.pipeline((&ff, dec), Some(&script), (&ff, encode::ffv1_args(&name(i))), &name(i), dur).map(|_| ());
             if made.is_err() {
                 break;
             }
@@ -1438,11 +1555,49 @@ impl<'a> Runner<'a> {
         Ok(Some(Group { path: side, primary: true, matroska: false, start: 0.0, chapters: chapters && info.chapters > 0, tids: Vec::new(), attachments }))
     }
 
-    /// The installed engine, with the filter script written for it.
-    fn load_engine(&self) -> R<Engine> {
+    /// The installed engine, with the filter script written for it, and the user's own.
+    fn load_engine(&self, f: &Filters) -> R<Engine> {
         let engine = Engine::find(&self.tools).ok_or_else(|| Fail::msg(NO_ENGINE))?;
         std::fs::write(self.tmp.join(SCRIPT), include_str!("filter.py")).map_err(|e| Fail::msg(format!("Cannot write the filter script: {e}")))?;
+        if let Some(path) = &f.script {
+            let text = f.script_text.as_deref().ok_or_else(|| Fail::msg(script_gone(path)))?;
+            std::fs::write(self.tmp.join(OWN_SCRIPT), text).map_err(|e| Fail::msg(format!("Cannot write the filter script: {e}")))?;
+        }
         Ok(engine)
+    }
+
+    /// What the filters make of a track. With a script, filter.py is asked first, without any picture.
+    fn plan(&mut self, e: &Engine, v: &VideoInfo, fps: (u32, u32), f: &Filters, crop: Option<[u32; 4]>, ten_bit: bool) -> R<filter::Plan> {
+        let Some(path) = &f.script else { return Ok(filter::plan(v, fps, f, crop, e.gpu, None, &mut self.notes)?) };
+        let mut args = filter::plan(v, fps, f, crop, e.gpu, None, &mut Vec::new())?.args;
+        args.push(format!("probe={}x{}@{}:{}:{}", v.width & !1, v.height & !1, fps.0, fps.1, if ten_bit { 10 } else { 8 }));
+        let answer = self.probe(e, f.script_text.clone().unwrap_or_default(), path, args)?;
+        let mut plan = filter::plan(v, fps, f, crop, e.gpu, Some(&answer), &mut self.notes)?;
+        plan.args.push(format!("script={}", self.tmp.join(OWN_SCRIPT).display()));
+        plan.args.push(format!("script_name={}", path.display()));
+        Ok(plan)
+    }
+
+    fn probe(&mut self, e: &Engine, text: Arc<[u8]>, path: &Path, args: Vec<String>) -> R<filter::Answer> {
+        let key = (text, path.to_path_buf(), e.dir.clone(), args);
+        if let Some(a) = lock(&PROBED).as_ref().filter(|p| p.0 == key).and_then(|p| filter::parse_answer(&p.1)) {
+            return Ok(a);
+        }
+        self.check()?;
+        self.begin_hold("Analysing");
+        let mut cmd = engine::engine_command(&e.dir, &e.python);
+        cmd.arg(self.tmp.join(SCRIPT)).args(&key.3);
+        cmd.arg(format!("script={}", self.tmp.join(OWN_SCRIPT).display())).arg(format!("script_name={}", path.display()));
+        let (code, out, said) = run_task(self.ctl, cmd, &self.tmp.join("probe.txt"), PROBE_LIMIT)?;
+        match (code, filter::parse_answer(&out), said) {
+            (Some(0), Some(a), _) => {
+                *lock(&PROBED) = Some((key, out));
+                Ok(a)
+            }
+            (Some(0), None, _) => Err(Fail::msg("Filters: script: it ended without an answer")),
+            (Some(2), _, Some(line)) => Err(Fail::Msg(line)),
+            _ => Err(Fail::msg(format!("Filters: crashed with exit code {}", code.unwrap_or(-1)))),
+        }
     }
 
     // ----- preview -----
@@ -1461,7 +1616,7 @@ impl<'a> Runner<'a> {
         if req.duration > 0.0 && req.frame >= preview::frames(req.duration, rate) {
             return Err(Fail::msg(preview::NO_PICTURE));
         }
-        let engine = if req.filters.needs_engine() { Some(self.load_engine()?) } else { None };
+        let engine = if req.filters.needs_engine() { Some(self.load_engine(&req.filters)?) } else { None };
         let seen = filter::decoded(v, fps, &req.filters);
         let source = Source { path: &path, index: req.index, info: &seen, ten_bit: req.ten_bit, fps };
         let mut crop = req.crop;
@@ -1478,7 +1633,7 @@ impl<'a> Runner<'a> {
                     }
                     found = crop.flatten();
                 }
-                Some(filter::plan(v, fps, &req.filters, found, e.gpu, &mut self.notes)?)
+                Some(self.plan(e, v, fps, &req.filters, found, req.ten_bit)?)
             }
             None => None,
         };
@@ -1487,11 +1642,15 @@ impl<'a> Runner<'a> {
         let matrix = preview::matrix(v);
         let even = (v.width & !1, v.height & !1);
 
-        let ivtc = plan.as_ref().is_some_and(|p| p.args.iter().any(|a| a == "deint=ivtc"));
-        let (first, count, offset) = preview::window(req.frame, ivtc);
+        let ratio = plan.as_ref().map_or((1, 1), |p| filter::reduced(p.fps.0 as u64 * fps.1 as u64, p.fps.1 as u64 * fps.0 as u64));
+        let (first, count, offset) = preview::window(req.frame, ratio);
         let decoded = Source { info: plan.as_ref().map_or(&seen, |p| &p.decoded), ..source };
         let dec = decoded.sample_args(chunk::seek_to(first, 0.0, rate), count);
-        let script = engine.as_ref().zip(plan.as_ref()).map(|(e, p)| Script { engine: e, args: p.args.clone(), rates: (fps, p.fps) });
+        let mut script = engine.as_ref().zip(plan.as_ref()).map(|(e, p)| Script { engine: e, args: p.args.clone(), rates: (fps, p.fps), start: 0 });
+        if let Some(s) = script.as_mut().filter(|_| req.filters.script.is_some()) {
+            s.args.push(format!("start={first}"));
+            s.start = first;
+        }
         let size = plan.as_ref().map_or(even, |p| (p.info.width, p.info.height));
         let after = self.picture(dec, script.as_ref(), (offset, matrix), "after.raw", size, count as f64 / rate)?;
 
@@ -1638,7 +1797,7 @@ impl<'a> Runner<'a> {
         }
 
         // held for the whole job: its folder cannot be removed meanwhile
-        let engine = if o.filters.needs_engine() && act.contains(&Act::Video) { Some(self.load_engine()?) } else { None };
+        let engine = if o.filters.needs_engine() && act.contains(&Act::Video) { Some(self.load_engine(&o.filters)?) } else { None };
 
         // stage weights: video 90, each audio 3, the remux steps 1, muxing 3, MP4 2
         let n_video = kept.iter().filter(|&&i| act[i] == Act::Video).count();
@@ -1744,11 +1903,11 @@ impl<'a> Runner<'a> {
                                     self.notes.push("Automatic crop skipped: the length is unknown".into());
                                 }
                             }
-                            Some(filter::plan(&v, fps, &o.filters, crop, e.gpu, &mut self.notes)?)
+                            Some(self.plan(e, &v, fps, &o.filters, crop, vo.ten_bit)?)
                         }
                         None => None,
                     };
-                    let script = engine.as_ref().zip(plan.as_ref()).map(|(e, p)| Script { engine: e, args: p.args.clone(), rates: (fps, p.fps) });
+                    let script = engine.as_ref().zip(plan.as_ref()).map(|(e, p)| Script { engine: e, args: p.args.clone(), rates: (fps, p.fps), start: 0 });
                     let dec = encode::decoder_args(&src, t.index, plan.as_ref().map_or(&seen, |p| &p.decoded), vo.ten_bit, fps);
                     // what the encoder gets
                     let (out, out_fps) = plan.as_ref().map_or((&v, fps), |p| (&p.info, p.fps));
@@ -2260,6 +2419,25 @@ mod tests {
         let p = lock(&prog);
         assert_eq!((p.frames, p.out_us, p.dup, p.drop), (12, 500000, 1, 2));
         assert_eq!(p.fps, 24.5);
+        drop(p);
+        for l in ["synmux_frame=30", "frame=12"] {
+            handle_line(Flavor::Ffmpeg, l, &tail, &prog);
+        }
+        assert_eq!(lock(&prog).frames, 30);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_task_over_its_limit_ends_with_its_children() {
+        let dir = make_tmp(&std::env::temp_dir()).unwrap();
+        let mut cmd = tools::command(Path::new("cmd.exe"));
+        cmd.args(["/c", "ping", "-n", "47", "127.0.0.1"]);
+        let e = run_task(&Control::new(), cmd, &dir.join("answer.txt"), Duration::from_secs(1));
+        assert!(matches!(&e, Err(Fail::Msg(m)) if m.contains("took longer than 1 s")), "{e:?}");
+        let query = "Get-CimInstance Win32_Process -Filter \"Name='PING.EXE'\" | Where-Object CommandLine -like '*-n 47 *' | ForEach-Object Name";
+        let left = Command::new("powershell").args(["-NoProfile", "-Command", query]).output().unwrap();
+        assert!(left.status.success() && left.stdout.is_empty(), "{}", String::from_utf8_lossy(&left.stdout));
+        remove_tmp(&dir);
     }
 
     #[test]

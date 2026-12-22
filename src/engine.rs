@@ -1212,7 +1212,7 @@ fn quiet_errors() {
 fn quiet_errors() {}
 
 #[cfg(windows)]
-pub(crate) fn system_dir() -> PathBuf {
+pub fn system_dir() -> PathBuf {
     use std::os::windows::ffi::OsStringExt;
     let mut buf = [0u16; 260];
     // SAFETY: the buffer and its length.
@@ -1224,7 +1224,7 @@ pub(crate) fn system_dir() -> PathBuf {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn system_dir() -> PathBuf {
+pub fn system_dir() -> PathBuf {
     PathBuf::new()
 }
 

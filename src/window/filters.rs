@@ -1,16 +1,17 @@
 // The filter engine's state in the window: what is installed, and the one operation on it or on the command-line
 // tools, on its own thread.
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{Context, Task};
 use synmux::engine::{self, Engine, Error, Outcome};
-use synmux::run::Control;
+use synmux::run::{self, Control};
 use synmux::tools::Tools;
 use synmux::updates::{self, Kind, Report, Target, Tool};
 
-use super::{Done, MainWindow, RunHandle, Slot};
+use super::{Dialog, Done, MainWindow, RunHandle, Slot};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Op {
@@ -71,12 +72,29 @@ pub struct Filters {
     pub slot: Slot,
     pub closing: bool,
     poll: Option<Task<()>>,
+    pub script_saving: bool,
+    /// Why the last save of the rows as a script failed.
+    pub script_error: Option<String>,
+    /// The chosen script's file was not there when last looked for.
+    pub script_gone: bool,
 }
 
 impl Filters {
     pub fn new(tools: &Tools, slot: Slot) -> Filters {
         let installed = if cfg!(windows) { installed(tools) } else { None };
-        Filters { installed, live: None, shown: Default::default(), note: None, tools_note: None, slot, closing: false, poll: None }
+        Filters {
+            installed,
+            live: None,
+            shown: Default::default(),
+            note: None,
+            tools_note: None,
+            slot,
+            closing: false,
+            poll: None,
+            script_saving: false,
+            script_error: None,
+            script_gone: false,
+        }
     }
 
     pub fn op(&self) -> Option<Op> {
@@ -197,6 +215,64 @@ impl MainWindow {
             .ok();
         })
         .detach();
+    }
+
+    /// Looks whether the chosen script is still there, off the UI thread: never while drawing.
+    pub(super) fn check_script(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.options.filters.script.clone() else { return };
+        cx.spawn(async move |this, cx| {
+            let at = path.clone();
+            let gone = cx.background_executor().spawn(async move { !at.is_file() }).await;
+            this.update(cx, |t, cx| {
+                if t.options.filters.script.as_ref() == Some(&path) {
+                    t.filters.script_gone = gone;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The footer's word about a script that is gone is over once another is chosen or it is removed.
+    pub(super) fn forget_script_gone(&mut self) {
+        self.filters.script_gone = false;
+        if self.message.starts_with("The script is gone") {
+            self.message.clear();
+        }
+    }
+
+    /// What a script dialog answered.
+    pub(super) fn picked_script(&mut self, what: Dialog, path: PathBuf, cx: &mut Context<Self>) {
+        self.filters.script_error = None;
+        self.forget_script_gone();
+        if !matches!(what, Dialog::SaveScript) {
+            self.options.filters.script = Some(path);
+            self.check_script(cx);
+            cx.notify();
+            return;
+        }
+        // writing runs the engine: off the UI thread
+        let (tools, filters) = (self.tools.clone(), self.options.filters.clone());
+        self.filters.script_saving = true;
+        cx.spawn(async move |this, cx| {
+            let at = path.clone();
+            let done = cx.background_executor().spawn(async move { run::write_script(&tools, &filters, &at) }).await;
+            this.update(cx, |t, cx| {
+                t.filters.script_saving = false;
+                match done {
+                    Ok(()) => {
+                        t.options.filters.script = Some(path);
+                        t.filters.script_gone = false;
+                    }
+                    Err(e) => t.filters.script_error = Some(e.lines().collect::<Vec<_>>().join(" ")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(super) fn start_filters(&mut self, op: Op, cx: &mut Context<Self>) {

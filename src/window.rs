@@ -13,7 +13,7 @@ use gpui_platform::application;
 use synmux::files;
 use synmux::model::{AudioCodec, Job, Kind, Mode, Options, State, Track, VideoCodec};
 use synmux::probe;
-use synmux::run::{Control, NO_ENGINE};
+use synmux::run::{self, Control, NO_ENGINE};
 use synmux::tools::Tools;
 
 use crate::queue;
@@ -83,6 +83,8 @@ enum Dialog {
     Folder,
     Output,
     Track(u64),
+    Script,
+    SaveScript,
 }
 
 struct MainWindow {
@@ -169,7 +171,7 @@ impl MainWindow {
             }),
         ];
         let filters = Filters::new(&tools, engine_slot);
-        MainWindow {
+        let mut this = MainWindow {
             filters,
             show_filters: false,
             show_tools: false,
@@ -200,7 +202,9 @@ impl MainWindow {
             extra_box,
             _appearance,
             _boxes,
-        }
+        };
+        this.check_script(cx);
+        this
     }
 
     fn save(&self) {
@@ -380,6 +384,13 @@ impl MainWindow {
         if self.browsing {
             return;
         }
+        // scripted UI runs answer the script dialogs themselves (`pick:PATH`)
+        #[cfg(feature = "drive")]
+        if matches!(what, Dialog::Script | Dialog::SaveScript) {
+            if let Some(path) = crate::drive::PICK.lock().unwrap().take() {
+                return self.picked_script(what, path, cx);
+            }
+        }
         self.browsing = true;
         let dialog = rfd::AsyncFileDialog::new().set_parent(&*window);
         cx.spawn_in(window, async move |this, cx| {
@@ -393,6 +404,8 @@ impl MainWindow {
                     dialog.add_filter("Audio and subtitles", &exts[..]).add_filter("All files", &["*"]).pick_files().await
                 }
                 Dialog::Folder | Dialog::Output => dialog.pick_folder().await.map(|f| vec![f]),
+                Dialog::Script => dialog.add_filter("VapourSynth script", &["vpy"]).pick_file().await.map(|f| vec![f]),
+                Dialog::SaveScript => dialog.add_filter("VapourSynth script", &["vpy"]).save_file().await.map(|f| vec![f]),
             }
             .map(|v| v.iter().map(|f| f.path().to_path_buf()).collect())
             .unwrap_or_default();
@@ -409,6 +422,11 @@ impl MainWindow {
                             t.options.out_dir = p.to_string_lossy().into_owned();
                             let text = t.options.out_dir.clone();
                             t.out_box.update(cx, |b, cx| b.set_text(&text, window, cx));
+                        }
+                    }
+                    Dialog::Script | Dialog::SaveScript => {
+                        if let Some(p) = picked.into_iter().next() {
+                            t.picked_script(what, p, cx);
                         }
                     }
                 }
@@ -545,6 +563,23 @@ impl MainWindow {
             self.message = NO_ENGINE.into();
             return;
         }
+        // the script's text is read once, for the whole batch
+        let mut options = self.options.clone();
+        if options.mode == Mode::Convert && options.video != VideoCodec::Copy {
+            if let Some(path) = &options.filters.script {
+                match run::read_script(path) {
+                    Ok(text) => {
+                        options.filters.script_text = Some(text);
+                        self.filters.script_gone = false;
+                    }
+                    Err(e) => {
+                        self.filters.script_gone = true;
+                        self.message = e.into();
+                        return;
+                    }
+                }
+            }
+        }
         {
             let mut l = self.list.lock().unwrap();
             let todo = {
@@ -571,7 +606,7 @@ impl MainWindow {
         let control = Control::new();
         let finished = Arc::new(AtomicBool::new(false));
         *self.slot.lock().unwrap() = Some(RunHandle { control: control.clone(), finished: finished.clone() });
-        let (list, tools, options) = (self.list.clone(), self.tools.clone(), self.options.clone());
+        let (list, tools) = (self.list.clone(), self.tools.clone());
         std::thread::spawn(move || {
             let _done = Done(finished);
             work(&list, &tools, &options, &control);
