@@ -103,6 +103,9 @@ struct MainWindow {
     running: bool,
     filters: Filters,
     show_filters: bool, // the video filters' rows
+    show_tools: bool,   // a row for each command-line tool
+    tool_items: Option<Vec<synmux::updates::Item>>, // what those rows show
+    listing: u32,       // the last read of them
     preview: Option<WindowHandle<preview::PreviewWindow>>,
     preview_opening: bool,
     preview_slot: Slot, // the preview's worker
@@ -169,6 +172,9 @@ impl MainWindow {
         MainWindow {
             filters,
             show_filters: false,
+            show_tools: false,
+            tool_items: None,
+            listing: 0,
             preview: None,
             preview_opening: false,
             preview_slot,

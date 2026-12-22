@@ -1,0 +1,1139 @@
+// The tool updates with fake curl, tar and tools: no network. A fake program is a file holding its version. The
+// ignored test at the end does a real update of a copy of runtime/tools under build/test.
+#![cfg(windows)]
+use std::cell::{Cell, RefCell};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use synmux::engine::{sha256_hex, Done, Error, Steps};
+use synmux::run::Control;
+use synmux::tools::Tools;
+use synmux::updates::*;
+
+static N: AtomicU32 = AtomicU32::new(0);
+
+const DAY: u64 = 86_400;
+/// Tool, repository, folder of the user's own file, its programs.
+const TOOLS: [(Tool, &str, &str, &[&str]); 7] = [
+    (Tool::Ffmpeg, "FFmpeg-Builds/FFmpeg-Builds", "ffmpeg", &["ffmpeg.exe"]),
+    (Tool::Mkvtoolnix, "", "mkvtools", &["mkvmerge.exe", "mkvextract.exe"]),
+    (Tool::X264, "Patman86/x264-Mod-by-Patman", "Video/x264", &["x264.exe"]),
+    (Tool::X265, "Patman86/x265-Mod-by-Patman", "Video/x265", &["x265.exe"]),
+    (Tool::SvtAv1, "5fish/SVT-AV1", "Video/Av1", &["SvtAv1EncApp.exe"]),
+    (Tool::Nvencc, "rigaya/NVEnc", "Video/NVEncC", &["NVEncC64.exe"]),
+    (Tool::Qaac, "nu774/qaac", "Audio/qaac", &["qaac64.exe"]),
+];
+
+fn original(tool: Tool) -> &'static str {
+    ["100", "102.0", "0.165.100", "4.3+1", "2.3.1", "9.35", "3.07"][tool as usize]
+}
+
+fn newer(tool: Tool) -> &'static str {
+    ["101", "104.0", "0.165.101", "4.3+2", "2.3.2", "9.44", "3.08"][tool as usize]
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+}
+
+fn civil(t: u64) -> (u64, u64, u64, u64, u64, u64) {
+    let z = t / DAY + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + u64::from(m <= 2), m, doy - (153 * mp + 2) / 5 + 1, t % DAY / 3600, t % 3600 / 60, t % 60)
+}
+
+fn iso(days_ago: u64) -> String {
+    let (y, m, d, h, min, s) = civil(unix_now() - days_ago * DAY);
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}Z")
+}
+
+#[derive(Clone)]
+struct Release {
+    version: String,
+    age: u64,
+    asset_age: u64,
+    draft: bool,
+    prerelease: bool,
+    digest: bool,
+    tag: Option<String>,
+    name: Option<String>,
+    url: Option<String>,
+    /// the name of a second asset, listed first
+    also: Option<String>,
+}
+
+fn release(version: &str) -> Release {
+    Release {
+        version: version.into(),
+        age: 10,
+        asset_age: 10,
+        draft: false,
+        prerelease: false,
+        digest: true,
+        tag: None,
+        name: None,
+        url: None,
+        also: None,
+    }
+}
+
+impl Release {
+    fn tag(&self, tool: Tool) -> String {
+        let v = &self.version;
+        self.tag.clone().unwrap_or_else(|| match tool {
+            Tool::Ffmpeg => format!("autobuild-{v}"),
+            Tool::SvtAv1 | Tool::Qaac => format!("v{v}"),
+            _ => v.clone(),
+        })
+    }
+
+    fn name(&self, tool: Tool) -> String {
+        let v = &self.version;
+        self.name.clone().unwrap_or_else(|| match tool {
+            Tool::Ffmpeg => format!("ffmpeg-N-{v}-gabc123-win64-gpl.zip"),
+            Tool::X264 => format!("x264-{v}-abc-.Mod-by-Patman.-x64-gcc16.1.0.7z"),
+            Tool::X265 => format!("x265-{v}-abc-.Mod-by-Patman.-x64-haswell-gcc16.2.0.7z"),
+            Tool::SvtAv1 => "Windows_x86-64_x86-64-v3+znver2.tar.xz".into(),
+            Tool::Nvencc => format!("NVEncC_{v}_x64.7z"),
+            Tool::Qaac => format!("qaac_{v}.zip"),
+            Tool::Mkvtoolnix => format!("mkvtoolnix-64-bit-{v}.7z"),
+        })
+    }
+
+    fn url(&self, tool: Tool) -> String {
+        self.url.clone().unwrap_or_else(|| {
+            let repo = TOOLS[tool as usize].1;
+            format!("https://github.com/{repo}/releases/download/{}/{}", self.tag(tool), self.name(tool).replace('+', "%2B"))
+        })
+    }
+
+    fn archive(&self, tool: Tool) -> Vec<u8> {
+        format!("{}|{}", tool as usize, self.version).into_bytes()
+    }
+
+    fn json(&self, tool: Tool) -> serde_json::Value {
+        let digest = self.digest.then(|| format!("sha256:{}", sha256_hex(&self.archive(tool))));
+        let mut json = serde_json::json!({
+            "tag_name": self.tag(tool), "draft": self.draft, "prerelease": self.prerelease, "published_at": iso(self.age),
+            "assets": [{ "name": self.name(tool), "updated_at": iso(self.asset_age), "digest": digest, "size": 100,
+                         "browser_download_url": self.url(tool) }],
+        });
+        if let Some(name) = &self.also {
+            let mut other = json["assets"][0].clone();
+            other["name"] = name.as_str().into();
+            other["browser_download_url"] = "https://example.com/other".into();
+            json["assets"].as_array_mut().unwrap().insert(0, other);
+        }
+        json
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum At {
+    List,
+    Download,
+    Unpack,
+    Version,
+    Test,
+    AfterTest,
+}
+
+struct Fake {
+    releases: RefCell<[Vec<Release>; 7]>,
+    offline: RefCell<Vec<Tool>>,
+    tampered: Cell<bool>,
+    missing_exe: Cell<bool>,
+    link: Cell<bool>,
+    wrong_version: Cell<bool>,
+    /// versions whose encoding, muxing or filters do not work
+    bad: RefCell<Vec<String>>,
+    /// SVT-AV1 versions that report an error and exit 0
+    svt_error: RefCell<Vec<String>>,
+    /// the new version's test takes too long
+    slow: Cell<bool>,
+    /// tar fails; with what its --version prints
+    tar_fails: Cell<Option<&'static str>>,
+    gpu: Cell<bool>,
+    nvenc: Cell<bool>,
+    signed: Cell<bool>,
+    cancel: Cell<Option<At>>,
+    calls: RefCell<Vec<String>>,
+}
+
+impl Fake {
+    /// Every tool has one newer release.
+    fn new() -> Fake {
+        Fake {
+            releases: RefCell::new(TOOLS.map(|t| vec![release(newer(t.0))])),
+            offline: RefCell::default(),
+            tampered: Cell::new(false),
+            missing_exe: Cell::new(false),
+            link: Cell::new(false),
+            wrong_version: Cell::new(false),
+            bad: RefCell::default(),
+            svt_error: RefCell::default(),
+            slow: Cell::new(false),
+            tar_fails: Cell::new(None),
+            gpu: Cell::new(true),
+            nvenc: Cell::new(true),
+            signed: Cell::new(true),
+            cancel: Cell::new(None),
+            calls: RefCell::default(),
+        }
+    }
+
+    fn set(&self, tool: Tool, releases: Vec<Release>) {
+        self.releases.borrow_mut()[tool as usize] = releases;
+    }
+
+    fn count(&self, what: &str) -> usize {
+        self.calls.borrow().iter().filter(|c| *c == what).count()
+    }
+
+    fn log(&self, what: &str) {
+        self.calls.borrow_mut().push(what.into());
+    }
+
+    fn cancel_at(&self, at: At, ctl: &Control) -> Result<(), Error> {
+        if self.cancel.get() == Some(at) {
+            ctl.cancel();
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn curl(&self, url: &str, to: &Path, ctl: &Control) -> Result<Done, Error> {
+        let releases = self.releases.borrow();
+        let found = TOOLS.iter().find_map(|&(tool, repo, ..)| {
+            let listed = if tool == Tool::Mkvtoolnix {
+                url.starts_with("https://mkvtoolnix.download/") && !url.ends_with(".7z")
+            } else {
+                url.starts_with(&format!("https://api.github.com/repos/{repo}/releases?"))
+            };
+            listed.then_some(tool)
+        });
+        if let Some(tool) = found {
+            self.cancel_at(At::List, ctl)?;
+            self.log("list");
+            if self.offline.borrow().contains(&tool) {
+                return done(6, "");
+            }
+            let list = &releases[tool as usize];
+            let text = if tool != Tool::Mkvtoolnix {
+                serde_json::Value::from(list.iter().map(|r| r.json(tool)).collect::<Vec<_>>()).to_string()
+            } else if url.ends_with("sha256sums.txt") {
+                list.iter().map(|r| format!("{}  {}\n", sha256_hex(&r.archive(tool)), r.name(tool))).collect()
+            } else if url.ends_with("/releases/") {
+                list.iter().map(|r| format!("<a href=\"./{}/\">{0}/</a>\n<time datetime=\"{}\">", r.version, iso(r.age))).collect()
+            } else {
+                let v = url.trim_end_matches('/').rsplit('/').next().unwrap();
+                let r = list.iter().find(|r| r.version == v).unwrap();
+                format!("<tr><td><a href=\"./{}\">x</a></td>\n<td><time datetime=\"{}\"></td></tr>", r.name(tool), iso(r.asset_age))
+            };
+            std::fs::write(to, text).unwrap();
+            return done(0, "");
+        }
+        self.cancel_at(At::Download, ctl)?;
+        for (i, list) in releases.iter().enumerate() {
+            let tool = TOOLS[i].0;
+            let is = |r: &&Release| match tool {
+                Tool::Mkvtoolnix => url == format!("https://mkvtoolnix.download/windows/releases/{}/{}", r.version, r.name(tool)),
+                _ => url == r.url(tool),
+            };
+            if let Some(r) = list.iter().find(is) {
+                self.log("download");
+                std::fs::write(to, if self.tampered.get() { b"other".to_vec() } else { r.archive(tool) }).unwrap();
+                return done(0, "");
+            }
+        }
+        panic!("unexpected URL {url}");
+    }
+}
+
+fn done(code: i32, stdout: &str) -> Result<Done, Error> {
+    Ok(Done { code: Some(code), stdout: stdout.into(), stderr: if code == 0 { String::new() } else { "boom".into() } })
+}
+
+fn args_of(cmd: &Command) -> (String, Vec<String>) {
+    let exe = Path::new(cmd.get_program());
+    assert!(exe.is_absolute(), "{exe:?}");
+    let env = |k: &str| cmd.get_envs().find(|(n, _)| n.eq_ignore_ascii_case(k)).and_then(|(_, v)| v).map(PathBuf::from);
+    assert!(env("TEMP").is_some() && env("TEMP") == env("TMP"), "{exe:?}");
+    let name = exe.file_stem().and_then(OsStr::to_str).unwrap().to_string();
+    (name, cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect())
+}
+
+/// What a fake program holds; None for the real ones of System32.
+fn content(cmd: &Command) -> String {
+    std::fs::read_to_string(cmd.get_program()).unwrap_or_default()
+}
+
+impl Steps for Fake {
+    fn run(&self, cmd: Command, _: &str, _: Duration, ctl: &Control) -> Result<Done, Error> {
+        let (name, args) = args_of(&cmd);
+        let has = |a: &str| args.iter().any(|x| x == a);
+        let after = |a: &str| args[args.iter().position(|x| x == a).unwrap() + 1].clone();
+        let cwd = cmd.get_current_dir().unwrap().to_path_buf();
+        if name == "curl" {
+            assert!(args[0] == "-q" && has("--globoff") && has("--max-filesize"));
+            return self.curl(args.last().unwrap(), Path::new(&after("-o")), ctl);
+        }
+        if name == "tar" {
+            if args == ["--version"] {
+                return done(0, self.tar_fails.get().unwrap());
+            }
+            self.cancel_at(At::Unpack, ctl)?;
+            self.log("tar");
+            assert_eq!(args[..2], ["-xf", "..\\tmp\\archive"]);
+            if self.tar_fails.get().is_some() {
+                return done(1, "");
+            }
+            let archive = std::fs::read_to_string(cwd.join("../tmp/archive")).unwrap();
+            let (i, v) = archive.split_once('|').unwrap();
+            let (tool, _, _, exes) = TOOLS[i.parse::<usize>().unwrap()];
+            if self.link.get() {
+                let target = cwd.parent().unwrap().join("tmp");
+                let made = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(cwd.join("link")).arg(target).output().unwrap();
+                assert!(made.status.success());
+            }
+            if tool == Tool::Nvencc {
+                std::fs::write(cwd.join("passed"), "version=999\n").unwrap();
+            }
+            let v = if self.wrong_version.get() { "1.0" } else { v };
+            for exe in exes.iter().skip(usize::from(self.missing_exe.get())) {
+                std::fs::write(cwd.join(exe), v).unwrap();
+            }
+            return done(0, "");
+        }
+        let content = content(&cmd);
+        let version = match name.as_str() {
+            "ffmpeg" if has("-version") => Some(format!("ffmpeg version N-{content}-gabc Copyright")),
+            "mkvmerge" if has("--version") => Some(format!("mkvmerge v{content} ('x') 64-bit")),
+            "x264" if has("--version") => Some(format!("x264 {content} b35605a")),
+            "x265" if has("--version") => Some(format!("x265 [info]: HEVC encoder version {content}-abc [Mod]")),
+            "SvtAv1EncApp" if has("--version") => Some(format!("SVT-AV1 [5fish] v{content} (release)")),
+            "NVEncC64" if has("--version") => Some(format!("NVEncC (x64) {content} (r1) by rigaya")),
+            "qaac64" if has("--check") => Some(format!("qaac {content}, CoreAudioToolbox 7.10.9.0")),
+            _ => None,
+        };
+        if let Some(line) = version {
+            if cmd.get_program().to_string_lossy().contains("updates") && cwd.ends_with("tmp") {
+                self.cancel_at(At::Version, ctl)?;
+            }
+            if content.starts_with('!') {
+                return done(1, "");
+            }
+            return done(0, &line);
+        }
+        let works = !self.bad.borrow().contains(&content);
+        match name.as_str() {
+            "NVEncC64" => {
+                assert_eq!(args, ["--check-device"]);
+                done(if self.gpu.get() { 0 } else { 1 }, if self.gpu.get() { "DeviceId #0: GPU" } else { "" })
+            }
+            "mkvmerge" => {
+                if has("-J") {
+                    return done(0, r#"{"container":{"supported":true},"tracks":[{"id":0,"type":"video"}],"chapters":[{"num_entries":1}]}"#);
+                }
+                std::fs::write(cwd.join(after("-o")), "mkv").unwrap();
+                done(if works { 0 } else { 2 }, "")
+            }
+            "mkvextract" => {
+                std::fs::write(cwd.join("track.bin"), "x").unwrap();
+                done(0, "")
+            }
+            "ffmpeg" if has("-h") => {
+                let (kind, what) = args.last().unwrap().split_once('=').unwrap();
+                let heading = match kind {
+                    "filter" => "Filter",
+                    "encoder" => "Encoder",
+                    _ => "Decoder",
+                };
+                done(0, &if works { format!("{heading} {what}") } else { format!("Unknown {kind} '{what}'.") })
+            }
+            "ffmpeg" if has("framemd5") => {
+                self.cancel_at(At::Test, ctl)?;
+                if self.slow.get() && cwd.ends_with("new") {
+                    return Err(Error::Failed("ffmpeg took longer than 5 min".into()));
+                }
+                assert!(cwd.join(after("-i")).is_file());
+                let frames = "0, 0, 0, 1, 100, abc\n".repeat(24);
+                std::fs::write(cwd.join("frames.md5"), format!("#dimensions 0: 320x240\n{frames}")).unwrap();
+                if self.cancel.get() == Some(At::AfterTest) && cwd.ends_with("new") {
+                    ctl.cancel();
+                }
+                done(0, "")
+            }
+            "ffmpeg" if has("showinfo") => Ok(Done {
+                code: Some(0),
+                stdout: String::new(),
+                stderr: "side data - Mastering display metadata: has_primaries:1 has_luminance:1 r(0.6800,0.3200) \
+                         g(0.2650,0.6900) b(0.1500,0.0600) wp(0.3127,0.3290) min_luminance=0.0001, max_luminance=1000\n\
+                         side data - Content light level metadata: MaxCLL=1000, MaxFALL=400\n"
+                    .into(),
+            }),
+            "ffmpeg" if args.len() == 3 => Ok(Done {
+                code: Some(1),
+                stdout: String::new(),
+                stderr: "Input #0, matroska,webm, from 'hdr.mkv':\n  Stream #0:0: Video: hevc (Main 10), \
+                         yuv420p10le(tv, bt2020nc/bt2020/smpte2084, progressive), 320x240 [SAR 1:1 DAR 4:3], 24 fps, 24 tbr\n"
+                    .into(),
+            }),
+            "ffmpeg" => {
+                std::fs::write(cwd.join(args.last().unwrap()), "clip").unwrap();
+                done(0, "")
+            }
+            _ => panic!("unexpected {name} {args:?}"),
+        }
+    }
+
+    fn run_input(&self, cmd: Command, input: &Path, _: &str, _: Duration, _: &Control) -> Result<Done, Error> {
+        let (name, args) = args_of(&cmd);
+        assert!(input.is_file(), "{input:?}");
+        let flag = if name == "SvtAv1EncApp" { "-b" } else { "-o" };
+        let out = args.iter().position(|a| a == flag).map_or_else(|| args.last().unwrap(), |i| &args[i + 1]);
+        std::fs::write(cmd.get_current_dir().unwrap().join(out), "out").unwrap();
+        let mut result = done(if self.bad.borrow().contains(&content(&cmd)) { 1 } else { 0 }, "");
+        if name == "SvtAv1EncApp" {
+            assert!(args.windows(2).any(|a| a == ["--preset", "6"]), "{args:?}");
+            if self.svt_error.borrow().contains(&content(&cmd)) {
+                result.as_mut().unwrap().stderr = "Encoding          Svt[error]: balancing qstep based RC".into();
+            }
+        }
+        result
+    }
+
+    fn signed(&self, _: &Path) -> bool {
+        self.signed.get()
+    }
+
+    fn nvenc(&self) -> bool {
+        self.nvenc.get()
+    }
+}
+
+/// A tools folder with the user's own programs.
+struct Folder {
+    dir: PathBuf,
+    tools: Tools,
+    own: Vec<(PathBuf, Vec<u8>)>,
+}
+
+fn new_folder(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("build")
+        .join("test")
+        .join(format!("{name}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+impl Folder {
+    fn new(name: &str) -> Folder {
+        let dir = new_folder(&format!("upd-{name}"));
+        let mut f = Folder { tools: Tools::at(&dir), dir, own: Vec::new() };
+        for (tool, ..) in TOOLS {
+            f.put(tool, original(tool));
+        }
+        let apple = f.dir.join("Audio/qaac/QTfiles64");
+        std::fs::create_dir_all(&apple).unwrap();
+        std::fs::write(apple.join("Apple.dll"), "apple").unwrap();
+        f
+    }
+
+    /// The user puts a file there.
+    fn put(&mut self, tool: Tool, version: &str) {
+        let (_, _, sub, exes) = TOOLS[tool as usize];
+        std::fs::create_dir_all(self.dir.join(sub)).unwrap();
+        for exe in exes {
+            let path = self.dir.join(sub).join(exe);
+            std::fs::write(&path, version).unwrap();
+            self.own.retain(|(p, _)| p != &path);
+            self.own.push((path, version.into()));
+        }
+    }
+
+    fn remove(&mut self, tool: Tool) {
+        let (_, _, sub, exes) = TOOLS[tool as usize];
+        for exe in exes {
+            let path = self.dir.join(sub).join(exe);
+            std::fs::remove_file(&path).unwrap();
+            self.own.retain(|(p, _)| p != &path);
+        }
+    }
+
+    fn untouched(&self) {
+        for (path, bytes) in &self.own {
+            assert_eq!(&std::fs::read(path).unwrap(), bytes, "{path:?}");
+        }
+    }
+
+    fn tool_dir(&self, tool: Tool) -> PathBuf {
+        let name = ["ffmpeg", "mkvtoolnix", "x264", "x265", "svtav1", "nvencc", "qaac"][tool as usize];
+        self.dir.join("updates").join(name)
+    }
+
+    /// The version folders.
+    fn folders(&self, tool: Tool) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(self.tool_dir(tool))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn state(&self, tool: Tool, key: &str) -> String {
+        let text = std::fs::read_to_string(self.tool_dir(tool).join("state.txt")).unwrap_or_default();
+        text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).unwrap_or_default().to_string()
+    }
+
+    fn set_state(&self, tool: Tool, key: &str, value: &str) {
+        let path = self.tool_dir(tool).join("state.txt");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let line = |l: &str| if l.starts_with(&format!("{key}=")) { format!("{key}={value}\n") } else { format!("{l}\n") };
+        std::fs::write(path, text.lines().map(line).collect::<String>()).unwrap();
+    }
+
+    /// Makes the daily check due again.
+    fn tomorrow(&self, tool: Tool) {
+        self.set_state(tool, "checked", "0");
+    }
+
+    /// As if the current update had been installed `days` ago.
+    fn installed_ago(&self, tool: Tool, days: u64) {
+        let (y, m, d, h, min, s) = civil(unix_now() - days * DAY);
+        let id = format!("{y:04}{m:02}{d:02}-{h:02}{min:02}{s:02}");
+        let dir = self.tool_dir(tool);
+        std::fs::rename(dir.join(self.state(tool, "current")), dir.join(&id)).unwrap();
+        self.set_state(tool, "current", &id);
+    }
+
+    /// What the program in use holds.
+    fn used(&self, tool: Tool) -> String {
+        let t = overlay(self.tools.clone());
+        let exe = [&t.ffmpeg, &t.mkvmerge, &t.x264, &t.x265, &t.svtav1, &t.nvencc, &t.qaac][tool as usize];
+        std::fs::read_to_string(exe).unwrap()
+    }
+
+    fn up(&self, f: &Fake, kind: Kind) -> Result<Report, Error> {
+        update_with(f, &self.tools, kind, &Control::new(), &mut |_, _| {})
+    }
+
+    fn one(&self, f: &Fake, tool: Tool) -> Outcome {
+        self.up(f, Kind::One(tool)).unwrap().tools.remove(0).1
+    }
+
+    fn check(&self, f: &Fake, tool: Tool) -> Outcome {
+        self.up(f, Kind::Check).unwrap().tools.remove(tool as usize).1
+    }
+
+    fn back(&self, f: &Fake, tool: Tool, target: Target) -> Result<(), String> {
+        rollback_with(f, &self.tools, tool, target)
+    }
+
+    fn item(&self, f: &Fake, tool: Tool) -> Item {
+        list_with(f, &self.tools, &Control::new()).remove(tool as usize)
+    }
+}
+
+fn updated(tool: Tool, version: &str) -> Outcome {
+    let n = if tool == Tool::Ffmpeg { "N-" } else { "" };
+    Outcome::Updated { version: format!("{n}{version}") }
+}
+
+fn failed(o: Outcome) -> String {
+    match o {
+        Outcome::Failed(why) => why,
+        o => panic!("{o:?}"),
+    }
+}
+
+#[test]
+fn everything_updates_and_is_then_up_to_date() {
+    let t = Folder::new("all");
+    let f = Fake::new();
+    assert!(check_due(&t.tools));
+    let r = t.up(&f, Kind::Check).unwrap();
+    assert_eq!(r, Report { busy: false, tools: TOOLS.iter().map(|x| (x.0, updated(x.0, newer(x.0)))).collect() });
+    for (tool, ..) in TOOLS {
+        assert_eq!(t.used(tool), newer(tool));
+        let item = t.item(&f, tool);
+        assert!(item.present && item.updated && item.own, "{item:?}");
+        assert_eq!(item.previous.unwrap().trim_start_matches("N-"), original(tool));
+        assert_eq!(item.version.trim_start_matches("N-"), newer(tool));
+    }
+    let apple = overlay(t.tools.clone()).qaac.with_file_name("QTfiles64").join("Apple.dll");
+    assert!(apple.starts_with(t.dir.join("updates")) && std::fs::read(apple).unwrap() == b"apple");
+    // the archive's own "passed" is not the one read
+    assert_eq!(t.item(&f, Tool::Nvencc).version, newer(Tool::Nvencc));
+    assert!(!check_due(&t.tools));
+    let downloads = f.count("download");
+    assert!(t.up(&f, Kind::All).unwrap().tools.iter().all(|x| x.1 == Outcome::UpToDate));
+    assert_eq!(f.count("download"), downloads);
+    t.untouched();
+}
+
+#[test]
+fn releases_that_cannot_be_used() {
+    let t = Folder::new("select");
+    let f = Fake::new();
+    let tool = Tool::X264;
+    let good = release(newer(tool));
+    let cases = [
+        Release { prerelease: true, ..good.clone() },
+        Release { draft: true, ..good.clone() },
+        Release { age: 1, ..good.clone() },
+        Release { asset_age: 1, ..good.clone() },
+        Release { digest: false, ..good.clone() },
+        Release { url: Some("https://example.com/x264.7z".into()), ..good.clone() },
+        Release { tag: Some("0.165.101/..".into()), ..good.clone() },
+        Release { tag: Some("0.165.101;x".into()), ..good.clone() },
+        Release { name: Some("x264-..-x64-gcc.7z".into()), ..good.clone() },
+        Release { name: Some("x264-0.165.101 -x64-gcc.7z".into()), ..good.clone() },
+        release("0.165.99"),
+        release(original(tool)),
+    ];
+    for (i, case) in cases.into_iter().enumerate() {
+        f.set(tool, vec![case]);
+        assert_eq!(t.one(&f, tool), Outcome::UpToDate, "case {i}");
+    }
+    f.set(Tool::Mkvtoolnix, vec![release("1.0\"x"), Release { asset_age: 1, ..release("104.0") }]);
+    assert_eq!(t.one(&f, Tool::Mkvtoolnix), Outcome::UpToDate);
+    // no release with a wanted name, or none at all
+    let renamed = Release { name: Some("x264-0.165.101-x64-clang.7z".into()), ..good.clone() };
+    for (which, list) in [(tool, vec![renamed]), (tool, vec![]), (Tool::Mkvtoolnix, vec![])] {
+        f.set(which, list);
+        t.tomorrow(which);
+        assert!(failed(t.one(&f, which)).contains("No usable release"));
+        assert_ne!(t.state(which, "checked"), "0");
+    }
+    assert_eq!(f.count("download"), 0);
+    // the greatest of those that can
+    f.set(tool, vec![release("0.165.101"), release("0.165.103"), Release { age: 1, ..release("0.165.104") }, release("0.165.102")]);
+    assert_eq!(t.one(&f, tool), updated(tool, "0.165.103"));
+    f.set(tool, vec![release("0.165.102")]);
+    assert_eq!(t.one(&f, tool), Outcome::UpToDate);
+    t.untouched();
+}
+
+#[test]
+fn a_hash_mismatch_refuses_and_is_tried_again() {
+    let t = Folder::new("hash");
+    let f = Fake::new();
+    f.tampered.set(true);
+    assert!(failed(t.one(&f, Tool::X264)).contains("sha256"));
+    assert!(t.folders(Tool::X264).is_empty() && t.state(Tool::X264, "skip").is_empty() && f.count("tar") == 0);
+    assert_eq!((t.state(Tool::X264, "retry_after"), t.used(Tool::X264)), ("0".into(), original(Tool::X264).into()));
+    f.tampered.set(false);
+    assert_eq!(t.one(&f, Tool::X264), updated(Tool::X264, newer(Tool::X264)));
+    t.untouched();
+}
+
+#[test]
+fn a_bad_archive_or_version_is_not_tried_again_by_itself() {
+    for case in 0..3 {
+        let t = Folder::new("bad");
+        let f = Fake::new();
+        match case {
+            0 => f.missing_exe.set(true),
+            1 => f.link.set(true),
+            _ => f.wrong_version.set(true),
+        }
+        failed(t.one(&f, Tool::X264));
+        assert!(t.folders(Tool::X264).is_empty(), "case {case}");
+        assert!(!t.state(Tool::X264, "skip").is_empty() && t.state(Tool::X264, "retry_after") != "0");
+        assert_eq!(t.used(Tool::X264), original(Tool::X264));
+        // global Update respects skip, the tool's own does not
+        let r = t.up(&f, Kind::All).unwrap();
+        assert_eq!(r.tools[Tool::X264 as usize].1, Outcome::Skipped);
+        failed(t.one(&f, Tool::X264));
+        t.untouched();
+    }
+}
+
+#[test]
+fn a_failed_self_test_keeps_the_current_version() {
+    let t = Folder::new("test");
+    let f = Fake::new();
+    f.bad.borrow_mut().push(newer(Tool::X265).into());
+    assert!(failed(t.one(&f, Tool::X265)).contains("self-test"));
+    assert!(!t.state(Tool::X265, "skip").is_empty());
+    // the current one fails as well: the PC's fault
+    f.bad.borrow_mut().extend([newer(Tool::SvtAv1).to_string(), original(Tool::SvtAv1).to_string()]);
+    assert!(failed(t.one(&f, Tool::SvtAv1)).contains("this PC"));
+    assert!(t.state(Tool::SvtAv1, "skip").is_empty() && t.folders(Tool::SvtAv1).is_empty());
+    // an ffmpeg without what the app names
+    f.bad.borrow_mut().push(newer(Tool::Ffmpeg).into());
+    assert!(failed(t.one(&f, Tool::Ffmpeg)).contains("has no filter"));
+    f.signed.set(false);
+    assert!(failed(t.one(&f, Tool::Mkvtoolnix)).contains("signature"));
+    assert!(!t.state(Tool::Mkvtoolnix, "skip").is_empty());
+    for tool in [Tool::X265, Tool::SvtAv1, Tool::Ffmpeg, Tool::Mkvtoolnix] {
+        assert_eq!(t.used(tool), original(tool));
+    }
+    t.untouched();
+}
+
+#[test]
+fn the_daily_check_downloads_nothing_it_cannot_test() {
+    let t = Folder::new("gpu");
+    let f = Fake::new();
+    f.gpu.set(false);
+    assert!(failed(t.check(&f, Tool::Nvencc)).contains("NVIDIA"));
+    assert_eq!(f.count("download"), 6);
+    assert!(t.state(Tool::Nvencc, "skip").is_empty() && !check_due(&t.tools));
+    f.gpu.set(true);
+    f.bad.borrow_mut().push(original(Tool::X264).into());
+    f.set(Tool::X264, vec![release("0.165.102")]);
+    let t2 = Folder::new("gpu2");
+    failed(t2.check(&f, Tool::X264));
+    assert!(t2.folders(Tool::X264).is_empty() && t2.state(Tool::X264, "skip").is_empty());
+    assert_eq!(f.count("download"), 6 + 6);
+}
+
+#[test]
+fn back_to_the_original_and_forth() {
+    let t = Folder::new("back");
+    let f = Fake::new();
+    let tool = Tool::X264;
+    assert!(t.back(&f, tool, Target::Previous).is_err() && t.back(&f, tool, Target::Original).is_err());
+    assert_eq!(t.one(&f, tool), updated(tool, "0.165.101"));
+    f.set(tool, vec![release("0.165.102")]);
+    assert_eq!(t.one(&f, tool), updated(tool, "0.165.102"));
+    assert_eq!(t.item(&f, tool).previous.as_deref(), Some("0.165.101"));
+    t.back(&f, tool, Target::Original).unwrap();
+    let item = t.item(&f, tool);
+    assert!(!item.updated && !item.own && item.previous.as_deref() == Some("0.165.102"), "{item:?}");
+    assert_eq!(t.used(tool), original(tool));
+    // the version left is not installed again by itself
+    t.tomorrow(tool);
+    t.set_state(tool, "retry_after", "0");
+    assert_eq!(t.check(&f, tool), Outcome::Skipped);
+    t.back(&f, tool, Target::Previous).unwrap();
+    assert_eq!((t.used(tool), t.item(&f, tool).previous), ("0.165.102".into(), Some("0.165.100".into())));
+    t.back(&f, tool, Target::Previous).unwrap();
+    assert_eq!(t.used(tool), original(tool));
+    t.untouched();
+}
+
+#[test]
+fn a_current_version_that_does_not_start_is_not_gone_back_to() {
+    let mut t = Folder::new("broken");
+    let f = Fake::new();
+    t.put(Tool::X264, "!");
+    assert_eq!(t.one(&f, Tool::X264), updated(Tool::X264, "0.165.101"));
+    assert!(t.state(Tool::X264, "previous").is_empty());
+    assert!(t.back(&f, Tool::X264, Target::Original).unwrap_err().contains("does not start"));
+    t.untouched();
+}
+
+#[test]
+fn a_removed_program_is_not_downloaded_again() {
+    let t = Folder::new("removed");
+    let f = Fake::new();
+    let tool = Tool::X264;
+    t.one(&f, tool);
+    std::fs::remove_file(overlay(t.tools.clone()).x264).unwrap();
+    assert_eq!(t.used(tool), original(tool));
+    let r = t.up(&f, Kind::All).unwrap();
+    assert_eq!(r.tools[tool as usize].1, Outcome::Skipped);
+    assert_eq!(f.count("download"), 7);
+    t.untouched();
+}
+
+#[test]
+fn a_file_put_there_by_hand_takes_over_if_it_is_not_older() {
+    let mut t = Folder::new("hand");
+    let f = Fake::new();
+    let tool = Tool::X264;
+    t.one(&f, tool);
+    let update = t.folders(tool);
+    // used at once; older than the update: the check gives the update back
+    t.put(tool, "0.165.90.0");
+    assert_eq!(t.used(tool), "0.165.90.0");
+    t.tomorrow(tool);
+    assert_eq!(t.check(&f, tool), Outcome::UpToDate);
+    assert_eq!(t.used(tool), "0.165.101");
+    t.put(tool, "0.165.200");
+    t.tomorrow(tool);
+    assert_eq!(t.check(&f, tool), Outcome::UpToDate);
+    let item = t.item(&f, tool);
+    assert!(!item.updated && item.version == "0.165.200" && item.previous.as_deref() == Some("0.165.101"), "{item:?}");
+    assert_eq!(t.folders(tool), update);
+    t.untouched();
+}
+
+#[test]
+fn an_own_build_whose_version_cannot_be_read_waits_for_a_click() {
+    let mut t = Folder::new("own");
+    let f = Fake::new();
+    t.put(Tool::X264, "custom");
+    assert_eq!(t.check(&f, Tool::X264), Outcome::Own);
+    assert!(!check_due(&t.tools) && t.folders(Tool::X264).is_empty());
+    assert_eq!(t.one(&f, Tool::X264), updated(Tool::X264, "0.165.101"));
+    t.untouched();
+}
+
+#[test]
+fn missing_tools_are_installed_by_a_click_but_not_qaac() {
+    let mut t = Folder::new("missing");
+    let f = Fake::new();
+    t.remove(Tool::X264);
+    t.remove(Tool::Qaac);
+    let r = t.up(&f, Kind::Check).unwrap();
+    assert_eq!((&r.tools[2].1, &r.tools[6].1), (&Outcome::NotInstalled, &Outcome::NotInstalled));
+    assert!(!check_due(&t.tools) && !t.item(&f, Tool::X264).present);
+    assert_eq!(t.one(&f, Tool::Qaac), Outcome::NotInstalled);
+    assert_eq!(t.one(&f, Tool::X264), updated(Tool::X264, "0.165.101"));
+    let item = t.item(&f, Tool::X264);
+    assert!(item.updated && !item.own && item.previous.is_none(), "{item:?}");
+    t.untouched();
+}
+
+#[test]
+fn a_fix_released_soon_after_arrives_after_the_gap() {
+    let t = Folder::new("gap");
+    let f = Fake::new();
+    let tool = Tool::X264;
+    t.one(&f, tool);
+    f.set(tool, vec![release("0.165.102")]);
+    t.tomorrow(tool);
+    assert_eq!(t.check(&f, tool), Outcome::UpToDate);
+    assert_eq!(f.count("download"), 1 + 6);
+    t.installed_ago(tool, 6);
+    t.tomorrow(tool);
+    assert_eq!(t.check(&f, tool), Outcome::UpToDate);
+    t.installed_ago(tool, 8);
+    t.tomorrow(tool);
+    assert!(check_due(&t.tools));
+    assert_eq!(t.check(&f, tool), updated(tool, "0.165.102"));
+    t.untouched();
+}
+
+#[test]
+fn offline_waits_a_day_and_one_tool_does_not_stop_the_rest() {
+    let t = Folder::new("offline");
+    let f = Fake::new();
+    f.offline.borrow_mut().push(Tool::X264);
+    let r = t.up(&f, Kind::Check).unwrap();
+    assert!(matches!(&r.tools[2].1, Outcome::Failed(why) if why.contains("HTTPS_PROXY")), "{r:?}");
+    assert_eq!(r.tools.iter().filter(|x| matches!(x.1, Outcome::Updated { .. })).count(), 6);
+    assert!(!check_due(&t.tools) && t.state(Tool::X264, "retry_after") == "0");
+    t.tomorrow(Tool::X264);
+    assert!(check_due(&t.tools));
+    t.untouched();
+}
+
+#[test]
+fn cancel_at_any_stage_leaves_nothing() {
+    for at in [At::List, At::Download, At::Unpack, At::Version, At::Test, At::AfterTest] {
+        let t = Folder::new("cancel");
+        let f = Fake::new();
+        f.cancel.set(Some(at));
+        assert_eq!(t.up(&f, Kind::One(Tool::X264)), Err(Error::Cancelled), "{at:?}");
+        assert!(t.folders(Tool::X264).is_empty() && t.state(Tool::X264, "skip").is_empty(), "{at:?}");
+        assert_eq!(t.used(Tool::X264), original(Tool::X264));
+        t.untouched();
+    }
+}
+
+#[test]
+fn a_damaged_state_deletes_nothing() {
+    let t = Folder::new("damaged");
+    let f = Fake::new();
+    let tool = Tool::X264;
+    t.one(&f, tool);
+    f.set(tool, vec![release("0.165.102")]);
+    t.one(&f, tool);
+    let both = t.folders(tool);
+    assert_eq!(both.len(), 2);
+    std::fs::write(t.tool_dir(tool).join("state.txt"), b"\0garbage").unwrap();
+    assert_eq!(t.used(tool), original(tool));
+    assert_eq!(t.one(&f, tool), updated(tool, "0.165.102"));
+    assert!(both.iter().all(|d| t.folders(tool).contains(d)));
+    t.untouched();
+}
+
+#[test]
+fn a_folder_in_use_is_not_removed() {
+    let t = Folder::new("held");
+    let f = Fake::new();
+    let tool = Tool::X264;
+    t.one(&f, tool);
+    let job = overlay(t.tools.clone()).absolute();
+    for v in ["0.165.102", "0.165.103", "0.165.104"] {
+        f.set(tool, vec![release(v)]);
+        t.one(&f, tool);
+    }
+    assert_eq!(std::fs::read_to_string(&job.x264).unwrap(), "0.165.101");
+    drop(job);
+    f.set(tool, vec![release("0.165.105")]);
+    t.one(&f, tool);
+    // the current one, the previous one and what was left by the last run
+    assert_eq!(t.folders(tool).len(), 3);
+    t.untouched();
+}
+
+#[test]
+fn another_update_makes_it_busy() {
+    let t = Folder::new("busy");
+    std::fs::create_dir_all(t.dir.join("updates")).unwrap();
+    let lock = std::fs::File::create(t.dir.join("updates/busy")).unwrap();
+    lock.try_lock().unwrap();
+    let f = Fake::new();
+    assert_eq!(t.up(&f, Kind::All), Ok(Report { busy: true, tools: Vec::new() }));
+    assert!(t.back(&f, Tool::X264, Target::Original).is_err());
+    assert!(f.calls.borrow().is_empty());
+}
+
+#[test]
+fn a_rollback_is_not_undone_by_the_next_build() {
+    let t = Folder::new("after");
+    let f = Fake::new();
+    let tool = Tool::X264;
+    t.one(&f, tool);
+    for case in 0..2 {
+        if case == 0 {
+            t.back(&f, tool, Target::Original).unwrap();
+        } else {
+            // the program vanished
+            std::fs::remove_file(overlay(t.tools.clone()).x264).unwrap();
+        }
+        f.set(tool, vec![release(["0.165.102", "0.165.104"][case])]);
+        t.tomorrow(tool);
+        assert_eq!(t.check(&f, tool), Outcome::UpToDate, "case {case}");
+        assert_eq!(t.used(tool), original(tool));
+        t.set_state(tool, "retry_after", "1");
+        t.tomorrow(tool);
+        assert_eq!(t.check(&f, tool), updated(tool, ["0.165.102", "0.165.104"][case]), "case {case}");
+    }
+    // a click does not wait
+    t.back(&f, tool, Target::Original).unwrap();
+    f.set(tool, vec![release("0.165.105")]);
+    assert_eq!(t.one(&f, tool), updated(tool, "0.165.105"));
+    t.untouched();
+}
+
+#[test]
+fn a_new_version_that_hangs_is_not_downloaded_every_day() {
+    let t = Folder::new("hang");
+    let f = Fake::new();
+    let tool = Tool::X264;
+    f.slow.set(true);
+    assert!(failed(t.check(&f, tool)).contains("took longer"));
+    assert!(t.state(tool, "skip").is_empty() && t.folders(tool).is_empty());
+    let downloads = f.count("download");
+    t.tomorrow(tool);
+    assert_eq!(t.check(&f, tool), Outcome::UpToDate);
+    assert_eq!(f.count("download"), downloads);
+    f.slow.set(false);
+    assert_eq!(t.one(&f, tool), updated(tool, "0.165.101"));
+    assert_eq!(t.state(tool, "retry_after"), "0");
+}
+
+#[test]
+fn a_tar_that_cannot_read_the_archive_is_the_pcs_fault() {
+    let t = Folder::new("tar");
+    let f = Fake::new();
+    f.tar_fails.set(Some("bsdtar 3.5.2 - libarchive 3.5.2 zlib/1.2.5.f-ipp"));
+    assert!(failed(t.one(&f, Tool::X264)).contains("unpacking"));
+    assert!(t.state(Tool::X264, "skip").is_empty());
+    f.tar_fails.set(Some("bsdtar 3.8.4 - libarchive 3.8.4 liblzma/5.8.1"));
+    assert!(failed(t.one(&f, Tool::X264)).contains("unpacking"));
+    assert!(!t.state(Tool::X264, "skip").is_empty());
+}
+
+#[test]
+fn nvencc_is_not_downloaded_without_the_driver() {
+    let mut t = Folder::new("driver");
+    let f = Fake::new();
+    t.remove(Tool::Nvencc);
+    f.nvenc.set(false);
+    assert!(failed(t.one(&f, Tool::Nvencc)).contains("NVIDIA"));
+    assert!(f.count("download") == 0 && t.state(Tool::Nvencc, "skip").is_empty());
+    f.nvenc.set(true);
+    assert_eq!(t.one(&f, Tool::Nvencc), updated(Tool::Nvencc, "9.44"));
+}
+
+#[test]
+fn svt_av1_names_with_ffms2_and_an_error_without_a_failure() {
+    let tool = Tool::SvtAv1;
+    let plain = "Windows_x86-64_x86-64-v3.tar.xz";
+    let with = ["Windows_x86-64_ffms2_x86-64-v3.tar.xz", "Windows_x86-64_ffms2_x86-64-v3+znver2.tar.xz"];
+    for name in with {
+        let t = Folder::new("ffms2");
+        let f = Fake::new();
+        f.set(tool, vec![Release { name: Some(name.into()), ..release("2.3.2") }]);
+        assert_eq!(t.one(&f, tool), updated(tool, "2.3.2"), "{name}");
+    }
+    let t = Folder::new("both");
+    let f = Fake::new();
+    f.set(tool, vec![Release { name: Some(plain.into()), also: Some(with[1].into()), ..release("2.3.2") }]);
+    assert_eq!(t.one(&f, tool), updated(tool, "2.3.2"));
+
+    f.svt_error.borrow_mut().push("2.3.3".into());
+    f.set(tool, vec![release("2.3.3")]);
+    assert!(failed(t.one(&f, tool)).contains("Svt[error]"));
+    assert!(!t.state(tool, "skip").is_empty() && t.used(tool) == "2.3.2");
+    // the fixed one gets in by itself
+    f.set(tool, vec![release("2.3.4"), release("2.3.3")]);
+    t.installed_ago(tool, 8);
+    t.set_state(tool, "retry_after", "0");
+    t.tomorrow(tool);
+    assert_eq!(t.check(&f, tool), updated(tool, "2.3.4"));
+}
+
+#[test]
+fn an_older_file_put_by_hand_and_go_back_give_the_update_again() {
+    for older_previous in [false, true] {
+        let mut t = Folder::new("goback");
+        let f = Fake::new();
+        let tool = Tool::X264;
+        t.one(&f, tool);
+        let mut version = "0.165.101";
+        if older_previous {
+            version = "0.165.102";
+            f.set(tool, vec![release(version)]);
+            t.one(&f, tool);
+        }
+        t.put(tool, "0.165.90.0");
+        assert!(!t.item(&f, tool).updated);
+        assert_eq!(t.item(&f, tool).previous.as_deref(), Some(version));
+        t.back(&f, tool, Target::Previous).unwrap();
+        assert_eq!(t.used(tool), version);
+        assert!(t.state(tool, "skip").is_empty());
+        t.untouched();
+    }
+}
+
+#[test]
+fn times_from_a_clock_that_was_ahead_are_ignored() {
+    let t = Folder::new("ahead");
+    let f = Fake::new();
+    let tool = Tool::X264;
+    t.one(&f, tool);
+    for other in TOOLS.iter().map(|x| x.0).filter(|x| *x != tool) {
+        t.one(&f, other);
+    }
+    t.tomorrow(tool);
+    t.installed_ago(tool, 8);
+    t.set_state(tool, "retry_after", &(unix_now() + 20 * DAY).to_string());
+    assert!(!check_due(&t.tools));
+    t.set_state(tool, "retry_after", &(unix_now() + 40 * DAY).to_string());
+    assert!(check_due(&t.tools));
+    t.set_state(tool, "retry_after", "0");
+    let dir = t.tool_dir(tool);
+    std::fs::rename(dir.join(t.state(tool, "current")), dir.join("99990101-000000")).unwrap();
+    t.set_state(tool, "current", "99990101-000000");
+    assert!(check_due(&t.tools));
+}
+
+fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        if e.path().is_dir() {
+            files(&e.path(), out);
+        } else {
+            out.push(e.path());
+        }
+    }
+}
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        if e.path().is_dir() {
+            copy(&e.path(), &to.join(e.file_name()));
+        } else {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "downloads about 520 MB from GitHub and mkvtoolnix.download"]
+fn real_update() {
+    let real = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime").join("tools");
+    assert!(real.is_dir(), "runtime/tools not found");
+    let dir = new_folder("upd-real");
+    for sub in ["ffmpeg", "mkvtools", "Video", "Audio"] {
+        copy(&real.join(sub), &dir.join(sub));
+    }
+    let hashes = || {
+        let mut all = Vec::new();
+        for sub in ["ffmpeg", "mkvtools", "Video", "Audio"] {
+            files(&dir.join(sub), &mut all);
+        }
+        all.sort();
+        all.into_iter().map(|p| (sha256_hex(&std::fs::read(&p).unwrap()), p)).collect::<Vec<_>>()
+    };
+    let before = hashes();
+    let size = || {
+        let mut all = Vec::new();
+        files(&dir.join("updates"), &mut all);
+        all.iter().map(|p| p.metadata().unwrap().len()).sum::<u64>() / 1_000_000
+    };
+    let tools = Tools::at(&dir).absolute();
+
+    let mut first = Vec::new();
+    for round in ["first", "second"] {
+        let started = Instant::now();
+        let mut progress = |s: String, p: f32| println!("{:>7.1}s {p:.2} {s}", started.elapsed().as_secs_f32());
+        let r = update(&tools, Kind::All, &Control::new(), &mut progress).unwrap();
+        println!("{round}: {:.1} s, updates {} MB\n{r:#?}", started.elapsed().as_secs_f32(), size());
+        assert!(!r.tools.iter().any(|x| matches!(x.1, Outcome::Failed(_))));
+        let mut all = Vec::new();
+        files(&dir.join("updates"), &mut all);
+        all.retain(|p| p.file_name().is_some_and(|n| n != "state.txt"));
+        all.sort();
+        if round == "first" {
+            first = all;
+        } else {
+            // a download makes a new folder
+            assert!(r.tools.iter().all(|x| x.1 == Outcome::UpToDate));
+            assert_eq!(all, first);
+        }
+    }
+    for item in list(&tools, &Control::new()) {
+        println!("{item:?}");
+    }
+    assert_eq!(hashes(), before);
+    println!("originals unchanged: {} files, in {}", before.len(), dir.display());
+}
+
+#[test]
+#[ignore = "downloads x265 and qaac into the copy a real_update run left in SYNMUX_UPD_COPY"]
+fn real_update_of_x265_and_qaac() {
+    let dir = PathBuf::from(std::env::var_os("SYNMUX_UPD_COPY").expect("SYNMUX_UPD_COPY"));
+    let tools = Tools::at(&dir).absolute();
+    let originals = || [&tools.x265, &tools.qaac].map(|p| sha256_hex(&std::fs::read(p).unwrap()));
+    let before = originals();
+    for (tool, state, older) in [(Tool::X265, "x265", "4.2"), (Tool::Qaac, "qaac", "3.00")] {
+        // as if the user's own file were older than the published one
+        let path = dir.join("updates").join(state).join("state.txt");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let line = |l: &str| if l.starts_with("original_version=") { format!("original_version={older}\n") } else { format!("{l}\n") };
+        std::fs::write(&path, text.lines().map(line).collect::<String>()).unwrap();
+        let mut progress = |s: String, p: f32| println!("{p:.2} {s}");
+        let r = update(&tools, Kind::One(tool), &Control::new(), &mut progress).unwrap();
+        println!("{r:?}");
+        assert!(matches!(r.tools[0].1, Outcome::Updated { .. }));
+    }
+    let qaac = overlay(tools.clone()).qaac;
+    assert!(qaac.starts_with(dir.join("updates")) && qaac.with_file_name("QTfiles64").join("CoreAudioToolbox.dll").is_file());
+    for item in list(&tools, &Control::new()) {
+        println!("{item:?}");
+    }
+    assert_eq!(originals(), before);
+}

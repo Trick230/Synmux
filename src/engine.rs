@@ -55,14 +55,14 @@ const SELFTEST_REV: u32 = 1;
 const MARKER: &str = "synmux-engine.txt";
 const PASSED: &str = "passed";
 const RESULT: &str = "SYNMUX-RESULT ";
-const DAY: u64 = 24 * 3600;
-const FREE_NEEDED: u64 = 3 << 30;
+pub(crate) const DAY: u64 = 24 * 3600;
+pub(crate) const FREE_NEEDED: u64 = 3 << 30;
 const PATH_MAX: usize = 100;
 const FRAMES: usize = 8;
 const WIDTH: usize = 320;
 const HEIGHT: usize = 240;
 
-const MIN: Duration = Duration::from_secs(60);
+pub(crate) const MIN: Duration = Duration::from_secs(60);
 const API_TIME: Duration = MIN;
 const RESOLVE_TIME: Duration = Duration::from_secs(5 * 60);
 const INSTALL_TIME: Duration = Duration::from_secs(30 * 60);
@@ -207,9 +207,25 @@ pub trait Steps {
     fn pip_sha256(&self) -> String {
         PIP_SHA256.into()
     }
+
+    /// The same with a file as the child's stdin.
+    fn run_input(&self, cmd: Command, input: &Path, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
+        let file = File::open(input).map_err(|e| Error::Failed(format!("Cannot read {}: {e}", input.display())))?;
+        run_child(cmd, Stdio::from(file), name, timeout, ctl)
+    }
+
+    /// Whether the exe carries a valid Authenticode signature.
+    fn signed(&self, exe: &Path) -> bool {
+        crate::updates::signed(exe)
+    }
+
+    /// Whether the NVIDIA driver's encoder library is there.
+    fn nvenc(&self) -> bool {
+        system_dir().join("nvEncodeAPI64.dll").is_file()
+    }
 }
 
-struct Real;
+pub(crate) struct Real;
 
 /// Kills a child and waits about 5 s for it, not holding the Control lock in between (cancel() needs it).
 fn stop(child: &mut Child, name: &str, ctl: &Control) -> Result<(), Error> {
@@ -225,41 +241,45 @@ fn stop(child: &mut Child, name: &str, ctl: &Control) -> Result<(), Error> {
 }
 
 impl Steps for Real {
-    fn run(&self, mut cmd: Command, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
-        quiet_errors();
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = ctl.spawn(cmd, name).map_err(|e| match e {
-            Fail::Cancelled => Error::Cancelled,
-            Fail::Msg(m) => Error::Failed(m),
-        })?;
-        let out = child.stdout.take().map(drain);
-        let err = child.stderr.take().map(drain);
-        let started = Instant::now();
-        let status = loop {
-            match ctl.try_wait(&mut child) {
-                Ok(Some(s)) => break s,
-                Ok(None) => {}
-                Err(e) => {
-                    stop(&mut child, name, ctl)?;
-                    return Err(Error::Failed(format!("Lost {name}: {e}")));
-                }
-            }
-            if ctl.cancelled() {
+    fn run(&self, cmd: Command, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
+        run_child(cmd, Stdio::null(), name, timeout, ctl)
+    }
+}
+
+fn run_child(mut cmd: Command, stdin: Stdio, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
+    quiet_errors();
+    cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = ctl.spawn(cmd, name).map_err(|e| match e {
+        Fail::Cancelled => Error::Cancelled,
+        Fail::Msg(m) => Error::Failed(m),
+    })?;
+    let out = child.stdout.take().map(drain);
+    let err = child.stderr.take().map(drain);
+    let started = Instant::now();
+    let status = loop {
+        match ctl.try_wait(&mut child) {
+            Ok(Some(s)) => break s,
+            Ok(None) => {}
+            Err(e) => {
                 stop(&mut child, name, ctl)?;
-                return Err(Error::Cancelled);
+                return Err(Error::Failed(format!("Lost {name}: {e}")));
             }
-            if started.elapsed() >= timeout {
-                stop(&mut child, name, ctl)?;
-                return Err(Error::Failed(format!("{name} took longer than {} s and was stopped", timeout.as_secs())));
-            }
-            std::thread::sleep(Duration::from_millis(30));
-        };
+        }
         if ctl.cancelled() {
+            stop(&mut child, name, ctl)?;
             return Err(Error::Cancelled);
         }
-        let text = |d: Option<Drain>| d.map(Drain::finish).unwrap_or_default();
-        Ok(Done { code: status.code(), stdout: text(out), stderr: text(err) })
+        if started.elapsed() >= timeout {
+            stop(&mut child, name, ctl)?;
+            return Err(Error::Failed(format!("{name} took longer than {} s and was stopped", timeout.as_secs())));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    if ctl.cancelled() {
+        return Err(Error::Cancelled);
     }
+    let text = |d: Option<Drain>| d.map(Drain::finish).unwrap_or_default();
+    Ok(Done { code: status.code(), stdout: text(out), stderr: text(err) })
 }
 
 /// The last 64 KB of a pipe, read on a thread so a child never blocks on it.
@@ -368,11 +388,11 @@ fn vspipe_exe(dir: &Path) -> PathBuf {
 }
 
 /// The id of an install, yyyymmdd-hhmmss (UTC).
-fn is_id(s: &str) -> bool {
+pub(crate) fn is_id(s: &str) -> bool {
     s.len() == 15 && s.bytes().enumerate().all(|(i, b)| if i == 8 { b == b'-' } else { b.is_ascii_digit() })
 }
 
-fn id_of(t: u64) -> String {
+pub(crate) fn id_of(t: u64) -> String {
     // days to civil date (Howard Hinnant's algorithm)
     let z = (t / DAY) as i64 + 719_468;
     let era = z / 146_097;
@@ -387,16 +407,16 @@ fn id_of(t: u64) -> String {
     format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// A directory that is not a link or a junction.
-fn real_dir(p: &Path) -> bool {
+pub(crate) fn real_dir(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink() && !reparse(&m))
 }
 
-fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).map(str::trim)
 }
 
@@ -459,15 +479,20 @@ fn newest_passed(root: &Path) -> std::io::Result<Option<String>> {
     Ok(entries.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| has_passed(root, n)).max())
 }
 
-fn write_synced(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_synced(path: &Path, text: &str) -> std::io::Result<()> {
     let mut f = File::create(path)?;
     f.write_all(text.as_bytes())?;
     f.sync_all()
 }
 
 fn write_state(root: &Path, s: &State) -> Result<(), Error> {
+    save_state(root, &s.text()).map_err(|e| Error::Failed(format!("Cannot save the engine state: {e}")))
+}
+
+/// Replaces state.txt in `root` with `text`, whole or not at all.
+pub(crate) fn save_state(root: &Path, text: &str) -> std::io::Result<()> {
     let tmp = root.join("state.txt.tmp");
-    let r = write_synced(&tmp, &s.text()).and_then(|()| {
+    write_synced(&tmp, text).and_then(|()| {
         // a reader may have the old file open for a moment
         let mut tries = 0;
         loop {
@@ -477,8 +502,7 @@ fn write_state(root: &Path, s: &State) -> Result<(), Error> {
             }
             tries += 1;
         }
-    });
-    r.map_err(|e| Error::Failed(format!("Cannot save the engine state: {e}")))
+    })
 }
 
 fn due(s: &State, now: u64) -> bool {
@@ -500,7 +524,7 @@ pub fn has_previous(tools: &Tools) -> bool {
 // ---------- deleting ----------
 
 /// Renames to <name>.del first, so a folder in use is left whole.
-fn delete_dir(path: &Path) -> bool {
+pub(crate) fn delete_dir(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(OsStr::to_str) else { return false };
     if name.ends_with(".del") {
         return std::fs::remove_dir_all(path).is_ok();
@@ -532,7 +556,7 @@ fn leftovers(root: &Path, s: &State, recovered: bool) -> Vec<PathBuf> {
 }
 
 /// The folder of an operation: removed on drop unless it became an engine.
-struct NewDir(PathBuf, bool);
+pub(crate) struct NewDir(pub(crate) PathBuf, pub(crate) bool);
 
 impl Drop for NewDir {
     fn drop(&mut self) {
@@ -549,15 +573,15 @@ impl Drop for NewDir {
     }
 }
 
-fn new_dir(root: &Path) -> Result<NewDir, Error> {
-    let failed = |e: std::io::Error| Error::Failed(format!("Cannot create the engine folder: {e}"));
+pub(crate) fn new_dir(root: &Path, marker: &str, noun: &str) -> Result<NewDir, Error> {
+    let failed = |e: std::io::Error| Error::Failed(format!("Cannot create the {noun} folder: {e}"));
     let mut t = now();
     loop {
         let dir = root.join(id_of(t));
         match std::fs::create_dir(&dir) {
             Ok(()) => {
                 // the marker is the first file: it is what allows a later clean up
-                write_synced(&dir.join(MARKER), "").map_err(failed)?;
+                write_synced(&dir.join(marker), "").map_err(failed)?;
                 let guard = NewDir(dir, false);
                 std::fs::create_dir(guard.0.join("tmp")).map_err(failed)?;
                 return Ok(guard);
@@ -569,7 +593,7 @@ fn new_dir(root: &Path) -> Result<NewDir, Error> {
 }
 
 /// The lock held for a whole operation; None when another one has it.
-fn busy(root: &Path) -> Result<Option<File>, Error> {
+pub(crate) fn busy(root: &Path) -> Result<Option<File>, Error> {
     let failed = |e: std::io::Error| Error::Failed(format!("Cannot write in {}: {e}", root.display()));
     std::fs::create_dir_all(root).map_err(failed)?;
     let f = OpenOptions::new().create(true).write(true).truncate(false).open(root.join("busy")).map_err(failed)?;
@@ -582,7 +606,7 @@ fn busy(root: &Path) -> Result<Option<File>, Error> {
 
 // ---------- what python.org and pip say ----------
 
-fn hex64(s: &str) -> bool {
+pub(crate) fn hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -701,7 +725,7 @@ fn check_y4m(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn tail(text: &str) -> String {
+pub(crate) fn tail(text: &str) -> String {
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     lines[lines.len().saturating_sub(12)..].join("\n")
 }
@@ -722,6 +746,16 @@ impl From<Error> for Verdict {
     fn from(e: Error) -> Verdict {
         Verdict::Other(e)
     }
+}
+
+/// curl saving to `to`, run in `dir`; the URL is the last argument, added by the caller.
+pub(crate) fn curl(dir: &Path, to: &Path, timeout: Duration) -> Command {
+    let mut c = tools::command(&system_dir().join("curl.exe"));
+    c.current_dir(dir);
+    c.args(["-q", "--fail", "--location", "--silent", "--show-error", "--proto", "=https", "--proto-redir", "=https"]);
+    c.args(["--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "60", "--max-time"]);
+    c.arg(timeout.as_secs().to_string()).arg("-o").arg(to);
+    c
 }
 
 struct Op<'a> {
@@ -758,11 +792,8 @@ impl Op<'_> {
     }
 
     fn download(&self, url: &str, to: &Path, timeout: Duration) -> Result<(), Error> {
-        let mut c = tools::command(&system_dir().join("curl.exe"));
-        c.current_dir(&self.tmp);
-        c.args(["-q", "--fail", "--location", "--silent", "--show-error", "--proto", "=https", "--proto-redir", "=https"]);
-        c.args(["--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "60", "--max-time"]);
-        c.arg(timeout.as_secs().to_string()).arg("-o").arg(to).arg(url);
+        let mut c = curl(&self.tmp, to, timeout);
+        c.arg(url);
         self.ok(c, "Download", timeout)
             .map(drop)
             .map_err(|e| match e {
@@ -966,7 +997,7 @@ impl Op<'_> {
             return Err(Error::Failed("The Microsoft Visual C++ x64 runtime is needed: install it and try again".into()));
         }
 
-        let mut new = new_dir(&self.root)?;
+        let mut new = new_dir(&self.root, MARKER, "engine")?;
         self.dir = new.0.clone();
         self.tmp = new.0.join("tmp");
 
@@ -1181,7 +1212,7 @@ fn quiet_errors() {
 fn quiet_errors() {}
 
 #[cfg(windows)]
-fn system_dir() -> PathBuf {
+pub(crate) fn system_dir() -> PathBuf {
     use std::os::windows::ffi::OsStringExt;
     let mut buf = [0u16; 260];
     // SAFETY: the buffer and its length.
@@ -1193,12 +1224,12 @@ fn system_dir() -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn system_dir() -> PathBuf {
+pub(crate) fn system_dir() -> PathBuf {
     PathBuf::new()
 }
 
 #[cfg(windows)]
-fn free_space(dir: &Path) -> Option<u64> {
+pub(crate) fn free_space(dir: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut free = 0u64;
@@ -1210,30 +1241,30 @@ fn free_space(dir: &Path) -> Option<u64> {
 }
 
 #[cfg(not(windows))]
-fn free_space(_: &Path) -> Option<u64> {
+pub(crate) fn free_space(_: &Path) -> Option<u64> {
     None
 }
 
 /// Opens a file so that it, and the folders above it, cannot be renamed or removed.
 #[cfg(windows)]
-fn hold(path: &Path) -> std::io::Result<File> {
+pub(crate) fn hold(path: &Path) -> std::io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     OpenOptions::new().read(true).share_mode(1).open(path) // FILE_SHARE_READ only
 }
 
 #[cfg(not(windows))]
-fn hold(path: &Path) -> std::io::Result<File> {
+pub(crate) fn hold(path: &Path) -> std::io::Result<File> {
     File::open(path)
 }
 
 #[cfg(windows)]
-fn reparse(m: &std::fs::Metadata) -> bool {
+pub(crate) fn reparse(m: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     m.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
 }
 
 #[cfg(not(windows))]
-fn reparse(_: &std::fs::Metadata) -> bool {
+pub(crate) fn reparse(_: &std::fs::Metadata) -> bool {
     false
 }
 

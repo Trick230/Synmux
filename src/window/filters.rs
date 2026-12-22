@@ -1,4 +1,5 @@
-// The filter engine's state in the window: what is installed and the one operation on it, on its own thread.
+// The filter engine's state in the window: what is installed, and the one operation on it or on the command-line
+// tools, on its own thread.
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -7,6 +8,7 @@ use gpui::{Context, Task};
 use synmux::engine::{self, Engine, Error, Outcome};
 use synmux::run::Control;
 use synmux::tools::Tools;
+use synmux::updates::{self, Kind, Report, Target, Tool};
 
 use super::{Done, MainWindow, RunHandle, Slot};
 
@@ -17,6 +19,17 @@ pub enum Op {
     /// The automatic check.
     Check,
     GoBack,
+    /// An update of the tools; `Kind::Check` is the automatic one.
+    Tools(Kind),
+    /// A tool back to another version.
+    Back(Tool, Target),
+}
+
+impl Op {
+    /// It works on the command-line tools, not on the engine.
+    pub fn tools(self) -> bool {
+        matches!(self, Op::Tools(_) | Op::Back(..))
+    }
 }
 
 /// The installed engine as last read from the disk.
@@ -30,8 +43,15 @@ fn installed(tools: &Tools) -> Option<Installed> {
     Engine::find(tools).map(|e| Installed { version: e.version, gpu: e.gpu, previous: engine::has_previous(tools) })
 }
 
-/// The result of an operation and what is installed after it; None until then, or after a panic.
-type End = Arc<Mutex<Option<(Result<Outcome, Error>, Option<Installed>)>>>;
+/// What an operation returned.
+enum Ran {
+    Engine(Result<Outcome, Error>),
+    Tools(Result<Report, Error>),
+    Back(Result<(), String>),
+}
+
+/// The result of an operation and the engine installed after it; None until then, or after a panic.
+type End = Arc<Mutex<Option<(Ran, Option<Installed>)>>>;
 
 struct Live {
     op: Op,
@@ -46,6 +66,8 @@ pub struct Filters {
     pub shown: (String, u32), // the progress on screen
     /// The last operation's result, and whether it is a warning.
     pub note: Option<(String, bool)>,
+    /// The same for the tools.
+    pub tools_note: Option<(String, bool)>,
     pub slot: Slot,
     pub closing: bool,
     poll: Option<Task<()>>,
@@ -54,7 +76,7 @@ pub struct Filters {
 impl Filters {
     pub fn new(tools: &Tools, slot: Slot) -> Filters {
         let installed = if cfg!(windows) { installed(tools) } else { None };
-        Filters { installed, live: None, shown: Default::default(), note: None, slot, closing: false, poll: None }
+        Filters { installed, live: None, shown: Default::default(), note: None, tools_note: None, slot, closing: false, poll: None }
     }
 
     pub fn op(&self) -> Option<Op> {
@@ -63,7 +85,7 @@ impl Filters {
 
     /// An operation asked for by a click is running: Start waits for it.
     pub fn clicked(&self) -> bool {
-        self.op().is_some_and(|op| op != Op::Check)
+        self.op().is_some_and(|op| !matches!(op, Op::Check | Op::Tools(Kind::Check)))
     }
 
     pub fn cancel(&self) {
@@ -94,8 +116,53 @@ fn note(op: Op, end: Option<&Result<Outcome, Error>>) -> Option<(String, bool)> 
     Some((text.to_string(), warn))
 }
 
+/// `note` for an operation on the tools.
+fn tools_note(op: Op, end: Option<&Ran>) -> Option<(String, bool)> {
+    let auto = op == Op::Tools(Kind::Check);
+    let line = |m: &str| m.lines().collect::<Vec<_>>().join(" ");
+    let (text, warn) = match end {
+        Some(Ran::Tools(Err(Error::Cancelled))) => return None,
+        Some(Ran::Tools(Ok(r))) if r.busy => ("Another Synmux window is updating".to_string(), false),
+        Some(Ran::Tools(Ok(r))) => {
+            let failed = r.tools.iter().find_map(|(t, o)| match o {
+                updates::Outcome::Failed(m) => Some((t.name(), m)),
+                _ => None,
+            });
+            let new: Vec<_> = r
+                .tools
+                .iter()
+                .filter_map(|(t, o)| match o {
+                    updates::Outcome::Updated { version } => Some((t.name(), version)),
+                    _ => None,
+                })
+                .collect();
+            match failed {
+                Some((name, m)) if auto && m.starts_with("The new ") => (format!("The new {name} failed; the current one stays"), false),
+                Some(_) if auto => ("Could not check for updates".to_string(), false),
+                Some((name, m)) if m.starts_with(name) || m.starts_with("The new ") => (line(m), true),
+                Some((name, m)) => (format!("{name}: {}", line(m)), true),
+                None => match new.as_slice() {
+                    [] => ("Up to date".to_string(), false),
+                    [(name, version)] if matches!(op, Op::Tools(Kind::One(_))) => (format!("Installed {name} {version}"), false),
+                    _ => (format!("{} updated", new.len()), false),
+                },
+            }
+        }
+        Some(Ran::Tools(Err(Error::Failed(m)))) if !auto => (line(m), true),
+        Some(Ran::Back(Err(m))) => (line(m), true),
+        Some(Ran::Back(Ok(()))) => match op {
+            Op::Back(tool, Target::Original) => (format!("Using your own {}", tool.name()), false),
+            _ => ("Went back".to_string(), false),
+        },
+        None if !auto => ("The operation stopped unexpectedly".to_string(), true),
+        _ => ("Could not check for updates".to_string(), false),
+    };
+    Some((text, warn))
+}
+
 impl MainWindow {
-    /// At start and when a run ends: looks for updates when due. Never the first install.
+    /// At start and when a run ends: looks for updates when due, for the engine and then for the tools. Never the
+    /// first install.
     pub(super) fn auto_check(&mut self, cx: &mut Context<Self>) {
         // scripted UI runs (drive builds) never update the live install
         if cfg!(feature = "drive") && std::env::var_os("SYNMUX_HIDDEN").is_some() {
@@ -103,7 +170,33 @@ impl MainWindow {
         }
         if !self.filters.closing && self.options.auto_update && self.filters.installed.is_some() && engine::check_due(&self.tools) {
             self.start_filters(Op::Check, cx);
+        } else {
+            self.auto_check_tools(cx);
         }
+    }
+
+    fn auto_check_tools(&mut self, cx: &mut Context<Self>) {
+        if !self.filters.closing && self.options.auto_update && updates::check_due(&self.tools) {
+            self.start_filters(Op::Tools(Kind::Check), cx);
+        }
+    }
+
+    /// Reads what there is of each tool, off the UI thread: it runs programs.
+    pub(super) fn read_tools(&mut self, cx: &mut Context<Self>) {
+        self.listing += 1;
+        let (number, tools) = (self.listing, self.tools.clone());
+        cx.spawn(async move |this, cx| {
+            let items = cx.background_executor().spawn(async move { updates::list(&tools, &Control::new()) }).await;
+            this.update(cx, |t, cx| {
+                // a later read may be on its way
+                if t.listing == number {
+                    t.tool_items = Some(items);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(super) fn start_filters(&mut self, op: Op, cx: &mut Context<Self>) {
@@ -115,7 +208,7 @@ impl MainWindow {
         let handle = RunHandle { control: control.clone(), finished: finished.clone() };
         *self.filters.slot.lock().unwrap() = Some(handle.clone());
         let first = match op {
-            Op::GoBack => "Going back",
+            Op::GoBack | Op::Back(..) => "Going back",
             _ => "Starting",
         };
         let progress = Arc::new(Mutex::new((first.to_string(), 0)));
@@ -124,16 +217,21 @@ impl MainWindow {
         std::thread::spawn(move || {
             let _done = Done(finished);
             let kind = if op == Op::Check { engine::Kind::Check } else { engine::Kind::Install };
+            let mut report = |stage, f: f32| *at.lock().unwrap() = (stage, (f * 100.) as u32);
             let r = match op {
-                Op::GoBack => engine::rollback(&tools).map(|()| Outcome::UpToDate).map_err(Error::Failed),
-                _ => engine::update(&tools, kind, &control, &mut |stage, f| {
-                    *at.lock().unwrap() = (stage, (f * 100.) as u32);
-                }),
+                Op::GoBack => Ran::Engine(engine::rollback(&tools).map(|()| Outcome::UpToDate).map_err(Error::Failed)),
+                Op::Tools(kind) => Ran::Tools(updates::update(&tools, kind, &control, &mut report)),
+                Op::Back(tool, target) => Ran::Back(updates::rollback(&tools, tool, target)),
+                _ => Ran::Engine(engine::update(&tools, kind, &control, &mut report)),
             };
             let now = installed(&tools);
             *result.lock().unwrap() = Some((r, now));
         });
-        self.filters.note = None;
+        if op.tools() {
+            self.filters.tools_note = None;
+        } else {
+            self.filters.note = None;
+        }
         self.filters.shown = progress.lock().unwrap().clone();
         self.filters.live = Some(Live { op, handle, progress, end });
         // only while an operation is live
@@ -159,11 +257,31 @@ impl MainWindow {
             return true;
         }
         let op = live.op;
+        let cancelled = live.handle.control.cancelled();
         let end = live.end.lock().ok().and_then(|mut e| e.take());
         self.filters.live = None;
-        self.filters.note = note(op, end.as_ref().map(|e| &e.0));
+        let ran = end.as_ref().map(|e| &e.0);
+        if op.tools() {
+            self.filters.tools_note = tools_note(op, ran);
+            // also after a failure or a cancel: some tools may have changed
+            self.tools = Tools::find();
+            self.missing = self.tools.missing();
+            self.blocked = !self.tools.missing_required().is_empty();
+            if self.show_tools {
+                self.read_tools(cx);
+            }
+        } else {
+            let ran = ran.and_then(|r| match r {
+                Ran::Engine(r) => Some(r),
+                _ => None,
+            });
+            self.filters.note = note(op, ran);
+        }
         if let Some((_, now)) = end {
             self.filters.installed = now;
+        }
+        if op == Op::Check && !cancelled {
+            self.auto_check_tools(cx);
         }
         cx.notify();
         false
@@ -188,5 +306,21 @@ mod tests {
         assert_eq!(text(Op::Install, &Ok(Outcome::Busy)).0, "Another Synmux window is updating");
         assert_eq!(note(Op::Install, Some(&Err(Error::Cancelled))), None);
         assert!(note(Op::Install, None).unwrap().1);
+    }
+
+    #[test]
+    fn tool_updates_show_the_count_or_the_first_failure() {
+        use updates::Outcome as O;
+        let ran = |tools| Ran::Tools(Ok(Report { busy: false, tools }));
+        let new = || O::Updated { version: "2".into() };
+        let text = |kind, r: &Ran| tools_note(Op::Tools(kind), Some(r)).unwrap();
+        let two = ran(vec![(Tool::X264, new()), (Tool::X265, new()), (Tool::Qaac, O::NotInstalled)]);
+        assert_eq!(text(Kind::All, &two), ("2 updated".into(), false));
+        assert_eq!(text(Kind::All, &ran(vec![(Tool::X264, O::Skipped)])).0, "Up to date");
+        assert_eq!(text(Kind::One(Tool::X264), &ran(vec![(Tool::X264, new())])).0, "Installed x264 2");
+        let failed = ran(vec![(Tool::X264, new()), (Tool::X265, O::Failed("Download\nfailed".into()))]);
+        assert_eq!(text(Kind::All, &failed), ("x265: Download failed".into(), true));
+        assert_eq!(text(Kind::Check, &failed), ("Could not check for updates".into(), false));
+        assert_eq!(tools_note(Op::Tools(Kind::All), Some(&Ran::Tools(Err(Error::Cancelled)))), None);
     }
 }
