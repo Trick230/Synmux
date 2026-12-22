@@ -11,3 +11,4 @@ pub mod quality;
 pub mod run;
 pub mod scenes;
 pub mod tools;
+pub mod updates;

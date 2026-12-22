@@ -17,6 +17,7 @@ encoder is driven, the notes a job can show, and the test suite.
 - [Video filters](#video-filters)
 - [Preview](#preview)
 - [Filter engine](#filter-engine)
+- [Tool updates](#tool-updates)
 - [Settings and environment](#settings-and-environment)
 - [Testing](#testing)
 
@@ -328,13 +329,14 @@ does the first install, and **Start** cancels a check that is running.
 - A failed update leaves the current engine in place. Automatic attempts then wait 7 days.
 - A version whose self-test failed is not retried by the automatic check.
 
-To stop the automatic check, clear **Update automatically** in the Filters row, or set
-`auto_update=0` in the settings file.
+To stop the automatic check, clear **Update automatically** in the Tools row, or set
+`auto_update=0` in the settings file. The same switch covers the tool updates.
 
 **Network**
 
 The engine contacts python.org and PyPI only, with the system's `curl.exe` and with pip. Behind a
-proxy set `HTTPS_PROXY`. No video or file name is sent.
+proxy set `HTTPS_PROXY`. No video or file name is sent. The tools are updated from other sites:
+see [Tool updates](#tool-updates).
 
 **Messages**
 
@@ -345,6 +347,61 @@ proxy set `HTTPS_PROXY`. No video or file name is sent.
 | The tools folder path is longer than 100 characters | Move the tools folder to a shorter path |
 | ffmpeg not found: it is needed to test the engine | Put FFmpeg in the tools folder |
 | Behind a proxy, set HTTPS_PROXY | Added to a failed download message; set the variable and try again |
+
+## Tool updates
+
+The Tools row in Convert mode keeps the command-line tools current. It has **Update automatically**
+(on by default, setting `auto_update=1`), **Update**, which updates every tool now and
+installs the missing ones (except qaac), and **Show tools**.
+**Show tools** lists one line per tool, with its version, whether that version is your file or an
+update, and its buttons: **Update** or **Install**, **Go back** and **Use my own**. **Hide tools**
+closes the list.
+
+Covered: FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC and qaac. opusenc is not: it stays as you
+placed it.
+
+Sources: FFmpeg from [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) releases, x264 and x265
+from Patman86's builds, SVT-AV1 from 5fish, NVEncC from rigaya and qaac from nu774, all on GitHub.
+MKVToolNix comes from [mkvtoolnix.download](https://mkvtoolnix.download).
+
+**Checks**
+
+- At most once a day, when the app opens or a run ends, and never during a conversion.
+- FFmpeg is updated at most every 30 days, the others every 7.
+- A version is used only 3 days after it was published.
+
+**Installing**
+
+- Each download's SHA-256 is checked against the published one. MKVToolNix's signature is checked too.
+- The archive is unpacked into a new folder inside `updates`, and must pass a self-test with the
+  app's own arguments. Then it is used.
+- If the self-test fails, the version in use stays. The automatic check waits 7 days and does not
+  try that version again.
+- When a tool cannot be found at its source, the row says so instead of "Up to date".
+
+**Your files**
+
+- Your own files are never changed or deleted. Updates live in `updates` inside the tools folder.
+- **Go back** returns to the version before; **Use my own** returns to your file.
+- A version you leave is not installed again by **Update** or by the automatic check. The tool's
+  own **Update** installs it. After you go back, automatic updates of that tool also wait: 30 days
+  for FFmpeg, 7 for the others.
+- A file you put in the tools folder by hand is used. If it reports an older version than the
+  update, the next check puts the update back.
+
+**Missing tools**
+
+- A missing tool shows **Install**, except qaac. qaac needs Apple's DLLs: add it by hand, with the
+  `QTfiles64` folder beside `qaac64.exe`. An update of qaac brings that folder along.
+- opusenc is always added by hand.
+- Install and updates need 3 GB free on the drive of the tools folder.
+
+**Network**
+
+Downloads go to GitHub (its API and its release downloads) and to mkvtoolnix.download, through the
+system's `curl.exe`. Behind a proxy set `HTTPS_PROXY`. No video or file name is sent.
+
+To be fully offline, clear **Update automatically** and do not click **Update** or **Install**.
 
 ## Settings and environment
 
@@ -357,7 +414,7 @@ values fall back to the defaults.
 | `SYNMUX_SETTINGS` | Settings file to use, instead of `%APPDATA%\Synmux\settings.txt` |
 | `SYNMUX_SCHEME` | `light` or `dark`; otherwise the system's theme |
 | `SYNMUX_TOOLCHAIN` | Build only: the toolchain folder used by `build.ps1` |
-| `HTTPS_PROXY` | Read by `curl.exe` and pip, for the filter engine's downloads behind a proxy |
+| `HTTPS_PROXY` | Read by `curl.exe` and pip, for the filter engine's and the tool updates' downloads behind a proxy |
 
 ## Testing
 

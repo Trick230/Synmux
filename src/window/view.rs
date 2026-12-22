@@ -5,6 +5,7 @@ use gpui::{
     div, prelude::*, px, relative, App, Context, Div, ElementId, Entity, ExternalPaths, IntoElement, KeyDownEvent, MouseButton, Render, Role,
     SharedString, Window,
 };
+use synmux::updates::{Kind as Updates, Target, Tool};
 use synmux::model::{
     Aa, AudioCodec, Container, Content, Crop, Deband, Deint, Denoise, Field, Job, Kind, Kernel, Mode, State, Strength, Track, VideoCodec, BITRATES, CROP_MAX,
     HEIGHTS,
@@ -367,9 +368,9 @@ impl MainWindow {
     /// The filter engine: not installed, installed, or being worked on.
     fn filters_row(&self, row: Div, c: Colors, this: &Me) -> Div {
         let f = &self.filters;
-        let running = self.running;
+        let free = !self.running && f.op().is_none();
         let click = |op: Op| act(this, move |t, _, cx| t.start_filters(op, cx));
-        if let Some(op) = f.op() {
+        if let Some(op) = f.op().filter(|op| !op.tools()) {
             let (stage, percent) = &f.shown;
             // going back cannot be cancelled and has no percentage
             let text = if op == Op::GoBack { stage.clone() } else { format!("{stage} \u{00b7} {percent}%") };
@@ -380,16 +381,12 @@ impl MainWindow {
         let row = match &f.installed {
             None => row
                 .child(div().flex_none().text_color(c.dim).child("VapourSynth is not installed (440 MB download, 1 GB on disk)"))
-                .child(Btn::new("engine-install", "Install").enabled(!running).on_click(click(Op::Install))),
+                .child(Btn::new("engine-install", "Install").enabled(free).on_click(click(Op::Install))),
             Some(e) => {
                 let gpu = if e.gpu { " \u{00b7} GPU" } else { "" };
                 row.child(div().flex_none().child(format!("VapourSynth R{}{gpu}", e.version)))
-                    .child(
-                        CheckBox::new("auto-update", "Update automatically", self.options.auto_update)
-                            .on_change(act1(this, |t, on: bool, _, _| t.options.auto_update = on)),
-                    )
-                    .child(Btn::new("engine-update", "Update").enabled(!running).on_click(click(Op::Update)))
-                    .when(e.previous, |d| d.child(Btn::new("engine-back", "Go back").enabled(!running).on_click(click(Op::GoBack))))
+                    .child(Btn::new("engine-update", "Update").enabled(free).on_click(click(Op::Update)))
+                    .when(e.previous, |d| d.child(Btn::new("engine-back", "Go back").enabled(free).on_click(click(Op::GoBack))))
             }
         };
         row.when_some(f.note.clone(), |d, (note, warn)| {
@@ -406,6 +403,96 @@ impl MainWindow {
                     .child(note),
             )
         })
+    }
+
+    /// The command-line tools: the automatic updates (the engine's too), and what the last operation did.
+    fn tools_row(&self, row: Div, c: Colors, this: &Me) -> Div {
+        let f = &self.filters;
+        let free = !self.running && f.op().is_none();
+        let toggle = if self.show_tools { "Hide tools" } else { "Show tools" };
+        let show = Btn::new("show-tools", toggle).on_click(act(this, |t, _, cx| {
+            t.show_tools = !t.show_tools;
+            if t.show_tools {
+                t.read_tools(cx);
+            }
+        }));
+        if let Some(op) = f.op().filter(|op| op.tools()) {
+            let (stage, percent) = &f.shown;
+            // going back cannot be cancelled and has no percentage
+            let back = matches!(op, Op::Back(..));
+            let text = if back { stage.clone() } else { format!("{stage} \u{00b7} {percent}%") };
+            return row
+                .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(text))
+                .when(!back, |d| d.child(Btn::new("tools-cancel", "Cancel").on_click(act(this, |t, _, _| t.filters.cancel()))))
+                .child(show);
+        }
+        row.child(
+            CheckBox::new("auto-update", "Update automatically", self.options.auto_update)
+                .on_change(act1(this, |t, on: bool, _, _| t.options.auto_update = on)),
+        )
+        .child(
+            Btn::new("tools-update", "Update")
+                .enabled(free)
+                .on_click(act(this, |t, _, cx| t.start_filters(Op::Tools(Updates::All), cx))),
+        )
+        .child(show)
+        .when_some(f.tools_note.clone(), |d, (note, warn)| {
+            d.child(
+                div()
+                    .id("tools-note")
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(if warn { c.warn } else { c.dim })
+                    .aria_label(SharedString::from(note.clone()))
+                    .child(note),
+            )
+        })
+    }
+
+    /// A row for each tool, when they are shown.
+    fn tool_rows(&self, c: Colors, this: &Me) -> Vec<Div> {
+        if !self.show_tools {
+            return vec![];
+        }
+        let row = || div().flex().flex_row().items_center().gap(px(8.)).child(div().flex_none().w(px(LEAD)));
+        let Some(items) = &self.tool_items else {
+            return vec![row().child(div().text_color(c.dim).child("Reading..."))];
+        };
+        let free = !self.running && self.filters.op().is_none();
+        let cell = |width: f32, text: String| div().flex_none().w(px(width)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(text);
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let tool = item.tool;
+                let button = |id: &str, label: &'static str, op: Op| {
+                    Btn::new(SharedString::from(format!("tool-{id}-{i}")), label)
+                        .enabled(free)
+                        .on_click(act(this, move |t, _, cx| t.start_filters(op, cx)))
+                };
+                let update = Op::Tools(Updates::One(tool));
+                let row = row().child(cell(90., item.name.to_string()));
+                if !item.present {
+                    let row = row.child(cell(110., "Not installed".into()).text_color(c.dim));
+                    let row = row.child(cell(64., String::new()));
+                    // useless without Apple's DLLs, which cannot be fetched
+                    return if tool == Tool::Qaac {
+                        row.child(div().flex_1().min_w(px(0.)).text_color(c.dim).child("Add it by hand: it needs Apple's DLLs"))
+                    } else {
+                        row.child(button("update", "Install", update))
+                    };
+                }
+                let version = if item.version.is_empty() { "Unknown version".to_string() } else { item.version.clone() };
+                row.child(cell(110., version))
+                    .child(cell(64., if item.updated { "update" } else { "your file" }.into()).text_color(c.dim))
+                    .child(button("update", "Update", update))
+                    .when(item.previous.is_some(), |d| d.child(button("back", "Go back", Op::Back(tool, Target::Previous))))
+                    .when(item.own && !item.previous_own, |d| d.child(button("own", "Use my own", Op::Back(tool, Target::Original))))
+            })
+            .collect()
     }
 
     /// The button that shows the video filters and, when shown, a row for each.
@@ -796,6 +883,7 @@ impl Render for MainWindow {
         );
 
         if o.mode == Mode::Convert && cfg!(windows) {
+            output = output.child(self.tools_row(row().child(lead("Tools")), c, &this)).children(self.tool_rows(c, &this));
             output = output.child(self.filters_row(row().child(lead("Filters")), c, &this));
         }
         if o.mode == Mode::Convert && o.video != VideoCodec::Copy {

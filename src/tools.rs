@@ -1,6 +1,8 @@
 // Where the command-line tools are, and how to start one without a console window.
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct Tools {
@@ -13,6 +15,10 @@ pub struct Tools {
     pub nvencc: PathBuf,
     pub qaac: PathBuf,
     pub opusenc: PathBuf,
+    /// what `at` was given
+    root: PathBuf,
+    /// markers of the updates in use: their folders cannot be removed while a clone lives
+    pub(crate) held: Vec<Arc<File>>,
 }
 
 fn exe(dir: &Path, sub: &str, name: &str) -> PathBuf {
@@ -33,16 +39,23 @@ impl Tools {
             nvencc: exe(dir, "Video/NVEncC", "NVEncC64"),
             qaac: exe(dir, "Audio/qaac", "qaac64"),
             opusenc: exe(dir, "Audio/opus", "opusenc"),
+            root: dir.to_path_buf(),
+            held: Vec::new(),
         }
     }
 
     /// The folder the tools are in (what `at` was given).
     pub fn dir(&self) -> PathBuf {
-        self.ffmpeg.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default()
+        self.root.clone()
     }
 
-    /// First existing of $SYNMUX_TOOLS, <exe dir>/tools, then runtime/tools of any ancestor of the exe.
+    /// First existing of $SYNMUX_TOOLS, <exe dir>/tools, then runtime/tools of any ancestor of the exe. Updated tools
+    /// are used in place of the originals.
     pub fn find() -> Tools {
+        crate::updates::overlay(Tools::originals())
+    }
+
+    fn originals() -> Tools {
         if let Some(d) = std::env::var_os("SYNMUX_TOOLS").map(PathBuf::from).filter(|d| d.is_dir()) {
             return Tools::at(&d);
         }
@@ -91,6 +104,8 @@ impl Tools {
             nvencc: a(&self.nvencc),
             qaac: a(&self.qaac),
             opusenc: a(&self.opusenc),
+            root: a(&self.root),
+            held: self.held.clone(),
         }
     }
 }
