@@ -639,6 +639,58 @@ fn flac_from_a_layout_flac_does_not_know() {
 }
 
 #[test]
+fn a_track_that_changes_its_channels_midway_stays_in_sync() {
+    let Some(c) = ctx("layout_change", &["opusenc"]) else { return };
+    // a beep in each half: the second one tells whether the sound after the change is on time
+    let beeps = "aevalsrc='0.5*sin(2*PI*1000*t)*between(mod(t,2),0.5,0.7)':s=48000:d=4";
+    // the length and the places of the beeps, in seconds
+    let heard = |file: &Path| {
+        let pcm = audio_bytes(&c, file, &["-af", "pan=mono|c0=FL+FC", "-ar", "48000", "-f", "f32le"]);
+        let v: Vec<f32> = pcm.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]).abs()).collect();
+        let beep = |from: usize| from + v[from..].iter().position(|s| *s > 0.1).unwrap();
+        [v.len(), beep(0), beep(96000)].map(|n| n as f64 / 48000.0)
+    };
+    for (first, second) in [("stereo", "5.1"), ("5.1", "stereo")] {
+        let half = |name: &str, layout: &str, from: &str| {
+            let p = c.dir.join(name);
+            let af = format!("aformat=channel_layouts={layout}");
+            let a: [&dyn AsRef<OsStr>; 11] = [&"-f", &"lavfi", &"-ss", &from, &"-t", &"2.016", &"-i", &beeps, &"-af", &af, &"-c:a"];
+            let mut a = a.to_vec();
+            a.extend([&"ac3" as &dyn AsRef<OsStr>, &"-f", &"ac3", &p]);
+            ff(&c.t, &a);
+            std::fs::read(&p).unwrap()
+        };
+        let mut raw = half("a.ac3", first, "0");
+        raw.extend(half("b.ac3", second, "2.016"));
+        let joined = c.dir.join("joined.ac3");
+        std::fs::write(&joined, raw).unwrap();
+        let src = c.dir.join(format!("src-{first}.mkv"));
+        ff(&c.t, &[&"-i", &joined, &"-f", &"lavfi", &"-i", &"testsrc=s=64x64:d=4", &"-map", &"1", &"-map", &"0", &"-c:a", &"copy", &src]);
+        for (a, volume) in [(AudioCodec::Opus, Volume::Original), (AudioCodec::Flac, Volume::Normalize)] {
+            let d = c.dir.join(format!("out-{first}-{a:?}"));
+            let mut o = opts(VideoCodec::Copy, false, a, Container::Mkv, &d);
+            o.volume = volume;
+            let (out, note) = done(run(&c, &job(&c, &src), &o, &[]));
+            assert_eq!(note, "", "{first} {a:?}");
+            let (is, was) = (heard(&out), heard(&src));
+            assert!(is.iter().zip(&was).all(|(a, b)| (a - b).abs() < 0.005), "{first} {a:?}: {is:?}, in the source {was:?}");
+        }
+    }
+}
+
+#[test]
+fn an_audio_track_without_sound_is_named_as_the_problem() {
+    let Some(c) = ctx("no_sound", &["opusenc"]) else { return };
+    let src = c.dir.join("src.mkv");
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &"testsrc=s=64x64:d=1", &"-f", &"lavfi", &"-i", &"sine=d=1", &"-map", &"0", &"-map", &"1", &"-c:a", &"pcm_s16le", &"-bsf:a", &"noise=drop=1", &src]);
+    for a in [AudioCodec::Opus, AudioCodec::Flac] {
+        let o = opts(VideoCodec::Copy, false, a, Container::Mkv, &c.dir.join("out"));
+        let end = failed(run(&c, &job(&c, &src), &o, &[]));
+        assert!(end.contains("No sound could be read"), "{a:?}: {end}");
+    }
+}
+
+#[test]
 fn surround_is_mixed_down_to_stereo() {
     let Some(c) = ctx("downmix", &["opusenc"]) else { return };
     let src = make(&c, "src.mkv", &Spec { channels: 6, acodec: "ac3", subs: false, ..Default::default() });

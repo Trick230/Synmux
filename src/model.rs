@@ -58,6 +58,8 @@ pub struct Track {
     pub lang: String,  // ISO 639-2 or BCP 47, "und" when unknown
     pub title: String,
     pub channels: u32, // audio only, else 0
+    /// An audio track whose samples have 16 bits or fewer.
+    pub bits16: bool,
     pub default: bool,
     pub forced: bool,
     pub video: Option<VideoInfo>,
@@ -771,6 +773,7 @@ mod tests {
             lang: "jpn".into(),
             title: String::new(),
             channels: 2,
+            bits16: false,
             default: false,
             forced: false,
             video: None,

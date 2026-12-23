@@ -325,6 +325,7 @@ struct Prog {
 
 const TAIL: usize = 40;
 
+const NO_SOUND: &str = "No sound could be read from an audio track; leave that track out";
 const NO_AMF: &str = "No AMD graphics card or driver that can encode was found";
 const NO_QSV: &str = "No Intel graphics chip or driver that can encode was found";
 
@@ -483,6 +484,10 @@ impl Proc {
             return m.into();
         }
         let t = lock(&self.tail);
+        // the filters' step of an audio track found nothing to work on
+        if t.iter().any(|l| l.contains("Cannot initialize a standalone decoder")) {
+            return NO_SOUND.into();
+        }
         if let Some(w) = &self.hosted {
             let said = t.iter().map(String::as_str).collect::<Vec<_>>().join("\n");
             if let Some(m) = script::error_of(&said, w) {
@@ -2329,7 +2334,7 @@ impl<'a> Runner<'a> {
                     let channels = encode::out_channels(t.channels, o.stereo);
                     self.begin(&format!("Audio{count}"));
                     if codec == AudioCodec::Flac {
-                        let args = encode::flac_args(&src, t.index, &af, gain.is_some() || channels != t.channels, &name);
+                        let args = encode::flac_args(&src, t.index, &af, t.bits16 && gain.is_none() && channels == t.channels, &name);
                         let p = self.run_tool("ffmpeg", &tl.ffmpeg, &args, Flavor::Ffmpeg, dur)?;
                         if !p.ok() {
                             return Err(Fail::msg(p.error_line()));

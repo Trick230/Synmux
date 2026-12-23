@@ -226,7 +226,8 @@ These are in **More options** and apply to every track that is encoded:
 - **Extra arguments**, one box for opusenc and one for qaac. They go after Synmux's own. A rate mode
   given to qaac here (such as `-V 91`) replaces the chosen one. qaac's ALAC and HE-AAC are not supported.
 
-Audio that starts late is padded with silence, so it stays in sync. Audio with more than 8 channels
+Audio that starts late is padded with silence, so it stays in sync. A track that changes its channels
+midway keeps the channels it starts with. Audio with more than 8 channels
 can only be encoded with Channels on Stereo.
 
 ## MKV and MP4
@@ -510,6 +511,7 @@ MKVToolNix comes from [mkvtoolnix.download](https://mkvtoolnix.download).
 **Your files**
 
 - Your own files are never changed or deleted. Updates live in `updates` inside the tools folder.
+- An FFmpeg of your own must be version 7.1 or newer: encoding audio needs it.
 - Under **Older versions...**, **Go back** returns to the version before and **Use my own** returns
   to your file.
 - A version you leave is not installed again by **Update all** or by the automatic check. The tool's
