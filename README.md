@@ -38,7 +38,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 | --- | --- |
 | NVENC AV1, 1500-frame 1080p test pattern, RTX 4060, 24 threads | ~400 fps end to end (decode alone ~2390 fps); measured at 36a5baa with the older, lighter settings, not re-measured with the average cap |
 | A/V onset of a test beep, Opus and AAC, MKV and MP4, audio starting 0.5 s late | within 0.1 ms of the source (measured at 36a5baa) |
-| Tests passing | lib 94, bin 53, updates 31, engine 14, pipeline 106 (6 more are ignored by default: they need an NVIDIA GPU or large downloads) |
+| Tests passing | lib 101, bin 54, updates 31, engine 14, pipeline 115 (6 more are ignored by default: they need an NVIDIA GPU or large downloads) |
 
 Method: the NVENC job is the ignored `nvenc_throughput_over_the_pipe` test in `tests/pipeline.rs`, two interleaved runs; the onset cases are the `late_audio_*` tests, using generated clips with a 1 kHz beep.
 
@@ -87,8 +87,9 @@ Start the app with `build/app/synmux.exe`, add sources, choose the options, and 
 | Quality | per encoder | Lower is better; used when Auto quality is off or not possible |
 | Content | Anime | Anime, Film or Grain: the encoder's fine tuning and the range Auto quality searches |
 | Auto quality | on | Encodes short samples and picks the number by VMAF. NVENC also gets an average bitrate cap (3900 kb/s at 1080p) |
-| Audio | Copy | Copy, Opus (opusenc), AAC (qaac); a source already in the target codec is copied |
-| Bitrate | 160 kb/s | Stereo rate, 96 to 320 kb/s, scaled by channel count; each audio track can have its own format and bitrate |
+| Audio | Copy | Copy, Opus (opusenc), AAC (qaac), FLAC; a source already in the target codec is copied unless its channels or volume change |
+| Bitrate | 160 kb/s | Stereo rate, 96 to 320 kb/s, scaled by channel count, or a quality level for AAC in VBR; the rate mode (VBR, constrained VBR, ABR, CBR) depends on the encoder. Each track can have its own format and bitrate |
+| Channels and volume | Original | Mix down to stereo; normalize the peak to -1 dB, or a gain from -6 to +12 dB |
 | Container | MKV | MKV or MP4 |
 
 Each source can pick its tracks, chapters and attachments. External audio and subtitle files whose names match the source are attached automatically, with the language taken from the file name.

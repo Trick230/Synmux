@@ -65,7 +65,7 @@ pub struct Track {
     pub duration: f64,
     /// Goes to the output.
     pub keep: bool,
-    /// An audio track's own format and stereo kb/s; None: as the options say.
+    /// An audio track's own format and number (stereo kb/s or -V level); None: as the options say.
     pub audio: Option<(AudioCodec, u32)>,
 }
 
@@ -111,6 +111,49 @@ pub enum AudioCodec {
     Copy,
     Opus,
     Aac,
+    Flac,
+}
+
+/// How the encoder spends the bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RateMode {
+    Vbr,
+    Cvbr,
+    Abr,
+    Cbr,
+}
+
+impl RateMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            RateMode::Vbr => "VBR",
+            RateMode::Cvbr => "Constrained VBR",
+            RateMode::Abr => "ABR",
+            RateMode::Cbr => "CBR",
+        }
+    }
+}
+
+/// What is done to a re-encoded track's loudness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Volume {
+    Original,
+    Normalize,
+    /// dB
+    Gain(i32),
+}
+
+impl Volume {
+    pub const ALL: [Volume; 8] =
+        [Volume::Original, Volume::Normalize, Volume::Gain(-6), Volume::Gain(-3), Volume::Gain(3), Volume::Gain(6), Volume::Gain(9), Volume::Gain(12)];
+
+    pub fn label(self) -> String {
+        match self {
+            Volume::Original => "Original".into(),
+            Volume::Normalize => "Normalize".into(),
+            Volume::Gain(db) => format!("{db:+} dB"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,13 +287,40 @@ impl VideoCodec {
 }
 
 impl AudioCodec {
-    pub const ALL: [AudioCodec; 3] = [AudioCodec::Copy, AudioCodec::Opus, AudioCodec::Aac];
+    pub const ALL: [AudioCodec; 4] = [AudioCodec::Copy, AudioCodec::Opus, AudioCodec::Aac, AudioCodec::Flac];
 
     pub fn label(self) -> &'static str {
         match self {
             AudioCodec::Copy => "Copy",
             AudioCodec::Opus => "Opus",
             AudioCodec::Aac => "AAC (qaac)",
+            AudioCodec::Flac => "FLAC",
+        }
+    }
+
+    /// The rate modes the encoder offers; none for Copy and FLAC.
+    pub fn rates(self) -> &'static [RateMode] {
+        match self {
+            AudioCodec::Opus => &[RateMode::Vbr, RateMode::Cvbr, RateMode::Cbr],
+            AudioCodec::Aac => &[RateMode::Vbr, RateMode::Cvbr, RateMode::Abr, RateMode::Cbr],
+            AudioCodec::Copy | AudioCodec::Flac => &[],
+        }
+    }
+
+    /// The numbers that go with the codec in a mode: stereo kb/s, or qaac's -V level; none for Copy and FLAC.
+    pub fn choices(self, rate: Option<RateMode>) -> &'static [u32] {
+        match self {
+            AudioCodec::Aac if rate == Some(RateMode::Vbr) => &AAC_LEVELS,
+            AudioCodec::Opus | AudioCodec::Aac => &BITRATES,
+            AudioCodec::Copy | AudioCodec::Flac => &[],
+        }
+    }
+
+    pub fn choice_label(self, rate: Option<RateMode>, n: u32) -> String {
+        match (self, rate) {
+            (AudioCodec::Aac, Some(RateMode::Vbr)) if AAC_LEVELS.last() == Some(&n) => format!("V{n} (best)"),
+            (AudioCodec::Aac, Some(RateMode::Vbr)) => format!("V{n}"),
+            _ => format!("{n} kb/s stereo"),
         }
     }
 }
@@ -277,6 +347,8 @@ impl Content {
 
 /// Stereo bitrates offered, kb/s; other layouts scale from it.
 pub const BITRATES: [u32; 6] = [96, 128, 160, 192, 256, 320];
+/// qaac's true VBR levels offered.
+pub const AAC_LEVELS: [u32; 8] = [63, 73, 82, 91, 100, 109, 118, 127];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VideoOptions {
@@ -555,6 +627,14 @@ pub struct Options {
     pub auto_update: bool,
     pub audio: AudioCodec,
     pub bitrate: u32, // stereo, kb/s
+    pub opus_rate: RateMode,
+    pub aac_rate: RateMode,
+    pub aac_level: u32, // qaac's -V, for AAC in VBR
+    /// More than two channels are mixed down to stereo.
+    pub stereo: bool,
+    pub volume: Volume,
+    pub opus_extra: String,
+    pub qaac_extra: String,
     pub container: Container,
     pub out_dir: String, // empty: next to each source
 }
@@ -571,6 +651,13 @@ impl Default for Options {
             auto_update: true,
             audio: AudioCodec::Copy,
             bitrate: 160,
+            opus_rate: RateMode::Vbr,
+            aac_rate: RateMode::Cvbr,
+            aac_level: 109,
+            stereo: false,
+            volume: Volume::Original,
+            opus_extra: String::new(),
+            qaac_extra: String::new(),
             container: Container::Mkv,
             out_dir: String::new(),
         }
@@ -586,9 +673,33 @@ impl Options {
         &self.video_options[self.slot()]
     }
 
-    /// The format and stereo kb/s for an audio track: its own choice, else the Output tab's.
+    /// The Output tab's rate mode for a codec; None for Copy and FLAC.
+    pub fn rate(&self, codec: AudioCodec) -> Option<RateMode> {
+        match codec {
+            AudioCodec::Opus => Some(self.opus_rate),
+            AudioCodec::Aac => Some(self.aac_rate),
+            AudioCodec::Copy | AudioCodec::Flac => None,
+        }
+    }
+
+    /// The number the Output tab has for a codec.
+    pub fn number(&self, codec: AudioCodec) -> u32 {
+        if codec == AudioCodec::Aac && self.aac_rate == RateMode::Vbr {
+            self.aac_level
+        } else {
+            self.bitrate
+        }
+    }
+
+    /// The format and its number for an audio track: its own choice, else the Output tab's. An own number
+    /// that the codec's rate mode does not offer gives way to the Output tab's.
     pub fn audio_for(&self, t: &Track) -> (AudioCodec, u32) {
-        t.audio.unwrap_or((self.audio, self.bitrate))
+        let (codec, n) = t.audio.unwrap_or((self.audio, self.number(self.audio)));
+        if codec.choices(self.rate(codec)).contains(&n) {
+            (codec, n)
+        } else {
+            (codec, self.number(codec))
+        }
     }
 
     pub fn vo_mut(&mut self) -> &mut VideoOptions {
@@ -670,5 +781,25 @@ mod tests {
         assert_eq!(o.audio_for(&t), (AudioCodec::Aac, 192));
         t.audio = Some((AudioCodec::Opus, 96));
         assert_eq!(o.audio_for(&t), (AudioCodec::Opus, 96));
+        // a number the mode does not offer
+        let v = Options { aac_rate: RateMode::Vbr, ..o };
+        t.audio = Some((AudioCodec::Aac, 96));
+        assert_eq!(v.audio_for(&t), (AudioCodec::Aac, 109));
+        t.audio = Some((AudioCodec::Aac, 91));
+        assert_eq!(v.audio_for(&t), (AudioCodec::Aac, 91));
+        t.audio = None;
+        assert_eq!(v.audio_for(&t), (AudioCodec::Aac, 109));
+    }
+
+    #[test]
+    fn audio_choices_and_their_labels() {
+        assert_eq!(AudioCodec::Opus.choices(Some(RateMode::Vbr)), BITRATES);
+        assert_eq!(AudioCodec::Aac.choices(Some(RateMode::Cvbr)), BITRATES);
+        assert_eq!(AudioCodec::Aac.choices(Some(RateMode::Vbr)), AAC_LEVELS);
+        assert!(AudioCodec::Copy.choices(None).is_empty() && AudioCodec::Flac.choices(None).is_empty());
+        assert_eq!(AudioCodec::Aac.choice_label(Some(RateMode::Abr), 160), "160 kb/s stereo");
+        assert_eq!(AudioCodec::Aac.choice_label(Some(RateMode::Vbr), 109), "V109");
+        assert_eq!(AudioCodec::Aac.choice_label(Some(RateMode::Vbr), 127), "V127 (best)");
+        assert_eq!((Volume::Gain(3).label(), Volume::Gain(-6).label()), ("+3 dB".to_string(), "-6 dB".to_string()));
     }
 }

@@ -13,7 +13,7 @@ use crate::engine::{
     busy, curl, delete_dir, free_space, hex64, hold, is_id, new_dir, now, real_dir, reparse, save_state, sha256_hex,
     system_dir, tail, value, write_synced, Done, Error, Real, Steps, DAY, FREE_NEEDED, MIN, PASSED,
 };
-use crate::model::{Color, Content, VideoCodec};
+use crate::model::{Color, Content, RateMode, VideoCodec};
 use crate::probe;
 use crate::run::Control;
 use crate::script;
@@ -1087,7 +1087,7 @@ impl Op<'_> {
     fn test_qaac(&self, tools: &Tools, work: &Path) -> Result<(), Error> {
         self.ffmpeg(tools, work, &["-f", "lavfi", "-i", "sine=duration=1", "-c:a", "pcm_f32le", "sound.wav"])?;
         let mut c = tools::command(&tools.qaac);
-        c.args(encode::qaac_args(128, "out.m4a"));
+        c.args(encode::qaac_args(RateMode::Cvbr, 128, "", "out.m4a"));
         let c = Self::prepare(c, work);
         let done = self.steps.run_input(c, &work.join("sound.wav"), "qaac", TEST_TIME, self.ctl)?;
         if done.code != Some(0) {

@@ -494,8 +494,13 @@ fn amf_and_qsv_without_their_hardware_fail_with_a_plain_sentence() {
 // ------------------------------------------------------------------ audio
 
 fn audio_case(name: &str, a: AudioCodec, channels: u32, cont: Container) {
-    let need = if a == AudioCodec::Opus { "opusenc" } else { "qaac" };
-    let Some(c) = ctx(name, &[need]) else { return };
+    let (need, codec): (&[&str], &str) = match a {
+        AudioCodec::Opus => (&["opusenc"], "opus"),
+        AudioCodec::Aac => (&["qaac"], "aac"),
+        AudioCodec::Flac => (&[], "flac"),
+        AudioCodec::Copy => (&[], "ac3"),
+    };
+    let Some(c) = ctx(name, need) else { return };
     let src = make(&c, "src.mkv", &Spec { channels, acodec: "ac3", ..Default::default() });
     let j = job(&c, &src);
     let out_dir = c.dir.join("out");
@@ -506,7 +511,7 @@ fn audio_case(name: &str, a: AudioCodec, channels: u32, cont: Container) {
     let m = probe::probe(&c.t, &out).unwrap();
     let t = &m.tracks[1];
     assert_eq!(t.kind, Kind::Audio);
-    assert_eq!(t.codec, if a == AudioCodec::Opus { "opus" } else { "aac" });
+    assert_eq!(t.codec, codec);
     assert_eq!(t.channels, if channels == 6 { 6 } else { channels }, "channels");
     assert_eq!(t.lang, "jpn");
     assert_eq!(t.title, "Main audio");
@@ -554,6 +559,168 @@ fn audio_already_in_target_codec_is_copied() {
     let a = std::fs::read(&out).unwrap();
     assert!(!a.is_empty());
     assert_eq!(probe::probe(&c.t, &out).unwrap().tracks[1].codec, "aac");
+}
+
+#[test]
+fn flac_51() {
+    audio_case("flac_51", AudioCodec::Flac, 6, Container::Mkv);
+}
+
+#[test]
+fn flac_in_mp4() {
+    audio_case("flac_mp4", AudioCodec::Flac, 2, Container::Mp4);
+}
+
+/// The video of `from` as it is, its audio written again with `args`.
+fn with_audio(c: &Ctx, from: &Path, name: &str, args: &[&str]) -> PathBuf {
+    let out = c.dir.join(name);
+    let mut a: Vec<&dyn AsRef<OsStr>> = vec![&"-i", &from, &"-map", &"0:v", &"-map", &"0:a", &"-c:v", &"copy"];
+    a.extend(args.iter().map(|s| s as &dyn AsRef<OsStr>));
+    a.push(&out);
+    ff(&c.t, &a);
+    out
+}
+
+fn audio_bytes(c: &Ctx, p: &Path, args: &[&str]) -> Vec<u8> {
+    let o = Command::new(&c.t.ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(p)
+        .args(["-map", "0:a:0"])
+        .args(args)
+        .arg("pipe:1")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "decode failed: {}", String::from_utf8_lossy(&o.stderr));
+    o.stdout
+}
+
+/// The highest sample, in dB.
+fn peak(c: &Ctx, p: &Path) -> f64 {
+    let pcm = audio_bytes(c, p, &["-f", "f32le"]);
+    let top = pcm.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]).abs()).fold(0.0f32, f32::max);
+    20.0 * f64::from(top).log10()
+}
+
+#[test]
+fn flac_from_pcm_and_flac_keeps_samples_and_depth() {
+    let Some(c) = ctx("flac_exact", &[]) else { return };
+    let base = make(&c, "base.mkv", &Spec { subs: false, ..Default::default() });
+    let sources: [(&str, &[&str], bool); 4] = [
+        ("pcm16", &["-c:a", "pcm_s16le"], false),
+        ("pcm24", &["-c:a", "pcm_s24le"], true),
+        ("flac16", &["-c:a", "flac", "-sample_fmt", "s16"], false),
+        ("flac24", &["-c:a", "flac", "-sample_fmt", "s32"], true),
+    ];
+    let md5 = ["-c:a", "pcm_s24le", "-f", "md5"];
+    for (name, args, deep) in sources {
+        let src = with_audio(&c, &base, &format!("{name}.mkv"), args);
+        let d = c.dir.join(format!("out-{name}"));
+        let (out, _) = done(run(&c, &job(&c, &src), &opts(VideoCodec::Copy, false, AudioCodec::Flac, Container::Mkv, &d), &[]));
+        assert_eq!(probe::probe(&c.t, &out).unwrap().tracks[1].codec, "flac", "{name}");
+        assert_eq!(audio_bytes(&c, &out, &md5), audio_bytes(&c, &src, &md5), "{name}");
+        assert_eq!(ff_text(&c.t, &out).contains("(24 bit)"), deep, "{name}");
+        no_temp(&d);
+    }
+}
+
+#[test]
+fn flac_from_a_layout_flac_does_not_know() {
+    let Some(c) = ctx("flac_layout", &[]) else { return };
+    let base = make(&c, "base.mkv", &Spec { subs: false, ..Default::default() });
+    let src = with_audio(&c, &base, "src.mkv", &["-af", "aformat=channel_layouts=2.1", "-c:a", "pcm_s16le"]);
+    // an MKV keeps the three channels; an MP4 would call them something else, so they are mixed to a layout it knows
+    for (container, same) in [(Container::Mkv, true), (Container::Mp4, false)] {
+        let d = c.dir.join(format!("out-{container:?}"));
+        let (out, note) = done(run(&c, &job(&c, &src), &opts(VideoCodec::Copy, false, AudioCodec::Flac, container, &d), &[]));
+        assert_eq!(note, "", "{container:?}");
+        assert_eq!(ff_text(&c.t, &out).contains(", 2.1,"), same, "{container:?}");
+        assert!(same || !ff_text(&c.t, &out).contains(", 3.0,"));
+    }
+}
+
+#[test]
+fn surround_is_mixed_down_to_stereo() {
+    let Some(c) = ctx("downmix", &["opusenc"]) else { return };
+    let src = make(&c, "src.mkv", &Spec { channels: 6, acodec: "ac3", subs: false, ..Default::default() });
+    let j = job(&c, &src);
+    for a in [AudioCodec::Opus, AudioCodec::Flac] {
+        let d = c.dir.join(format!("out-{a:?}"));
+        let mut o = opts(VideoCodec::Copy, false, a, Container::Mkv, &d);
+        o.stereo = true;
+        let (out, _) = done(run(&c, &j, &o, &[]));
+        assert_eq!(probe::probe(&c.t, &out).unwrap().tracks[1].channels, 2, "{a:?}");
+        let at = onset(&c, &out);
+        assert!((at - BEEP_AT).abs() < 0.005, "{a:?}: beep at {at}");
+    }
+}
+
+#[test]
+fn normalize_and_gain_keep_the_peak_under_full_scale() {
+    let Some(c) = ctx("volume", &[]) else { return };
+    let base = make(&c, "base.mkv", &Spec { subs: false, ..Default::default() });
+    for (name, source, volume) in [("quiet", "volume=-20dB", Volume::Normalize), ("loud", "anull", Volume::Gain(12))] {
+        let src = with_audio(&c, &base, &format!("{name}.mkv"), &["-af", source, "-c:a", "pcm_s16le"]);
+        let d = c.dir.join(format!("out-{name}"));
+        let mut o = opts(VideoCodec::Copy, false, AudioCodec::Flac, Container::Mkv, &d);
+        o.volume = volume;
+        let (out, _) = done(run(&c, &job(&c, &src), &o, &[]));
+        let p = peak(&c, &out);
+        if volume == Volume::Normalize {
+            assert!((p + 1.0).abs() < 0.2, "{name}: peak {p}");
+        } else {
+            assert!(p <= -0.9, "{name}: peak {p}");
+        }
+        let at = onset(&c, &out);
+        assert!((at - BEEP_AT).abs() < 0.005, "{name}: beep at {at}");
+        no_temp(&d);
+    }
+}
+
+#[test]
+fn a_track_in_the_target_codec_is_encoded_again_only_to_change_its_volume() {
+    let Some(c) = ctx("target_gain", &["qaac"]) else { return };
+    let src = make(&c, "src.mkv", &Spec { subs: false, ..Default::default() });
+    let j = job(&c, &src);
+    let packets = ["-c", "copy", "-f", "md5"];
+    let want = audio_bytes(&c, &src, &packets);
+    for (name, a, volume, copied) in [
+        ("plain", AudioCodec::Aac, Volume::Original, true),
+        ("gain", AudioCodec::Aac, Volume::Gain(-6), false),
+        ("copy", AudioCodec::Copy, Volume::Gain(-6), true),
+    ] {
+        let d = c.dir.join(format!("out-{name}"));
+        let mut o = opts(VideoCodec::Copy, false, a, Container::Mkv, &d);
+        o.volume = volume;
+        let (out, _) = done(run(&c, &j, &o, &[]));
+        assert_eq!(audio_bytes(&c, &out, &packets) == want, copied, "{name}");
+    }
+}
+
+#[test]
+fn rate_modes_and_extra_arguments_reach_the_encoders() {
+    let Some(c) = ctx("rate_modes", &["opusenc", "qaac"]) else { return };
+    let src = make(&c, "src.mkv", &Spec { acodec: "ac3", subs: false, ..Default::default() });
+    let j = job(&c, &src);
+    for (name, a, rate, extra) in [
+        ("aac-vbr", AudioCodec::Aac, RateMode::Vbr, ""),
+        ("aac-own-mode", AudioCodec::Aac, RateMode::Cvbr, "-V 91"),
+        ("opus-cbr", AudioCodec::Opus, RateMode::Cbr, "--framesize 40"),
+    ] {
+        let d = c.dir.join(format!("out-{name}"));
+        let mut o = opts(VideoCodec::Copy, false, a, Container::Mkv, &d);
+        (o.aac_rate, o.opus_rate) = (rate, rate);
+        (o.qaac_extra, o.opus_extra) = (extra.into(), extra.into());
+        let (out, _) = done(run(&c, &j, &o, &[]));
+        let at = onset(&c, &out);
+        assert!((at - BEEP_AT).abs() < 0.005, "{name}: beep at {at}");
+    }
+    // an option neither encoder has: the job only fails if it gets there
+    for a in [AudioCodec::Aac, AudioCodec::Opus] {
+        let d = c.dir.join(format!("out-bad-{a:?}"));
+        let mut o = opts(VideoCodec::Copy, false, a, Container::Mkv, &d);
+        (o.qaac_extra, o.opus_extra) = ("--no-such-option".into(), "--no-such-option".into());
+        failed(run(&c, &j, &o, &[]));
+    }
 }
 
 // ------------------------------------------------------------------ MP4
@@ -1018,6 +1185,11 @@ fn late_audio_opus_mp4() {
 #[test]
 fn late_audio_aac_mp4() {
     sync_case("late_aac_mp4", Spec { a_offset: 0.5, subs: false, ..Default::default() }, VideoCodec::X264, AudioCodec::Aac, Container::Mp4, &["x264", "qaac"]);
+}
+
+#[test]
+fn late_audio_flac_mkv() {
+    sync_case("late_flac_mkv", Spec { a_offset: 0.5, subs: false, ..Default::default() }, VideoCodec::X264, AudioCodec::Flac, Container::Mkv, &["x264"]);
 }
 
 #[test]

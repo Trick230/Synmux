@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use crate::chunk;
-use crate::model::{AudioCodec, Color, Content, Kind, Mastering, Track, VideoCodec, VideoInfo, VideoOptions};
+use crate::model::{AudioCodec, Color, Content, Kind, Mastering, RateMode, Track, VideoCodec, VideoInfo, VideoOptions, Volume};
 use crate::quality;
 
 fn os(s: &str) -> OsString {
@@ -563,38 +563,153 @@ pub fn audio_bitrate(stereo: u32, channels: u32, codec: AudioCodec) -> u32 {
     ((stereo as f64 * f).round() as u32).clamp(8, cap)
 }
 
-pub fn audio_decoder_args(src: &Path, index: u32, channels: u32) -> Vec<OsString> {
-    let layout = layout_for(channels).unwrap_or("stereo");
-    let mut a: Vec<OsString> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-progress", "pipe:2", "-nostats", "-i"]
+/// The channels a re-encoded track comes out with.
+pub fn out_channels(channels: u32, stereo: bool) -> u32 {
+    if stereo && channels > 2 {
+        2
+    } else {
+        channels
+    }
+}
+
+/// The layouts an MP4 keeps with FLAC; it would take any other for one of these.
+const MP4_FLAC_LAYOUTS: &str = "mono|stereo|3.0|quad|quad(side)|5.0|5.0(side)|5.1|5.1(side)|6.1|7.1";
+
+/// The filters between the source and the encoder.
+pub fn audio_chain(codec: AudioCodec, channels: u32, stereo: bool, mp4: bool, volume_db: Option<f64>, limit: bool) -> String {
+    // first_pts=0 pads the start with silence when the audio starts late, which keeps it in sync
+    let mut af = "aresample=async=1:first_pts=0".to_string();
+    if stereo && channels > 2 {
+        // without rematrix_maxval a loud 5.1 peaks above full scale and clips
+        af.push_str(":ochl=stereo:rematrix_maxval=1");
+    } else if codec == AudioCodec::Flac {
+        // an MKV keeps every layout by itself
+        if mp4 {
+            af.push_str(&format!(",aformat=channel_layouts={MP4_FLAC_LAYOUTS}"));
+        }
+    } else {
+        af.push_str(&format!(",aformat=channel_layouts={}", layout_for(channels).unwrap_or("stereo")));
+    }
+    if let Some(db) = volume_db {
+        af.push_str(&format!(",volume={db}dB"));
+        if limit {
+            // caps at -1 dB and adds no delay
+            af.push_str(",alimiter=level=0:limit=0.891:latency=1");
+        }
+    }
+    af
+}
+
+/// ffmpeg reading one audio track through `af`; the output's arguments follow.
+fn audio_input_args(src: &Path, index: u32, level: &str, af: &str) -> Vec<OsString> {
+    let mut a: Vec<OsString> = ["-hide_banner", "-loglevel", level, "-nostdin", "-progress", "pipe:2", "-nostats", "-i"]
         .iter()
         .map(|s| os(s))
         .collect();
     a.push(src.as_os_str().to_owned());
-    // first_pts=0 pads the start with silence when the audio starts late, which keeps it in sync
-    let af = format!("aresample=async=1:first_pts=0,aformat=channel_layouts={layout}");
-    for s in ["-map", &format!("0:{index}"), "-vn", "-sn", "-dn", "-af", &af, "-c:a", "pcm_f32le", "-f", "wav", "pipe:1"] {
+    for s in ["-map", &format!("0:{index}"), "-vn", "-sn", "-dn", "-af", af] {
         a.push(os(s));
     }
     a
 }
 
-pub fn opus_args(kbps: u32, out: &str) -> Vec<OsString> {
-    ["--quiet", "--ignorelength", "--bitrate", &kbps.to_string(), "-", out].iter().map(|s| os(s)).collect()
+pub fn audio_decoder_args(src: &Path, index: u32, af: &str) -> Vec<OsString> {
+    let mut a = audio_input_args(src, index, "error", af);
+    push(&mut a, &["-c:a", "pcm_f32le", "-f", "wav", "pipe:1"]);
+    a
 }
 
-pub fn qaac_args(kbps: u32, out: &str) -> Vec<OsString> {
-    ["--silent", "--ignorelength", "--no-delay", "-v", &kbps.to_string(), "-o", out, "-"].iter().map(|s| os(s)).collect()
+/// FLAC in one step. `changed`: the filters change the samples, which are then kept as 24 bits.
+pub fn flac_args(src: &Path, index: u32, af: &str, changed: bool, out: &str) -> Vec<OsString> {
+    let mut a = audio_input_args(src, index, "error", af);
+    push(&mut a, &["-map_metadata", "-1", "-map_chapters", "-1", "-c:a", "flac", "-compression_level", "8"]);
+    if changed {
+        push(&mut a, &["-sample_fmt", "s32", "-bits_per_raw_sample", "24"]);
+    }
+    push(&mut a, &[out]);
+    a
 }
 
-/// Already in the codec asked for: copy instead of encoding again.
+/// Measures the peak of what comes out of `af`, for Normalize.
+pub fn peak_args(src: &Path, index: u32, af: &str) -> Vec<OsString> {
+    let af = format!("{af},aformat=sample_fmts=flt,astats=measure_overall=Peak_level:measure_perchannel=none");
+    let mut a = audio_input_args(src, index, "info", &af);
+    push(&mut a, &["-f", "null", "-"]);
+    a
+}
+
+/// The level in a "Peak level dB" line of astats; -inf for silence.
+pub fn parse_peak(line: &str) -> Option<f64> {
+    let v: f64 = line.rsplit_once("Peak level dB:")?.1.trim().parse().ok()?;
+    (!v.is_nan() && v != f64::INFINITY).then_some(v)
+}
+
+/// The dB that bring a peak to -1 dB; None when there is nothing to change. A peak under -60 dB is a silent
+/// track, whose noise is not raised.
+pub fn normalize_gain(peak: f64) -> Option<f64> {
+    let gain = -1.0 - peak;
+    (peak >= -60.0 && gain.abs() >= 0.1).then_some(gain)
+}
+
+/// The user's arguments go after ours and before the output.
+pub fn opus_args(rate: RateMode, kbps: u32, extra: &str, out: &str) -> Vec<OsString> {
+    let mut a: Vec<OsString> = ["--quiet", "--ignorelength", "--bitrate", &kbps.to_string()].iter().map(|s| os(s)).collect();
+    match rate {
+        RateMode::Cvbr => push(&mut a, &["--cvbr"]),
+        RateMode::Cbr => push(&mut a, &["--hard-cbr"]),
+        // VBR is opusenc's own default; it has no ABR
+        RateMode::Vbr | RateMode::Abr => {}
+    }
+    a.extend(split_args(extra).iter().map(|s| os(s)));
+    push(&mut a, &["-", out]);
+    a
+}
+
+/// qaac refuses two rate modes: does `arg` set one?
+fn qaac_mode(arg: &str) -> bool {
+    if let Some(long) = arg.strip_prefix("--") {
+        return matches!(long.split('=').next(), Some("cvbr" | "tvbr" | "cbr" | "abr"));
+    }
+    // short ones may have their number joined: -V91
+    let Some(short) = arg.strip_prefix('-') else { return false };
+    let mut chars = short.chars();
+    chars.next().is_some_and(|c| "vVca".contains(c)) && chars.all(|c| c.is_ascii_digit())
+}
+
+/// `number`: a -V level in VBR, else kb/s.
+pub fn qaac_args(rate: RateMode, number: u32, extra: &str, out: &str) -> Vec<OsString> {
+    let mut a: Vec<OsString> = ["--silent", "--ignorelength", "--no-delay"].iter().map(|s| os(s)).collect();
+    let extra = split_args(extra);
+    if !extra.iter().any(|x| qaac_mode(x)) {
+        let flag = match rate {
+            RateMode::Vbr => "-V",
+            RateMode::Cvbr => "-v",
+            RateMode::Abr => "-a",
+            RateMode::Cbr => "-c",
+        };
+        push(&mut a, &[flag, &number.to_string()]);
+    }
+    a.extend(extra.iter().map(|s| os(s)));
+    push(&mut a, &["-o", out, "-"]);
+    a
+}
+
+/// Already in the codec asked for.
 pub fn audio_is_target(track_codec: &str, want: AudioCodec) -> bool {
-    matches!((want, track_codec), (AudioCodec::Copy, _) | (AudioCodec::Opus, "opus") | (AudioCodec::Aac, "aac"))
+    matches!((want, track_codec), (AudioCodec::Copy, _) | (AudioCodec::Opus, "opus") | (AudioCodec::Aac, "aac") | (AudioCodec::Flac, "flac"))
+}
+
+/// Whether a track is encoded rather than copied: another codec, or options that change its sound.
+pub fn audio_reencodes(track_codec: &str, channels: u32, want: AudioCodec, stereo: bool, volume: Volume) -> bool {
+    want != AudioCodec::Copy
+        && (!audio_is_target(track_codec, want) || volume != Volume::Original || out_channels(channels, stereo) != channels)
 }
 
 pub fn audio_ext(c: AudioCodec) -> &'static str {
     match c {
         AudioCodec::Opus => "opus",
         AudioCodec::Aac => "m4a",
+        AudioCodec::Flac => "flac",
         AudioCodec::Copy => "",
     }
 }
@@ -808,7 +923,7 @@ pub fn extract_name(stem: &str, t: &Track) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{VideoCodec as VC, VideoInfo};
+    use crate::model::{Options, VideoCodec as VC, VideoInfo};
     use std::path::PathBuf;
 
     fn strs(a: &[OsString]) -> Vec<String> {
@@ -1072,10 +1187,90 @@ mod tests {
 
     #[test]
     fn audio_lines() {
-        let s = strs(&audio_decoder_args(Path::new("s.mkv"), 1, 6)).join(" ");
-        assert!(s.contains("-map 0:1 -vn -sn -dn -af aresample=async=1:first_pts=0,aformat=channel_layouts=5.1 -c:a pcm_f32le -f wav pipe:1"));
-        assert_eq!(strs(&opus_args(160, "a.opus")).join(" "), "--quiet --ignorelength --bitrate 160 - a.opus");
-        assert_eq!(strs(&qaac_args(160, "a.m4a")).join(" "), "--silent --ignorelength --no-delay -v 160 -o a.m4a -");
+        // with the options at their defaults, the lines of Opus and AAC
+        for codec in [AudioCodec::Opus, AudioCodec::Aac] {
+            let af = audio_chain(codec, 6, false, true, None, false);
+            assert_eq!(
+                strs(&audio_decoder_args(Path::new("s.mkv"), 1, &af)).join(" "),
+                "-hide_banner -loglevel error -nostdin -progress pipe:2 -nostats -i s.mkv -map 0:1 -vn -sn -dn \
+                 -af aresample=async=1:first_pts=0,aformat=channel_layouts=5.1 -c:a pcm_f32le -f wav pipe:1"
+            );
+        }
+        let s = strs(&flac_args(Path::new("s.mkv"), 1, "x", false, "a.flac")).join(" ");
+        assert!(s.ends_with("-af x -map_metadata -1 -map_chapters -1 -c:a flac -compression_level 8 a.flac"), "{s}");
+        let s = strs(&flac_args(Path::new("s.mkv"), 1, "x", true, "a.flac")).join(" ");
+        assert!(s.ends_with("-compression_level 8 -sample_fmt s32 -bits_per_raw_sample 24 a.flac"), "{s}");
+        let s = strs(&peak_args(Path::new("s.mkv"), 1, "x")).join(" ");
+        assert!(s.contains("-loglevel info") && s.ends_with("-af x,aformat=sample_fmts=flt,astats=measure_overall=Peak_level:measure_perchannel=none -f null -"), "{s}");
+    }
+
+    #[test]
+    fn audio_rate_modes() {
+        let o = Options::default();
+        let opus = |rate, extra| strs(&opus_args(rate, 160, extra, "a.opus")).join(" ");
+        assert_eq!(opus(o.opus_rate, ""), "--quiet --ignorelength --bitrate 160 - a.opus");
+        assert_eq!(opus(RateMode::Cvbr, ""), "--quiet --ignorelength --bitrate 160 --cvbr - a.opus");
+        assert_eq!(opus(RateMode::Cbr, "--framesize 40"), "--quiet --ignorelength --bitrate 160 --hard-cbr --framesize 40 - a.opus");
+        let qaac = |rate, n| strs(&qaac_args(rate, n, "", "a.m4a")).join(" ");
+        assert_eq!(qaac(o.aac_rate, 160), "--silent --ignorelength --no-delay -v 160 -o a.m4a -");
+        assert_eq!(qaac(RateMode::Vbr, 109), "--silent --ignorelength --no-delay -V 109 -o a.m4a -");
+        assert_eq!(qaac(RateMode::Abr, 160), "--silent --ignorelength --no-delay -a 160 -o a.m4a -");
+        assert_eq!(qaac(RateMode::Cbr, 160), "--silent --ignorelength --no-delay -c 160 -o a.m4a -");
+    }
+
+    #[test]
+    fn a_rate_mode_of_the_user_replaces_ours_for_qaac() {
+        for extra in ["-v 96", "-V91", "-c256", "-a 128", "--cvbr 96", "--tvbr=91", "--cbr 128", "--abr=128"] {
+            let s = strs(&qaac_args(RateMode::Cvbr, 160, extra, "a.m4a")).join(" ");
+            assert_eq!(s, format!("--silent --ignorelength --no-delay {extra} -o a.m4a -"));
+        }
+        for extra in ["--he", "-q 2", "--artist=x", "-r 44100"] {
+            let s = strs(&qaac_args(RateMode::Cvbr, 160, extra, "a.m4a")).join(" ");
+            assert_eq!(s, format!("--silent --ignorelength --no-delay -v 160 {extra} -o a.m4a -"));
+        }
+    }
+
+    #[test]
+    fn audio_filter_chains() {
+        let base = "aresample=async=1:first_pts=0";
+        let down = "aresample=async=1:first_pts=0:ochl=stereo:rematrix_maxval=1";
+        for codec in [AudioCodec::Opus, AudioCodec::Aac] {
+            assert_eq!(audio_chain(codec, 2, true, false, None, false), format!("{base},aformat=channel_layouts=stereo"));
+            assert_eq!(audio_chain(codec, 6, true, false, None, false), down);
+        }
+        assert_eq!(audio_chain(AudioCodec::Flac, 6, false, false, None, false), base);
+        assert_eq!(audio_chain(AudioCodec::Flac, 6, false, true, None, false), format!("{base},aformat=channel_layouts={MP4_FLAC_LAYOUTS}"));
+        assert_eq!(audio_chain(AudioCodec::Flac, 1, true, false, None, false), base);
+        assert_eq!(audio_chain(AudioCodec::Flac, 6, true, true, Some(-3.0), false), format!("{down},volume=-3dB"));
+        assert_eq!(audio_chain(AudioCodec::Flac, 2, false, false, Some(12.0), true), format!("{base},volume=12dB,alimiter=level=0:limit=0.891:latency=1"));
+        assert_eq!((out_channels(6, true), out_channels(6, false), out_channels(1, true)), (2, 6, 1));
+        assert_eq!(audio_bitrate(160, out_channels(6, true), AudioCodec::Opus), 160);
+    }
+
+    #[test]
+    fn peaks() {
+        assert_eq!(parse_peak("[Parsed_astats_2 @ 0] Peak level dB: -20.5"), Some(-20.5));
+        assert_eq!(parse_peak("Peak level dB: -inf"), Some(f64::NEG_INFINITY));
+        for bad in ["", "Peak level dB: loud", "Peak level dB: nan", "RMS level dB: -3"] {
+            assert_eq!(parse_peak(bad), None, "{bad}");
+        }
+        assert_eq!(normalize_gain(-21.0), Some(20.0));
+        assert_eq!(normalize_gain(0.0), Some(-1.0));
+        assert_eq!(normalize_gain(-1.05), None);
+        assert_eq!(normalize_gain(-90.3), None);
+        assert_eq!(normalize_gain(f64::NEG_INFINITY), None);
+    }
+
+    #[test]
+    fn a_track_in_the_target_codec_is_encoded_only_when_its_sound_changes() {
+        let re = audio_reencodes;
+        assert!(!re("aac", 2, AudioCodec::Aac, false, Volume::Original));
+        assert!(!re("flac", 2, AudioCodec::Flac, true, Volume::Original));
+        assert!(re("flac", 6, AudioCodec::Flac, true, Volume::Original));
+        assert!(re("opus", 2, AudioCodec::Opus, false, Volume::Gain(3)));
+        assert!(re("aac", 2, AudioCodec::Aac, false, Volume::Normalize));
+        assert!(re("ac3", 2, AudioCodec::Flac, false, Volume::Original));
+        assert!(!re("ac3", 6, AudioCodec::Copy, true, Volume::Gain(3)));
     }
 
     fn track(kind: Kind, tid: u32) -> MuxTrack {

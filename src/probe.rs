@@ -223,10 +223,10 @@ pub fn channels_of(layout: &str) -> u32 {
         return n.trim().parse().unwrap_or(0);
     }
     let head: String = l.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-    if let Some((a, b)) = head.split_once('.') {
-        return a.parse::<u32>().unwrap_or(0) + b.parse::<u32>().unwrap_or(0);
+    if !head.contains('.') {
+        return 0;
     }
-    0
+    head.split('.').map(|n| n.parse::<u32>().unwrap_or(0)).sum()
 }
 
 const FLAG_WORDS: &[&str] = &[
@@ -1104,7 +1104,7 @@ At least one output file must be specified
 
     #[test]
     fn channel_names() {
-        for (l, n) in [("mono", 1), ("stereo", 2), ("5.1(side)", 6), ("7.1", 8), ("6 channels", 6), ("2.1", 3), ("quad", 4), ("what", 0)] {
+        for (l, n) in [("mono", 1), ("stereo", 2), ("5.1(side)", 6), ("7.1", 8), ("5.1.4", 10), ("6 channels", 6), ("2.1", 3), ("quad", 4), ("what", 0)] {
             assert_eq!(channels_of(l), n, "{l}");
         }
     }
