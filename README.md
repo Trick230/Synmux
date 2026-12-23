@@ -89,7 +89,7 @@ Start the app with `build/app/synmux.exe`, add sources, choose the options, and 
 | Content | Anime | Anime, Film or Grain: the encoder's fine tuning and the range Auto quality searches |
 | Auto quality | on | Encodes short samples and picks the number by VMAF. NVENC also gets an average bitrate cap (3900 kb/s at 1080p) |
 | Audio | Copy | Copy, Opus (opusenc), AAC (qaac), FLAC; a source already in the target codec is copied unless its channels or volume change |
-| Bitrate | 160 kb/s (AAC: V109) | Stereo rate, 96 to 320 kb/s, scaled by channel count, or a quality level for AAC in VBR; the rate mode (VBR, constrained VBR, ABR, CBR) depends on the encoder. Each track can have its own format and bitrate |
+| Bitrate | 160 kb/s (AAC: ~256 kb/s) | Stereo rate, 96 to 320 kb/s, scaled by channel count, or an approximate one, 128 to 320 kb/s, for AAC in VBR; the rate mode (VBR, constrained VBR, ABR, CBR) depends on the encoder. Each track can have its own format and bitrate |
 | Channels and volume | Original | Mix down to stereo; normalize the peak to -1 dB, or a gain from -6 to +12 dB |
 | Container | MKV | MKV or MP4 |
 

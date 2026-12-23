@@ -320,8 +320,11 @@ impl AudioCodec {
 
     pub fn choice_label(self, rate: Option<RateMode>, n: u32) -> String {
         match (self, rate) {
-            (AudioCodec::Aac, Some(RateMode::Vbr)) if AAC_LEVELS.last() == Some(&n) => format!("V{n} (best)"),
-            (AudioCodec::Aac, Some(RateMode::Vbr)) => format!("V{n}"),
+            // the level itself says little to most people
+            (AudioCodec::Aac, Some(RateMode::Vbr)) => {
+                let i = AAC_LEVELS.iter().position(|l| *l == n).unwrap_or(0);
+                format!("~{} kb/s stereo", AAC_LEVEL_RATES[i])
+            }
             _ => format!("{n} kb/s stereo"),
         }
     }
@@ -351,6 +354,8 @@ impl Content {
 pub const BITRATES: [u32; 6] = [96, 128, 160, 192, 256, 320];
 /// qaac's true VBR levels offered.
 pub const AAC_LEVELS: [u32; 8] = [63, 73, 82, 91, 100, 109, 118, 127];
+/// About what each level gives in stereo, kb/s; the sound decides the real rate.
+const AAC_LEVEL_RATES: [u32; AAC_LEVELS.len()] = [128, 144, 160, 192, 224, 256, 288, 320];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VideoOptions {
@@ -804,8 +809,8 @@ mod tests {
         assert_eq!(AudioCodec::Aac.choices(Some(RateMode::Vbr)), AAC_LEVELS);
         assert!(AudioCodec::Copy.choices(None).is_empty() && AudioCodec::Flac.choices(None).is_empty());
         assert_eq!(AudioCodec::Aac.choice_label(Some(RateMode::Abr), 160), "160 kb/s stereo");
-        assert_eq!(AudioCodec::Aac.choice_label(Some(RateMode::Vbr), 109), "V109");
-        assert_eq!(AudioCodec::Aac.choice_label(Some(RateMode::Vbr), 127), "V127 (best)");
+        assert_eq!(AudioCodec::Aac.choice_label(Some(RateMode::Vbr), 127), "~320 kb/s stereo");
+        assert_eq!(AudioCodec::Aac.choice_label(Some(RateMode::Vbr), 109), "~256 kb/s stereo");
         assert_eq!((Volume::Gain(3).label(), Volume::Gain(-6).label()), ("+3 dB".to_string(), "-6 dB".to_string()));
     }
 }
