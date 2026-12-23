@@ -70,7 +70,7 @@ out, with a note; add them as files or drop them on the list.
 ## Tracks
 
 The **Tracks** tab shows the selected source. Each track, the chapters and the attachments have
-a checkbox. An audio track can also have its own format, rate mode and bitrate; without them it
+a checkbox. An audio track can also have its own format and that format's options; without them it
 follows the **Output** tab.
 
 **Apply to all** copies these choices to the matching tracks of the other sources. Their external
@@ -216,13 +216,14 @@ an endless `--keyint`), are always encoded whole. So are the hardware encoders.
 ## Audio
 
 Opus uses opusenc, AAC uses qaac and FLAC uses FFmpeg. A track already in the chosen format is
-copied, unless Channels or Volume change its sound. Copy never touches the audio.
+copied, unless Channels or Volume change its sound or a FLAC is deeper than the 16 bits asked for.
+Copy never touches the audio.
 
 | Format | Rate modes | Default |
 | --- | --- | --- |
 | Opus | VBR, Constrained VBR, CBR | VBR |
 | AAC | VBR, Constrained VBR, ABR, CBR | VBR |
-| FLAC | None: 16 and 24-bit sound is kept exactly, anything else becomes 24-bit | |
+| FLAC | None: it has a bit depth and a compression instead | |
 
 AAC in VBR keeps a constant quality, so its bitrates are approximate, for stereo, and the
 real one depends on the sound and the channels. They stand for qaac's levels:
@@ -242,7 +243,14 @@ scales with the channels:
 | 5 or 6 | 2.5 | 400 |
 | 7 or 8 | 3.25 | 520 |
 
-In Tracks, a track can have its own format, rate mode and bitrate.
+FLAC loses nothing at any compression; more of it takes longer and saves a little space:
+
+| Option | Choices |
+| --- | --- |
+| Bit depth | Same as source (default) keeps 16 and 24-bit sound exactly; anything else, or sound that Channels or Volume change, becomes 24-bit. 16-bit makes all of it 16-bit, with dither where needed, for a much smaller file |
+| Compression | Fast, Normal (default) or Maximum: FFmpeg's levels 5, 8 and 10 |
+
+In Tracks, a track can have its own format, with its own options.
 
 These are in **More options** and apply to every track that is encoded:
 

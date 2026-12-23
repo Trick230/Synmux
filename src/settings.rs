@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use synmux::model::{
     Aa, AudioCodec, Container, Content, Crop, Deband, Deint, Denoise, Field, Filters, Kernel, Mode, Options, RateMode, Strength, VideoCodec, Volume,
-    AAC_LEVELS, BITRATES, CROP_MAX, HEIGHTS,
+    AAC_LEVELS, BITRATES, CROP_MAX, FLAC_LEVELS, HEIGHTS,
 };
 
 const CODECS: [(VideoCodec, &str); 13] = [
@@ -142,6 +142,8 @@ pub fn render(o: &Options) -> String {
     put("opus.rate", name(&RATES, o.opus_rate));
     put("aac.rate", name(&RATES, o.aac_rate));
     put("aac_level", &o.aac_level.to_string());
+    put("flac_level", &o.flac_level.to_string());
+    put("flac_16", if o.flac_16 { "1" } else { "0" });
     put("audio_stereo", if o.stereo { "1" } else { "0" });
     put("volume", &match o.volume {
         Volume::Original => "original".to_string(),
@@ -279,6 +281,12 @@ pub fn parse(text: &str) -> Options {
                     o.aac_level = n;
                 }
             }
+            "flac_level" => {
+                if let Some(n) = v.parse().ok().filter(|n| FLAC_LEVELS.contains(n)) {
+                    o.flac_level = n;
+                }
+            }
+            "flac_16" => flag(v, &mut o.flac_16),
             "audio_stereo" => flag(v, &mut o.stereo),
             "volume" => match v {
                 "original" => o.volume = Volume::Original,
@@ -387,6 +395,7 @@ mod tests {
         o.opus_rate = RateMode::Cbr;
         o.aac_rate = RateMode::Abr;
         o.aac_level = 91;
+        (o.flac_level, o.flac_16) = (10, true);
         o.stereo = true;
         o.volume = Volume::Gain(-3);
         o.opus_extra = "--framesize 40".into();
@@ -426,7 +435,7 @@ mod tests {
             assert_eq!(parse(&render(&o)), o);
         }
         // opusenc has no ABR
-        assert_eq!(parse("opus.rate=abr\naac.rate=x\naac_level=110\nvolume=+4\naudio_stereo=yes"), Options::default());
+        assert_eq!(parse("opus.rate=abr\naac.rate=x\naac_level=110\nflac_level=12\nflac_16=x\nvolume=+4\naudio_stereo=yes"), Options::default());
     }
 
     #[test]
@@ -505,6 +514,7 @@ mod tests {
             o.opus_rate = RateMode::Cbr;
             o.aac_rate = RateMode::Abr;
             o.aac_level = 91;
+            (o.flac_level, o.flac_16) = (5, true);
             o.stereo = true;
             o.volume = Volume::Gain(-3);
             o.opus_extra = "--framesize 40".into();
