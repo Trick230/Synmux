@@ -11,7 +11,7 @@ use gpui::{
 };
 use gpui_platform::application;
 use synmux::files;
-use synmux::model::{AudioCodec, Job, Kind, Mode, Options, State, Track, VideoCodec};
+use synmux::model::{AudioPick, Job, Kind, Mode, Options, State, Track, VideoCodec};
 use synmux::probe;
 use synmux::run::{self, Control, NO_ENGINE};
 use synmux::tools::Tools;
@@ -727,7 +727,7 @@ impl MainWindow {
         });
     }
 
-    fn set_audio(&mut self, id: u64, track: usize, own: Option<(AudioCodec, u32)>) {
+    fn set_audio(&mut self, id: u64, track: usize, own: Option<AudioPick>) {
         self.edit(id, |j| {
             if let Some(t) = j.media.tracks.get_mut(track).filter(|t| t.kind == Kind::Audio) {
                 t.audio = own;

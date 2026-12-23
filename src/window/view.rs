@@ -8,7 +8,7 @@ use gpui::{
 use synmux::engine;
 use synmux::updates::{Kind as Updates, Status, Tool};
 use synmux::model::{
-    Aa, AudioCodec, Container, Content, Crop, Deband, Deint, Denoise, Field, Job, Kind, Kernel, Mode, Options, RateMode, State, Strength, Track, VideoCodec,
+    Aa, AudioCodec, AudioPick, Container, Content, Crop, Deband, Deint, Denoise, Field, Job, Kind, Kernel, Mode, Options, RateMode, State, Strength, Track, VideoCodec,
     Volume, CROP_MAX, HEIGHTS,
 };
 
@@ -199,7 +199,7 @@ impl MainWindow {
         let mut sum = 0.;
         for e in l.iter() {
             if let Some(j) = &e.job {
-                for (c, _) in j.media.tracks.iter().filter(|t| t.keep).filter_map(|t| t.audio) {
+                for c in j.media.tracks.iter().filter(|t| t.keep).filter_map(|t| t.audio).map(|a| a.codec) {
                     if c != AudioCodec::Copy && !snap.own_codecs.contains(&c) {
                         snap.own_codecs.push(c);
                     }
@@ -365,58 +365,76 @@ fn track_row(i: usize, t: &Track, id: u64, locked: bool, o: &Options, c: Colors,
         .min_h(px(theme::HEIGHT))
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .gap(px(8.))
         .child(
-            div().flex_1().min_w(px(0.)).overflow_hidden().child(
+            div().flex_1().min_w(px(250.)).overflow_hidden().child(
                 CheckBox::new(format!("track-{id}-{i}"), label, t.keep)
                     .columns(columns)
                     .enabled(!locked)
                     .on_change(act1(this, move |t, on: bool, _, _| t.set_keep(id, i, on))),
             ),
         )
-        .when(convert && t.kind == Kind::Audio, |d| {
-            let mut formats: Vec<SharedString> = vec!["Same as output".into()];
-            formats.extend(AudioCodec::ALL.iter().map(|a| SharedString::from(a.label())));
-            let at = t.audio.map_or(0, |(c, _)| 1 + AudioCodec::ALL.iter().position(|a| *a == c).unwrap_or(0));
-            let enabled = !locked && t.keep;
-            // the number a newly chosen format starts with: the track's own when it is one of that format's
-            let own_n = t.audio.map(|(_, n)| n);
-            let numbers = AudioCodec::ALL.map(|c| own_n.filter(|n| c.choices(o.rate(c)).contains(n)).unwrap_or(o.number(c)));
-            d.child(
-                Dropdown::new(format!("audio-{id}-{i}"), "Audio format", formats, at)
-                    .width(140.)
-                    .enabled(enabled)
-                    .on_select(act1(this, move |t, to: usize, _, _| {
-                        let to = if to == 0 { None } else { Some((AudioCodec::ALL[to - 1], numbers[to - 1])) };
-                        t.set_audio(id, i, to)
-                    })),
-            )
-            .when_some(t.audio.filter(|(c, _)| !c.choices(o.rate(*c)).is_empty()), |d, (c, _)| {
-                let choices = c.choices(o.rate(c));
-                let labels: Vec<SharedString> = choices.iter().map(|n| SharedString::from(c.choice_label(o.rate(c), *n))).collect();
-                let n = o.audio_for(t).1;
-                d.child(
-                    Dropdown::new(format!("audio-kbps-{id}-{i}"), "Audio bitrate", labels, choices.iter().position(|b| *b == n).unwrap_or(0))
-                        .width(140.)
-                        .enabled(enabled)
-                        .on_select(act1(this, move |t, to: usize, _, _| t.set_audio(id, i, Some((c, choices[to]))))),
-                )
-            })
-        })
-        .when(t.file.is_some(), |d| {
-            d.child(
-                Dropdown::new(format!("lang-{id}-{i}"), "Language", items, at)
-                    .width(90.)
-                    .enabled(!locked)
-                    .on_select(act1(this, move |t, to: usize, _, _| t.set_lang(id, i, langs[to].clone()))),
-            )
-            .child(
-                IconButton::new(format!("track-remove-{id}-{i}"), "Remove track")
-                    .glyph(cross(c.dim))
-                    .on_click(act(this, move |t, _, _| t.remove_track(id, i))),
-            )
-        })
+        // on a second line where the window is too narrow for the track's name beside them
+        .child(
+            div()
+                .flex_none()
+                .ml_auto()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .when(convert && t.kind == Kind::Audio, |d| {
+                    let mut formats: Vec<SharedString> = vec!["Same as output".into()];
+                    formats.extend(AudioCodec::ALL.iter().map(|a| SharedString::from(a.label())));
+                    let at = t.audio.map_or(0, |own| 1 + AudioCodec::ALL.iter().position(|a| *a == own.codec).unwrap_or(0));
+                    let enabled = !locked && t.keep;
+                    // a newly chosen format starts in the Output tab's mode
+                    let picks = AudioCodec::ALL.map(|c| o.pick(c, o.rate(c), t.audio.map(|own| own.number)));
+                    d.child(
+                        Dropdown::new(format!("audio-{id}-{i}"), "Audio format", formats, at)
+                            .width(140.)
+                            .enabled(enabled)
+                            .on_select(act1(this, move |t, to: usize, _, _| {
+                                t.set_audio(id, i, to.checked_sub(1).map(|n| picks[n]))
+                            })),
+                    )
+                    .when_some(t.audio.filter(|own| own.rate.is_some()), |d, own| {
+                        let AudioPick { codec, rate, number } = own;
+                        let modes = codec.rates();
+                        let picks: Vec<AudioPick> = modes.iter().map(|r| o.pick(codec, Some(*r), Some(number))).collect();
+                        let mode_labels: Vec<SharedString> = modes.iter().map(|r| SharedString::from(r.label())).collect();
+                        let choices = codec.choices(rate);
+                        let labels: Vec<SharedString> = choices.iter().map(|n| SharedString::from(codec.choice_label(rate, *n))).collect();
+                        d.child(
+                            Dropdown::new(format!("audio-rate-{id}-{i}"), "Rate mode", mode_labels, modes.iter().position(|r| Some(*r) == rate).unwrap_or(0))
+                                .width(150.)
+                                .enabled(enabled)
+                                .on_select(act1(this, move |t, to: usize, _, _| t.set_audio(id, i, Some(picks[to])))),
+                        )
+                        .child(
+                            Dropdown::new(format!("audio-kbps-{id}-{i}"), "Audio bitrate", labels, choices.iter().position(|b| *b == number).unwrap_or(0))
+                                .width(100.)
+                                .enabled(enabled)
+                                .on_select(act1(this, move |t, to: usize, _, _| t.set_audio(id, i, Some(AudioPick { number: choices[to], ..own })))),
+                        )
+                    })
+                })
+                .when(t.file.is_some(), |d| {
+                    d.child(
+                        Dropdown::new(format!("lang-{id}-{i}"), "Language", items, at)
+                            .width(90.)
+                            .enabled(!locked)
+                            .on_select(act1(this, move |t, to: usize, _, _| t.set_lang(id, i, langs[to].clone()))),
+                    )
+                    .child(
+                        IconButton::new(format!("track-remove-{id}-{i}"), "Remove track")
+                            .glyph(cross(c.dim))
+                            .on_click(act(this, move |t, _, _| t.remove_track(id, i))),
+                    )
+                }),
+        )
 }
 
 /// The Output tab's rate mode of an encoder.
@@ -573,6 +591,7 @@ impl MainWindow {
         let header = {
             let (id, can) = picked.as_ref().map_or((0, false), |p| (p.id, p.job.is_some() && !p.running));
             row()
+                .min_h(px(theme::HEIGHT))
                 .child(
                     div()
                         .flex_1()
@@ -583,7 +602,10 @@ impl MainWindow {
                         .text_color(c.dim)
                         .child(picked.as_ref().map_or("No source selected".to_string(), |p| p.name.clone())),
                 )
-                .child(Btn::new("add-track", "Add track...").enabled(can).on_click(act(this, move |t, w, cx| t.browse(Dialog::Track(id), w, cx))))
+                // Extract is for the tracks a source already has
+                .when(o.mode == Mode::Convert, |d| {
+                    d.child(Btn::new("add-track", "Add track...").enabled(can).on_click(act(this, move |t, w, cx| t.browse(Dialog::Track(id), w, cx))))
+                })
                 .when(sources > 1, |d| {
                     d.child(Btn::new("apply-all", "Apply to all").enabled(can).on_click(act(this, |t, _, _| t.apply_to_all())))
                 })
@@ -747,7 +769,7 @@ impl MainWindow {
                     )
                     .when(!choices.is_empty(), |d| {
                         d.child(rate_pick(codec, rate, !running, this)).child(
-                            Dropdown::new("bitrate", "Audio bitrate", numbers, choices.iter().position(|b| *b == o.number(codec)).unwrap_or(0))
+                            Dropdown::new("bitrate", "Audio bitrate", numbers, choices.iter().position(|b| *b == o.number(codec, rate)).unwrap_or(0))
                                 .width(160.)
                                 .enabled(!running)
                                 .on_select(act1(this, move |t, i: usize, _, _| {
@@ -860,13 +882,6 @@ impl MainWindow {
                             .on_select(act1(this, |t, i: usize, _, _| t.options.volume = Volume::ALL[i])),
                     ),
             );
-            // an encoder only some track uses has no rate mode in the Audio row above
-            let others: Vec<AudioCodec> = used.iter().copied().filter(|a| *a != o.audio && !a.rates().is_empty()).collect();
-            if !others.is_empty() {
-                panel = panel.child(others.into_iter().fold(row().child(spacer()), |d, a| {
-                    d.child(cap(if a == AudioCodec::Opus { "Opus mode" } else { "AAC mode" })).child(rate_pick(a, o.rate(a), !running, this))
-                }));
-            }
             for (a, input, name) in
                 [(AudioCodec::Opus, &self.opus_box, "Extra opusenc arguments"), (AudioCodec::Aac, &self.qaac_box, "Extra qaac arguments")]
             {

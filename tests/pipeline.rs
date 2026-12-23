@@ -987,8 +987,8 @@ fn each_audio_track_has_its_own_format() {
     let Some(c) = ctx("own_audio", &["opusenc", "qaac"]) else { return };
     let src = make(&c, "src.mkv", &Spec { second_audio: true, acodec: "ac3", subs: false, ..Default::default() });
     let mut j = job(&c, &src);
-    j.media.tracks[1].audio = Some((AudioCodec::Opus, 128));
-    j.media.tracks[2].audio = Some((AudioCodec::Aac, 192));
+    j.media.tracks[1].audio = Some(AudioPick { codec: AudioCodec::Opus, rate: Some(RateMode::Cbr), number: 128 });
+    j.media.tracks[2].audio = Some(AudioPick { codec: AudioCodec::Aac, rate: Some(RateMode::Vbr), number: 91 });
     for (cont, ext) in [(Container::Mkv, "mkv"), (Container::Mp4, "mp4")] {
         let d = c.dir.join(format!("out-{ext}"));
         let (out, _) = done(run(&c, &j, &opts(VideoCodec::Copy, false, AudioCodec::Copy, cont, &d), &[]));
@@ -1000,11 +1000,33 @@ fn each_audio_track_has_its_own_format() {
 }
 
 #[test]
+fn an_audio_track_uses_its_own_rate_mode() {
+    let Some(c) = ctx("own_rate", &["qaac"]) else { return };
+    // surround, where kb/s grow with the channels and a VBR level does not
+    let src = make(&c, "src.mkv", &Spec { channels: 6, acodec: "ac3", subs: false, ..Default::default() });
+    let mut j = job(&c, &src);
+    let mut size = |name: &str, rate, own| {
+        let d = c.dir.join(format!("out-{name}"));
+        let mut o = opts(VideoCodec::Copy, false, AudioCodec::Aac, Container::Mkv, &d);
+        (o.aac_rate, o.aac_level, o.bitrate) = (rate, 63, 192);
+        j.media.tracks[1].audio = own;
+        std::fs::metadata(done(run(&c, &j, &o, &[])).0).unwrap().len()
+    };
+    let vbr = size("vbr", RateMode::Vbr, None);
+    let cbr = size("cbr", RateMode::Cbr, None);
+    let pick = |rate, number| Some(AudioPick { codec: AudioCodec::Aac, rate: Some(rate), number });
+    let own_cbr = size("own-cbr", RateMode::Vbr, pick(RateMode::Cbr, 192));
+    let own_vbr = size("own-vbr", RateMode::Cbr, pick(RateMode::Vbr, 63));
+    let near = |a: u64, b: u64| a.abs_diff(b) < (cbr - vbr) / 10;
+    assert!(cbr > vbr && near(own_cbr, cbr) && near(own_vbr, vbr), "vbr {vbr}, cbr {cbr}, own {own_vbr} and {own_cbr}");
+}
+
+#[test]
 fn an_audio_track_set_to_copy_keeps_its_codec_under_another_output_format() {
     let Some(c) = ctx("own_audio_copy", &["qaac"]) else { return };
     let src = make(&c, "src.mkv", &Spec { second_audio: true, acodec: "ac3", subs: false, ..Default::default() });
     let mut j = job(&c, &src);
-    j.media.tracks[2].audio = Some((AudioCodec::Copy, 160));
+    j.media.tracks[2].audio = Some(AudioPick { codec: AudioCodec::Copy, rate: None, number: 160 });
     let d = c.dir.join("out");
     let (out, _) = done(run(&c, &j, &opts(VideoCodec::Copy, false, AudioCodec::Aac, Container::Mkv, &d), &[]));
     let m = probe::probe(&c.t, &out).unwrap();

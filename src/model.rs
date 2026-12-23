@@ -67,8 +67,16 @@ pub struct Track {
     pub duration: f64,
     /// Goes to the output.
     pub keep: bool,
-    /// An audio track's own format and number (stereo kb/s or -V level); None: as the options say.
-    pub audio: Option<(AudioCodec, u32)>,
+    /// An audio track's own format; None: as the options say.
+    pub audio: Option<AudioPick>,
+}
+
+/// What an audio track becomes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioPick {
+    pub codec: AudioCodec,
+    pub rate: Option<RateMode>, // None for Copy and FLAC
+    pub number: u32,            // stereo kb/s, or qaac's -V level for AAC in VBR
 }
 
 /// A source as probed.
@@ -323,9 +331,9 @@ impl AudioCodec {
             // the level itself says little to most people
             (AudioCodec::Aac, Some(RateMode::Vbr)) => {
                 let i = AAC_LEVELS.iter().position(|l| *l == n).unwrap_or(0);
-                format!("~{} kb/s stereo", AAC_LEVEL_RATES[i])
+                format!("{} kb/s", AAC_LEVEL_RATES[i])
             }
-            _ => format!("{n} kb/s stereo"),
+            _ => format!("{n} kb/s"),
         }
     }
 }
@@ -689,24 +697,27 @@ impl Options {
         }
     }
 
-    /// The number the Output tab has for a codec.
-    pub fn number(&self, codec: AudioCodec) -> u32 {
-        if codec == AudioCodec::Aac && self.aac_rate == RateMode::Vbr {
+    /// The number the Output tab has for a codec in a mode.
+    pub fn number(&self, codec: AudioCodec, rate: Option<RateMode>) -> u32 {
+        if codec == AudioCodec::Aac && rate == Some(RateMode::Vbr) {
             self.aac_level
         } else {
             self.bitrate
         }
     }
 
-    /// The format and its number for an audio track: its own choice, else the Output tab's. An own number
-    /// that the codec's rate mode does not offer gives way to the Output tab's.
-    pub fn audio_for(&self, t: &Track) -> (AudioCodec, u32) {
-        let (codec, n) = t.audio.unwrap_or((self.audio, self.number(self.audio)));
-        if codec.choices(self.rate(codec)).contains(&n) {
-            (codec, n)
-        } else {
-            (codec, self.number(codec))
-        }
+    /// A codec in a mode, at the same shown kb/s as `number` when the mode offers it, else at the Output tab's.
+    pub fn pick(&self, codec: AudioCodec, rate: Option<RateMode>, number: Option<u32>) -> AudioPick {
+        // levels and bitrates share no value
+        let kbps = |n: u32| AAC_LEVELS.iter().position(|l| *l == n).map_or(n, |i| AAC_LEVEL_RATES[i]);
+        let same = number.and_then(|n| codec.choices(rate).iter().copied().find(|c| kbps(*c) == kbps(n)));
+        let number = same.unwrap_or(self.number(codec, rate));
+        AudioPick { codec, rate, number }
+    }
+
+    /// What an audio track becomes: its own choice, else the Output tab's.
+    pub fn audio_for(&self, t: &Track) -> AudioPick {
+        t.audio.unwrap_or_else(|| self.pick(self.audio, self.rate(self.audio), None))
     }
 
     pub fn vo_mut(&mut self) -> &mut VideoOptions {
@@ -789,17 +800,18 @@ mod tests {
             audio: None,
             keep: true,
         };
-        assert_eq!(o.audio_for(&t), (AudioCodec::Aac, 192));
-        t.audio = Some((AudioCodec::Opus, 96));
-        assert_eq!(o.audio_for(&t), (AudioCodec::Opus, 96));
-        // a number the mode does not offer
-        let v = Options { aac_rate: RateMode::Vbr, ..o };
-        t.audio = Some((AudioCodec::Aac, 96));
-        assert_eq!(v.audio_for(&t), (AudioCodec::Aac, 109));
-        t.audio = Some((AudioCodec::Aac, 91));
-        assert_eq!(v.audio_for(&t), (AudioCodec::Aac, 91));
-        t.audio = None;
-        assert_eq!(v.audio_for(&t), (AudioCodec::Aac, 109));
+        let aac = |rate, number| AudioPick { codec: AudioCodec::Aac, rate: Some(rate), number };
+        assert_eq!(o.audio_for(&t), aac(RateMode::Cvbr, 192));
+        // its own mode, whatever the Output tab's is
+        t.audio = Some(aac(RateMode::Cbr, 96));
+        assert_eq!(o.audio_for(&t), aac(RateMode::Cbr, 96));
+        // the shown bitrate is kept where the mode offers it
+        assert_eq!(o.pick(AudioCodec::Aac, Some(RateMode::Abr), Some(96)), aac(RateMode::Abr, 96));
+        assert_eq!(o.pick(AudioCodec::Aac, Some(RateMode::Vbr), Some(96)), aac(RateMode::Vbr, 109));
+        assert_eq!(o.pick(AudioCodec::Aac, Some(RateMode::Cbr), Some(127)), aac(RateMode::Cbr, 320));
+        assert_eq!(o.pick(AudioCodec::Aac, Some(RateMode::Vbr), Some(320)), aac(RateMode::Vbr, 127));
+        assert_eq!(o.pick(AudioCodec::Aac, Some(RateMode::Cbr), Some(118)), aac(RateMode::Cbr, 192));
+        assert_eq!(o.pick(AudioCodec::Flac, None, Some(96)).rate, None);
     }
 
     #[test]
@@ -808,9 +820,9 @@ mod tests {
         assert_eq!(AudioCodec::Aac.choices(Some(RateMode::Cvbr)), BITRATES);
         assert_eq!(AudioCodec::Aac.choices(Some(RateMode::Vbr)), AAC_LEVELS);
         assert!(AudioCodec::Copy.choices(None).is_empty() && AudioCodec::Flac.choices(None).is_empty());
-        assert_eq!(AudioCodec::Aac.choice_label(Some(RateMode::Abr), 160), "160 kb/s stereo");
-        assert_eq!(AudioCodec::Aac.choice_label(Some(RateMode::Vbr), 127), "~320 kb/s stereo");
-        assert_eq!(AudioCodec::Aac.choice_label(Some(RateMode::Vbr), 109), "~256 kb/s stereo");
+        assert_eq!(AudioCodec::Aac.choice_label(Some(RateMode::Abr), 160), "160 kb/s");
+        assert_eq!(AudioCodec::Aac.choice_label(Some(RateMode::Vbr), 127), "320 kb/s");
+        assert_eq!(AudioCodec::Aac.choice_label(Some(RateMode::Vbr), 109), "256 kb/s");
         assert_eq!((Volume::Gain(3).label(), Volume::Gain(-6).label()), ("+3 dB".to_string(), "-6 dB".to_string()));
     }
 }
