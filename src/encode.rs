@@ -601,15 +601,18 @@ pub fn audio_chain(codec: AudioCodec, channels: u32, stereo: bool, mp4: bool, vo
 }
 
 /// ffmpeg reading one audio track through `af`; the output's arguments follow.
+///
+/// The track is decoded to plain samples first and filtered from there. When it changes its channels or its rate
+/// midway, ffmpeg starts the filters of the first step over: with `af` there, first_pts would pad the start again.
+/// setts only keeps the null output from complaining about sources whose times overlap.
 fn audio_input_args(src: &Path, index: u32, level: &str, af: &str) -> Vec<OsString> {
     let mut a: Vec<OsString> = ["-hide_banner", "-loglevel", level, "-nostdin", "-progress", "pipe:2", "-nostats", "-i"]
         .iter()
         .map(|s| os(s))
         .collect();
     a.push(src.as_os_str().to_owned());
-    for s in ["-map", &format!("0:{index}"), "-vn", "-sn", "-dn", "-af", af] {
-        a.push(os(s));
-    }
+    push(&mut a, &["-map", &format!("0:{index}"), "-c:a", "pcm_f32le", "-bsf:a", "setts=ts=N", "-f", "null", "-"]);
+    push(&mut a, &["-dec", "0:0", "-filter_complex", &format!("[dec:0]{af}[a]"), "-map", "[a]"]);
     a
 }
 
@@ -619,11 +622,13 @@ pub fn audio_decoder_args(src: &Path, index: u32, af: &str) -> Vec<OsString> {
     a
 }
 
-/// FLAC in one step. `changed`: the filters change the samples, which are then kept as 24 bits.
-pub fn flac_args(src: &Path, index: u32, af: &str, changed: bool, out: &str) -> Vec<OsString> {
+/// `exact16`: the samples come out as the 16 bits they are in the source; else as 24 bits.
+pub fn flac_args(src: &Path, index: u32, af: &str, exact16: bool, out: &str) -> Vec<OsString> {
     let mut a = audio_input_args(src, index, "error", af);
     push(&mut a, &["-map_metadata", "-1", "-map_chapters", "-1", "-c:a", "flac", "-compression_level", "8"]);
-    if changed {
+    if exact16 {
+        push(&mut a, &["-sample_fmt", "s16"]);
+    } else {
         push(&mut a, &["-sample_fmt", "s32", "-bits_per_raw_sample", "24"]);
     }
     push(&mut a, &[out]);
@@ -1192,16 +1197,17 @@ mod tests {
             let af = audio_chain(codec, 6, false, true, None, false);
             assert_eq!(
                 strs(&audio_decoder_args(Path::new("s.mkv"), 1, &af)).join(" "),
-                "-hide_banner -loglevel error -nostdin -progress pipe:2 -nostats -i s.mkv -map 0:1 -vn -sn -dn \
-                 -af aresample=async=1:first_pts=0,aformat=channel_layouts=5.1 -c:a pcm_f32le -f wav pipe:1"
+                "-hide_banner -loglevel error -nostdin -progress pipe:2 -nostats -i s.mkv -map 0:1 -c:a pcm_f32le \
+                 -bsf:a setts=ts=N -f null - -dec 0:0 \
+                 -filter_complex [dec:0]aresample=async=1:first_pts=0,aformat=channel_layouts=5.1[a] -map [a] -c:a pcm_f32le -f wav pipe:1"
             );
         }
-        let s = strs(&flac_args(Path::new("s.mkv"), 1, "x", false, "a.flac")).join(" ");
-        assert!(s.ends_with("-af x -map_metadata -1 -map_chapters -1 -c:a flac -compression_level 8 a.flac"), "{s}");
         let s = strs(&flac_args(Path::new("s.mkv"), 1, "x", true, "a.flac")).join(" ");
+        assert!(s.ends_with("[dec:0]x[a] -map [a] -map_metadata -1 -map_chapters -1 -c:a flac -compression_level 8 -sample_fmt s16 a.flac"), "{s}");
+        let s = strs(&flac_args(Path::new("s.mkv"), 1, "x", false, "a.flac")).join(" ");
         assert!(s.ends_with("-compression_level 8 -sample_fmt s32 -bits_per_raw_sample 24 a.flac"), "{s}");
         let s = strs(&peak_args(Path::new("s.mkv"), 1, "x")).join(" ");
-        assert!(s.contains("-loglevel info") && s.ends_with("-af x,aformat=sample_fmts=flt,astats=measure_overall=Peak_level:measure_perchannel=none -f null -"), "{s}");
+        assert!(s.contains("-loglevel info") && s.ends_with("[dec:0]x,aformat=sample_fmts=flt,astats=measure_overall=Peak_level:measure_perchannel=none[a] -map [a] -f null -"), "{s}");
     }
 
     #[test]
@@ -1330,6 +1336,7 @@ mod tests {
             lang: "pt-BR".into(),
             title: String::new(),
             channels: 0,
+            bits16: false,
             default: false,
             forced: false,
             video: None,

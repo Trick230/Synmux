@@ -84,6 +84,7 @@ mod tests {
             lang: lang.into(),
             title: String::new(),
             channels: 0,
+            bits16: false,
             default: false,
             forced: false,
             video: None,
