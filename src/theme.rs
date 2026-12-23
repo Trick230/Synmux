@@ -1,4 +1,4 @@
-// The colours of the window's theme, black on white and white on black, and the title bar's scheme.
+// The colours of the window's theme, black on a near white and white on a near black, the boxes a step lighter, and the title bar's scheme.
 use gpui::{rgb, rgba, App, Global, Rgba, Window, WindowAppearance};
 
 /// The corners of the buttons, boxes and lists.
@@ -35,26 +35,26 @@ impl Colors {
     fn of(dark: bool) -> Colors {
         let c = |d: u32, l: u32| rgb(if dark { d } else { l });
         Colors {
-            window: c(0x000000, 0xffffff),
-            panel_line: c(0x444444, 0xc4c4c4),
-            edit: c(0x000000, 0xffffff),
-            edit_line: c(0x5c5c5c, 0x9e9e9e),
-            ctl: c(0x000000, 0xffffff),
-            ctl_hover: c(0x1a1a1a, 0xf2f2f2),
-            ctl_press: c(0x262626, 0xe6e6e6),
-            ctl_line: c(0x5c5c5c, 0x9e9e9e),
+            window: c(0x0f0f11, 0xf1f1f4),
+            panel_line: c(0x34343a, 0xd2d2d8),
+            edit: c(0x19191c, 0xffffff),
+            edit_line: c(0x45454d, 0xb4b4bc),
+            ctl: c(0x19191c, 0xffffff),
+            ctl_hover: c(0x242428, 0xe6e6ea),
+            ctl_press: c(0x2e2e33, 0xdadadf),
+            ctl_line: c(0x45454d, 0xb4b4bc),
             text: c(0xffffff, 0x000000),
-            dim: c(0xa6a6a6, 0x5c5c5c),
-            disabled: c(0x666666, 0xa0a0a0),
+            dim: c(0xa8a8b0, 0x5a5a62),
+            disabled: c(0x6a6a72, 0x9c9ca4),
             warn: c(0xffb340, 0x9a5200),
             accent: c(0xffffff, 0x000000),
             accent_hover: c(0xd9d9d9, 0x333333),
             accent_press: c(0xb8b8b8, 0x4d4d4d),
             on_accent: c(0x000000, 0xffffff),
-            mark: c(0x8a8a8a, 0x767676),
-            popup: c(0x1c1c1c, 0xffffff),
-            pick: rgba(if dark { 0xffffff2e } else { 0x0000001f }),
-            track: c(0x333333, 0xdadada),
+            mark: c(0x85858e, 0x74747c),
+            popup: c(0x212125, 0xffffff),
+            pick: rgba(if dark { 0xffffff24 } else { 0x0000001f }),
+            track: c(0x34343a, 0xd2d2d8),
         }
     }
 }
@@ -124,7 +124,7 @@ pub fn apply_caption(window: &Window, cx: &App) {
     let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
     let RawWindowHandle::Win32(h) = handle.as_raw() else { return };
     let dark = i32::from(cx.global::<Theme>().dark());
-    let caption: u32 = if dark != 0 { 0x000000 } else { 0xffffff }; // Colors::window
+    let caption: u32 = if dark != 0 { 0x110f0f } else { 0xf4f1f1 }; // Colors::window, as 0x00bbggrr
     // SAFETY: the window's own HWND, a 4-byte BOOL and a 4-byte COLORREF, as the two attributes want.
     unsafe {
         DwmSetWindowAttribute(h.hwnd.get() as _, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &dark as *const i32 as *const _, 4);
@@ -142,10 +142,11 @@ mod tests {
     #[test]
     fn the_colours_are_the_theme_ones() {
         let (d, l) = (Colors::of(true), Colors::of(false));
-        assert_eq!(d.window, rgb(0x000000));
+        assert_eq!(d.window, rgb(0x0f0f11));
         assert_eq!(l.accent, rgb(0x000000));
-        assert_eq!(l.window, d.accent);
-        assert_eq!(d.pick, rgba(0xffffff2e));
+        assert_eq!(l.window, rgb(0xf1f1f4));
+        assert_eq!(l.edit, d.accent);
+        assert_eq!(d.pick, rgba(0xffffff24));
         assert_eq!(l.pick, rgba(0x0000001f));
     }
 }

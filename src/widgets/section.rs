@@ -48,7 +48,7 @@ impl RenderOnce for Section {
                     .flex_col()
                     .gap(px(6.))
                     .py(px(10.))
-                    .when(framed, |d| d.px(px(10.)))
+                    .when(framed, |d| d.px(px(10.)).rounded(px(theme::RADIUS)).bg(c.edit))
                     .when(self.min_height > 0., |d| d.min_h(px(self.min_height)))
                     .children(self.children)
                     // the border is drawn over the padding, like the others: it adds nothing to the size
