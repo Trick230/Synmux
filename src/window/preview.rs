@@ -596,7 +596,7 @@ impl PreviewWindow {
                 window.paint_quad(fill(line, c.track).corner_radii(px(2.)));
                 window.paint_quad(fill(Bounds::new(line.origin, size(line.size.width * at, px(4.))), c.accent).corner_radii(px(2.)));
                 let thumb = Bounds::new(b.origin + point(b.size.width * at - px(5.), b.size.height / 2. - px(8.)), size(px(10.), px(16.)));
-                window.paint_quad(fill(thumb, c.accent).corner_radii(px(4.)));
+                window.paint_quad(fill(thumb, c.accent).corner_radii(px(2.)));
             },
         )
         .size_full();

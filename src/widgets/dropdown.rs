@@ -2,15 +2,17 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    anchored, canvas, deferred, div, point, prelude::*, px, Anchor, App, Bounds, Context, ElementId, FocusHandle,
-    IntoElement, KeyDownEvent, LineCap, LineJoin, MouseButton, PathBuilder, PathStyle, Pixels, Role, ScrollHandle,
-    SharedString, StrokeOptions, Subscription, Window,
+    anchored, canvas, deferred, div, ease_out_quint, point, prelude::*, px, Anchor, Animation, AnimationExt, App, Bounds,
+    Context, ElementId, FocusHandle, IntoElement, KeyDownEvent, LineCap, LineJoin, MouseButton, PathBuilder, PathStyle,
+    Pixels, Role, ScrollHandle, SharedString, StrokeOptions, Subscription, Window,
 };
 
 use super::{keyboard, set_keyboard};
 use crate::theme;
 
 const ROW: f32 = 28.;
+/// How long a list takes to open.
+const OPENING: std::time::Duration = std::time::Duration::from_millis(110);
 
 type OnSelect = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
@@ -148,6 +150,8 @@ impl RenderOnce for Dropdown {
             (c.edit, c.edit, c.edit, c.disabled, c.disabled)
         };
 
+        let fill = super::hover_fill(&ElementId::from(id.clone()), enabled, "dd", hover, down, window, cx);
+
         let choose = {
             let state = state.clone();
             move |i: usize, window: &mut Window, cx: &mut App| {
@@ -216,6 +220,7 @@ impl RenderOnce for Dropdown {
             .aria_label(label)
             .aria_value(shown.clone())
             .aria_expanded(open)
+            .child(fill)
             .child(measure)
             .child(
                 div()
@@ -241,10 +246,7 @@ impl RenderOnce for Dropdown {
             })
             .when(menu && ring, |d| d.child(super::inner_ring(c)));
         if enabled {
-            root = root
-                .group_hover("dd", |s| s.bg(hover))
-                .group_active("dd", |s| s.bg(down))
-                .track_focus(&focus);
+            root = root.track_focus(&focus);
         }
         let (st, choose_key) = (state.clone(), choose.clone());
         if enabled {
@@ -313,7 +315,7 @@ impl RenderOnce for Dropdown {
                     .pl(px(12.))
                     .flex()
                     .items_center()
-                    .rounded(px(5.))
+                    .rounded(px(3.))
                     .whitespace_nowrap()
                     .text_color(c.text)
                     .when(hi == i, |d| d.bg(c.pick))
@@ -362,7 +364,11 @@ impl RenderOnce for Dropdown {
                         .overflow_y_scroll()
                         .track_scroll(&scroll)
                         .children(rows),
-                );
+                )
+                // it opens with a short fade and slide away from the control, and closes at once
+                .with_animation("open", Animation::new(OPENING).with_easing(ease_out_quint()), move |d, t| {
+                    d.opacity(t.clamp(0., 1.)).top(px((1. - t) * if up { 6. } else { -6. }))
+                });
             root = root.child(
                 deferred(anchored().anchor(anchor).attach(b, corner).offset(point(px(0.), px(dy))).snap_to_window_with_margin(px(8.)).child(list))
                     .priority(1),

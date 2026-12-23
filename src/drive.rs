@@ -3,6 +3,7 @@
 // input (Windows keeps a background window from taking the foreground).
 //   wait:MS  key:KEYSTROKE (tab, shift-tab, space, down, ctrl-a ...)  move:X,Y  click:X,Y  wheel:X,Y,DY
 //   text:STRING (typed through the focused text box's input handler; no ";")  dblclick:X,Y
+//   hold:X,Y (button down)  held:X,Y (a move with it down)  release:X,Y
 //   drag:X1,Y1,X2,Y2 (button down, moves, up, with a frame between)  resize:W,H
 //   close (WM_CLOSE to the window, as the title bar's X does; Windows only)
 //   pick:PATH (the answer of the next script dialog, Choose... or Save as script..., which is not opened)
@@ -70,6 +71,18 @@ fn play(name: &str, arg: &str, n: &[f32], window: &mut Window, cx: &mut App) {
             for ev in [moved(p, false), down(p, 1), up(p, 1)] {
                 window.dispatch_event(ev, cx);
             }
+        }
+        "hold" => {
+            let p = at(0);
+            for ev in [moved(p, false), down(p, 1)] {
+                window.dispatch_event(ev, cx);
+            }
+        }
+        "held" => {
+            window.dispatch_event(moved(at(0), true), cx);
+        }
+        "release" => {
+            window.dispatch_event(up(at(0), 1), cx);
         }
         "dblclick" => {
             let p = at(0);

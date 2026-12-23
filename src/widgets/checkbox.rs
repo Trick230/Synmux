@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    canvas, div, point, prelude::*, px, App, ElementId, IntoElement, KeyDownEvent, LineCap, LineJoin, MouseButton,
-    PathBuilder, PathStyle, Role, SharedString, StrokeOptions, Toggled, Window,
+    canvas, div, point, prelude::*, px, AnimationExt, App, ElementId, IntoElement, KeyDownEvent, LineCap, LineJoin,
+    MouseButton, PathBuilder, PathStyle, Role, SharedString, SpringAnimation, StrokeOptions, Toggled, Window,
 };
 
 use super::set_keyboard;
@@ -53,18 +53,13 @@ impl RenderOnce for CheckBox {
         };
         let click = toggle.clone();
 
-        let mark = div().id("mark").size(px(16.)).rounded(px(5.));
-        let mark = if checked {
-            let rest = if enabled { c.accent } else { c.disabled };
-            mark.bg(rest).when(enabled, |d| {
-                d.group_hover("cb", |s| s.bg(c.accent_hover)).group_active("cb", |s| s.bg(c.accent_press))
-            })
-        } else {
-            mark.bg(c.edit)
-                .border_1()
-                .border_color(if enabled { c.mark } else { c.disabled })
-                .when(enabled, |d| d.group_hover("cb", |s| s.bg(c.ctl_hover)).group_active("cb", |s| s.bg(c.ctl_press)))
-        };
+        let mark = div()
+            .id("mark")
+            .relative()
+            .size(px(16.))
+            .rounded(px(3.))
+            .bg(c.edit)
+            .when(enabled, |d| d.group_hover("cb", |s| s.bg(c.ctl_hover)).group_active("cb", |s| s.bg(c.ctl_press)));
         let tick = canvas(
             |_, _, _| (),
             move |b, _, window, _| {
@@ -86,6 +81,19 @@ impl RenderOnce for CheckBox {
         )
         .absolute()
         .size_full();
+
+        // the box's outline is a child: a border of its own would be painted over the filled look
+        let outline = div().absolute().inset_0().rounded(px(3.)).border_1().border_color(if enabled { c.mark } else { c.disabled });
+        // the checked look, over the empty box: it fades in and out
+        let filled = div()
+            .id("filled")
+            .absolute()
+            .inset_0()
+            .rounded(px(3.))
+            .bg(if enabled { c.accent } else { c.disabled })
+            .when(enabled, |d| d.group_hover("cb", |s| s.bg(c.accent_hover)).group_active("cb", |s| s.bg(c.accent_press)))
+            .child(tick)
+            .with_spring("filled-fade", SpringAnimation::new(super::QUICK).to(checked), |d, p| d.opacity(p.0.clamp(0., 1.)));
 
         div()
             .id(id)
@@ -115,7 +123,7 @@ impl RenderOnce for CheckBox {
                         }
                     })
             })
-            .child(div().w(px(24.)).h_full().pl(px(2.)).flex().items_center().child(mark.relative().when(checked, |d| d.child(tick))))
+            .child(div().w(px(24.)).h_full().pl(px(2.)).flex().items_center().child(mark.child(outline).child(filled)))
             .child(div().text_color(if enabled { c.text } else { c.disabled }).whitespace_nowrap().child(label))
             .when(ring, |d| d.child(div().absolute().inset_0().rounded(px(3.)).border_1().border_color(c.text)))
     }
