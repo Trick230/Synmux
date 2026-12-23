@@ -2636,6 +2636,19 @@ fn open_script(tools: &Tools, job: &Job, tmp: &Path, ctl: &Control) -> Result<Ho
     Ok(host)
 }
 
+/// Whether ffmpeg can encode with this encoder here: a few small pictures, thrown away.
+pub fn encoder_works(tools: &Tools, name: &str, ctl: &Control) -> bool {
+    let mut c = tools::command(&tools.ffmpeg);
+    c.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=1280x720:r=24", "-frames:v", "3"]);
+    c.args(["-vf", "format=nv12", "-c:v", name, "-f", "null", "-"]);
+    capture_scoped(ctl, c).is_ok_and(|r| r.code == 0)
+}
+
+/// The AMD and Intel encoders this computer has. It runs programs: not for the UI thread.
+pub fn hardware_encoders(tools: &Tools, ctl: &Control) -> Vec<VideoCodec> {
+    VideoCodec::ALL.into_iter().filter(|c| c.ffmpeg_name().is_some_and(|n| encoder_works(tools, n, ctl))).collect()
+}
+
 /// One picture of a source before and after the filters, on the calling thread. Writes nothing next to the source.
 pub fn preview(tools: &Tools, req: &Request, ctl: &Control) -> Result<Shown, preview::Error> {
     let res = preview_inner(tools, req, ctl);

@@ -340,7 +340,10 @@ impl MainWindow {
         if op.tools() {
             self.filters.tools_note = tools_note(op, ran);
             // also after a failure or a cancel: some tools may have changed
-            self.tools = Tools::find();
+            let before = std::mem::replace(&mut self.tools, Tools::find());
+            if self.tools.ffmpeg != before.ffmpeg {
+                self.find_hardware(cx);
+            }
             self.missing = self.tools.missing();
             self.blocked = !self.tools.missing_required().is_empty();
             if self.show_tools {

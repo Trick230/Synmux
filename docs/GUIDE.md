@@ -136,8 +136,10 @@ encoders.
 
 NVENC runs through NVEncC; AMD (AMF) and Intel (Quick Sync) run through FFmpeg, so their extra
 arguments are FFmpeg options (`-g 48`), not NVEncC ones. The card and its driver decide which formats
-work: AV1 needs a recent card, for NVIDIA an RTX 40 or newer. With no AMD or Intel encoder found, the
-file fails and says so. A bitrate of your own (`-b:v 5M`) replaces the quality number.
+work: AV1 needs a recent card, for NVIDIA an RTX 40 or newer. The app tries
+each AMD and Intel encoder when it starts and lists only those that work. The trial is 8-bit: if HEVC
+is listed but fails on an older card, turn 10-bit off. If the chosen encoder is gone, the file fails and
+says so. A bitrate of your own (`-b:v 5M`) replaces the quality number.
 
 The AMD and Intel encoders have not been run on real hardware yet: only their arguments, the missing
 card and the rest of the job are tested.

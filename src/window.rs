@@ -93,6 +93,8 @@ struct MainWindow {
     missing: Vec<String>,
     /// ffmpeg, mkvmerge or mkvextract is absent: Start stays off.
     blocked: bool,
+    hardware: Vec<VideoCodec>, // the AMD and Intel encoders that work here
+    finding: Option<Task<()>>, // the look for them; a newer one replaces it
     options: Options,
     list: List,
     next_id: u64,
@@ -184,6 +186,8 @@ impl MainWindow {
             missing: tools.missing(),
             blocked: !tools.missing_required().is_empty(),
             tools,
+            hardware: vec![],
+            finding: None,
             options,
             list: Arc::default(),
             next_id: 0,
@@ -205,7 +209,21 @@ impl MainWindow {
             _boxes,
         };
         this.check_script(cx);
+        this.find_hardware(cx);
         this
+    }
+
+    /// Looks for AMD and Intel encoders, off the UI thread: it runs programs.
+    fn find_hardware(&mut self, cx: &mut Context<Self>) {
+        let tools = self.tools.clone();
+        self.finding = Some(cx.spawn(async move |this, cx| {
+            let found = cx.background_executor().spawn(async move { run::hardware_encoders(&tools, &Control::new()) }).await;
+            this.update(cx, |t, cx| {
+                t.hardware = found;
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     fn save(&self) {

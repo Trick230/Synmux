@@ -157,6 +157,24 @@ impl VideoCodec {
         )
     }
 
+    /// ffmpeg's name for the AMD and Intel encoders.
+    pub fn ffmpeg_name(self) -> Option<&'static str> {
+        Some(match self {
+            VideoCodec::AmfAv1 => "av1_amf",
+            VideoCodec::AmfHevc => "hevc_amf",
+            VideoCodec::AmfH264 => "h264_amf",
+            VideoCodec::QsvAv1 => "av1_qsv",
+            VideoCodec::QsvHevc => "hevc_qsv",
+            VideoCodec::QsvH264 => "h264_qsv",
+            _ => return None,
+        })
+    }
+
+    /// The encoders to offer: AMD and Intel ones only where `found` has them. The chosen one always stays.
+    pub fn offered(found: &[VideoCodec], chosen: VideoCodec) -> Vec<VideoCodec> {
+        VideoCodec::ALL.into_iter().filter(|c| !c.ffmpeg_hw() || *c == chosen || found.contains(c)).collect()
+    }
+
     pub fn hardware(self) -> bool {
         self.nvenc() || self.ffmpeg_hw()
     }
@@ -608,7 +626,14 @@ mod tests {
 
     #[test]
     fn the_hardware_encoders_ranges_presets_and_depths() {
+        let known = |c: &VideoCodec| !c.ffmpeg_hw();
+        assert!(VideoCodec::offered(&[], VideoCodec::Copy).iter().all(known));
+        assert_eq!(VideoCodec::offered(&[], VideoCodec::Copy).len(), 7);
+        assert_eq!(VideoCodec::offered(&[], VideoCodec::QsvHevc).last(), Some(&VideoCodec::QsvHevc));
+        let two = VideoCodec::offered(&[VideoCodec::AmfHevc, VideoCodec::AmfH264], VideoCodec::X264);
+        assert_eq!(two[7..], [VideoCodec::AmfHevc, VideoCodec::AmfH264]);
         for c in VideoCodec::ALL {
+            assert_eq!(c.ffmpeg_name().is_some(), c.ffmpeg_hw());
             let d = c.defaults();
             assert_eq!(c.hardware(), c.nvenc() || c.ffmpeg_hw());
             assert!(c.ten_bit_ok() || !d.ten_bit, "{c:?}");

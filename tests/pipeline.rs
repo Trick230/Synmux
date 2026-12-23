@@ -11,7 +11,7 @@ use synmux::engine::Engine;
 use synmux::model::*;
 use synmux::preview::{Request, Shown};
 use synmux::probe;
-use synmux::run::{place, preview, read_script, run_job, write_script, Control};
+use synmux::run::{encoder_works, hardware_encoders, place, preview, read_script, run_job, write_script, Control};
 use synmux::script::Host;
 use synmux::tools::Tools;
 
@@ -434,6 +434,19 @@ fn amf_and_qsv_paths_with_a_software_encoder_in_their_place() {
             no_temp(&out_dir);
         }
     }
+}
+
+#[test]
+fn only_working_encoders_are_found() {
+    let Some(c) = ctx("hardware_found", &[]) else { return };
+    assert!(encoder_works(&c.t, "libx264", &Control::new()));
+    assert!(!encoder_works(&c.t, "no_such_encoder", &Control::new()));
+    let found = hardware_encoders(&c.t, &Control::new());
+    eprintln!("AMD and Intel encoders here: {found:?}");
+    assert!(found.iter().all(|v| v.ffmpeg_hw()));
+    let mut missing = c.t.clone();
+    missing.ffmpeg = c.dir.join("none.exe");
+    assert!(hardware_encoders(&missing, &Control::new()).is_empty());
 }
 
 #[test]
