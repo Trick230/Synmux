@@ -193,8 +193,18 @@ an endless `--keyint`), are always encoded whole. So are the hardware encoders.
 
 ## Audio
 
-Opus uses opusenc and AAC uses qaac. A track already in the chosen format is copied. The bitrate is
-the stereo rate (96, 128, 160, 192, 256 or 320 kb/s) and scales with the channels:
+Opus uses opusenc, AAC uses qaac and FLAC uses FFmpeg. A track already in the chosen format is
+copied, unless Channels or Volume change its sound. Copy never touches the audio.
+
+| Format | Rate modes | Default |
+| --- | --- | --- |
+| Opus | VBR, Constrained VBR, CBR | VBR |
+| AAC | VBR, Constrained VBR, ABR, CBR | Constrained VBR |
+| FLAC | None: 16 and 24-bit sound is kept exactly, anything else becomes 24-bit | |
+
+AAC in VBR takes a quality level, V63 to V127 (V109 by default), and the size depends on the sound.
+Everything else takes a stereo bitrate (96, 128, 160, 192, 256 or 320 kb/s) that scales with the
+channels:
 
 | Channels | Factor | At 160 kb/s |
 | --- | --- | --- |
@@ -204,8 +214,20 @@ the stereo rate (96, 128, 160, 192, 256 or 320 kb/s) and scales with the channel
 | 5 or 6 | 2.5 | 400 |
 | 7 or 8 | 3.25 | 520 |
 
-Audio that starts late is padded with silence, so it stays in sync. More than 8 channels cannot be
-re-encoded.
+In Tracks, a track can have its own format and bitrate or level. The rate mode belongs to the
+encoder, so all its tracks share it.
+
+These are in **More options** and apply to every track that is encoded:
+
+- **Channels**: Stereo mixes tracks with more than two channels down, at a level that cannot clip.
+- **Volume**: Normalize measures the track first, then moves all of it by the same amount so that its
+  peak is at -1 dB; a track that is practically silent stays as it is. A gain goes from -6 to +12 dB,
+  and raising the volume limits the peaks to -1 dB.
+- **Extra arguments**, one box for opusenc and one for qaac. They go after Synmux's own. A rate mode
+  given to qaac here (such as `-V 91`) replaces the chosen one. qaac's ALAC and HE-AAC are not supported.
+
+Audio that starts late is padded with silence, so it stays in sync. Audio with more than 8 channels
+can only be encoded with Channels on Stereo.
 
 ## MKV and MP4
 

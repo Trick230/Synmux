@@ -15,7 +15,7 @@ use crate::encode::{self, EncodedVideo, MuxInput, MuxTrack, Source};
 use crate::engine::{self, Engine};
 use crate::files;
 use crate::filter;
-use crate::model::{AudioCodec, Container, Crop, Filters, Job, Kind, Media, Mode, Options, State, Track, VideoCodec, VideoInfo, VideoOptions};
+use crate::model::{AudioCodec, Container, Crop, Filters, Job, Kind, Media, Mode, Options, RateMode, State, Track, VideoCodec, VideoInfo, VideoOptions, Volume};
 use crate::preview::{self, Picture, Request, Shown};
 use crate::probe::{self, MkAttachment};
 use crate::quality;
@@ -318,6 +318,8 @@ struct Prog {
     dup: u64,
     drop: u64,
     pct: f32,
+    /// The highest peak astats measured, in dB. It prints one each time the sound changes its format.
+    peak: Option<f64>,
     warnings: Vec<String>,
 }
 
@@ -387,6 +389,11 @@ fn handle_line(flavor: Flavor, line: &str, tail: &Mutex<VecDeque<String>>, prog:
                     }
                     return;
                 }
+            }
+            if let Some(v) = encode::parse_peak(line) {
+                let mut p = lock(prog);
+                p.peak = Some(p.peak.map_or(v, |was| was.max(v)));
+                return;
             }
         }
         Flavor::Mkv => {
@@ -1151,10 +1158,7 @@ impl<'a> Runner<'a> {
                 _ => format!("{}: stopped before the end (exit code 1)", p.name),
             }));
         }
-        let size = std::fs::metadata(self.tmp.join(out)).map(|m| m.len()).unwrap_or(0);
-        if size == 0 {
-            return Err(Fail::msg(format!("{} wrote nothing", encp.name)));
-        }
+        self.check_written(out, &encp.name)?;
         let g = lock(&decp.prog);
         let mut frames = g.frames;
         if let (Some(m), Some(p)) = (mid, &midp) {
@@ -1164,14 +1168,40 @@ impl<'a> Runner<'a> {
                 return Err(Fail::msg(format!("The filters lost pictures ({frames} of {expected})")));
             }
         }
-        let short = dur > 0.0 && (dur - g.out_us as f64 / 1e6) > 1.0;
+        self.note_damage(&decp, g.out_us, dur);
+        Ok(Prog { out_us: g.out_us, fps: g.fps, frames, own_frames: false, dup: g.dup, drop: g.drop, pct: g.pct, peak: None, warnings: Vec::new() })
+    }
+
+    fn check_written(&self, out: &str, writer: &str) -> R<()> {
+        let size = std::fs::metadata(self.tmp.join(out)).map(|m| m.len()).unwrap_or(0);
+        if size == 0 {
+            return Err(Fail::msg(format!("{writer} wrote nothing")));
+        }
+        Ok(())
+    }
+
+    /// Notes a source that ended short of `dur` or that its decoder complained about.
+    fn note_damage(&mut self, dec: &Proc, out_us: i64, dur: f64) {
+        let short = dur > 0.0 && (dur - out_us as f64 / 1e6) > 1.0;
         let n = DAMAGED.to_string();
         // the ffmpeg of an .avs also carries what the script prints
-        let said = decp.hosted.is_none() && !lock(&decp.tail).is_empty();
+        // the FLAC encoder warns about layouts that the MKV keeps
+        let said = dec.hosted.is_none() && lock(&dec.tail).iter().any(|l| !l.contains("Channel layout not supported by Flac"));
         if (short || said) && !self.notes.contains(&n) {
             self.notes.push(n);
         }
-        Ok(Prog { out_us: g.out_us, fps: g.fps, frames, own_frames: false, dup: g.dup, drop: g.drop, pct: g.pct, warnings: Vec::new() })
+    }
+
+    /// The gain Normalize needs for what comes out of `af`; None when there is nothing to change.
+    fn measure_gain(&mut self, src: &Path, index: u32, af: &str, dur: f64) -> R<Option<f64>> {
+        let ff = self.tools.ffmpeg.clone();
+        let p = self.run_tool("ffmpeg", &ff, &encode::peak_args(src, index, af), Flavor::Ffmpeg, dur)?;
+        if !p.ok() {
+            return Err(Fail::msg(p.error_line()));
+        }
+        let peak = lock(&p.prog).peak;
+        let peak = peak.ok_or_else(|| Fail::msg("Cannot measure the audio level"))?;
+        Ok(encode::normalize_gain(peak))
     }
 
     /// The borders of the picture, judged by places all over the track.
@@ -1978,7 +2008,7 @@ impl<'a> Runner<'a> {
             let t = &media.tracks[i];
             act[i] = match t.kind {
                 Kind::Video if enc_video => Act::Video,
-                Kind::Audio if !encode::audio_is_target(&t.codec, o.audio_for(t).0) => Act::Audio,
+                Kind::Audio if encode::audio_reencodes(&t.codec, t.channels, o.audio_for(t).0, o.stereo, o.volume) => Act::Audio,
                 _ => Act::Copy,
             };
             if mp4 && act[i] == Act::Copy {
@@ -2042,8 +2072,8 @@ impl<'a> Runner<'a> {
                 }
             }
             for &i in &kept {
-                if act[i] == Act::Audio && encode::layout_for(media.tracks[i].channels).is_none() {
-                    return Err(Fail::msg("Audio with more than 8 channels cannot be re-encoded"));
+                if act[i] == Act::Audio && encode::layout_for(encode::out_channels(media.tracks[i].channels, o.stereo)).is_none() {
+                    return Err(Fail::msg("Audio with more than 8 channels cannot be re-encoded; set Channels to Stereo"));
                 }
             }
         }
@@ -2051,7 +2081,7 @@ impl<'a> Runner<'a> {
         // held for the whole job: its folder cannot be removed meanwhile
         let engine = if o.filters.needs_engine() && act.contains(&Act::Video) { Some(self.load_engine(&o.filters)?) } else { None };
 
-        // stage weights: video 90, each audio 3, the remux steps 1, muxing 3, MP4 2
+        // stage weights: video 90, each audio 3 (and 1 to measure it), the remux steps 1, muxing 3, MP4 2
         let n_video = kept.iter().filter(|&&i| act[i] == Act::Video).count();
         let n_audio = kept.iter().filter(|&&i| act[i] == Act::Audio).count();
         let copied: Vec<usize> = kept.iter().copied().filter(|&i| act[i] == Act::Copy).collect();
@@ -2105,7 +2135,12 @@ impl<'a> Runner<'a> {
                     w.push(left);
                     ways.push((scan, skip));
                 }
-                Act::Audio => w.push(3.0),
+                Act::Audio => {
+                    if o.volume == Volume::Normalize {
+                        w.push(1.0);
+                    }
+                    w.push(3.0);
+                }
                 _ => {}
             }
         }
@@ -2276,19 +2311,44 @@ impl<'a> Runner<'a> {
                 }
                 Act::Audio => {
                     an += 1;
-                    let (codec, kb) = o.audio_for(&t);
+                    let (codec, number) = o.audio_for(&t);
                     let ext = encode::audio_ext(codec);
                     let name = format!("a{}.{ext}", an - 1);
-                    let dec = encode::audio_decoder_args(&src, t.index, t.channels);
-                    let kbps = encode::audio_bitrate(kb, t.channels, codec);
-                    let (exe, enc) = if codec == AudioCodec::Opus {
-                        (tl.opusenc.clone(), encode::opus_args(kbps, &name))
-                    } else {
-                        (tl.qaac.clone(), encode::qaac_args(kbps, &name))
-                    };
-                    self.begin(&if n_audio > 1 { format!("Audio {an}/{n_audio}") } else { "Audio".to_string() });
                     let dur = if t.duration > 0.0 { t.duration } else { media.duration };
-                    self.pipeline((&tl.ffmpeg, dec), None, (&exe, enc), &name, dur)?;
+                    let count = if n_audio > 1 { format!(" {an}/{n_audio}") } else { String::new() };
+                    let (gain, limit) = match o.volume {
+                        Volume::Original => (None, false),
+                        Volume::Gain(db) => (Some(db as f64), db > 0),
+                        Volume::Normalize => {
+                            self.begin(&format!("Measuring audio{count}"));
+                            let af = encode::audio_chain(codec, t.channels, o.stereo, mp4, None, false);
+                            (self.measure_gain(&src, t.index, &af, dur)?, false)
+                        }
+                    };
+                    let af = encode::audio_chain(codec, t.channels, o.stereo, mp4, gain, limit);
+                    let channels = encode::out_channels(t.channels, o.stereo);
+                    self.begin(&format!("Audio{count}"));
+                    if codec == AudioCodec::Flac {
+                        let args = encode::flac_args(&src, t.index, &af, gain.is_some() || channels != t.channels, &name);
+                        let p = self.run_tool("ffmpeg", &tl.ffmpeg, &args, Flavor::Ffmpeg, dur)?;
+                        if !p.ok() {
+                            return Err(Fail::msg(p.error_line()));
+                        }
+                        self.check_written(&name, &p.name)?;
+                        let out_us = lock(&p.prog).out_us;
+                        self.note_damage(&p, out_us, dur);
+                    } else {
+                        let dec = encode::audio_decoder_args(&src, t.index, &af);
+                        let kbps = encode::audio_bitrate(number, channels, codec);
+                        let (exe, enc) = if codec == AudioCodec::Opus {
+                            (tl.opusenc.clone(), encode::opus_args(o.opus_rate, kbps, &o.opus_extra, &name))
+                        } else {
+                            // a -V level does not scale with the channels
+                            let n = if o.aac_rate == RateMode::Vbr { number } else { kbps };
+                            (tl.qaac.clone(), encode::qaac_args(o.aac_rate, n, &o.qaac_extra, &name))
+                        };
+                        self.pipeline((&tl.ffmpeg, dec), None, (&exe, enc), &name, dur)?;
+                    }
                     enc_files.push((i, name, None));
                 }
                 _ => {}
@@ -2735,6 +2795,16 @@ mod tests {
         s.restart();
         assert!((s.overall(0.0) - 0.1).abs() < 1e-5);
         assert!((s.overall(0.5) - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_highest_measured_peak_counts() {
+        let (tail, prog) = (Mutex::new(VecDeque::new()), Mutex::new(Prog::default()));
+        for l in ["[Parsed_astats_2 @ 0] Peak level dB: -3.9", "[Parsed_astats_2 @ 1] Peak level dB: -37.6", "[Parsed_astats_2 @ 2] Peak level dB: -inf"] {
+            handle_line(Flavor::Ffmpeg, l, &tail, &prog);
+        }
+        assert_eq!(lock(&prog).peak, Some(-3.9));
+        assert!(lock(&tail).is_empty());
     }
 
     #[test]

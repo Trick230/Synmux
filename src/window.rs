@@ -130,6 +130,8 @@ struct MainWindow {
     list_focus: FocusHandle,
     out_box: Entity<TextBox>,
     extra_box: Entity<TextBox>,
+    opus_box: Entity<TextBox>,
+    qaac_box: Entity<TextBox>,
     _appearance: Subscription,
     _focus_lost: Subscription,
     _boxes: Vec<Subscription>,
@@ -170,6 +172,10 @@ impl MainWindow {
         out_box.update(cx, |t, cx| t.set_text(&options.out_dir, window, cx));
         let extra_box = cx.new(|cx| TextBox::new(window, cx));
         extra_box.update(cx, |t, cx| t.set_text(&options.vo().extra, window, cx));
+        let opus_box = cx.new(|cx| TextBox::new(window, cx));
+        opus_box.update(cx, |t, cx| t.set_text(&options.opus_extra, window, cx));
+        let qaac_box = cx.new(|cx| TextBox::new(window, cx));
+        qaac_box.update(cx, |t, cx| t.set_text(&options.qaac_extra, window, cx));
         let _boxes = vec![
             cx.subscribe_in(&out_box, window, |this, b, ev: &TextBoxEvent, _, cx| {
                 if matches!(ev, TextBoxEvent::Changed) {
@@ -180,6 +186,18 @@ impl MainWindow {
             cx.subscribe_in(&extra_box, window, |this, b, ev: &TextBoxEvent, _, cx| {
                 if matches!(ev, TextBoxEvent::Changed) {
                     this.options.vo_mut().extra = b.read(cx).text().to_string();
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&opus_box, window, |this, b, ev: &TextBoxEvent, _, cx| {
+                if matches!(ev, TextBoxEvent::Changed) {
+                    this.options.opus_extra = b.read(cx).text().to_string();
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&qaac_box, window, |this, b, ev: &TextBoxEvent, _, cx| {
+                if matches!(ev, TextBoxEvent::Changed) {
+                    this.options.qaac_extra = b.read(cx).text().to_string();
                     cx.notify();
                 }
             }),
@@ -220,6 +238,8 @@ impl MainWindow {
             list_focus,
             out_box,
             extra_box,
+            opus_box,
+            qaac_box,
             _appearance,
             _focus_lost,
             _boxes,

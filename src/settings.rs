@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 
 use synmux::model::{
-    Aa, AudioCodec, Container, Content, Crop, Deband, Deint, Denoise, Field, Filters, Kernel, Mode, Options, Strength, VideoCodec, BITRATES, CROP_MAX,
-    HEIGHTS,
+    Aa, AudioCodec, Container, Content, Crop, Deband, Deint, Denoise, Field, Filters, Kernel, Mode, Options, RateMode, Strength, VideoCodec, Volume,
+    AAC_LEVELS, BITRATES, CROP_MAX, HEIGHTS,
 };
 
 const CODECS: [(VideoCodec, &str); 13] = [
@@ -36,6 +36,8 @@ const AAS: [(Aa, &str); 3] = [(Aa::Off, "off"), (Aa::Nnedi3, "nnedi3"), (Aa::Eed
 const KERNELS: [(Kernel, &str); 3] = [(Kernel::Neutral, "neutral"), (Kernel::Soft, "soft"), (Kernel::Sharp, "sharp")];
 const DEBANDS: [(Deband, &str); 3] = [(Deband::Off, "off"), (Deband::F3k, "f3k"), (Deband::Placebo, "placebo")];
 
+const RATES: [(RateMode, &str); 4] = [(RateMode::Vbr, "vbr"), (RateMode::Cvbr, "cvbr"), (RateMode::Abr, "abr"), (RateMode::Cbr, "cbr")];
+
 fn name<T: PartialEq>(all: &[(T, &'static str)], v: T) -> &'static str {
     all.iter().find(|(x, _)| *x == v).map_or("", |(_, k)| *k)
 }
@@ -57,6 +59,15 @@ fn flag(v: &str, to: &mut bool) {
 fn number(v: &str, to: &mut u32) {
     if let Ok(n) = v.parse() {
         *to = n;
+    }
+}
+
+/// A rate mode the codec does not offer is ignored.
+fn set_rate(codec: AudioCodec, v: &str, to: &mut RateMode) {
+    let mut r = *to;
+    set(&RATES, v, &mut r);
+    if codec.rates().contains(&r) {
+        *to = r;
     }
 }
 
@@ -114,8 +125,20 @@ pub fn render(o: &Options) -> String {
         AudioCodec::Copy => "copy",
         AudioCodec::Opus => "opus",
         AudioCodec::Aac => "aac",
+        AudioCodec::Flac => "flac",
     });
     put("bitrate", &o.bitrate.to_string());
+    put("opus.rate", name(&RATES, o.opus_rate));
+    put("aac.rate", name(&RATES, o.aac_rate));
+    put("aac_level", &o.aac_level.to_string());
+    put("audio_stereo", if o.stereo { "1" } else { "0" });
+    put("volume", &match o.volume {
+        Volume::Original => "original".to_string(),
+        Volume::Normalize => "normalize".to_string(),
+        Volume::Gain(db) => format!("{db:+}"),
+    });
+    put("opus.extra", &o.opus_extra);
+    put("qaac.extra", &o.qaac_extra);
     put("container", if o.container == Container::Mp4 { "mp4" } else { "mkv" });
     put("out_dir", &o.out_dir);
     put("content", CONTENTS.iter().find(|(c, _)| *c == o.content).map_or("anime", |(_, k)| *k));
@@ -170,8 +193,28 @@ pub fn parse(text: &str) -> Options {
                 "copy" => o.audio = AudioCodec::Copy,
                 "opus" => o.audio = AudioCodec::Opus,
                 "aac" => o.audio = AudioCodec::Aac,
+                "flac" => o.audio = AudioCodec::Flac,
                 _ => {}
             },
+            "opus.rate" => set_rate(AudioCodec::Opus, v, &mut o.opus_rate),
+            "aac.rate" => set_rate(AudioCodec::Aac, v, &mut o.aac_rate),
+            "aac_level" => {
+                if let Some(n) = v.parse().ok().filter(|n| AAC_LEVELS.contains(n)) {
+                    o.aac_level = n;
+                }
+            }
+            "audio_stereo" => flag(v, &mut o.stereo),
+            "volume" => match v {
+                "original" => o.volume = Volume::Original,
+                "normalize" => o.volume = Volume::Normalize,
+                _ => {
+                    if let Some(g) = v.parse().ok().map(Volume::Gain).filter(|g| Volume::ALL.contains(g)) {
+                        o.volume = g;
+                    }
+                }
+            },
+            "opus.extra" => o.opus_extra = v.to_string(),
+            "qaac.extra" => o.qaac_extra = v.to_string(),
             "bitrate" => {
                 if let Some(b) = v.parse().ok().filter(|b| BITRATES.contains(b)) {
                     o.bitrate = b;
@@ -265,6 +308,13 @@ mod tests {
     fn the_options_survive_a_round_trip() {
         let mut o = Options { mode: Mode::Extract, video: VideoCodec::X265, audio: AudioCodec::Opus, ..Options::default() };
         o.bitrate = 256;
+        o.opus_rate = RateMode::Cbr;
+        o.aac_rate = RateMode::Abr;
+        o.aac_level = 91;
+        o.stereo = true;
+        o.volume = Volume::Gain(-3);
+        o.opus_extra = "--framesize 40".into();
+        o.qaac_extra = "--tvbr=91".into();
         o.container = Container::Mp4;
         o.out_dir = "D:\\Out dir".into();
         o.content = Content::Grain;
@@ -295,6 +345,12 @@ mod tests {
             script_text: None,
         };
         assert_eq!(parse(&render(&o)), o);
+        for (audio, rate, volume) in [(AudioCodec::Aac, RateMode::Vbr, Volume::Normalize), (AudioCodec::Flac, RateMode::Cvbr, Volume::Gain(12))] {
+            (o.audio, o.opus_rate, o.aac_rate, o.volume) = (audio, rate, rate, volume);
+            assert_eq!(parse(&render(&o)), o);
+        }
+        // opusenc has no ABR
+        assert_eq!(parse("opus.rate=abr\naac.rate=x\naac_level=110\nvolume=+4\naudio_stereo=yes"), Options::default());
     }
 
     #[test]

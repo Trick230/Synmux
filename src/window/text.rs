@@ -1,5 +1,5 @@
 // The texts the list and the track boxes show, made from the model: no GUI code in here.
-use synmux::model::{Aa, AudioCodec, Container, Crop, Deband, Deint, Denoise, Filters, Kind, Media, Mode, Options, State, Track, VideoCodec};
+use synmux::model::{Aa, AudioCodec, Container, Crop, Deband, Deint, Denoise, Filters, Kind, Media, Mode, Options, State, Track, VideoCodec, Volume};
 
 /// 3:12 or 1:03:12.
 pub fn clock(seconds: u64) -> String {
@@ -179,6 +179,40 @@ pub fn in_use(f: &Filters) -> Vec<&'static str> {
     .collect()
 }
 
+/// What is set behind the closed "More options" button. `used`: the codecs some audio is re-encoded to.
+pub fn more_set(o: &Options, used: &[AudioCodec]) -> Vec<String> {
+    let mut set = Vec::new();
+    if o.video != VideoCodec::Copy {
+        let vo = o.vo();
+        let presets = o.video.presets();
+        set.push(o.content.label().to_string());
+        set.extend(presets.get(vo.preset.min(presets.len().saturating_sub(1))).map(|p| p.to_string()));
+        if vo.ten_bit {
+            set.push("10-bit".to_string());
+        }
+        if !vo.extra.trim().is_empty() {
+            set.push("extra arguments".to_string());
+        }
+    }
+    if !used.is_empty() {
+        if o.stereo {
+            set.push("Stereo".to_string());
+        }
+        if o.volume != Volume::Original {
+            set.push(o.volume.label());
+        }
+        let extra = |c: &AudioCodec| match c {
+            AudioCodec::Opus => !o.opus_extra.trim().is_empty(),
+            AudioCodec::Aac => !o.qaac_extra.trim().is_empty(),
+            AudioCodec::Copy | AudioCodec::Flac => false,
+        };
+        if used.iter().any(extra) {
+            set.push("extra audio arguments".to_string());
+        }
+    }
+    set
+}
+
 /// The footer's line when there are sources and nothing else to say: what Start would do.
 pub fn ready(files: usize, o: &Options, own_audio: bool) -> String {
     let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
@@ -305,6 +339,19 @@ mod tests {
         assert_eq!(ready(1, &o, false), "1 file · HEVC (x265), Copy, MP4 · 2 filters");
         o.mode = Mode::Extract;
         assert_eq!(ready(3, &o, false), "3 files · the chosen tracks are extracted");
+    }
+
+    #[test]
+    fn what_is_set_behind_more_options() {
+        let mut o = Options { video: VideoCodec::X265, opus_extra: "--framesize 40".into(), ..Options::default() };
+        assert_eq!(more_set(&o, &[]), ["Anime", "slower", "10-bit"]);
+        o.video = VideoCodec::Copy;
+        o.stereo = true;
+        o.volume = Volume::Gain(3);
+        assert!(more_set(&o, &[]).is_empty());
+        assert_eq!(more_set(&o, &[AudioCodec::Aac]), ["Stereo", "+3 dB"]);
+        o.volume = Volume::Normalize;
+        assert_eq!(more_set(&o, &[AudioCodec::Aac, AudioCodec::Opus]), ["Stereo", "Normalize", "extra audio arguments"]);
     }
 
     #[test]
