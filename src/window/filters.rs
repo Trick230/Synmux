@@ -9,7 +9,7 @@ use gpui::{Context, Task};
 use synmux::engine::{self, Engine, Error, Outcome};
 use synmux::run::{self, Control};
 use synmux::tools::Tools;
-use synmux::updates::{self, Kind, Report, Target, Tool};
+use synmux::updates::{self, Kind, Report, Status, Target, Tool};
 
 use super::{Dialog, Done, MainWindow, RunHandle, Slot};
 
@@ -38,10 +38,16 @@ pub struct Installed {
     pub version: String,
     pub gpu: bool,
     pub previous: bool,
+    pub status: Status,
+    /// When the last check was; 0: never.
+    pub asked: u64,
 }
 
 fn installed(tools: &Tools) -> Option<Installed> {
-    Engine::find(tools).map(|e| Installed { version: e.version, gpu: e.gpu, previous: engine::has_previous(tools) })
+    Engine::find(tools).map(|e| {
+        let (status, asked) = engine::status(tools);
+        Installed { version: e.version, gpu: e.gpu, previous: engine::has_previous(tools), status, asked }
+    })
 }
 
 /// What an operation returned.
@@ -176,6 +182,45 @@ fn tools_note(op: Op, end: Option<&Ran>) -> Option<(String, bool)> {
         _ => ("Could not check for updates".to_string(), false),
     };
     Some((text, warn))
+}
+
+/// The days since a check, after the first.
+fn age(asked: u64, now: u64) -> String {
+    match now.saturating_sub(asked) / 86_400 {
+        0 => String::new(),
+        1 => " \u{00b7} checked 1 day ago".to_string(),
+        n => format!(" \u{00b7} checked {n} days ago"),
+    }
+}
+
+/// What a row says about its version.
+pub(super) fn status_text(status: &Status, asked: u64, now: u64) -> String {
+    match status {
+        Status::Unknown => "Not checked yet".to_string(),
+        Status::Current => format!("Up to date{}", age(asked, now)),
+        Status::Newer(v) => format!("{v} available"),
+        Status::Skipped(v) if v.is_empty() => "Newer version skipped".to_string(),
+        Status::Skipped(v) => format!("{v} skipped"),
+    }
+}
+
+/// One line for all that is installed, and whether to highlight it. None: nothing is.
+pub(super) fn summary<'a>(all: impl IntoIterator<Item = (&'a Status, u64)>, now: u64) -> Option<(String, bool)> {
+    let (all, asked): (Vec<&Status>, Vec<u64>) = all.into_iter().unzip();
+    let age = age(asked.into_iter().min().unwrap_or(0), now);
+    let newer = all.iter().filter(|s| matches!(s, Status::Newer(_))).count();
+    let skipped = all.iter().filter(|s| matches!(s, Status::Skipped(_))).count();
+    let unknown = all.iter().filter(|s| matches!(s, Status::Unknown)).count();
+    let text = match newer {
+        _ if all.is_empty() => return None,
+        1 => "1 update available".to_string(),
+        2.. => format!("{newer} updates available"),
+        0 if unknown == all.len() => "Not checked yet".to_string(),
+        0 if unknown > 0 => format!("{unknown} not checked yet"),
+        0 if skipped > 0 => format!("Up to date, {skipped} skipped{age}"),
+        0 => format!("Everything is up to date{age}"),
+    };
+    Some((text, newer > 0))
 }
 
 impl MainWindow {
@@ -346,9 +391,7 @@ impl MainWindow {
             }
             self.missing = self.tools.missing();
             self.blocked = !self.tools.missing_required().is_empty();
-            if self.show_tools {
-                self.read_tools(cx);
-            }
+            self.read_tools(cx);
         } else {
             let ran = ran.and_then(|r| match r {
                 Ran::Engine(r) => Some(r),
@@ -385,6 +428,36 @@ mod tests {
         assert_eq!(text(Op::Install, &Ok(Outcome::Busy)).0, "Another Synmux window is updating");
         assert_eq!(note(Op::Install, Some(&Err(Error::Cancelled))), None);
         assert!(note(Op::Install, None).unwrap().1);
+    }
+
+    #[test]
+    fn a_row_says_its_state_and_the_days_since_the_check() {
+        let day = 86_400;
+        let text = |s: Status, ago| status_text(&s, 10 * day, 10 * day + ago);
+        assert_eq!(text(Status::Unknown, 0), "Not checked yet");
+        assert_eq!(text(Status::Current, day - 1), "Up to date");
+        assert_eq!(text(Status::Current, day), "Up to date \u{00b7} checked 1 day ago");
+        assert_eq!(text(Status::Current, 2 * day), "Up to date \u{00b7} checked 2 days ago");
+        assert_eq!(status_text(&Status::Current, day, 0), "Up to date");
+        assert_eq!(text(Status::Newer("2".into()), 0), "2 available");
+        assert_eq!(text(Status::Skipped("2".into()), 0), "2 skipped");
+        assert_eq!(text(Status::Skipped(String::new()), 0), "Newer version skipped");
+    }
+
+    #[test]
+    fn the_summary_puts_updates_first_then_unknown_then_skipped() {
+        let (unknown, current) = (Status::Unknown, Status::Current);
+        let (newer, skipped) = (Status::Newer("2".into()), Status::Skipped("2".into()));
+        let text = |all: &[&Status]| summary(all.iter().map(|s| (*s, 90_000)), 90_000);
+        assert_eq!(text(&[]), None);
+        assert_eq!(text(&[&newer, &unknown]), Some(("1 update available".into(), true)));
+        assert_eq!(text(&[&newer, &current, &newer]), Some(("2 updates available".into(), true)));
+        assert_eq!(text(&[&unknown, &unknown]), Some(("Not checked yet".into(), false)));
+        assert_eq!(text(&[&unknown, &skipped]), Some(("1 not checked yet".into(), false)));
+        assert_eq!(text(&[&current, &skipped]), Some(("Up to date, 1 skipped".into(), false)));
+        assert_eq!(text(&[&current]), Some(("Everything is up to date".into(), false)));
+        let old = summary([(&current, 200_000), (&current, 90_000)], 200_000).unwrap().0;
+        assert_eq!(old, "Everything is up to date \u{00b7} checked 1 day ago");
     }
 
     #[test]

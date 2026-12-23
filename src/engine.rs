@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::run::{Control, Fail};
 use crate::tools::{self, Tools};
+use crate::updates::Status;
 
 const REQUIREMENTS: &[&str] = &[
     "vapoursynth>=82",
@@ -419,7 +420,8 @@ pub(crate) fn id_of(t: u64) -> String {
     format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-pub(crate) fn now() -> u64 {
+#[doc(hidden)]
+pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -441,6 +443,8 @@ struct State {
     checked: u64,
     skip: String,
     retry_after: u64,
+    /// The newest engine the last completed check saw is skipped or was left.
+    skipped: bool,
 }
 
 impl State {
@@ -448,13 +452,16 @@ impl State {
         let s = |k| value(text, k).unwrap_or_default().to_string();
         let id = |k| Some(s(k)).filter(|v| is_id(v)).unwrap_or_default();
         let n = |k| s(k).parse().unwrap_or(0);
-        State { current: id("current"), previous: id("previous"), checked: n("checked"), skip: s("skip"), retry_after: n("retry_after") }
+        let skip = s("skip");
+        // missing in an older state
+        let skipped = value(text, "skipped").map_or(!skip.is_empty(), |v| v == "1");
+        State { current: id("current"), previous: id("previous"), checked: n("checked"), skip, retry_after: n("retry_after"), skipped }
     }
 
     fn text(&self) -> String {
         format!(
-            "current={}\nprevious={}\nchecked={}\nskip={}\nretry_after={}\n",
-            self.current, self.previous, self.checked, self.skip, self.retry_after
+            "current={}\nprevious={}\nchecked={}\nskip={}\nretry_after={}\nskipped={}\n",
+            self.current, self.previous, self.checked, self.skip, self.retry_after, u8::from(self.skipped)
         )
     }
 }
@@ -1043,6 +1050,7 @@ impl Op<'_> {
             if same && !broken {
                 if self.healthy(&e.dir)? {
                     state.checked = now();
+                    state.skipped = false;
                     write_state(&self.root, &state)?;
                     return Ok(Outcome::UpToDate);
                 }
@@ -1051,6 +1059,7 @@ impl Op<'_> {
         }
         if kind == Kind::Check && digest == state.skip {
             state.checked = now();
+            state.skipped = true;
             write_state(&self.root, &state)?;
             return Ok(Outcome::Skipped);
         }
@@ -1067,6 +1076,7 @@ impl Op<'_> {
             Err(Verdict::Other(Error::Cancelled)) => return Err(Error::Cancelled),
             Err(e) => {
                 state.retry_after = now() + 7 * DAY;
+                state.skipped = true;
                 let why = match e {
                     Verdict::Reported(why) => {
                         state.skip = digest;
@@ -1099,6 +1109,7 @@ impl Op<'_> {
             state.current = self.dir.file_name().and_then(OsStr::to_str).unwrap_or_default().to_string();
             state.checked = now();
             state.retry_after = 0;
+            state.skipped = false;
             if state.skip == digest {
                 state.skip.clear();
             }
@@ -1106,7 +1117,7 @@ impl Op<'_> {
         })();
         if let Err(e) = finished {
             // the first error is the one to report
-            let _ = write_state(&self.root, &State { retry_after: now() + 7 * DAY, ..before });
+            let _ = write_state(&self.root, &State { retry_after: now() + 7 * DAY, skipped: true, ..before });
             return Err(e);
         }
         new.1 = true;
@@ -1176,9 +1187,25 @@ pub fn rollback_with(steps: &dyn Steps, tools: &Tools) -> Result<(), String> {
     let left = root.join(&state.current);
     if let (Ok(lock), Ok(marker)) = (std::fs::read_to_string(left.join("lock.txt")), std::fs::read_to_string(left.join(MARKER))) {
         state.skip = digest(&lock, value(&marker, "python").unwrap_or_default());
+        state.skipped = true;
+    }
+    if state.previous > state.current {
+        // forward again: only a new check can tell
+        state.checked = 0;
     }
     std::mem::swap(&mut state.current, &mut state.previous);
     write_state(&root, &state).map_err(|e| e.to_string())
+}
+
+/// What the last completed check said, and when (0: never). Reads the state only.
+pub fn status(tools: &Tools) -> (Status, u64) {
+    match read_state(&root(tools)) {
+        Ok((s, false)) if s.checked > 0 => {
+            let status = if s.skipped { Status::Skipped(String::new()) } else { Status::Current };
+            (status, s.checked)
+        }
+        _ => (Status::Unknown, 0),
+    }
 }
 
 // ---------- Win32 ----------
@@ -1364,7 +1391,7 @@ mod tests {
         for bad in ["", "..", "20260101-00000", "20260101_000000", "20260101-000000.del", "..\\..\\x-000000"] {
             assert!(!is_id(bad), "{bad}");
         }
-        let s = State { current: A.into(), previous: B.into(), checked: 7, skip: "d".into(), retry_after: 9 };
+        let s = State { current: A.into(), previous: B.into(), checked: 7, skip: "d".into(), retry_after: 9, skipped: true };
         assert_eq!(State::parse(&s.text()), s);
         assert_eq!(State::parse("current=../x\nprevious=C:\\y\nchecked=z"), State::default());
         let root = dir("state");
