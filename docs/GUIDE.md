@@ -540,7 +540,7 @@ MKVToolNix comes from [mkvtoolnix.download](https://mkvtoolnix.download).
 **Installing**
 
 - Each download's SHA-256 is checked against the published one. MKVToolNix's signature is checked too.
-- The archive is unpacked into a new folder inside `updates`, and must pass a self-test with the
+- The archive is unpacked into a new folder inside the tool's folder, and must pass a self-test with the
   app's own arguments. Then it is used.
 - If the self-test fails, the version in use stays. The automatic check waits 7 days and does not
   try that version again.
@@ -551,7 +551,8 @@ MKVToolNix comes from [mkvtoolnix.download](https://mkvtoolnix.download).
 
 **Your files**
 
-- Your own files are never changed or deleted. Updates live in `updates` inside the tools folder.
+- Your own files are never changed or deleted. Updates live beside your own file, in the tool's folder.
+  The older layout, with an `updates` folder, still works.
 - An FFmpeg of your own must be version 7.1 or newer: encoding audio needs it.
 - A file you put in the tools folder by hand is used. If it reports an older version than the
   update, the next check puts the update back.

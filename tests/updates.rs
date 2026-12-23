@@ -20,14 +20,14 @@ const DAY: u64 = 86_400;
 /// Tool, repository, folder of the user's own file, its programs.
 const TOOLS: [(Tool, &str, &str, &[&str]); 11] = [
     (Tool::Ffmpeg, "FFmpeg-Builds/FFmpeg-Builds", "ffmpeg", &["ffmpeg.exe"]),
-    (Tool::Mkvtoolnix, "", "mkvtools", &["mkvmerge.exe", "mkvextract.exe"]),
-    (Tool::X264, "Patman86/x264-Mod-by-Patman", "Video/x264", &["x264.exe"]),
-    (Tool::X265, "Patman86/x265-Mod-by-Patman", "Video/x265", &["x265.exe"]),
-    (Tool::SvtAv1, "5fish/SVT-AV1", "Video/Av1", &["SvtAv1EncApp.exe"]),
-    (Tool::Nvencc, "rigaya/NVEnc", "Video/NVEncC", &["NVEncC64.exe"]),
-    (Tool::Vceencc, "rigaya/VCEEnc", "Video/VCEEncC", &["VCEEncC64.exe"]),
-    (Tool::Qsvencc, "rigaya/QSVEnc", "Video/QSVEncC", &["QSVEncC64.exe"]),
-    (Tool::Qaac, "nu774/qaac", "Audio/qaac", &["qaac64.exe"]),
+    (Tool::Mkvtoolnix, "", "mkvtoolnix", &["mkvmerge.exe", "mkvextract.exe"]),
+    (Tool::X264, "Patman86/x264-Mod-by-Patman", "x264", &["x264.exe"]),
+    (Tool::X265, "Patman86/x265-Mod-by-Patman", "x265", &["x265.exe"]),
+    (Tool::SvtAv1, "5fish/SVT-AV1", "svtav1", &["SvtAv1EncApp.exe"]),
+    (Tool::Nvencc, "rigaya/NVEnc", "nvencc", &["NVEncC64.exe"]),
+    (Tool::Vceencc, "rigaya/VCEEnc", "vceencc", &["VCEEncC64.exe"]),
+    (Tool::Qsvencc, "rigaya/QSVEnc", "qsvencc", &["QSVEncC64.exe"]),
+    (Tool::Qaac, "nu774/qaac", "qaac", &["qaac64.exe"]),
     (Tool::Avisynth, "AviSynth/AviSynthPlus", "avisynth", &["AviSynth.dll"]),
     (Tool::Bestsource, "vapoursynth/bestsource", "bestsource", &["BestSource.dll"]),
 ];
@@ -356,7 +356,8 @@ impl Steps for Fake {
             _ => None,
         };
         if let Some(line) = version {
-            if cmd.get_program().to_string_lossy().contains("updates") && cwd.ends_with("tmp") {
+            let new = Path::new(cmd.get_program()).parent().is_some_and(|p| p.ends_with("bin"));
+            if new && cwd.ends_with("tmp") {
                 self.cancel_at(At::Version, ctl)?;
             }
             if content.starts_with('!') {
@@ -480,6 +481,21 @@ fn new_folder(name: &str) -> PathBuf {
     dir
 }
 
+/// The version folders in `dir`, those being removed too.
+fn ids(dir: &Path) -> Vec<String> {
+    let id = |n: &str| n.len() == 15 && n.bytes().enumerate().all(|(i, b)| if i == 8 { b == b'-' } else { b.is_ascii_digit() });
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| id(n.strip_suffix(".del").unwrap_or(n)))
+        .collect();
+    v.sort();
+    v
+}
+
 impl Folder {
     fn new(name: &str) -> Folder {
         let dir = new_folder(&format!("upd-{name}"));
@@ -487,9 +503,10 @@ impl Folder {
         for (tool, ..) in TOOLS.iter().filter(|x| owned(x.0)) {
             f.put(*tool, original(*tool));
         }
-        let apple = f.dir.join("Audio/qaac/QTfiles64");
+        let apple = f.dir.join("qaac/QTfiles64");
         std::fs::create_dir_all(&apple).unwrap();
         std::fs::write(apple.join("Apple.dll"), "apple").unwrap();
+        f.tools = Tools::at(&f.dir);
         f
     }
 
@@ -522,20 +539,12 @@ impl Folder {
 
     fn tool_dir(&self, tool: Tool) -> PathBuf {
         let name = ["ffmpeg", "mkvtoolnix", "x264", "x265", "svtav1", "nvencc", "vceencc", "qsvencc", "qaac", "avisynth", "bestsource"][tool as usize];
-        self.dir.join("updates").join(name)
+        self.dir.join(name)
     }
 
     /// The version folders.
     fn folders(&self, tool: Tool) -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(self.tool_dir(tool))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.path().is_dir())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        v.sort();
-        v
+        ids(&self.tool_dir(tool))
     }
 
     fn state(&self, tool: Tool, key: &str) -> String {
@@ -618,7 +627,8 @@ fn everything_updates_and_is_then_up_to_date() {
         assert!(item.status == Status::Current && item.asked > 0, "{item:?}");
     }
     let apple = overlay(t.tools.clone()).qaac.with_file_name("QTfiles64").join("Apple.dll");
-    assert!(apple.starts_with(t.dir.join("updates")) && std::fs::read(apple).unwrap() == b"apple");
+    assert!(apple.starts_with(t.tool_dir(Tool::Qaac)) && apple.parent().unwrap().parent().unwrap().ends_with("bin"), "{apple:?}");
+    assert_eq!(std::fs::read(apple).unwrap(), b"apple");
     // the archive's own "passed" is not the one read
     assert_eq!(t.item(&f, Tool::Nvencc).version, newer(Tool::Nvencc));
     assert!(!check_due(&t.tools));
@@ -923,11 +933,88 @@ fn a_folder_in_use_is_not_removed() {
 fn another_update_makes_it_busy() {
     let t = Folder::new("busy");
     std::fs::create_dir_all(t.dir.join("updates")).unwrap();
-    let lock = std::fs::File::create(t.dir.join("updates/busy")).unwrap();
-    lock.try_lock().unwrap();
     let f = Fake::new();
-    assert_eq!(t.up(&f, Kind::All), Ok(Report { busy: true, tools: Vec::new() }));
-    assert!(f.calls.borrow().is_empty());
+    // this Synmux's lock, and an older one's
+    for name in ["busy", "updates/busy"] {
+        let lock = std::fs::File::create(t.dir.join(name)).unwrap();
+        lock.try_lock().unwrap();
+        assert_eq!(t.up(&f, Kind::All), Ok(Report { busy: true, tools: Vec::new() }), "{name}");
+        assert!(f.calls.borrow().is_empty());
+    }
+}
+
+#[test]
+fn an_old_layout_is_found_and_updated_in_place() {
+    let mut t = Folder::new("old-layout");
+    let f = Fake::new();
+    let tool = Tool::X264;
+    t.one(&f, tool);
+    let (new, old, own) = (t.tool_dir(tool), t.dir.join("updates/x264"), t.dir.join("Video/x264"));
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::create_dir_all(&own).unwrap();
+    for name in t.folders(tool).into_iter().chain(["state.txt".into()]) {
+        std::fs::rename(new.join(&name), old.join(&name)).unwrap();
+    }
+    std::fs::rename(new.join("x264.exe"), own.join("x264.exe")).unwrap();
+    std::fs::remove_dir(&new).unwrap();
+    std::fs::rename(t.dir.join("mkvtoolnix"), t.dir.join("mkvtools")).unwrap();
+    for (path, _) in &mut t.own {
+        if path.starts_with(&new) {
+            *path = own.join("x264.exe");
+        } else if let Ok(name) = path.strip_prefix(t.dir.join("mkvtoolnix")) {
+            *path = t.dir.join("mkvtools").join(name);
+        }
+    }
+    t.tools = Tools::at(&t.dir);
+    assert_eq!(t.tools.x264, own.join("x264.exe"));
+    assert_eq!(t.tools.mkvmerge, t.dir.join("mkvtools").join("mkvmerge.exe"));
+    assert_eq!(t.used(tool), newer(tool));
+    f.set(tool, vec![release("0.165.102")]);
+    assert_eq!(t.one(&f, tool), updated(tool, "0.165.102"));
+    assert_eq!(t.used(tool), "0.165.102");
+    assert_eq!(ids(&old).len(), 2);
+    assert!(!new.exists());
+    // nothing of it in updates: its first update goes to the new place
+    assert_eq!(t.one(&f, Tool::Mkvtoolnix), updated(Tool::Mkvtoolnix, newer(Tool::Mkvtoolnix)));
+    assert_eq!(t.folders(Tool::Mkvtoolnix).len(), 1);
+    assert_eq!(t.used(Tool::Mkvtoolnix), newer(Tool::Mkvtoolnix));
+    t.untouched();
+}
+
+#[test]
+fn an_updates_folder_with_only_busy_and_tmp_hides_nothing() {
+    let t = Folder::new("emptied");
+    std::fs::create_dir_all(t.dir.join("updates/tmp")).unwrap();
+    std::fs::write(t.dir.join("updates/busy"), "").unwrap();
+    let f = Fake::new();
+    let tool = Tool::X264;
+    assert_eq!(t.one(&f, tool), updated(tool, newer(tool)));
+    assert_eq!(t.folders(tool).len(), 1);
+    assert!(!t.dir.join("updates/x264").exists());
+    // an empty one of the tool comes back: what the new place holds still counts
+    std::fs::create_dir_all(t.dir.join("updates/x264")).unwrap();
+    assert_eq!(t.used(tool), newer(tool));
+    t.untouched();
+}
+
+#[test]
+fn own_files_in_the_new_place_win_and_half_a_tool_falls_back_whole() {
+    let dir = new_folder("upd-places");
+    let put = |path: &str| {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "x").unwrap();
+    };
+    put("Video/x264/x264.exe");
+    put("x264/x264.exe");
+    put("mkvtools/mkvmerge.exe");
+    put("mkvtools/mkvextract.exe");
+    put("mkvtoolnix/mkvmerge.exe");
+    let t = Tools::at(&dir);
+    assert_eq!(t.x264, dir.join("x264").join("x264.exe"));
+    assert_eq!(t.mkvmerge, dir.join("mkvtools").join("mkvmerge.exe"));
+    assert_eq!(t.mkvextract, dir.join("mkvtools").join("mkvextract.exe"));
+    assert_eq!(t.x265, dir.join("x265").join("x265.exe"));
 }
 
 #[test]
@@ -1335,8 +1422,9 @@ fn real_install_of_the_libraries() {
             served("SYNMUX_TEST_BS", "vapoursynth/bestsource", "R23"),
         ],
     };
-    let live = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/tools/updates/ffmpeg");
-    let ffmpeg = std::fs::read_dir(live).unwrap().flatten().map(|e| e.path().join("bin/ffmpeg.exe")).filter(|p| p.is_file()).max();
+    let live = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/tools");
+    let installs = ["updates/ffmpeg", "ffmpeg"].into_iter().flat_map(|d| std::fs::read_dir(live.join(d)).into_iter().flatten().flatten());
+    let ffmpeg = installs.map(|e| e.path().join("bin/ffmpeg.exe")).filter(|p| p.is_file()).max_by_key(|p| p.components().rev().nth(2).map(|c| c.as_os_str().to_owned()));
     let accents = std::env::var_os("SYNMUX_TEST_ACCENTS").is_some();
     let dir = new_folder(if accents { "upd-libs-Jos\u{e9}" } else { "upd-libs" });
     println!("tools: {}", dir.display());
@@ -1350,7 +1438,7 @@ fn real_install_of_the_libraries() {
     }
     let used = overlay(tools.clone());
     for dll in [&used.avisynth, &used.bestsource] {
-        assert!(dll.starts_with(dir.join("updates")), "{dll:?}");
+        assert!(dll.starts_with(&dir) && dll.parent().unwrap().ends_with("bin"), "{dll:?}");
         let names: Vec<_> = std::fs::read_dir(dll.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names, [dll.file_name().unwrap()]);
     }
@@ -1380,7 +1468,9 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn copy(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap().flatten() {
-        if e.path().is_dir() {
+        // only the user's own files, not the app's updates beside them
+        if e.path().join("synmux-tool.txt").is_file() || e.file_name() == "state.txt" {
+        } else if e.path().is_dir() {
             copy(&e.path(), &to.join(e.file_name()));
         } else {
             std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
@@ -1394,24 +1484,25 @@ fn real_update() {
     let real = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime").join("tools");
     assert!(real.is_dir(), "runtime/tools not found");
     let dir = new_folder("upd-real");
-    let subs: Vec<_> = ["ffmpeg", "mkvtools", "Video", "Audio"].into_iter().filter(|s| real.join(s).is_dir()).collect();
-    for sub in &subs {
+    let subs = [
+        "ffmpeg", "mkvtoolnix", "x264", "x265", "svtav1", "nvencc", "vceencc", "qsvencc", "qaac", "opus", "mkvtools", "Video", "Audio",
+    ];
+    let mut own = Vec::new();
+    for sub in subs.into_iter().filter(|s| real.join(s).is_dir()) {
         copy(&real.join(sub), &dir.join(sub));
+        files(&dir.join(sub), &mut own);
     }
-    let hashes = || {
-        let mut all = Vec::new();
-        for sub in &subs {
-            files(&dir.join(sub), &mut all);
-        }
-        all.sort();
-        all.into_iter().map(|p| (sha256_hex(&std::fs::read(&p).unwrap()), p)).collect::<Vec<_>>()
-    };
+    own.sort();
+    let hashes = || own.iter().map(|p| (sha256_hex(&std::fs::read(p).unwrap()), p.clone())).collect::<Vec<_>>();
     let before = hashes();
-    let size = || {
+    let added = || {
         let mut all = Vec::new();
-        files(&dir.join("updates"), &mut all);
-        all.iter().map(|p| p.metadata().unwrap().len()).sum::<u64>() / 1_000_000
+        files(&dir, &mut all);
+        all.retain(|p| !own.contains(p));
+        all.sort();
+        all
     };
+    let size = || added().iter().map(|p| p.metadata().unwrap().len()).sum::<u64>() / 1_000_000;
     let tools = Tools::at(&dir).absolute();
 
     let mut first = Vec::new();
@@ -1421,10 +1512,8 @@ fn real_update() {
         let r = update(&tools, Kind::All, &Control::new(), &mut progress).unwrap();
         println!("{round}: {:.1} s, updates {} MB\n{r:#?}", started.elapsed().as_secs_f32(), size());
         assert!(!r.tools.iter().any(|x| matches!(x.1, Outcome::Failed(_))));
-        let mut all = Vec::new();
-        files(&dir.join("updates"), &mut all);
+        let mut all = added();
         all.retain(|p| p.file_name().is_some_and(|n| n != "state.txt"));
-        all.sort();
         if round == "first" {
             first = all;
         } else {
@@ -1449,7 +1538,7 @@ fn real_update_of_x265_and_qaac() {
     let before = originals();
     for (tool, state, older) in [(Tool::X265, "x265", "4.2"), (Tool::Qaac, "qaac", "3.00")] {
         // as if the user's own file were older than the published one
-        let path = dir.join("updates").join(state).join("state.txt");
+        let path = dir.join(state).join("state.txt");
         let text = std::fs::read_to_string(&path).unwrap();
         let line = |l: &str| if l.starts_with("original_version=") { format!("original_version={older}\n") } else { format!("{l}\n") };
         std::fs::write(&path, text.lines().map(line).collect::<String>()).unwrap();
@@ -1459,7 +1548,8 @@ fn real_update_of_x265_and_qaac() {
         assert!(matches!(r.tools[0].1, Outcome::Updated { .. }));
     }
     let qaac = overlay(tools.clone()).qaac;
-    assert!(qaac.starts_with(dir.join("updates")) && qaac.with_file_name("QTfiles64").join("CoreAudioToolbox.dll").is_file());
+    assert!(qaac.starts_with(dir.join("qaac")) && qaac.parent().unwrap().ends_with("bin"));
+    assert!(qaac.with_file_name("QTfiles64").join("CoreAudioToolbox.dll").is_file());
     for item in list(&tools, &Control::new()) {
         println!("{item:?}");
     }
