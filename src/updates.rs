@@ -598,8 +598,8 @@ fn asset(tool: Tool, name: &str) -> Option<&str> {
             let (n, hash) = between("ffmpeg-N-", "-win64-gpl.zip")?.split_once("-g")?;
             (digits(n) && !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(n)
         }
-        Tool::X264 => between("x264-", ".7z").filter(|m| m.contains("-x64-gcc")).map(|_| ""),
-        Tool::X265 => between("x265-", ".7z").filter(|m| m.contains("-x64-haswell-gcc")).map(|_| ""),
+        Tool::X264 => between("x264-", ".7z").filter(|m| m.contains("-x64-clang")).map(|_| ""),
+        Tool::X265 => between("x265-", ".7z").filter(|m| m.contains("-x64-avx2-clang")).map(|_| ""),
         Tool::SvtAv1 => [
             "Windows_x86-64_x86-64-v3.tar.xz",
             "Windows_x86-64_x86-64-v3+znver2.tar.xz",

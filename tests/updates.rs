@@ -104,8 +104,8 @@ impl Release {
         let v = &self.version;
         self.name.clone().unwrap_or_else(|| match tool {
             Tool::Ffmpeg => format!("ffmpeg-N-{v}-gabc123-win64-gpl.zip"),
-            Tool::X264 => format!("x264-{v}-abc-.Mod-by-Patman.-x64-gcc16.1.0.7z"),
-            Tool::X265 => format!("x265-{v}-abc-.Mod-by-Patman.-x64-haswell-gcc16.2.0.7z"),
+            Tool::X264 => format!("x264-{v}-abc-.Mod-by-Patman.-x64-clang22.1.8.7z"),
+            Tool::X265 => format!("x265-{v}-abc-.Mod-by-Patman.-x64-avx2-clang22.1.8.7z"),
             Tool::SvtAv1 => "Windows_x86-64_x86-64-v3+znver2.tar.xz".into(),
             Tool::Nvencc => format!("NVEncC_{v}_x64.7z"),
             Tool::Qaac => format!("qaac_{v}.zip"),
@@ -633,8 +633,8 @@ fn releases_that_cannot_be_used() {
         Release { url: Some("https://example.com/x264.7z".into()), ..good.clone() },
         Release { tag: Some("0.165.101/..".into()), ..good.clone() },
         Release { tag: Some("0.165.101;x".into()), ..good.clone() },
-        Release { name: Some("x264-..-x64-gcc.7z".into()), ..good.clone() },
-        Release { name: Some("x264-0.165.101 -x64-gcc.7z".into()), ..good.clone() },
+        Release { name: Some("x264-..-x64-clang.7z".into()), ..good.clone() },
+        Release { name: Some("x264-0.165.101 -x64-clang.7z".into()), ..good.clone() },
         release("0.165.99"),
         release(original(tool)),
     ];
@@ -645,7 +645,7 @@ fn releases_that_cannot_be_used() {
     f.set(Tool::Mkvtoolnix, vec![release("1.0\"x"), Release { asset_age: 1, ..release("104.0") }]);
     assert_eq!(t.one(&f, Tool::Mkvtoolnix), Outcome::UpToDate);
     // no release with a wanted name, or none at all
-    let renamed = Release { name: Some("x264-0.165.101-x64-clang.7z".into()), ..good.clone() };
+    let renamed = Release { name: Some("x264-0.165.101-x64-gcc.7z".into()), ..good.clone() };
     for (which, list) in [(tool, vec![renamed]), (tool, vec![]), (Tool::Mkvtoolnix, vec![])] {
         f.set(which, list);
         t.tomorrow(which);
@@ -1037,6 +1037,19 @@ fn svt_av1_names_with_ffms2_and_an_error_without_a_failure() {
     t.set_state(tool, "retry_after", "0");
     t.tomorrow(tool);
     assert_eq!(t.check(&f, tool), updated(tool, "2.3.4"));
+}
+
+#[test]
+fn one_x265_build_is_chosen_among_its_siblings() {
+    let tool = Tool::X265;
+    for sibling in ["avx-clang22.1.8", "avx512-clang22.1.8", "avx2-msvc19.51", "haswell-gcc16.2.0"] {
+        let t = Folder::new("siblings");
+        let f = Fake::new();
+        let v = newer(tool);
+        let also = Some(format!("x265-{v}-abc-.Mod-by-Patman.-x64-{sibling}.7z"));
+        f.set(tool, vec![Release { also, ..release(v) }]);
+        assert_eq!(t.one(&f, tool), updated(tool, v), "{sibling}");
+    }
 }
 
 #[test]
