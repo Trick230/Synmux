@@ -83,7 +83,7 @@ Start the app with `build/app/synmux.exe`, add sources, choose the options, and 
 | Option | Default | Description |
 | --- | --- | --- |
 | Mode | Convert | Convert encodes and muxes (Copy and Copy only remuxes); Extract writes each kept track to its own file |
-| Video | Copy | Copy, H.264 (x264), HEVC (x265), AV1 (SVT-AV1); AV1, HEVC and H.264 on NVIDIA (NVENC) or, when found, AMD or Intel graphics |
+| Video | Copy | Copy, H.264 (x264), HEVC (x265), AV1 (SVT-AV1); H.264, HEVC and AV1 on NVIDIA (NVENC) or, when found, AMD or Intel graphics |
 | Quality | per encoder | Lower is better; used when Auto quality is off or not possible |
 | Content | Anime | Anime, Film or Grain: the encoder's fine tuning and the range Auto quality searches |
 | Auto quality | on | Encodes short samples and picks the number by VMAF. NVENC also gets an average bitrate cap (3900 kb/s at 1080p) |

@@ -318,7 +318,7 @@ mod tests {
         let p = parse("x265.preset=veryslow\nsvtav1.preset=9\nnvencav1.preset=P1");
         assert_eq!(p.video_options[2].preset, 8);
         assert_eq!(p.video_options[3].preset, 9);
-        assert_eq!(p.video_options[4].preset, 0);
+        assert_eq!(p.video_options[6].preset, 0);
     }
 
     #[test]

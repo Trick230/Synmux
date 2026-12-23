@@ -95,15 +95,15 @@ pub enum VideoCodec {
     X264,
     X265,
     SvtAv1,
-    NvencAv1,
-    NvencHevc,
     NvencH264,
-    AmfAv1,
-    AmfHevc,
+    NvencHevc,
+    NvencAv1,
     AmfH264,
-    QsvAv1,
-    QsvHevc,
+    AmfHevc,
+    AmfAv1,
     QsvH264,
+    QsvHevc,
+    QsvAv1,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,15 +133,15 @@ impl VideoCodec {
         VideoCodec::X264,
         VideoCodec::X265,
         VideoCodec::SvtAv1,
-        VideoCodec::NvencAv1,
-        VideoCodec::NvencHevc,
         VideoCodec::NvencH264,
-        VideoCodec::AmfAv1,
-        VideoCodec::AmfHevc,
+        VideoCodec::NvencHevc,
+        VideoCodec::NvencAv1,
         VideoCodec::AmfH264,
-        VideoCodec::QsvAv1,
-        VideoCodec::QsvHevc,
+        VideoCodec::AmfHevc,
+        VideoCodec::AmfAv1,
         VideoCodec::QsvH264,
+        VideoCodec::QsvHevc,
+        VideoCodec::QsvAv1,
     ];
 
     /// Encoded by NVEncC.
@@ -631,7 +631,7 @@ mod tests {
         assert_eq!(VideoCodec::offered(&[], VideoCodec::Copy).len(), 7);
         assert_eq!(VideoCodec::offered(&[], VideoCodec::QsvHevc).last(), Some(&VideoCodec::QsvHevc));
         let two = VideoCodec::offered(&[VideoCodec::AmfHevc, VideoCodec::AmfH264], VideoCodec::X264);
-        assert_eq!(two[7..], [VideoCodec::AmfHevc, VideoCodec::AmfH264]);
+        assert_eq!(two[7..], [VideoCodec::AmfH264, VideoCodec::AmfHevc]);
         for c in VideoCodec::ALL {
             assert_eq!(c.ffmpeg_name().is_some(), c.ffmpeg_hw());
             let d = c.defaults();
