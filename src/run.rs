@@ -5,17 +5,17 @@ use std::ffi::OsString;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::chunk;
-use crate::encode::{self, EncodedVideo, MuxInput, MuxTrack, Source};
+use crate::encode::{self, EncodedVideo, MuxInput, MuxTrack, Program, Source};
 use crate::engine::{self, Engine};
 use crate::files;
 use crate::filter;
-use crate::model::{AudioCodec, AudioPick, Container, Crop, Filters, Job, Kind, Media, Mode, Options, RateMode, State, Track, VideoCodec, VideoInfo, VideoOptions, Volume};
+use crate::model::{AudioCodec, AudioPick, Color, Container, Content, Crop, Filters, Job, Kind, Media, Mode, Options, RateMode, State, Track, VideoCodec, VideoInfo, VideoOptions, Volume};
 use crate::preview::{self, Picture, Request, Shown};
 use crate::probe::{self, MkAttachment};
 use crate::quality;
@@ -373,6 +373,8 @@ struct Proc {
     enough: Option<Instant>,
     /// A feeder that was stopped because its pictures were no longer wanted.
     unwanted: bool,
+    /// When VCEEncC or QSVEncC was first seen to have said its closing error.
+    closing: Option<Instant>,
     #[cfg(windows)]
     scope: Option<winjob::Job>,
 }
@@ -491,7 +493,8 @@ fn telling<'a>(lines: impl DoubleEndedIterator<Item = &'a str> + Clone) -> Optio
     const KEY: &[&str] = &["error", "fail", "invalid", "cannot", "unable", "not found", "no such", "denied"];
     const CLOSING: &[&str] = &[
         "task finished with error", "terminating thread with error", "error sending frames to consumers", "error while opening encoder",
-        "could not open encoder", "nothing was written into output file", "conversion failed!",
+        "could not open encoder", "nothing was written into output file", "conversion failed!", "finished with error in vceencc",
+        "qsvencc.exe finished with error",
     ];
     let has = |l: &str, keys: &[&str]| {
         let s = l.to_lowercase();
@@ -499,6 +502,16 @@ fn telling<'a>(lines: impl DoubleEndedIterator<Item = &'a str> + Clone) -> Optio
     };
     let mut told = lines.clone().rev().filter(|l| !has(l, CLOSING));
     told.find(|l| has(l, KEY) || has(l, &["is not supported by"])).or_else(|| lines.rev().find(|l| has(l, KEY)))
+}
+
+/// The closing line of a failed VCEEncC or QSVEncC (ffmpeg has one like it: ask only for those two).
+fn closing_error(line: &str) -> bool {
+    line.to_lowercase().contains("finished with error")
+}
+
+/// They can say it and then never exit: true once it has stood for 2 s.
+fn hung(seen: &mut Option<Instant>, said: bool) -> bool {
+    said && seen.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2)
 }
 
 impl Proc {
@@ -531,11 +544,13 @@ impl Proc {
 
     /// The plain sentence when an AMF or QSV encoder found no device to run on.
     fn no_device(&self) -> Option<&'static str> {
+        const AMF: &[&str] = &["DLL amfrt64.dll failed to open", "hardware device context (AMF)", "Failed to load amfrt64.dll.", "Failed to initialize VCE factory"];
+        const QSV: &[&str] = &["Error creating a MFX session", "Failed to init session", "failed to initialize session"];
         lock(&self.tail).iter().find_map(|l| {
-            if l.contains("DLL amfrt64.dll failed to open") || l.contains("hardware device context (AMF)") {
+            if AMF.iter().any(|k| l.contains(k)) {
                 Some(NO_AMF)
             } else {
-                l.contains("Error creating a MFX session").then_some(NO_QSV)
+                QSV.iter().any(|k| l.contains(k)).then_some(NO_QSV)
             }
         })
     }
@@ -602,6 +617,10 @@ impl Proc {
             None => true,
         };
         if self.status.is_none() {
+            let rigaya = self.name.starts_with("VCEEncC") || self.name.starts_with("QSVEncC");
+            if rigaya && hung(&mut self.closing, lock(&self.tail).iter().any(|l| closing_error(l))) {
+                self.ctl.kill_wait(&mut self.child);
+            }
             self.status = self.ctl.try_wait(&mut self.child).map_err(|e| Fail::msg(format!("{}: {e}", self.name)))?;
             if self.status.is_some() {
                 self.close_scope();
@@ -713,13 +732,22 @@ fn run_task(ctl: &Control, mut cmd: Command, answer: &Path, limit: Duration) -> 
 }
 
 /// Runs what reads a script to its end, in a kill scope of its own, keeping what it wrote.
-pub(crate) fn capture_scoped(ctl: &Control, mut cmd: Command) -> Result<probe::Captured, String> {
+pub(crate) fn capture_scoped(ctl: &Control, cmd: Command) -> Result<probe::Captured, String> {
+    capture_within(ctl, cmd, Duration::MAX, false)
+}
+
+/// `capture_scoped` that stops what has not ended after `limit`; `rigaya`: also what hangs on its closing error.
+fn capture_within(ctl: &Control, mut cmd: Command, limit: Duration, rigaya: bool) -> Result<probe::Captured, String> {
     // the end of it: a script that prints for ever must not fill the memory
-    fn drain(mut s: impl Read + Send + 'static) -> JoinHandle<String> {
+    fn drain(mut s: impl Read + Send + 'static, closing: Arc<AtomicBool>) -> JoinHandle<String> {
         std::thread::spawn(move || {
             let (mut kept, mut buf) = (Vec::new(), [0u8; 8192]);
             while let Ok(n @ 1..) = s.read(&mut buf) {
                 kept.extend_from_slice(&buf[..n]);
+                // the line may come in two reads
+                if closing_error(&String::from_utf8_lossy(&kept[kept.len().saturating_sub(n + 64)..])) {
+                    closing.store(true, Ordering::Relaxed);
+                }
                 if kept.len() > 2 << 20 {
                     kept.drain(..kept.len() - (1 << 20));
                 }
@@ -742,11 +770,15 @@ pub(crate) fn capture_scoped(ctl: &Control, mut cmd: Command) -> Result<probe::C
             return Err(format!("Cannot supervise the script: {e}"));
         }
     };
-    let (out, err) = (child.stdout.take().map(drain), child.stderr.take().map(drain));
+    let closing = Arc::new(AtomicBool::new(false));
+    let (out, err) = (child.stdout.take().map(|s| drain(s, closing.clone())), child.stderr.take().map(|s| drain(s, closing.clone())));
+    let (started, mut seen) = (Instant::now(), None);
     let status = loop {
         match ctl.try_wait(&mut child) {
             Ok(Some(s)) => break Ok(s),
             Ok(None) if ctl.cancelled() => break Err(cancelled()),
+            Ok(None) if started.elapsed() >= limit => break Err("took too long".to_string()),
+            Ok(None) if rigaya && hung(&mut seen, closing.load(Ordering::Relaxed)) => ctl.kill_wait(&mut child),
             Ok(None) => std::thread::sleep(Duration::from_millis(30)),
             Err(e) => break Err(format!("Script: {e}")),
         }
@@ -937,6 +969,8 @@ struct Runner<'a> {
     span: (f32, f32),
     /// The source is a script: what reads it.
     host: Option<Host>,
+    /// What encodes the current video track, for AMD and Intel.
+    program: Program,
 }
 
 static TMP_N: AtomicU32 = AtomicU32::new(0);
@@ -1074,6 +1108,7 @@ impl<'a> Runner<'a> {
             feeder: None,
             enough: None,
             unwanted: false,
+            closing: None,
             #[cfg(windows)]
             scope: None,
         })
@@ -1510,7 +1545,7 @@ impl<'a> Runner<'a> {
             .map(|(k, &(first, frames))| Pair {
                 dec: s.chunk_args(chunk::seek_to(first, scan.phase, fps), frames, &format!("c{k}.crc")),
                 exe: exe.to_path_buf(),
-                enc: encode::encoder_args(codec, vo, self.o.content, &color, s.fps, &share, &name(k)),
+                enc: encode::encoder_args(codec, self.program, vo, self.o.content, &color, s.fps, &share, &name(k)),
                 frames,
             })
             .collect();
@@ -1646,7 +1681,7 @@ impl<'a> Runner<'a> {
                 .map(|(i, d)| Pair {
                     dec: d.clone(),
                     exe: exe.to_path_buf(),
-                    enc: encode::encoder_args(codec, &vo, self.o.content, &color, s.fps, &share, &name(i)),
+                    enc: encode::encoder_args(codec, self.program, &vo, self.o.content, &color, s.fps, &share, &name(i)),
                     frames,
                 })
                 .collect();
@@ -2074,7 +2109,17 @@ impl<'a> Runner<'a> {
                 VideoCodec::X264 => &tl.x264,
                 VideoCodec::X265 => &tl.x265,
                 VideoCodec::SvtAv1 => &tl.svtav1,
-                c if c.ffmpeg_hw() => &tl.ffmpeg,
+                c if c.ffmpeg_hw() => {
+                    let rigaya = rigaya_exe(&tl, c);
+                    match program_choice(&vo.extra, rigaya.exists()) {
+                        Choice::Missing => {
+                            let name = if rigaya == &tl.vceencc { "VCEEncC" } else { "QSVEncC" };
+                            return Err(Fail::msg(format!("{name} not found")));
+                        }
+                        Choice::Rigaya => rigaya,
+                        Choice::Ffmpeg | Choice::Trial => &tl.ffmpeg,
+                    }
+                }
                 _ => &tl.nvencc,
             };
             if !exe.exists() {
@@ -2235,7 +2280,7 @@ impl<'a> Runner<'a> {
                     // what the encoder gets
                     let (out, out_fps) = plan.as_ref().map_or((&v, fps), |p| (&p.info, p.fps));
                     let color = encode::effective_color(out);
-                    let exe = match o.video {
+                    let mut exe = match o.video {
                         VideoCodec::X264 => tl.x264.clone(),
                         VideoCodec::X265 => tl.x265.clone(),
                         VideoCodec::SvtAv1 => tl.svtav1.clone(),
@@ -2243,6 +2288,24 @@ impl<'a> Runner<'a> {
                         _ => tl.nvencc.clone(),
                     };
                     let mut vo = vo.clone();
+                    // one program for this track's samples and its encode
+                    self.program = Program::Ffmpeg;
+                    if o.video.ffmpeg_hw() {
+                        let rigaya = rigaya_exe(&tl, o.video);
+                        let used = match program_choice(&vo.extra, rigaya.exists()) {
+                            Choice::Rigaya => true,
+                            Choice::Trial => {
+                                let works = rigaya_works(&tl, rigaya, o.video, &vo, o.content, &color, (out.width, out.height), out_fps, &self.tmp, self.ctl);
+                                self.check()?;
+                                works
+                            }
+                            Choice::Ffmpeg | Choice::Missing => false,
+                        };
+                        if used {
+                            self.program = Program::Rigaya;
+                            exe = rigaya.clone();
+                        }
+                    }
                     let scan = if scan {
                         self.begin("Analysing");
                         Some(self.scan(&source, dur)?)
@@ -2320,7 +2383,7 @@ impl<'a> Runner<'a> {
                         if let Some(c) = cap {
                             limits.extend(scenes::cap_args(c, vo.quality));
                         }
-                        let enc = encode::encoder_args(o.video, &vo, o.content, &color, out_fps, &limits, &name);
+                        let enc = encode::encoder_args(o.video, self.program, &vo, o.content, &color, out_fps, &limits, &name);
                         p = self.pipeline((&tl.ffmpeg, dec), script.as_ref(), (&exe, enc), &name, dur)?;
                     }
                     if capped {
@@ -2709,7 +2772,7 @@ fn run_inner(tools: &Tools, job: &Job, o: &Options, taken: &[PathBuf], ctl: &Con
             return Err(if ctl.cancelled() { Fail::Cancelled } else { Fail::Msg(e) });
         }
     };
-    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host };
+    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg };
     let res = match o.mode {
         Mode::Convert => r.convert(taken),
         Mode::Extract => r.extract(),
@@ -2734,17 +2797,101 @@ fn open_script(tools: &Tools, job: &Job, tmp: &Path, ctl: &Control) -> Result<Ho
 
 /// Whether ffmpeg can encode with this encoder here: a few small pictures, thrown away.
 pub fn encoder_works(tools: &Tools, name: &str, ctl: &Control) -> bool {
-    let mut c = tools::command(&tools.ffmpeg);
+    capture_scoped(ctl, encoder_trial(&tools.ffmpeg, name)).is_ok_and(|r| r.code == 0)
+}
+
+pub(crate) fn encoder_trial(ffmpeg: &Path, name: &str) -> Command {
+    let mut c = tools::command(ffmpeg);
     c.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=1280x720:r=24", "-frames:v", "3"]);
     c.args(["-vf", "format=nv12", "-c:v", name, "-f", "null", "-"]);
-    capture_scoped(ctl, c).is_ok_and(|r| r.code == 0)
+    c
 }
 
 /// The hardware encoders this computer has. It runs programs: not for the UI thread.
 pub fn hardware_encoders(tools: &Tools, ctl: &Control) -> Vec<VideoCodec> {
     let nvidia = nvenc_encoders(tools, engine::nvidia_driver(), ctl);
-    let works = |c: &VideoCodec| c.ffmpeg_name().map_or_else(|| nvidia.contains(c), |n| encoder_works(tools, n, ctl));
+    let works = |c: &VideoCodec| c.ffmpeg_name().map_or_else(|| nvidia.contains(c), |n| encoder_works(tools, n, ctl) || rigaya_encodes(tools, *c, ctl));
     VideoCodec::ALL.into_iter().filter(works).collect()
+}
+
+/// VCEEncC for an AMD codec, QSVEncC for an Intel one.
+fn rigaya_exe(tools: &Tools, codec: VideoCodec) -> &PathBuf {
+    if matches!(codec, VideoCodec::AmfAv1 | VideoCodec::AmfHevc | VideoCodec::AmfH264) {
+        &tools.vceencc
+    } else {
+        &tools.qsvencc
+    }
+}
+
+/// What is to run an AMD or Intel encode.
+#[derive(Debug, PartialEq)]
+enum Choice {
+    Ffmpeg,
+    Rigaya,
+    /// the rigaya program if it can encode this, else ffmpeg
+    Trial,
+    /// the extra arguments are for the rigaya program, which is not installed
+    Missing,
+}
+
+fn program_choice(extra: &str, installed: bool) -> Choice {
+    match quality::extra_style(extra) {
+        quality::Style::Rigaya if installed => Choice::Rigaya,
+        quality::Style::Rigaya => Choice::Missing,
+        quality::Style::Neither if installed => Choice::Trial,
+        _ => Choice::Ffmpeg,
+    }
+}
+
+/// Whether the installed rigaya program of this codec encodes a few small pictures here.
+fn rigaya_encodes(tools: &Tools, codec: VideoCodec, ctl: &Control) -> bool {
+    let tools = tools.absolute();
+    let exe = rigaya_exe(&tools, codec);
+    if !exe.is_file() {
+        return false;
+    }
+    let Ok(dir) = make_tmp(&std::env::temp_dir()) else { return false };
+    let vo = VideoOptions { ten_bit: false, ..codec.defaults() };
+    let works = rigaya_works(&tools, exe, codec, &vo, Content::Film, &Color::default(), (1280, 720), (24, 1), &dir, ctl);
+    remove_tmp(&dir);
+    works
+}
+
+/// Whether a rigaya program encodes black pictures of this kind with the line a job would give it. Its files go to
+/// `dir` and are removed.
+#[allow(clippy::too_many_arguments)]
+fn rigaya_works(
+    tools: &Tools,
+    exe: &Path,
+    codec: VideoCodec,
+    vo: &VideoOptions,
+    content: Content,
+    color: &Color,
+    size: (u32, u32),
+    fps: (u32, u32),
+    dir: &Path,
+    ctl: &Control,
+) -> bool {
+    const LIMIT: Duration = Duration::from_secs(60);
+    let (clip, out) = ("trial.y4m", format!("trial.{}", encode::video_ext(codec)));
+    // even, as the decoder crops
+    let black = format!("color=black:s={}x{}:r={}/{}", size.0 & !1, size.1 & !1, fps.0, fps.1);
+    let pix = if vo.ten_bit { "yuv420p10le" } else { "yuv420p" };
+    let mut make = tools::command(&tools.ffmpeg);
+    make.current_dir(dir).args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "lavfi", "-i", &black]);
+    make.args(["-frames:v", "8", "-pix_fmt", pix, "-strict", "-1", "-f", "yuv4mpegpipe", clip]);
+    let mut args = encode::encoder_args(codec, Program::Rigaya, vo, content, color, fps, &[], &out);
+    // the pictures come from the file: nothing is piped in
+    if let Some(a) = args.iter_mut().find(|a| a.to_str() == Some("-")) {
+        *a = clip.into();
+    }
+    let mut enc = tools::command(exe);
+    enc.current_dir(dir).args(&args);
+    let works = [(make, false), (enc, true)].into_iter().all(|(c, rigaya)| capture_within(ctl, c, LIMIT, rigaya).is_ok_and(|r| r.code == 0))
+        && std::fs::metadata(dir.join(&out)).is_ok_and(|m| m.len() > 0);
+    let _ = std::fs::remove_file(dir.join(clip));
+    let _ = std::fs::remove_file(dir.join(&out));
+    works
 }
 
 /// The NVIDIA encoders the cards have. While NVEncC is missing the driver alone tells: all of them, or none.
@@ -2819,7 +2966,7 @@ fn preview_inner(tools: &Tools, req: &Request, ctl: &Control) -> R<Shown> {
     let job = Job { media, keep_chapters: false, keep_attachments: false };
     let o = Options::default();
     let mut report = |_: String, _: f32, _: f32| {};
-    let mut r = Runner { tools, job: &job, o: &o, ctl, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host };
+    let mut r = Runner { tools, job: &job, o: &o, ctl, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg };
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.preview(req)));
     remove_tmp(&tmp);
     res.unwrap_or_else(|_| Err(Fail::msg("Internal error")))
@@ -2828,6 +2975,16 @@ fn preview_inner(tools: &Tools, req: &Request, ctl: &Control) -> R<Shown> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_program_of_an_amd_or_intel_encode() {
+        assert_eq!(program_choice("", true), Choice::Trial);
+        assert_eq!(program_choice("", false), Choice::Ffmpeg);
+        assert_eq!(program_choice("--pa", true), Choice::Rigaya);
+        assert_eq!(program_choice("--pa", false), Choice::Missing);
+        assert_eq!(program_choice("-g 48", true), Choice::Ffmpeg);
+        assert_eq!(program_choice("-g 48 --pa", true), Choice::Rigaya);
+    }
 
     #[test]
     fn the_formats_of_an_nvidia_card() {
@@ -2852,6 +3009,8 @@ mod tests {
             assert_eq!(telling([cause].into_iter().chain(closing)), Some(cause));
         }
         assert_eq!(telling(closing.into_iter()), Some(closing[3]));
+        assert_eq!(telling(["vce: failed to init", "Finished with error in VCEEncC."].into_iter()), Some("vce: failed to init"));
+        assert_eq!(telling(["mfx: failed to init", "QSVEncC.exe finished with error!"].into_iter()), Some("mfx: failed to init"));
         assert_eq!(telling(["fine", "x265 [error]: bad", "done"].into_iter()), Some("x265 [error]: bad"));
         assert_eq!(telling(["fine"].into_iter()), None);
     }

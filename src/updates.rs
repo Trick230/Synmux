@@ -8,14 +8,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::encode;
+use crate::encode::{self, Program};
 use crate::engine::{
     busy, curl, delete_dir, free_space, hex64, hold, is_id, new_dir, now, real_dir, reparse, save_state, sha256_hex,
     system_dir, tail, value, write_synced, Done, Error, Real, Steps, DAY, FREE_NEEDED, MIN, PASSED,
 };
 use crate::model::{Color, Content, RateMode, VideoCodec};
 use crate::probe;
-use crate::run::Control;
+use crate::run::{self, Control};
 use crate::script;
 use crate::tools::{self, Tools};
 
@@ -31,6 +31,8 @@ const UNPACK_TIME: Duration = Duration::from_secs(10 * 60);
 const TEST_TIME: Duration = Duration::from_secs(5 * 60);
 const FRAMES: usize = 24;
 const NO_GPU: &str = "NVEncC cannot be tested without an NVIDIA GPU";
+const NO_AMD: &str = "VCEEncC cannot be tested without an AMD graphics card";
+const NO_INTEL: &str = "QSVEncC cannot be tested without Intel graphics";
 const NOT_AVAILABLE: &str = "Tool updates are not available on this system";
 const NO_DEMUXER: &str = "The FFmpeg in use cannot open AviSynth scripts: update it first";
 const NO_AVISYNTH: &str = "AviSynth+ is needed to test BestSource: install it first";
@@ -55,6 +57,8 @@ pub enum Tool {
     X265,
     SvtAv1,
     Nvencc,
+    Vceencc,
+    Qsvencc,
     Qaac,
     Avisynth,
     Bestsource,
@@ -75,7 +79,7 @@ struct Spec {
     gap: u64,
 }
 
-const SPECS: [Spec; 9] = [
+const SPECS: [Spec; 11] = [
     Spec {
         name: "FFmpeg",
         dir: "ffmpeg",
@@ -137,6 +141,27 @@ const SPECS: [Spec; 9] = [
         gap: 7,
     },
     Spec {
+        name: "VCEEncC",
+        dir: "vceencc",
+        repo: "rigaya/VCEEnc",
+        per_page: 20,
+        tar: &["--exclude", "HWEncVppPreview.exe"],
+        probe: "--version",
+        // it leaves out the C here
+        prefix: "VCEEnc (x64) ",
+        gap: 7,
+    },
+    Spec {
+        name: "QSVEncC",
+        dir: "qsvencc",
+        repo: "rigaya/QSVEnc",
+        per_page: 20,
+        tar: &["--exclude", "HWEncVppPreview.exe"],
+        probe: "--version",
+        prefix: "QSVEncC (x64) ",
+        gap: 7,
+    },
+    Spec {
         name: "qaac",
         dir: "qaac",
         repo: "nu774/qaac",
@@ -170,13 +195,15 @@ const SPECS: [Spec; 9] = [
 ];
 
 impl Tool {
-    pub const ALL: [Tool; 9] = [
+    pub const ALL: [Tool; 11] = [
         Tool::Ffmpeg,
         Tool::Mkvtoolnix,
         Tool::X264,
         Tool::X265,
         Tool::SvtAv1,
         Tool::Nvencc,
+        Tool::Vceencc,
+        Tool::Qsvencc,
         Tool::Qaac,
         Tool::Avisynth,
         Tool::Bestsource,
@@ -185,6 +212,11 @@ impl Tool {
     /// A library for script sources: no program to start, no version to read from it, no file of the user's own.
     fn is_dll(self) -> bool {
         matches!(self, Tool::Avisynth | Tool::Bestsource)
+    }
+
+    /// VCEEncC and QSVEncC: of use with one brand of graphics only.
+    fn is_rigaya(self) -> bool {
+        matches!(self, Tool::Vceencc | Tool::Qsvencc)
     }
 
     pub fn name(self) -> &'static str {
@@ -212,6 +244,8 @@ impl Tool {
             Tool::X265 => vec![&mut tools.x265],
             Tool::SvtAv1 => vec![&mut tools.svtav1],
             Tool::Nvencc => vec![&mut tools.nvencc],
+            Tool::Vceencc => vec![&mut tools.vceencc],
+            Tool::Qsvencc => vec![&mut tools.qsvencc],
             Tool::Qaac => vec![&mut tools.qaac],
             Tool::Avisynth => vec![&mut tools.avisynth],
             Tool::Bestsource => vec![&mut tools.bestsource],
@@ -609,6 +643,8 @@ fn asset(tool: Tool, name: &str) -> Option<&str> {
         .contains(&name)
         .then_some(""),
         Tool::Nvencc => between("NVEncC_", "_x64.7z").filter(dotted).map(|_| ""),
+        Tool::Vceencc => between("VCEEncC_", "_x64.7z").filter(dotted).map(|_| ""),
+        Tool::Qsvencc => between("QSVEncC_", "_x64.7z").filter(dotted).map(|_| ""),
         Tool::Qaac => between("qaac_", ".zip").filter(dotted).map(|_| ""),
         Tool::Avisynth => {
             let (v, day) = between("AviSynthPlus_", "-filesonly.7z")?.split_once('_')?;
@@ -913,6 +949,9 @@ impl Op<'_> {
             Tool::X265 => self.test_encoder(VideoCodec::X265, true, &tools.x265, tools, work),
             Tool::SvtAv1 => self.test_encoder(VideoCodec::SvtAv1, true, &tools.svtav1, tools, work),
             Tool::Nvencc => self.test_nvencc(tools, work),
+            // H.264 only: what a job asks of the others is tried before it
+            Tool::Vceencc => self.test_encoder(VideoCodec::AmfH264, false, &tools.vceencc, tools, work),
+            Tool::Qsvencc => self.test_encoder(VideoCodec::QsvH264, false, &tools.qsvencc, tools, work),
             Tool::Qaac => self.test_qaac(tools, work),
             Tool::Avisynth => self.test_avisynth(tools, work),
             Tool::Bestsource => self.test_bestsource(tools, work),
@@ -972,9 +1011,11 @@ impl Op<'_> {
         self.clip(tools, work, options.ten_bit, &["-f", "yuv4mpegpipe", "-strict", "-1", "clip.y4m"])?;
         let out = format!("out.{}", encode::video_ext(codec));
         let mut c = tools::command(exe);
-        c.args(encode::encoder_args(codec, &options, Content::Film, &Color::default(), (24, 1), &[], &out));
+        c.args(encode::encoder_args(codec, Program::Rigaya, &options, Content::Film, &Color::default(), (24, 1), &[], &out));
         let c = Self::prepare(c, work);
-        let done = self.steps.run_input(c, &work.join("clip.y4m"), "Encoding", TEST_TIME, self.ctl)?;
+        // VCEEncC and QSVEncC can hang on an error
+        let limit = if matches!(codec, VideoCodec::AmfH264 | VideoCodec::QsvH264) { MIN } else { TEST_TIME };
+        let done = self.steps.run_input(c, &work.join("clip.y4m"), "Encoding", limit, self.ctl)?;
         if done.code != Some(0) {
             return Err(Error::Failed(format!("Encoding failed: {}", tail(&done.stderr))));
         }
@@ -1113,6 +1154,23 @@ impl Op<'_> {
         Ok(())
     }
 
+    /// Whether `ffmpeg` encodes something with the graphics `tool` is for.
+    fn has_card(&self, tool: Tool, ffmpeg: &Path) -> Result<(), Error> {
+        let (names, why) = match tool {
+            Tool::Vceencc => (["h264_amf", "hevc_amf", "av1_amf"], NO_AMD),
+            _ => (["h264_qsv", "hevc_qsv", "av1_qsv"], NO_INTEL),
+        };
+        if !ffmpeg.is_file() {
+            return Err(Error::Failed(format!("ffmpeg not found: it is needed to test {}", tool.name())));
+        }
+        for name in names {
+            if self.run(run::encoder_trial(ffmpeg, name), &self.tmp()?, "ffmpeg", MIN)?.code == Some(0) {
+                return Ok(());
+            }
+        }
+        Err(Error::Failed(why.into()))
+    }
+
     // ---------- one tool ----------
 
     fn save(&self, dir: &Path, s: &State) -> Result<(), Error> {
@@ -1171,9 +1229,13 @@ impl Op<'_> {
             return Ok(if used == Use::Nothing { Outcome::NotInstalled } else { Outcome::UpToDate });
         }
         // useless without Apple's DLLs, which cannot be fetched
-        // and the libraries for scripts only by their own click
-        if used == Use::Nothing && (tool == Tool::Qaac || (tool.is_dll() && !matches!(kind, Kind::One(_)))) {
+        // and the libraries for scripts, VCEEncC and QSVEncC only by their own click
+        if used == Use::Nothing && (tool == Tool::Qaac || ((tool.is_dll() || tool.is_rigaya()) && !matches!(kind, Kind::One(_)))) {
             return Ok(Outcome::NotInstalled);
+        }
+        // nothing is asked of GitHub for a card that is not there
+        if used == Use::Nothing && tool.is_rigaya() {
+            self.has_card(tool, &overlay(self.originals.clone()).ffmpeg)?;
         }
         if has(&dir, tool, &s.current) || (s.current == ORIGINAL && !s.original_stamp.is_empty()) {
             leftovers(&dir, &s);
@@ -1246,6 +1308,9 @@ impl Op<'_> {
         }
         if tool == Tool::Nvencc && !exists && !self.steps.nvenc() {
             return Err(Why::Pc(NO_GPU.into()));
+        }
+        if tool.is_rigaya() && exists {
+            self.has_card(tool, &in_use.ffmpeg)?;
         }
         if tool.is_dll() && !self.has_avisynth_demuxer(&in_use.ffmpeg)? {
             return Err(Why::Pc(NO_DEMUXER.into()));

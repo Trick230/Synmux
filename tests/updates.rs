@@ -18,26 +18,33 @@ static N: AtomicU32 = AtomicU32::new(0);
 
 const DAY: u64 = 86_400;
 /// Tool, repository, folder of the user's own file, its programs.
-const TOOLS: [(Tool, &str, &str, &[&str]); 9] = [
+const TOOLS: [(Tool, &str, &str, &[&str]); 11] = [
     (Tool::Ffmpeg, "FFmpeg-Builds/FFmpeg-Builds", "ffmpeg", &["ffmpeg.exe"]),
     (Tool::Mkvtoolnix, "", "mkvtools", &["mkvmerge.exe", "mkvextract.exe"]),
     (Tool::X264, "Patman86/x264-Mod-by-Patman", "Video/x264", &["x264.exe"]),
     (Tool::X265, "Patman86/x265-Mod-by-Patman", "Video/x265", &["x265.exe"]),
     (Tool::SvtAv1, "5fish/SVT-AV1", "Video/Av1", &["SvtAv1EncApp.exe"]),
     (Tool::Nvencc, "rigaya/NVEnc", "Video/NVEncC", &["NVEncC64.exe"]),
+    (Tool::Vceencc, "rigaya/VCEEnc", "Video/VCEEncC", &["VCEEncC64.exe"]),
+    (Tool::Qsvencc, "rigaya/QSVEnc", "Video/QSVEncC", &["QSVEncC64.exe"]),
     (Tool::Qaac, "nu774/qaac", "Audio/qaac", &["qaac64.exe"]),
     (Tool::Avisynth, "AviSynth/AviSynthPlus", "avisynth", &["AviSynth.dll"]),
     (Tool::Bestsource, "vapoursynth/bestsource", "bestsource", &["BestSource.dll"]),
 ];
 /// The programs: the user has no file of their own for the two DLLs after them.
-const PROGRAMS: usize = 7;
+const PROGRAMS: usize = 9;
+
+/// Whether the user has a file of their own: not for the DLLs, nor for VCEEncC and QSVEncC.
+fn owned(tool: Tool) -> bool {
+    (tool as usize) < PROGRAMS && !matches!(tool, Tool::Vceencc | Tool::Qsvencc)
+}
 
 fn original(tool: Tool) -> &'static str {
-    ["100", "102.0", "0.165.100", "4.3+1", "2.3.1", "9.35", "3.07", "3.7.5", "22"][tool as usize]
+    ["100", "102.0", "0.165.100", "4.3+1", "2.3.1", "9.35", "9.25", "8.40", "3.07", "3.7.5", "22"][tool as usize]
 }
 
 fn newer(tool: Tool) -> &'static str {
-    ["101", "104.0", "0.165.101", "4.3+2", "2.3.2", "9.44", "3.08", "3.7.6", "23"][tool as usize]
+    ["101", "104.0", "0.165.101", "4.3+2", "2.3.2", "9.44", "9.26", "8.41", "3.08", "3.7.6", "23"][tool as usize]
 }
 
 fn unix_now() -> u64 {
@@ -108,6 +115,8 @@ impl Release {
             Tool::X265 => format!("x265-{v}-abc-.Mod-by-Patman.-x64-avx2-clang22.1.8.7z"),
             Tool::SvtAv1 => "Windows_x86-64_x86-64-v3+znver2.tar.xz".into(),
             Tool::Nvencc => format!("NVEncC_{v}_x64.7z"),
+            Tool::Vceencc => format!("VCEEncC_{v}_x64.7z"),
+            Tool::Qsvencc => format!("QSVEncC_{v}_x64.7z"),
             Tool::Qaac => format!("qaac_{v}.zip"),
             Tool::Mkvtoolnix => format!("mkvtoolnix-64-bit-{v}.7z"),
             Tool::Avisynth => format!("AviSynthPlus_{v}_20261025-filesonly.7z"),
@@ -154,7 +163,7 @@ enum At {
 }
 
 struct Fake {
-    releases: RefCell<[Vec<Release>; 9]>,
+    releases: RefCell<[Vec<Release>; 11]>,
     /// ffmpeg versions that cannot open an .avs
     no_demuxer: RefCell<Vec<String>>,
     offline: RefCell<Vec<Tool>>,
@@ -172,6 +181,9 @@ struct Fake {
     tar_fails: Cell<Option<&'static str>>,
     gpu: Cell<bool>,
     nvenc: Cell<bool>,
+    /// whether ffmpeg encodes with AMD and with Intel graphics
+    amd: Cell<bool>,
+    intel: Cell<bool>,
     signed: Cell<bool>,
     cancel: Cell<Option<At>>,
     calls: RefCell<Vec<String>>,
@@ -194,6 +206,8 @@ impl Fake {
             tar_fails: Cell::new(None),
             gpu: Cell::new(true),
             nvenc: Cell::new(true),
+            amd: Cell::new(false),
+            intel: Cell::new(false),
             signed: Cell::new(true),
             cancel: Cell::new(None),
             calls: RefCell::default(),
@@ -336,6 +350,8 @@ impl Steps for Fake {
             "x265" if has("--version") => Some(format!("x265 [info]: HEVC encoder version {content}-abc [Mod]")),
             "SvtAv1EncApp" if has("--version") => Some(format!("SVT-AV1 [5fish] v{content} (release)")),
             "NVEncC64" if has("--version") => Some(format!("NVEncC (x64) {content} (r1) by rigaya")),
+            "VCEEncC64" if has("--version") => Some(format!("VCEEnc (x64) {content} (r1) by rigaya")),
+            "QSVEncC64" if has("--version") => Some(format!("QSVEncC (x64) {content} (r1) by rigaya")),
             "qaac64" if has("--check") => Some(format!("qaac {content}, CoreAudioToolbox 7.10.9.0")),
             _ => None,
         };
@@ -407,6 +423,8 @@ impl Steps for Fake {
                          yuv420p10le(tv, bt2020nc/bt2020/smpte2084, progressive), 320x240 [SAR 1:1 DAR 4:3], 24 fps, 24 tbr\n"
                     .into(),
             }),
+            "ffmpeg" if has("lavfi") && args.iter().any(|a| a.ends_with("_amf")) => done(i32::from(!self.amd.get()), ""),
+            "ffmpeg" if has("lavfi") && args.iter().any(|a| a.ends_with("_qsv")) => done(i32::from(!self.intel.get()), ""),
             "ffmpeg" => {
                 std::fs::write(cwd.join(args.last().unwrap()), "clip").unwrap();
                 done(0, "")
@@ -466,7 +484,7 @@ impl Folder {
     fn new(name: &str) -> Folder {
         let dir = new_folder(&format!("upd-{name}"));
         let mut f = Folder { tools: Tools::at(&dir), dir, own: Vec::new() };
-        for (tool, ..) in &TOOLS[..PROGRAMS] {
+        for (tool, ..) in TOOLS.iter().filter(|x| owned(x.0)) {
             f.put(*tool, original(*tool));
         }
         let apple = f.dir.join("Audio/qaac/QTfiles64");
@@ -503,7 +521,7 @@ impl Folder {
     }
 
     fn tool_dir(&self, tool: Tool) -> PathBuf {
-        let name = ["ffmpeg", "mkvtoolnix", "x264", "x265", "svtav1", "nvencc", "qaac", "avisynth", "bestsource"][tool as usize];
+        let name = ["ffmpeg", "mkvtoolnix", "x264", "x265", "svtav1", "nvencc", "vceencc", "qsvencc", "qaac", "avisynth", "bestsource"][tool as usize];
         self.dir.join("updates").join(name)
     }
 
@@ -549,8 +567,9 @@ impl Folder {
     /// What the program in use holds.
     fn used(&self, tool: Tool) -> String {
         let t = overlay(self.tools.clone());
-        let exe = [&t.ffmpeg, &t.mkvmerge, &t.x264, &t.x265, &t.svtav1, &t.nvencc, &t.qaac, &t.avisynth, &t.bestsource]
-            [tool as usize];
+        let exe = [
+            &t.ffmpeg, &t.mkvmerge, &t.x264, &t.x265, &t.svtav1, &t.nvencc, &t.vceencc, &t.qsvencc, &t.qaac, &t.avisynth, &t.bestsource,
+        ][tool as usize];
         std::fs::read_to_string(exe).unwrap()
     }
 
@@ -593,9 +612,9 @@ fn everything_updates_and_is_then_up_to_date() {
     let f = Fake::new();
     assert!(check_due(&t.tools));
     let r = t.up(&f, Kind::Check).unwrap();
-    let outcome = |i: usize, t: Tool| (t, if i < PROGRAMS { updated(t, newer(t)) } else { Outcome::NotInstalled });
-    assert_eq!(r, Report { busy: false, tools: TOOLS.iter().enumerate().map(|(i, x)| outcome(i, x.0)).collect() });
-    for &(tool, ..) in &TOOLS[..PROGRAMS] {
+    let outcome = |t: Tool| (t, if owned(t) { updated(t, newer(t)) } else { Outcome::NotInstalled });
+    assert_eq!(r, Report { busy: false, tools: TOOLS.iter().map(|x| outcome(x.0)).collect() });
+    for &(tool, ..) in TOOLS.iter().filter(|x| owned(x.0)) {
         assert_eq!(t.used(tool), newer(tool));
         let item = t.item(&f, tool);
         assert!(item.present && item.updated && item.own, "{item:?}");
@@ -609,7 +628,7 @@ fn everything_updates_and_is_then_up_to_date() {
     assert_eq!(t.item(&f, Tool::Nvencc).version, newer(Tool::Nvencc));
     assert!(!check_due(&t.tools));
     let downloads = f.count("download");
-    assert!(t.up(&f, Kind::All).unwrap().tools[..PROGRAMS].iter().all(|x| x.1 == Outcome::UpToDate));
+    assert!(t.up(&f, Kind::All).unwrap().tools.iter().filter(|x| owned(x.0)).all(|x| x.1 == Outcome::UpToDate));
     assert_eq!(f.count("download"), downloads);
     // a state from before the check was recorded
     t.set_state(Tool::X264, "asked", "0");
@@ -833,7 +852,7 @@ fn missing_tools_are_installed_by_a_click_but_not_qaac() {
     t.remove(Tool::X264);
     t.remove(Tool::Qaac);
     let r = t.up(&f, Kind::Check).unwrap();
-    assert_eq!((&r.tools[2].1, &r.tools[6].1), (&Outcome::NotInstalled, &Outcome::NotInstalled));
+    assert_eq!((&r.tools[2].1, &r.tools[8].1), (&Outcome::NotInstalled, &Outcome::NotInstalled));
     assert!(!check_due(&t.tools) && !t.item(&f, Tool::X264).present);
     assert_eq!(t.one(&f, Tool::Qaac), Outcome::NotInstalled);
     assert_eq!(t.one(&f, Tool::X264), updated(Tool::X264, "0.165.101"));
@@ -1136,6 +1155,77 @@ fn the_librarys_version_is_the_one_in_the_asset_name() {
             assert!(failed(t.one(&f, tool)).contains("No usable release"), "{name}");
         }
         f.set(tool, vec![Release { tag: Some("other".into()), also: Some(names[0].into()), ..release(newer(tool)) }]);
+        assert_eq!(t.one(&f, tool), updated(tool, newer(tool)));
+    }
+}
+
+#[test]
+fn vceencc_and_qsvencc_wait_for_a_click_and_a_card() {
+    let t = Folder::new("rigaya");
+    let f = Fake::new();
+    let rigaya = [(Tool::Vceencc, "AMD graphics card"), (Tool::Qsvencc, "Intel graphics")];
+    // asking GitHub for them would fail
+    f.offline.borrow_mut().extend(rigaya.map(|x| x.0));
+    for kind in [Kind::Check, Kind::All] {
+        let r = t.up(&f, kind).unwrap();
+        for (tool, _) in rigaya {
+            assert_eq!(r.tools[tool as usize].1, Outcome::NotInstalled);
+        }
+    }
+    f.offline.borrow_mut().clear();
+    for (tool, why) in rigaya {
+        let asked = f.count("list");
+        assert!(failed(t.one(&f, tool)).contains(why));
+        assert!(f.count("list") == asked && t.folders(tool).is_empty());
+    }
+    f.amd.set(true);
+    assert_eq!(t.one(&f, Tool::Vceencc), updated(Tool::Vceencc, "9.26"));
+    assert!(failed(t.one(&f, Tool::Qsvencc)).contains("Intel graphics"));
+    f.intel.set(true);
+    assert_eq!(t.one(&f, Tool::Qsvencc), updated(Tool::Qsvencc, "8.41"));
+    for (tool, _) in rigaya {
+        let item = t.item(&f, tool);
+        assert!(item.present && item.updated && !item.own && item.version == newer(tool), "{item:?}");
+        assert_eq!(t.used(tool), newer(tool));
+        assert_eq!(t.up(&f, Kind::All).unwrap().tools[tool as usize].1, Outcome::UpToDate);
+    }
+    t.untouched();
+}
+
+#[test]
+fn an_installed_vceencc_whose_card_is_gone_stays() {
+    let t = Folder::new("rigaya-gone");
+    let f = Fake::new();
+    let tool = Tool::Vceencc;
+    f.amd.set(true);
+    assert_eq!(t.one(&f, tool), updated(tool, "9.26"));
+    f.set(tool, vec![release("9.27")]);
+    f.amd.set(false);
+    assert!(failed(t.one(&f, tool)).contains("AMD graphics card"));
+    t.installed_ago(tool, 8);
+    t.tomorrow(tool);
+    assert!(failed(t.check(&f, tool)).contains("AMD graphics card"));
+    assert!(t.state(tool, "skip").is_empty() && t.item(&f, tool).present);
+    assert_eq!((t.folders(tool).len(), t.used(tool)), (1, "9.26".to_string()));
+    t.untouched();
+}
+
+#[test]
+fn the_versions_of_vceencc_and_qsvencc_come_from_the_tag() {
+    let t = Folder::new("rigaya-names");
+    let f = Fake::new();
+    f.amd.set(true);
+    f.intel.set(true);
+    let others = [
+        (Tool::Vceencc, ["VCEEncC_9.26_Win32.7z", "VCEEncC_9.26_x64.zip"]),
+        (Tool::Qsvencc, ["QSVEncC_8.41_Win32.7z", "QSVEncC_beta_x64.7z"]),
+    ];
+    for (tool, names) in others {
+        for name in names {
+            f.set(tool, vec![Release { name: Some(name.into()), ..release(newer(tool)) }]);
+            assert!(failed(t.one(&f, tool)).contains("No usable release"), "{name}");
+        }
+        f.set(tool, vec![Release { also: Some(names[0].into()), ..release(newer(tool)) }]);
         assert_eq!(t.one(&f, tool), updated(tool, newer(tool)));
     }
 }

@@ -361,11 +361,19 @@ fn profile_args(codec: VideoCodec, content: Content, fps: (u32, u32), tune: bool
     a
 }
 
+/// What runs an AMD or Intel encode: ffmpeg, or VCEEncC / QSVEncC. The other codecs have one program only.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Program {
+    Ffmpeg,
+    Rigaya,
+}
+
 /// The encoder's command line (without the program). The picture arrives on stdin as YUV4MPEG; the result goes
 /// to `out`, a name relative to the encoder's working folder. `share`: what limits it when several run at once,
 /// or NVENC's bitrate ceiling and average cap.
 pub fn encoder_args(
     codec: VideoCodec,
+    program: Program,
     vo: &VideoOptions,
     content: Content,
     color: &Color,
@@ -443,21 +451,49 @@ pub fn encoder_args(
             };
             let hdr = codec != VideoCodec::NvencH264;
             push(&mut a, &["--y4m", "-i", "-", "--codec", name, "--qvbr", &q, "--preset", preset, "--output-depth", depth, "--log-level", "warn"]);
-            if let Some(n) = color.primaries.and_then(nv_prim) {
-                push(&mut a, &["--colorprim", n]);
+            rigaya_colour(&mut a, color, hdr);
+            a.extend(tuned);
+            a.extend(extra.iter().map(|s| os(s)));
+            push(&mut a, &["-o", out]);
+        }
+        VideoCodec::AmfAv1 | VideoCodec::AmfHevc | VideoCodec::AmfH264 | VideoCodec::QsvAv1 | VideoCodec::QsvHevc | VideoCodec::QsvH264 if program == Program::Rigaya => {
+            let name = match codec {
+                VideoCodec::AmfAv1 | VideoCodec::QsvAv1 => "av1",
+                VideoCodec::AmfHevc | VideoCodec::QsvHevc => "hevc",
+                _ => "h264",
+            };
+            // the programs refuse "--interlace none", which their documentation lists
+            push(&mut a, &["--y4m", "-i", "-", "--interlace", "progressive", "--codec", name, "--output-depth", depth, "--log-level", "warn"]);
+            let rate = quality::rigaya_rate(&vo.extra);
+            if matches!(codec, VideoCodec::AmfAv1 | VideoCodec::AmfHevc | VideoCodec::AmfH264) {
+                // AV1's QP goes from 0 to 255
+                let qp = if codec == VideoCodec::AmfAv1 { vo.quality * 4 } else { vo.quality };
+                if !rate {
+                    push(&mut a, &["--cqp", &format!("{qp}:{qp}:{qp}")]);
+                }
+                let preset = match preset {
+                    "speed" => "fast",
+                    "quality" => "slow",
+                    "high_quality" => "slower",
+                    _ => "balanced",
+                };
+                push(&mut a, &["--preset", preset]);
+            } else {
+                if !rate {
+                    push(&mut a, &["--icq", &q]);
+                }
+                let preset = match preset {
+                    "veryfast" => "fastest",
+                    "faster" => "faster",
+                    "fast" => "fast",
+                    "slow" => "high",
+                    "slower" => "higher",
+                    "veryslow" => "best",
+                    _ => "balanced",
+                };
+                push(&mut a, &["--quality", preset]);
             }
-            if let Some(n) = color.transfer.and_then(transfer_name) {
-                push(&mut a, &["--transfer", n]);
-            }
-            if let Some(n) = color.matrix.and_then(nv_matrix) {
-                push(&mut a, &["--colormatrix", n]);
-            }
-            if let Some(m) = color.mastering.as_ref().filter(|_| hdr) {
-                push(&mut a, &["--master-display", &mastering_int(m)]);
-            }
-            if let Some((c, f)) = color.cll.filter(|_| hdr) {
-                push(&mut a, &["--max-cll", &format!("{c},{f}")]);
-            }
+            rigaya_colour(&mut a, color, name != "h264");
             a.extend(tuned);
             a.extend(extra.iter().map(|s| os(s)));
             push(&mut a, &["-o", out]);
@@ -506,6 +542,25 @@ pub fn encoder_args(
         VideoCodec::Copy => {}
     }
     a
+}
+
+/// The colour as NVEncC, VCEEncC and QSVEncC take it.
+fn rigaya_colour(a: &mut Vec<OsString>, color: &Color, hdr: bool) {
+    if let Some(n) = color.primaries.and_then(nv_prim) {
+        push(a, &["--colorprim", n]);
+    }
+    if let Some(n) = color.transfer.and_then(transfer_name) {
+        push(a, &["--transfer", n]);
+    }
+    if let Some(n) = color.matrix.and_then(nv_matrix) {
+        push(a, &["--colormatrix", n]);
+    }
+    if let Some(m) = color.mastering.as_ref().filter(|_| hdr) {
+        push(a, &["--master-display", &mastering_int(m)]);
+    }
+    if let Some((c, f)) = color.cll.filter(|_| hdr) {
+        push(a, &["--max-cll", &format!("{c},{f}")]);
+    }
 }
 
 fn nv_prim(n: u8) -> Option<&'static str> {
@@ -989,7 +1044,7 @@ mod tests {
     const FPS: (u32, u32) = (24000, 1001);
 
     fn line(codec: VC, vo: &VideoOptions, color: &Color, out: &str) -> String {
-        strs(&encoder_args(codec, vo, Content::Anime, color, FPS, &[], out)).join(" ")
+        strs(&encoder_args(codec, Program::Ffmpeg, vo, Content::Anime, color, FPS, &[], out)).join(" ")
     }
 
     #[test]
@@ -1091,11 +1146,36 @@ mod tests {
     }
 
     #[test]
+    fn vceencc_and_qsvencc_lines() {
+        let rigaya = |codec: VC, vo: &VideoOptions, color: &Color| strs(&encoder_args(codec, Program::Rigaya, vo, Content::Anime, color, FPS, &[], "v")).join(" ");
+        let head = "--y4m -i - --interlace progressive --codec";
+        let colour = "--colorprim bt2020 --transfer smpte2084 --colormatrix bt2020nc";
+        let meta = " --master-display G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1) --max-cll 1000,400";
+        for (codec, name, depth, rate, meta) in [
+            (VC::AmfAv1, "av1", 10, "--cqp 88:88:88 --preset slower", meta),
+            (VC::AmfHevc, "hevc", 10, "--cqp 22:22:22 --preset slow", meta),
+            (VC::AmfH264, "h264", 8, "--cqp 22:22:22 --preset slow", ""),
+            (VC::QsvAv1, "av1", 10, "--icq 22 --quality best", meta),
+            (VC::QsvHevc, "hevc", 10, "--icq 22 --quality best", meta),
+            (VC::QsvH264, "h264", 8, "--icq 22 --quality best", ""),
+        ] {
+            let want = format!("{head} {name} --output-depth {depth} --log-level warn {rate} {colour}{meta} -o v");
+            assert_eq!(rigaya(codec, &codec.defaults(), &hdr()), want);
+            for extra in ["--vbr 5000", "--cbr=5000", "--la-icq 20"] {
+                let mut vo = codec.defaults();
+                vo.extra = extra.into();
+                let s = rigaya(codec, &vo, &Color::default());
+                assert!(s.contains(extra) && !s.contains("--cqp ") && !s.contains("--icq "), "{s}");
+            }
+        }
+    }
+
+    #[test]
     fn nvenc_cap_overrides_qvbr() {
         let vo = VC::NvencAv1.defaults();
         let mut share = crate::scenes::max_bitrate_args(40_000);
         share.extend(crate::scenes::cap_args(3900, 24));
-        let s = strs(&encoder_args(VC::NvencAv1, &vo, Content::Anime, &hdr(), FPS, &share, "v.ivf")).join(" ");
+        let s = strs(&encoder_args(VC::NvencAv1, Program::Ffmpeg, &vo, Content::Anime, &hdr(), FPS, &share, "v.ivf")).join(" ");
         let at = |p: &str| s.find(p).unwrap_or_else(|| panic!("{p} in {s}"));
         assert!(at("--qvbr 24") < at("--vbr 3900") && at("--vbr 3900") < at("--vbr-quality 24"), "{s}");
     }
@@ -1131,7 +1211,7 @@ mod tests {
             assert_eq!(strs(&profile_args(codec, content, FPS, false)).join(" "), want, "{codec:?} {content:?}");
             let mut vo = codec.defaults();
             vo.extra = "--mine 1".into();
-            let s = strs(&encoder_args(codec, &vo, content, &hdr(), FPS, &["--share".into(), "8".into()], "out")).join(" ");
+            let s = strs(&encoder_args(codec, Program::Ffmpeg, &vo, content, &hdr(), FPS, &["--share".into(), "8".into()], "out")).join(" ");
             let end = if codec == VC::SvtAv1 { "-b out" } else if codec == VC::X264 { "-o out -" } else { "-o out" };
             assert!(s.ends_with(&format!(" {want} --share 8 --mine 1 {end}")), "{s}");
         }
@@ -1149,7 +1229,7 @@ mod tests {
         ] {
             let mut vo = codec.defaults();
             vo.extra = extra.into();
-            let s = strs(&encoder_args(codec, &vo, Content::Grain, &Color::default(), FPS, &[], "out")).join(" ");
+            let s = strs(&encoder_args(codec, Program::Ffmpeg, &vo, Content::Grain, &Color::default(), FPS, &[], "out")).join(" ");
             assert!(s.contains("--rc-lookahead 60 --keyint 240 --min-keyint 24"), "{s}");
             for part in ["--aq-mode 3", "--aq-strength", "--qcomp", "--deblock", "--ipratio"] {
                 assert_eq!(s.contains(part), !own, "{extra}: {part} in {s}");

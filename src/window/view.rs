@@ -569,6 +569,16 @@ impl MainWindow {
         items
             .iter()
             .enumerate()
+            // VCEEncC and QSVEncC are offered only for their brand of graphics
+            .filter(|(_, item)| {
+                let found = |codecs: [VideoCodec; 3]| codecs.iter().any(|c| self.hardware.contains(c));
+                item.present
+                    || match item.tool {
+                        Tool::Vceencc => found([VideoCodec::AmfAv1, VideoCodec::AmfHevc, VideoCodec::AmfH264]),
+                        Tool::Qsvencc => found([VideoCodec::QsvAv1, VideoCodec::QsvHevc, VideoCodec::QsvH264]),
+                        _ => true,
+                    }
+            })
             .map(|(i, item)| {
                 let tool = item.tool;
                 let button = |id: &str, label: &'static str, op: Op| {

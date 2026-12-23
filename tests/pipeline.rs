@@ -436,6 +436,92 @@ fn amf_and_qsv_paths_with_a_software_encoder_in_their_place() {
     }
 }
 
+/// Stands in for VCEEncC: logs each call and does what `mode.txt` says; to work, it has ffmpeg encode with x264.
+const FAKE_VCEENCC: &str = r#"
+use std::io::Write;
+fn main() {
+    let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("calls.txt")).unwrap();
+    writeln!(log, "{}", args.join(" ")).unwrap();
+    let mode = std::fs::read_to_string(dir.join("mode.txt")).unwrap();
+    let value = |name: &str| &args[args.iter().position(|a| a == name).unwrap() + 1];
+    if mode == "work" {
+        let ffmpeg = std::fs::read_to_string(dir.join("ffmpeg.txt")).unwrap();
+        let s = std::process::Command::new(ffmpeg)
+            .args(["-v", "error", "-y", "-f", "yuv4mpegpipe", "-i", value("-i").as_str(), "-c:v", "libx264", "-preset", "ultrafast", value("-o").as_str()])
+            .status()
+            .unwrap();
+        std::process::exit(s.code().unwrap_or(1));
+    }
+    eprintln!("Failed to allocate the surfaces.");
+    if mode == "hang" {
+        eprintln!("Finished with error in VCEEncC.");
+        std::thread::sleep(std::time::Duration::from_secs(120));
+    }
+    std::process::exit(1);
+}
+"#;
+
+#[test]
+fn a_stand_in_vceencc_is_used_tried_and_stopped() {
+    let Some(mut c) = ctx("vceencc_stand_in", &[]) else { return };
+    let dir = c.dir.join("vce");
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("VCEEncC64.exe");
+    std::fs::write(dir.join("main.rs"), FAKE_VCEENCC).unwrap();
+    std::fs::write(dir.join("ffmpeg.txt"), c.t.ffmpeg.to_str().unwrap()).unwrap();
+    // linked as build.ps1 has cargo link
+    let mut rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+    rustc.args(["--edition", "2021", "--target", "x86_64-pc-windows-msvc", "-o"]).arg(&exe).arg(dir.join("main.rs"));
+    if let Ok(linker) = std::env::var("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER") {
+        rustc.arg(format!("-Clinker={linker}"));
+    }
+    rustc.args(std::env::var("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS").unwrap_or_default().split_whitespace());
+    assert!(rustc.status().unwrap().success(), "stand-in did not build");
+
+    let src = make(&c, "src.mkv", &Spec::default());
+    let j = job(&c, &src);
+    c.t.vceencc = exe.clone();
+    let go = |c: &Ctx, mode: &str, extra: &str| {
+        std::fs::write(dir.join("mode.txt"), mode).unwrap();
+        let _ = std::fs::remove_file(dir.join("calls.txt"));
+        let out_dir = c.dir.join(format!("{mode}{extra}"));
+        let mut o = opts(VideoCodec::AmfH264, false, AudioCodec::Copy, Container::Mkv, &out_dir);
+        o.vo_mut().extra = extra.into();
+        let st = run(c, &j, &o, &[]);
+        if out_dir.exists() {
+            no_temp(&out_dir);
+        }
+        (st, std::fs::read_to_string(dir.join("calls.txt")).unwrap_or_default())
+    };
+
+    // it passes the trial and encodes
+    let (st, calls) = go(&c, "work", "");
+    let (out, _) = done(st);
+    assert_eq!(frames_of(&c, &out), frames_of(&c, &src));
+    let calls: Vec<&str> = calls.lines().collect();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[0].contains("-i trial.y4m") && calls[1].contains("-i - "), "{calls:?}");
+
+    // it fails the trial: FFmpeg's encoder, which finds no card here
+    let (st, calls) = go(&c, "fail", "");
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+    match st {
+        State::Done { .. } => eprintln!("SKIP the switch: this machine has the hardware"),
+        st => assert_eq!(failed(st), "No AMD graphics card or driver that can encode was found"),
+    }
+
+    // two-dash arguments: no trial; it says its error and never exits
+    let started = std::time::Instant::now();
+    let error = failed(go(&c, "hang", "--pa").0);
+    assert!(error.contains("Failed to allocate the surfaces.") && !error.contains("Finished with error"), "{error}");
+    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+
+    c.t.vceencc = c.dir.join("none.exe");
+    assert_eq!(failed(go(&c, "gone", "--pa").0), "VCEEncC not found");
+}
+
 #[test]
 fn only_working_encoders_are_found() {
     let Some(c) = ctx("hardware_found", &[]) else { return };

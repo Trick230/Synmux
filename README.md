@@ -15,10 +15,10 @@
 
 <sub>The window with two synthetic test clips: the first is selected, the video goes to AV1 with NVENC and Auto quality, the audio to Opus.</sub>
 
-Synmux is a small desktop app, written in Rust with GPUI, for people who want to convert one file or a whole batch without writing command lines. It does not encode anything itself: it runs FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC, qaac and the Opus tools, and checks the result.
+Synmux is a small desktop app, written in Rust with GPUI, for people who want to convert one file or a whole batch without writing command lines. It does not encode anything itself: it runs FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC, VCEEncC, QSVEncC, qaac and the Opus tools, and checks the result.
 
 > [!IMPORTANT]
-> Synmux does not include the encoders or muxers. Settings (the gear) installs FFmpeg, MKVToolNix, x264, x265, SVT-AV1 and NVEncC; opusenc and qaac you add by hand (see [Tools layout](#tools-layout)). Only FFmpeg, mkvmerge and mkvextract are required.
+> Synmux does not include the encoders or muxers. Settings (the gear) installs FFmpeg, MKVToolNix, x264, x265, SVT-AV1 and NVEncC, and on AMD or Intel graphics VCEEncC or QSVEncC; opusenc and qaac you add by hand (see [Tools layout](#tools-layout)). Only FFmpeg, mkvmerge and mkvextract are required.
 
 ## Highlights
 
@@ -39,7 +39,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 | --- | --- |
 | NVENC AV1, 1500-frame 1080p test pattern, RTX 4060, 24 threads | ~400 fps end to end (decode alone ~2390 fps); measured at 36a5baa with the older, lighter settings, not re-measured with the average cap |
 | A/V onset of a test beep, Opus and AAC, MKV and MP4, audio starting 0.5 s late | within 0.1 ms of the source (measured at 36a5baa) |
-| Tests passing | lib 103, bin 66, updates 32, engine 14, pipeline 119 (6 more are ignored by default: they need an NVIDIA GPU or large downloads) |
+| Tests passing | lib 107, bin 66, updates 35, engine 14, pipeline 120 (6 more are ignored by default: they need an NVIDIA GPU or large downloads) |
 
 Method: the NVENC job is the ignored `nvenc_throughput_over_the_pipe` test in `tests/pipeline.rs`, two interleaved runs; the onset cases are the `late_audio_*` tests, using generated clips with a 1 kHz beep.
 
@@ -67,6 +67,8 @@ tools/
 ├── Video/x265/x265.exe
 ├── Video/Av1/SvtAv1EncApp.exe
 ├── Video/NVEncC/NVEncC64.exe
+├── Video/VCEEncC/VCEEncC64.exe  optional, for AMD graphics
+├── Video/QSVEncC/QSVEncC64.exe  optional, for Intel graphics
 ├── Audio/qaac/qaac64.exe
 ├── Audio/opus/opusenc.exe
 ├── avisynth/AviSynth.dll        optional, for .avs scripts
@@ -155,6 +157,7 @@ The settings are kept in `%APPDATA%\Synmux\settings.txt`, and the named profiles
 - [x264](https://www.videolan.org/developers/x264.html) and [x265](https://www.x265.org) for H.264 and HEVC
 - [SVT-AV1](https://gitlab.com/AOMediaCodec/SVT-AV1) for AV1
 - [NVEncC](https://github.com/rigaya/NVEnc) for NVENC
+- [VCEEncC](https://github.com/rigaya/VCEEnc) and [QSVEncC](https://github.com/rigaya/QSVEnc) for AMD and Intel graphics
 - [qaac](https://github.com/nu774/qaac) for AAC
 - [VapourSynth](https://www.vapoursynth.com), [AviSynth+](https://github.com/AviSynth/AviSynthPlus) and [BestSource](https://github.com/vapoursynth/bestsource) for scripts
 - [Opus tools](https://opus-codec.org) for Opus
