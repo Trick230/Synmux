@@ -31,21 +31,29 @@ fn exe(dir: &Path, sub: &str, name: &str) -> PathBuf {
     dir.join(sub).join(file)
 }
 
+/// The folder of a tool's own files: `new`, or the older layout's `old` when only that one has all its programs.
+fn own<'a>(dir: &Path, new: &'a str, old: &'a str, names: &[&str]) -> &'a str {
+    let all = |sub: &str| names.iter().all(|n| exe(dir, sub, n).is_file());
+    if !all(new) && all(old) { old } else { new }
+}
+
 impl Tools {
     /// The tools in `dir`.
     pub fn at(dir: &Path) -> Tools {
+        let mkv = own(dir, "mkvtoolnix", "mkvtools", &["mkvmerge", "mkvextract"]);
+        let one = |new: &str, old: &str, name: &str| exe(dir, own(dir, new, old, &[name]), name);
         Tools {
             ffmpeg: exe(dir, "ffmpeg", "ffmpeg"),
-            mkvmerge: exe(dir, "mkvtools", "mkvmerge"),
-            mkvextract: exe(dir, "mkvtools", "mkvextract"),
-            x264: exe(dir, "Video/x264", "x264"),
-            x265: exe(dir, "Video/x265", "x265"),
-            svtav1: exe(dir, "Video/Av1", "SvtAv1EncApp"),
-            nvencc: exe(dir, "Video/NVEncC", "NVEncC64"),
-            vceencc: exe(dir, "Video/VCEEncC", "VCEEncC64"),
-            qsvencc: exe(dir, "Video/QSVEncC", "QSVEncC64"),
-            qaac: exe(dir, "Audio/qaac", "qaac64"),
-            opusenc: exe(dir, "Audio/opus", "opusenc"),
+            mkvmerge: exe(dir, mkv, "mkvmerge"),
+            mkvextract: exe(dir, mkv, "mkvextract"),
+            x264: one("x264", "Video/x264", "x264"),
+            x265: one("x265", "Video/x265", "x265"),
+            svtav1: one("svtav1", "Video/Av1", "SvtAv1EncApp"),
+            nvencc: one("nvencc", "Video/NVEncC", "NVEncC64"),
+            vceencc: one("vceencc", "Video/VCEEncC", "VCEEncC64"),
+            qsvencc: one("qsvencc", "Video/QSVEncC", "QSVEncC64"),
+            qaac: one("qaac", "Audio/qaac", "qaac64"),
+            opusenc: one("opus", "Audio/opus", "opusenc"),
             avisynth: dir.join("avisynth").join("AviSynth.dll"),
             bestsource: dir.join("bestsource").join("BestSource.dll"),
             root: dir.to_path_buf(),

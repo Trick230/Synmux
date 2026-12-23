@@ -1,4 +1,4 @@
-// Updates of the command-line tools, in <tools dir>/updates: each version is a new folder, used only after its
+// Updates of the command-line tools, in each tool's folder: each version is a new folder, used only after its
 // sha256 matched and it passed its self-test. The files put in the tools folder by hand are never touched.
 // Windows only.
 use std::path::{Path, PathBuf};
@@ -321,9 +321,19 @@ pub enum Status {
 
 // ---------- what is installed ----------
 
-fn updates_dir(tools: &Tools) -> PathBuf {
+fn updates_root(tools: &Tools) -> PathBuf {
     let d = tools.dir();
-    std::path::absolute(&d).unwrap_or(d).join("updates")
+    std::path::absolute(&d).unwrap_or(d)
+}
+
+/// The folder of a tool's updates in `root`: <root>/<tool>, or an older install's <root>/updates/<tool> as long as
+/// the first holds none.
+fn tool_dir(root: &Path, tool: Tool) -> PathBuf {
+    let name = tool.spec().dir;
+    let (new, old) = (root.join(name), root.join("updates").join(name));
+    let install = |e: std::fs::DirEntry| e.file_name().to_str().is_some_and(is_id) && e.path().join(MARKER).is_file();
+    let used = || new.join("state.txt").is_file() || std::fs::read_dir(&new).into_iter().flatten().flatten().any(install);
+    if old.is_dir() && !used() { old } else { new }
 }
 
 /// The tools the user put there.
@@ -465,10 +475,10 @@ pub fn overlay(mut tools: Tools) -> Tools {
     if !cfg!(windows) {
         return tools;
     }
-    let root = updates_dir(&tools);
+    let root = updates_root(&tools);
     let own = originals(&tools);
     for tool in Tool::ALL {
-        let dir = root.join(tool.spec().dir);
+        let dir = tool_dir(&root, tool);
         let stamp = stamp(tool, &own);
         // a second look: an update may have replaced the state and removed the folder in between
         for _ in 0..2 {
@@ -488,10 +498,10 @@ pub fn check_due(tools: &Tools) -> bool {
     if !cfg!(windows) {
         return false;
     }
-    let root = updates_dir(tools);
+    let root = updates_root(tools);
     let own = originals(tools);
     Tool::ALL.into_iter().any(|tool| {
-        let dir = root.join(tool.spec().dir);
+        let dir = tool_dir(&root, tool);
         read_state(&dir).is_ok_and(|s| due(&s, tool, &choose(&dir, tool, &s, &stamp(tool, &own)), now()))
     })
 }
@@ -763,7 +773,7 @@ fn leftovers(dir: &Path, tool: Tool, s: &State) {
 struct Op<'a> {
     steps: &'a dyn Steps,
     ctl: &'a Control,
-    /// <tools>/updates
+    /// the tools folder
     root: PathBuf,
     originals: Tools,
 }
@@ -795,7 +805,7 @@ impl Op<'_> {
         Ok(done)
     }
 
-    /// A folder for temporary files, inside <tools>/updates.
+    /// A folder for temporary files, inside the tools folder.
     fn tmp(&self) -> Result<PathBuf, Error> {
         let tmp = self.root.join("tmp");
         std::fs::create_dir_all(&tmp).map_err(|e| cannot("create a temporary folder", e))?;
@@ -1174,11 +1184,11 @@ impl Op<'_> {
     }
 
     fn update(&self, tool: Tool, kind: Kind, stage: &mut dyn FnMut(&str, f32)) -> Result<Outcome, Error> {
-        let dir = self.root.join(tool.spec().dir);
+        let dir = tool_dir(&self.root, tool);
         let mut s = self.state(tool, &dir)?;
         let used = choose(&dir, tool, &s, &stamp(tool, &self.originals));
         let check = kind == Kind::Check;
-        if has(&dir, tool, &s.current) || (s.current == ORIGINAL && !s.original_stamp.is_empty()) {
+        if real_dir(&dir) && (has(&dir, tool, &s.current) || (s.current == ORIGINAL && !s.original_stamp.is_empty())) {
             leftovers(&dir, tool, &s);
         }
         if check && !due(&s, tool, &used, now()) {
@@ -1281,6 +1291,9 @@ impl Op<'_> {
             return Err(Why::Pc("Updating the tools needs 3 GB of free disk space".into()));
         }
         std::fs::create_dir_all(dir).map_err(|e| cannot("create the tool folder", e))?;
+        if !real_dir(dir) {
+            return Err(Why::Pc(format!("{} is a link: {} cannot be installed there", dir.display(), tool.name())));
+        }
         let mut new = new_dir(dir, MARKER, "tool")?;
         let (folder, tmp) = (new.0.clone(), new.0.join("tmp"));
         // the automatic check downloads nothing on a PC where the test cannot pass
@@ -1396,7 +1409,7 @@ impl Op<'_> {
     }
 
     fn item(&self, tool: Tool) -> Item {
-        let dir = self.root.join(tool.spec().dir);
+        let dir = tool_dir(&self.root, tool);
         let s = read_state(&dir).unwrap_or_default();
         let stamp = stamp(tool, &self.originals);
         let used = choose(&dir, tool, &s, &stamp);
@@ -1431,7 +1444,7 @@ fn copy_apple_dlls(qaac: &Path, bin: &Path) -> std::io::Result<()> {
 }
 
 fn op<'a>(steps: &'a dyn Steps, tools: &Tools, ctl: &'a Control) -> Op<'a> {
-    Op { steps, ctl, root: updates_dir(tools), originals: originals(tools) }
+    Op { steps, ctl, root: updates_root(tools), originals: originals(tools) }
 }
 
 /// What there is of each tool. Runs programs for their versions: not for the UI thread.
@@ -1464,6 +1477,15 @@ pub fn update_with(
     }
     let op = op(steps, tools, control);
     let Some(_lock) = busy(&op.root)? else { return Ok(Report { busy: true, tools: Vec::new() }) };
+    // an older Synmux, which may be running too, locks only the one in updates
+    let older = op.root.join("updates");
+    let _older = match older.is_dir() {
+        true => match busy(&older)? {
+            Some(lock) => Some(lock),
+            None => return Ok(Report { busy: true, tools: Vec::new() }),
+        },
+        false => None,
+    };
     let wanted = match kind {
         Kind::One(tool) => vec![tool],
         _ => Tool::ALL.to_vec(),
