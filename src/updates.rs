@@ -285,6 +285,19 @@ pub struct Item {
     pub previous_own: bool,
     /// The user's own file exists and is not the one in use.
     pub own: bool,
+    pub status: Status,
+    /// When the source last answered; 0: never.
+    pub asked: u64,
+}
+
+/// Whether the version in use is the newest, as far as the last check knows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Unknown,
+    Current,
+    Newer(String),
+    /// The newest version is one that failed its self-test or was rolled back.
+    Skipped(String),
 }
 
 // ---------- what is installed ----------
@@ -321,6 +334,10 @@ struct State {
     current_sha256: String,
     original_stamp: String,
     original_version: String,
+    /// The last check the source answered, the newest usable version it found and that one's hash.
+    asked: u64,
+    latest: String,
+    latest_sha256: String,
 }
 
 impl State {
@@ -337,12 +354,15 @@ impl State {
             current_sha256: s("current_sha256"),
             original_stamp: s("original_stamp"),
             original_version: s("original_version"),
+            asked: n("asked"),
+            latest: s("latest"),
+            latest_sha256: s("latest_sha256"),
         }
     }
 
     fn text(&self) -> String {
         format!(
-            "current={}\nprevious={}\nchecked={}\nretry_after={}\nskip={}\ncurrent_sha256={}\noriginal_stamp={}\noriginal_version={}\n",
+            "current={}\nprevious={}\nchecked={}\nretry_after={}\nskip={}\ncurrent_sha256={}\noriginal_stamp={}\noriginal_version={}\nasked={}\nlatest={}\nlatest_sha256={}\n",
             self.current,
             self.previous,
             self.checked,
@@ -350,7 +370,10 @@ impl State {
             self.skip,
             self.current_sha256,
             self.original_stamp,
-            self.original_version
+            self.original_version,
+            self.asked,
+            self.latest,
+            self.latest_sha256
         )
     }
 }
@@ -473,6 +496,33 @@ pub fn check_due(tools: &Tools) -> bool {
         let dir = root.join(tool.spec().dir);
         read_state(&dir).is_ok_and(|s| due(&s, tool, &choose(&dir, tool, &s, &stamp(tool, &own)), now()))
     })
+}
+
+fn status(tool: Tool, s: &State, used: &Use, version: &str) -> (Status, u64) {
+    if *used == Use::Nothing {
+        return (Status::Unknown, 0);
+    }
+    if s.asked > 0 {
+        let status = match (number(version), number(&s.latest)) {
+            _ if s.latest.is_empty() => Status::Current,
+            (used, latest) if used.is_none() || latest > used => {
+                if !s.skip.is_empty() && s.latest_sha256 == s.skip {
+                    Status::Skipped(tool.label(&s.latest))
+                } else {
+                    Status::Newer(tool.label(&s.latest))
+                }
+            }
+            _ => Status::Current,
+        };
+        return (status, s.asked);
+    }
+    // a state from an older Synmux: the update it installed was the newest then
+    match used {
+        Use::Update(id) if *id == s.current && s.skip.is_empty() => {
+            from_id(id).map_or((Status::Unknown, 0), |t| (Status::Current, t))
+        }
+        _ => (Status::Unknown, 0),
+    }
 }
 
 // ---------- versions and dates ----------
@@ -1126,6 +1176,7 @@ impl Op<'_> {
         }
         stage("Checking", 0.0);
         let installed = number(&self.version(tool, &dir, &s, &used)?);
+        let checked = s.checked;
         s.checked = now();
         if check && installed.is_none() {
             self.save(&dir, &s)?;
@@ -1140,15 +1191,22 @@ impl Op<'_> {
                 return Err(e);
             }
         };
+        s.asked = now();
+        (s.latest, s.latest_sha256) = found.as_ref().map(|c| (c.version.clone(), c.sha256.clone())).unwrap_or_default();
         let newer = found.filter(|c| installed.is_none_or(|i| c.number > i));
         let skipped = newer.as_ref().is_some_and(|c| c.sha256 == s.skip && !matches!(kind, Kind::One(_)));
         let Some(c) = newer.filter(|_| !skipped) else {
             self.save(&dir, &s)?;
             return Ok(if skipped { Outcome::Skipped } else { Outcome::UpToDate });
         };
+        // after a cancel: still due, but what was found is known
+        let cancelled = State { checked, ..s.clone() };
         match self.install(tool, &dir, &mut s, &used, &c, check, stage) {
             Ok(()) => Ok(Outcome::Updated { version: tool.label(&c.version) }),
-            Err(Why::Cancelled) => Err(Error::Cancelled),
+            Err(Why::Cancelled) => {
+                let _ = self.save(&dir, &cancelled);
+                Err(Error::Cancelled)
+            }
             Err(Why::Pc(why)) => {
                 self.save(&dir, &s)?;
                 Err(Error::Failed(why))
@@ -1366,22 +1424,27 @@ impl Op<'_> {
         let s = read_state(&dir).unwrap_or_default();
         let stamp = stamp(tool, &self.originals);
         let used = choose(&dir, tool, &s, &stamp);
-        let version = |used: &Use| tool.label(&self.version(tool, &dir, &s, used).unwrap_or_default());
+        let raw = |used: &Use| self.version(tool, &dir, &s, used).unwrap_or_default();
+        let version = |used: &Use| tool.label(&raw(used));
         let previous = previous(&dir, tool, &s, &used, &stamp);
         let previous_own = previous.as_deref() == Some(ORIGINAL);
         let previous = previous.map(|p| match p.as_str() {
             ORIGINAL => version(&Use::Original),
             id => version(&Use::Update(id.to_string())),
         });
+        let in_use = raw(&used);
+        let (status, asked) = status(tool, &s, &used, &in_use);
         Item {
             tool,
             name: tool.name(),
             present: used != Use::Nothing,
-            version: version(&used),
+            version: tool.label(&in_use),
             updated: matches!(used, Use::Update(_)),
             previous,
             previous_own,
             own: !stamp.is_empty() && used != Use::Original,
+            status,
+            asked,
         }
     }
 }

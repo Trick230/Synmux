@@ -6,13 +6,13 @@ use gpui::{
     SharedString, Window,
 };
 use synmux::engine;
-use synmux::updates::{Kind as Updates, Target, Tool};
+use synmux::updates::{Kind as Updates, Status, Target, Tool};
 use synmux::model::{
     Aa, AudioCodec, Container, Content, Crop, Deband, Deint, Denoise, Field, Job, Kind, Kernel, Mode, State, Strength, Track, VideoCodec, BITRATES, CROP_MAX,
     HEIGHTS,
 };
 
-use super::filters::Op;
+use super::filters::{status_text, summary, Op};
 use super::{text, Dialog, MainWindow, Tab, TabPrev};
 use crate::theme::{self, Colors};
 use crate::widgets::{self, Btn, CheckBox, Dropdown, IconButton, Radios, ScrollView, Section, Stepper};
@@ -390,12 +390,20 @@ impl MainWindow {
                 .child(Btn::new("engine-install", "Install").enabled(free).on_click(click(Op::Install))),
             Some(e) => {
                 let gpu = if e.gpu { " \u{00b7} GPU" } else { "" };
+                let said = status_text(&e.status, e.asked, engine::now());
+                let stale = engine::now().saturating_sub(e.asked) > 86_400;
+                let back = e.previous && self.show_tools && self.show_older;
                 row.child(div().flex_none().child(format!("VapourSynth R{}{gpu}", e.version)))
-                    .child(Btn::new("engine-update", "Update").enabled(free).on_click(click(Op::Update)))
-                    .when(e.previous, |d| d.child(Btn::new("engine-back", "Go back").enabled(free).on_click(click(Op::GoBack))))
+                    .child(div().flex_none().text_color(c.dim).child(said))
+                    // "Update all" is for the tools only, and an automatic check may have failed
+                    .when(e.status != Status::Current || stale || !self.options.auto_update || self.show_older, |d| {
+                        d.child(Btn::new("engine-update", "Update").enabled(free).on_click(click(Op::Update)))
+                    })
+                    .when(back, |d| d.child(Btn::new("engine-back", "Go back").enabled(free).on_click(click(Op::GoBack))))
             }
         };
-        row.when_some(f.note.clone(), |d, (note, warn)| {
+        // the status says "Up to date" already
+        row.when_some(f.note.clone().filter(|(note, _)| note != "Up to date"), |d, (note, warn)| {
             d.child(
                 div()
                     .id("engine-note")
@@ -420,6 +428,8 @@ impl MainWindow {
             t.show_tools = !t.show_tools;
             if t.show_tools {
                 t.read_tools(cx);
+            } else {
+                t.show_older = false;
             }
         }));
         if let Some(op) = f.op().filter(|op| op.tools()) {
@@ -432,17 +442,29 @@ impl MainWindow {
                 .when(!back, |d| d.child(Btn::new("tools-cancel", "Cancel").on_click(act(this, |t, _, _| t.filters.cancel()))))
                 .child(show);
         }
+        // the summary stands where there is nothing else to say
+        let said = match &f.tools_note {
+            Some((note, warn)) if note != "Up to date" => Some((note.clone(), if *warn { c.warn } else { c.dim })),
+            _ => self
+                .tool_items
+                .as_deref()
+                .and_then(|items| {
+                    let tools = items.iter().filter(|i| i.present).map(|i| (&i.status, i.asked));
+                    summary(tools.chain(f.installed.as_ref().map(|e| (&e.status, e.asked))), engine::now())
+                })
+                .map(|(text, new)| (text, if new { c.accent } else { c.dim })),
+        };
         row.child(
             CheckBox::new("auto-update", "Update automatically", self.options.auto_update)
                 .on_change(act1(this, |t, on: bool, _, _| t.options.auto_update = on)),
         )
         .child(
-            Btn::new("tools-update", "Update")
+            Btn::new("tools-update", "Update all")
                 .enabled(free)
                 .on_click(act(this, |t, _, cx| t.start_filters(Op::Tools(Updates::All), cx))),
         )
         .child(show)
-        .when_some(f.tools_note.clone(), |d, (note, warn)| {
+        .when_some(said, |d, (note, color)| {
             d.child(
                 div()
                     .id("tools-note")
@@ -451,7 +473,7 @@ impl MainWindow {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .text_color(if warn { c.warn } else { c.dim })
+                    .text_color(color)
                     .aria_label(SharedString::from(note.clone()))
                     .child(note),
             )
@@ -469,7 +491,8 @@ impl MainWindow {
         };
         let free = !self.running && self.filters.op().is_none();
         let cell = |width: f32, text: String| div().flex_none().w(px(width)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(text);
-        items
+        let now = engine::now();
+        let mut rows: Vec<Div> = items
             .iter()
             .enumerate()
             .map(|(i, item)| {
@@ -480,10 +503,10 @@ impl MainWindow {
                         .on_click(act(this, move |t, _, cx| t.start_filters(op, cx)))
                 };
                 let update = Op::Tools(Updates::One(tool));
-                let row = row().child(cell(90., item.name.to_string()));
+                let row = row().flex_wrap().min_h(px(30.)).child(cell(90., item.name.to_string()));
                 if !item.present {
                     let row = row.child(cell(110., "Not installed".into()).text_color(c.dim));
-                    let row = row.child(cell(64., String::new()));
+                    let row = row.child(cell(210., String::new()));
                     // useless without Apple's DLLs, which cannot be fetched
                     return if tool == Tool::Qaac {
                         row.child(div().flex_1().min_w(px(0.)).text_color(c.dim).child("Add it by hand: it needs Apple's DLLs"))
@@ -492,13 +515,22 @@ impl MainWindow {
                     };
                 }
                 let version = if item.version.is_empty() { "Unknown version".to_string() } else { item.version.clone() };
+                let color = if matches!(item.status, Status::Newer(_)) { c.accent } else { c.dim };
                 row.child(cell(110., version))
-                    .child(cell(64., if item.updated { "update" } else { "your file" }.into()).text_color(c.dim))
-                    .child(button("update", "Update", update))
-                    .when(item.previous.is_some(), |d| d.child(button("back", "Go back", Op::Back(tool, Target::Previous))))
-                    .when(item.own && !item.previous_own, |d| d.child(button("own", "Use my own", Op::Back(tool, Target::Original))))
+                    .child(cell(210., status_text(&item.status, item.asked, now)).text_color(color))
+                    .when(item.status != Status::Current, |d| d.child(button("update", "Update", update)))
+                    .when(self.show_older && item.previous.is_some(), |d| d.child(button("back", "Go back", Op::Back(tool, Target::Previous))))
+                    .when(self.show_older && item.own && !item.previous_own, |d| {
+                        d.child(button("own", "Use my own", Op::Back(tool, Target::Original)))
+                    })
             })
-            .collect()
+            .collect();
+        let engine_back = self.filters.installed.as_ref().is_some_and(|e| e.previous);
+        if engine_back || items.iter().any(|i| i.previous.is_some() || i.own) {
+            let label = if self.show_older { "Hide older versions" } else { "Older versions..." };
+            rows.push(row().child(Btn::new("older-versions", label).on_click(act(this, |t, _, _| t.show_older = !t.show_older))));
+        }
+        rows
     }
 
     /// The button that shows the video filters and, when shown, a row for each.

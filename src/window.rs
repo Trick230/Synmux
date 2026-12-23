@@ -109,6 +109,7 @@ struct MainWindow {
     filters: Filters,
     show_filters: bool, // the video filters' rows
     show_tools: bool,   // a row for each command-line tool
+    show_older: bool,   // "go back" and "use my own" in those rows
     tool_items: Option<Vec<synmux::updates::Item>>, // what those rows show
     listing: u32,       // the last read of them
     preview: Option<WindowHandle<preview::PreviewWindow>>,
@@ -178,6 +179,7 @@ impl MainWindow {
             filters,
             show_filters: false,
             show_tools: false,
+            show_older: false,
             tool_items: None,
             listing: 0,
             preview: None,
@@ -761,7 +763,13 @@ pub fn run(hidden: bool) {
                 }
                 let view =
                     cx.new(|cx| MainWindow::new(options, tools, slot.clone(), engine_slot.clone(), preview_slot.clone(), window, cx));
-                view.update(cx, |t, cx| t.auto_check(cx));
+                view.update(cx, |t, cx| {
+                    t.auto_check(cx);
+                    // for the summary in the Tools row
+                    if cfg!(windows) {
+                        t.read_tools(cx);
+                    }
+                });
                 // the options are saved when the window is asked to close, and a live run is stopped
                 // (the code after run() waits for it)
                 let saved = view.clone();

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use synmux::engine::*;
 use synmux::run::Control;
 use synmux::tools::Tools;
+use synmux::updates::Status;
 
 static N: AtomicU32 = AtomicU32::new(0);
 
@@ -312,12 +313,25 @@ fn install_then_up_to_date_then_update_and_rollback() {
     rollback_with(&f, &t).unwrap();
     assert_eq!(Engine::find(&t).unwrap().dir, first.dir);
     assert_eq!(state(&filters, "skip").len(), 64);
+    assert_eq!(status(&t).0, Status::Skipped(String::new()));
+    // forward again: not known until the next check
+    rollback_with(&f, &t).unwrap();
+    assert_eq!((Engine::find(&t).unwrap().dir, status(&t).0), (second.dir, Status::Unknown));
+    rollback_with(&f, &t).unwrap();
     // the daily check does not bring the left one back, a click does
     tomorrow(&filters);
     assert_eq!(up(&f, &t, Kind::Check), Ok(Outcome::Skipped));
     assert!(!check_due(&t));
     assert_eq!(up(&f, &t, Kind::Install), installed());
     assert_eq!(state(&filters, "skip"), "");
+    assert_eq!(status(&t).0, Status::Current);
+    // a newer one that cannot be installed; then the current one is lost
+    f.version.set(3);
+    f.test.set(Test::Crash);
+    assert!(up(&f, &t, Kind::Install).is_err());
+    assert_eq!(status(&t).0, Status::Skipped(String::new()));
+    std::fs::remove_file(Engine::find(&t).unwrap().dir.join("passed")).unwrap();
+    assert!(Engine::find(&t).is_some() && status(&t).0 == Status::Unknown);
 }
 
 #[test]

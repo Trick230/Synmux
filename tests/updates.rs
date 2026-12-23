@@ -599,8 +599,9 @@ fn everything_updates_and_is_then_up_to_date() {
         assert_eq!(t.used(tool), newer(tool));
         let item = t.item(&f, tool);
         assert!(item.present && item.updated && item.own, "{item:?}");
-        assert_eq!(item.previous.unwrap().trim_start_matches("N-"), original(tool));
+        assert_eq!(item.previous.as_deref().unwrap().trim_start_matches("N-"), original(tool));
         assert_eq!(item.version.trim_start_matches("N-"), newer(tool));
+        assert!(item.status == Status::Current && item.asked > 0, "{item:?}");
     }
     let apple = overlay(t.tools.clone()).qaac.with_file_name("QTfiles64").join("Apple.dll");
     assert!(apple.starts_with(t.dir.join("updates")) && std::fs::read(apple).unwrap() == b"apple");
@@ -610,6 +611,10 @@ fn everything_updates_and_is_then_up_to_date() {
     let downloads = f.count("download");
     assert!(t.up(&f, Kind::All).unwrap().tools[..PROGRAMS].iter().all(|x| x.1 == Outcome::UpToDate));
     assert_eq!(f.count("download"), downloads);
+    // a state from before the check was recorded
+    t.set_state(Tool::X264, "asked", "0");
+    let item = t.item(&f, Tool::X264);
+    assert!(item.status == Status::Current && item.asked > 0, "{item:?}");
     t.untouched();
 }
 
@@ -664,6 +669,7 @@ fn a_hash_mismatch_refuses_and_is_tried_again() {
     assert!(failed(t.one(&f, Tool::X264)).contains("sha256"));
     assert!(t.folders(Tool::X264).is_empty() && t.state(Tool::X264, "skip").is_empty() && f.count("tar") == 0);
     assert_eq!((t.state(Tool::X264, "retry_after"), t.used(Tool::X264)), ("0".into(), original(Tool::X264).into()));
+    assert_eq!(t.item(&f, Tool::X264).status, Status::Newer(newer(Tool::X264).into()));
     f.tampered.set(false);
     assert_eq!(t.one(&f, Tool::X264), updated(Tool::X264, newer(Tool::X264)));
     t.untouched();
@@ -698,6 +704,7 @@ fn a_failed_self_test_keeps_the_current_version() {
     f.bad.borrow_mut().push(newer(Tool::X265).into());
     assert!(failed(t.one(&f, Tool::X265)).contains("self-test"));
     assert!(!t.state(Tool::X265, "skip").is_empty());
+    assert_eq!(t.item(&f, Tool::X265).status, Status::Skipped(newer(Tool::X265).into()));
     // the current one fails as well: the PC's fault
     f.bad.borrow_mut().extend([newer(Tool::SvtAv1).to_string(), original(Tool::SvtAv1).to_string()]);
     assert!(failed(t.one(&f, Tool::SvtAv1)).contains("this PC"));
@@ -737,6 +744,7 @@ fn back_to_the_original_and_forth() {
     let f = Fake::new();
     let tool = Tool::X264;
     assert!(t.back(&f, tool, Target::Previous).is_err() && t.back(&f, tool, Target::Original).is_err());
+    assert_eq!(t.item(&f, tool).status, Status::Unknown);
     assert_eq!(t.one(&f, tool), updated(tool, "0.165.101"));
     f.set(tool, vec![release("0.165.102")]);
     assert_eq!(t.one(&f, tool), updated(tool, "0.165.102"));
@@ -744,6 +752,7 @@ fn back_to_the_original_and_forth() {
     t.back(&f, tool, Target::Original).unwrap();
     let item = t.item(&f, tool);
     assert!(!item.updated && !item.own && item.previous.as_deref() == Some("0.165.102"), "{item:?}");
+    assert_eq!(item.status, Status::Skipped("0.165.102".into()));
     assert_eq!(t.used(tool), original(tool));
     // the version left is not installed again by itself
     t.tomorrow(tool);
@@ -810,7 +819,10 @@ fn an_own_build_whose_version_cannot_be_read_waits_for_a_click() {
     t.put(Tool::X264, "custom");
     assert_eq!(t.check(&f, Tool::X264), Outcome::Own);
     assert!(!check_due(&t.tools) && t.folders(Tool::X264).is_empty());
+    assert_eq!(t.item(&f, Tool::X264).status, Status::Unknown);
     assert_eq!(t.one(&f, Tool::X264), updated(Tool::X264, "0.165.101"));
+    t.back(&f, Tool::X264, Target::Original).unwrap();
+    assert_eq!(t.item(&f, Tool::X264).status, Status::Skipped("0.165.101".into()));
     t.untouched();
 }
 
@@ -873,6 +885,10 @@ fn cancel_at_any_stage_leaves_nothing() {
         assert_eq!(t.up(&f, Kind::One(Tool::X264)), Err(Error::Cancelled), "{at:?}");
         assert!(t.folders(Tool::X264).is_empty() && t.state(Tool::X264, "skip").is_empty(), "{at:?}");
         assert_eq!(t.used(Tool::X264), original(Tool::X264));
+        if at != At::List {
+            assert_eq!(t.item(&f, Tool::X264).status, Status::Newer(newer(Tool::X264).into()), "{at:?}");
+            assert!(check_due(&t.tools), "{at:?}");
+        }
         t.untouched();
     }
 }
