@@ -37,3 +37,9 @@ pub fn set_keyboard(on: bool, cx: &mut App) {
         cx.refresh_windows();
     }
 }
+
+/// The keyboard focus ring of a solid control: just inside its edge, where it shows on the fill.
+fn inner_ring(c: crate::theme::Colors) -> gpui::Div {
+    use gpui::{div, prelude::*, px};
+    div().absolute().inset(px(2.)).rounded(px(crate::theme::RADIUS - 2.)).border(px(1.5)).border_color(c.on_accent)
+}

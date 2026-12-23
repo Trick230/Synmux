@@ -19,21 +19,22 @@ fn focus_of(id: &ElementId, own: Option<gpui::FocusHandle>, enabled: bool, windo
     focus
 }
 
-/// The one button style: 30px, flat. The primary one is the solid accent, the other has a border.
+/// The one button style: 30px, flat and solid. One of a set of choices that is not the chosen one is
+/// an outline instead.
 /// Enter and Space press it.
 #[derive(IntoElement)]
 pub struct Btn {
     id: ElementId,
     text: SharedString,
     enabled: bool,
-    primary: bool,
+    solid: bool,
     on_click: Option<OnClick>,
     min_width: Option<f32>,
 }
 
 impl Btn {
     pub fn new(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Self {
-        Btn { id: id.into(), text: text.into(), enabled: true, primary: false, on_click: None, min_width: None }
+        Btn { id: id.into(), text: text.into(), enabled: true, solid: true, on_click: None, min_width: None }
     }
 
     pub fn min_width(mut self, width: f32) -> Self {
@@ -46,8 +47,8 @@ impl Btn {
         self
     }
 
-    pub fn primary(mut self, primary: bool) -> Self {
-        self.primary = primary;
+    pub fn solid(mut self, solid: bool) -> Self {
+        self.solid = solid;
         self
     }
 
@@ -60,7 +61,7 @@ impl Btn {
 impl RenderOnce for Btn {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = theme::colors(cx);
-        let Btn { id, text, enabled, primary, on_click, min_width } = self;
+        let Btn { id, text, enabled, solid, on_click, min_width } = self;
         let focus = focus_of(&id, None, enabled, window, cx);
         let ring = enabled && focus.is_focused(window) && super::keyboard(cx);
         let press = move |window: &mut Window, cx: &mut App| {
@@ -69,22 +70,20 @@ impl RenderOnce for Btn {
             }
         };
         let click = press.clone();
-        let (rest, hover, down) = if primary { (c.accent, c.accent_hover, c.accent_press) } else { (c.ctl, c.ctl_hover, c.ctl_press) };
+        let (rest, hover, down) = if solid { (if enabled { c.accent } else { c.disabled }, c.accent_hover, c.accent_press) } else { (c.ctl, c.ctl_hover, c.ctl_press) };
         div()
             .id(id)
             .group("btn")
             .relative()
             .flex_none()
             .h(px(30.))
-            .min_w(px(min_width.unwrap_or(if primary { 96. } else { 80. })))
+            .min_w(px(min_width.unwrap_or(80.)))
             .px(px(12.))
-            .rounded(px(4.))
+            .rounded(px(theme::RADIUS))
             .flex()
             .items_center()
             .justify_center()
             .bg(rest)
-            // a disabled primary one fades; the other greys its text
-            .when(primary && !enabled, |d| d.opacity(0.5))
             .role(Role::Button)
             .aria_label(text.clone())
             .when(enabled, |d| {
@@ -110,24 +109,23 @@ impl RenderOnce for Btn {
                 div()
                     .id("btn-text")
                     .whitespace_nowrap()
-                    .text_color(if !enabled {
-                        c.disabled
-                    } else if primary {
+                    .text_color(if solid {
                         c.on_accent
+                    } else if !enabled {
+                        c.disabled
                     } else {
                         c.text
                     })
-                    .when(enabled && !primary, |d| d.group_active("btn", |s| s.text_color(c.dim)))
+                    .when(enabled && !solid, |d| d.group_active("btn", |s| s.text_color(c.dim)))
                     .child(text),
             )
             .child({
-                let line = div().absolute().inset_0().rounded(px(4.));
-                if ring {
-                    line.border(px(2.)).border_color(if primary { c.text } else { c.accent })
-                } else if primary {
-                    line
-                } else {
-                    line.border(px(1.)).border_color(c.ctl_line)
+                let line = div().absolute().inset_0().rounded(px(theme::RADIUS));
+                match (solid, ring) {
+                    (true, true) => super::inner_ring(c),
+                    (true, false) => line,
+                    (false, true) => line.border(px(2.)).border_color(c.accent),
+                    (false, false) => line.border(px(1.)).border_color(c.ctl_line),
                 }
             })
     }
@@ -179,7 +177,7 @@ impl RenderOnce for IconButton {
             .flex_none()
             .w(px(28.))
             .h(px(30.))
-            .rounded(px(4.))
+            .rounded(px(theme::RADIUS))
             .flex()
             .items_center()
             .justify_center()
@@ -204,6 +202,6 @@ impl RenderOnce for IconButton {
                     })
             })
             .children(glyph)
-            .when(ring, |d| d.child(div().absolute().inset_0().rounded(px(4.)).border_2().border_color(c.accent)))
+            .when(ring, |d| d.child(div().absolute().inset_0().rounded(px(theme::RADIUS)).border_2().border_color(c.accent)))
     }
 }

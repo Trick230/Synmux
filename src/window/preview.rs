@@ -492,7 +492,6 @@ impl PreviewWindow {
     }
 
     fn picture_area(&self, this: &Entity<Self>, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let c = theme::colors(cx);
         let scale = window.scale_factor();
         let area = self.area.clone();
         let painter = this.clone();
@@ -577,7 +576,10 @@ impl PreviewWindow {
                                 cx.notify();
                             }),
                         )
-                        .child(div().absolute().top_0().bottom_0().left(px(5.)).w(px(2.)).bg(c.accent)),
+                        // white between black edges: it shows on any picture
+                        .child(
+                            div().absolute().top_0().bottom_0().left(px(4.)).w(px(4.)).px(px(1.)).bg(gpui::black()).child(div().size_full().bg(gpui::white())),
+                        ),
                 )
             })
     }
@@ -606,7 +608,7 @@ impl PreviewWindow {
             .min_w(px(60.))
             .h(px(30.))
             .px(px(5.))
-            .rounded(px(4.))
+            .rounded(px(theme::RADIUS))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|t, e: &MouseDownEvent, window, cx| {
@@ -616,7 +618,7 @@ impl PreviewWindow {
                 }),
             )
             .child(div().size_full().child(paint))
-            .when(ring, |d| d.child(div().absolute().inset_0().rounded(px(4.)).border_2().border_color(c.accent)))
+            .when(ring, |d| d.child(div().absolute().inset_0().rounded(px(theme::RADIUS)).border_2().border_color(c.accent)))
     }
 }
 
@@ -632,8 +634,8 @@ impl Render for PreviewWindow {
                 t.update(cx, |t, cx| f(t, window, cx)).ok();
             })
         };
-        let view = |id, text, v: View, f| button(id, text, f).primary(self.view == v);
-        let zoom = |id, text, z: Zoom, f| button(id, text, f).primary(self.zoom == z);
+        let view = |id, text, v: View, f| button(id, text, f).solid(self.view == v);
+        let zoom = |id, text, z: Zoom, f| button(id, text, f).solid(self.zoom == z);
         let (status, warn) = self.status();
         let choices = row()
             .child(view("view-split", "Split", View::Split, |t, _, cx| {

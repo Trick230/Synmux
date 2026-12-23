@@ -265,7 +265,7 @@ A finished job can carry a note about what was changed or left out.
 | Source list | Up and Down select, Delete removes the source |
 | Buttons, checkboxes | Space (buttons also Enter) |
 | Dropdowns | Enter, Space or Down open; Up and Down choose; Escape closes |
-| Number fields, radio buttons, tabs | Arrow keys |
+| Number fields, Convert / Extract, tabs | Arrow keys |
 | Settings page | Escape goes back |
 
 ## Video filters
@@ -477,7 +477,7 @@ see [Tool updates](#tool-updates).
 every tool now and installs the missing ones (except qaac, AviSynth+ and BestSource). Beside them a
 summary says whether everything is up to date, how many updates are available or skipped, or how
 many tools were not checked yet. After an update, its result takes the place of the summary.
-The gear changes colour when an update is available.
+A dot shows on the gear when an update is available.
 
 Each tool has a line with its version and its state: **Up to date** (with the days
 since the last check, after the first day), a version **available**, a version **skipped**, or **Not

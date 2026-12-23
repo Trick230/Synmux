@@ -139,7 +139,14 @@ impl RenderOnce for Dropdown {
         }
         let open = open && enabled && !moved;
         let shown = if menu { label.clone() } else { items.get(index).cloned().unwrap_or_default() };
-        let (rest, line) = if menu { (c.ctl, c.ctl_line) } else { (c.edit, c.edit_line) };
+        // the menu is a button, and solid like one
+        let (rest, hover, down, ink, mark) = if menu {
+            (if enabled { c.accent } else { c.disabled }, c.accent_hover, c.accent_press, c.on_accent, c.on_accent)
+        } else if enabled {
+            (c.edit, c.ctl_hover, c.ctl_press, c.text, c.dim)
+        } else {
+            (c.edit, c.edit, c.edit, c.disabled, c.disabled)
+        };
 
         let choose = {
             let state = state.clone();
@@ -154,7 +161,6 @@ impl RenderOnce for Dropdown {
         let chevron = canvas(
             |_, _, _| (),
             move |b, _, window, _| {
-                let color = if enabled { c.dim } else { c.disabled };
                 let at = |x: f32, y: f32| b.origin + point(px(x), px(y));
                 let mut path = PathBuilder::stroke(px(1.5)).with_style(PathStyle::Stroke(StrokeOptions {
                     line_width: 1.5,
@@ -166,7 +172,7 @@ impl RenderOnce for Dropdown {
                 path.line_to(at(5., 7.));
                 path.line_to(at(9., 3.));
                 if let Ok(path) = path.build() {
-                    window.paint_path(path, color);
+                    window.paint_path(path, mark);
                 }
             },
         )
@@ -199,7 +205,7 @@ impl RenderOnce for Dropdown {
             .when(!stretch, |d| d.w(px(width)).flex_shrink(1.))
             .min_w(px(min_width))
             .h(px(30.))
-            .rounded(px(4.))
+            .rounded(px(theme::RADIUS))
             .flex()
             .flex_row()
             .items_center()
@@ -218,23 +224,26 @@ impl RenderOnce for Dropdown {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .text_color(if enabled { c.text } else { c.disabled })
+                    .text_color(ink)
                     .child(shown),
             )
             .child(chevron)
-            .child(
-                // the border, drawn over the content: 2px accent with the keyboard focus
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(px(4.))
-                    .border(px(if ring { 2. } else { 1. }))
-                    .border_color(if ring { c.accent } else { line }),
-            );
+            // the border, drawn over the content: 2px accent with the keyboard focus
+            .when(!menu, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(theme::RADIUS))
+                        .border(px(if ring { 2. } else { 1. }))
+                        .border_color(if ring { c.accent } else { c.edit_line }),
+                )
+            })
+            .when(menu && ring, |d| d.child(super::inner_ring(c)));
         if enabled {
             root = root
-                .group_hover("dd", |s| s.bg(c.ctl_hover))
-                .group_active("dd", |s| s.bg(c.ctl_press))
+                .group_hover("dd", |s| s.bg(hover))
+                .group_active("dd", |s| s.bg(down))
                 .track_focus(&focus);
         }
         let (st, choose_key) = (state.clone(), choose.clone());
@@ -304,7 +313,7 @@ impl RenderOnce for Dropdown {
                     .pl(px(12.))
                     .flex()
                     .items_center()
-                    .rounded(px(3.))
+                    .rounded(px(5.))
                     .whitespace_nowrap()
                     .text_color(c.text)
                     .when(hi == i, |d| d.bg(c.pick))
@@ -330,7 +339,7 @@ impl RenderOnce for Dropdown {
                 .w(pop_w)
                 .h(pop_h)
                 .bg(c.popup)
-                .rounded(px(4.))
+                .rounded(px(theme::RADIUS))
                 .border_1()
                 .border_color(c.ctl_line)
                 .occlude()

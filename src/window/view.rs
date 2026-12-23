@@ -253,6 +253,7 @@ fn file_row(r: Row, pos: usize, total: usize, c: Colors, this: &Me) -> impl Into
         .aria_selected(r.selected)
         .aria_position_in_set(pos + 1)
         .aria_size_of_set(total)
+        .rounded(px(5.))
         .when(r.selected, |d| {
             d.bg(c.pick).child(div().absolute().left_0().top(px(15.)).w(px(3.)).h(px(14.)).rounded(px(1.5)).bg(c.accent))
         })
@@ -1106,7 +1107,10 @@ impl Render for MainWindow {
                     let new = self.versions().is_some_and(|(_, new)| new);
                     d.child(
                         IconButton::new("open-settings", "Settings")
-                            .glyph(gear(if new { c.accent } else { c.dim }))
+                            // a dot on it: an update is available
+                            .glyph(div().relative().child(gear(if new { c.text } else { c.dim })).when(new, |d| {
+                                d.child(div().absolute().top(px(-3.)).right(px(-3.)).size(px(7.)).rounded_full().bg(c.accent))
+                            }))
                             .on_click(act(&this, |t, w, cx| t.show_settings(true, w, cx))),
                     )
                 });
@@ -1124,7 +1128,7 @@ impl Render for MainWindow {
                     .into_any_element()
             } else {
                 let rows = snap.rows.into_iter().enumerate().map(|(i, r)| file_row(r, i, sources, c, &this));
-                ScrollView::new("sources").child(div().flex().flex_col().children(rows)).into_any_element()
+                ScrollView::new("sources").child(div().flex().flex_col().p(px(4.)).children(rows)).into_any_element()
             };
             let pick = c.pick;
             let list = div()
@@ -1135,7 +1139,7 @@ impl Render for MainWindow {
                 .min_h(px(120.))
                 .flex()
                 .flex_col()
-                .rounded(px(4.))
+                .rounded(px(theme::RADIUS))
                 .bg(c.edit)
                 .role(Role::List)
                 .aria_label("Sources")
@@ -1155,7 +1159,7 @@ impl Render for MainWindow {
                     div()
                         .absolute()
                         .inset_0()
-                        .rounded(px(4.))
+                        .rounded(px(theme::RADIUS))
                         .border(px(if ring { 2. } else { 1. }))
                         .border_color(if ring { c.accent } else { c.panel_line }),
                 );
@@ -1233,7 +1237,7 @@ impl Render for MainWindow {
             })
             .child(
                 Btn::new("start", if running { "Cancel" } else { "Start" })
-                    .primary(!running)
+                    .min_width(96.)
                     .enabled(running || can_start)
                     .on_click(act(&this, |t, _, cx| {
                         if t.running {

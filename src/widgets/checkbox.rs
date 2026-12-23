@@ -53,7 +53,7 @@ impl RenderOnce for CheckBox {
         };
         let click = toggle.clone();
 
-        let mark = div().id("mark").size(px(16.)).rounded(px(3.));
+        let mark = div().id("mark").size(px(16.)).rounded(px(5.));
         let mark = if checked {
             let rest = if enabled { c.accent } else { c.disabled };
             mark.bg(rest).when(enabled, |d| {
