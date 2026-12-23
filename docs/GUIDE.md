@@ -111,14 +111,14 @@ Writes each kept track to its own file, without encoding.
 | H.264 (x264) | 1 to 51 | 15 | ultrafast to placebo | veryslow | off |
 | HEVC (x265) | 1 to 51 | 13 | ultrafast to placebo | slower | on |
 | AV1 (SVT-AV1) | 1 to 70 | 18 | 0 to 13 | 2 | on |
-| AV1 (NVENC) | 1 to 63 | 24 | P1 to P7 | P7 | on |
-| HEVC (NVENC) | 1 to 51 | 24 | P1 to P7 | P7 | on |
 | H.264 (NVENC) | 1 to 51 | 24 | P1 to P7 | P7 | not available |
-| AV1 (AMD) | 1 to 51 | 22 | speed to high_quality | high_quality | on |
-| HEVC (AMD) | 1 to 51 | 22 | speed to quality | quality | on |
+| HEVC (NVENC) | 1 to 51 | 24 | P1 to P7 | P7 | on |
+| AV1 (NVENC) | 1 to 63 | 24 | P1 to P7 | P7 | on |
 | H.264 (AMD) | 1 to 51 | 22 | speed to quality | quality | not available |
-| AV1, HEVC (Intel) | 1 to 51 | 22 | veryfast to veryslow | veryslow | on |
+| HEVC (AMD) | 1 to 51 | 22 | speed to quality | quality | on |
+| AV1 (AMD) | 1 to 51 | 22 | speed to high_quality | high_quality | on |
 | H.264 (Intel) | 1 to 51 | 22 | veryfast to veryslow | veryslow | not available |
+| HEVC, AV1 (Intel) | 1 to 51 | 22 | veryfast to veryslow | veryslow | on |
 
 Lower quality numbers are better. Each encoder keeps its own choices when you switch. The quality
 number is used when Auto quality is off or cannot be used.
