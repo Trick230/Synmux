@@ -856,7 +856,7 @@ impl MainWindow {
         );
         if more && encoding {
             let vo = o.vo();
-            let presets: Vec<SharedString> = o.video.presets().iter().map(|p| SharedString::from(*p)).collect();
+            let presets: Vec<SharedString> = o.video.preset_labels().into_iter().map(SharedString::from).collect();
             let preset = vo.preset.min(presets.len().saturating_sub(1));
             self.extra_box.update(cx, |t, _| t.configure("Extra encoder arguments".into(), "Extra encoder arguments".into(), !running));
             let contents: Vec<SharedString> = Content::ALL.iter().map(|k| SharedString::from(k.label())).collect();

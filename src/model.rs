@@ -268,6 +268,17 @@ impl VideoCodec {
         }
     }
 
+    /// What the presets are called on screen; NVENC's numbers alone say little to most people.
+    pub fn preset_labels(self) -> Vec<String> {
+        const NVENC_NAMES: [&str; 7] = ["Performance", "Faster", "Fast", "Medium", "Slow", "Slower", "Quality"];
+        let presets = self.presets().iter();
+        if self.nvenc() {
+            presets.zip(NVENC_NAMES).map(|(p, name)| format!("{p} ({name})")).collect()
+        } else {
+            presets.map(|p| p.to_string()).collect()
+        }
+    }
+
     /// The choices an encoder starts with.
     pub fn defaults(self) -> VideoOptions {
         let (quality, preset, ten_bit) = match self {
@@ -830,6 +841,16 @@ mod tests {
         (o.flac_level, o.flac_16) = (10, true);
         assert_eq!(o.pick(AudioCodec::Flac, None, Some(96)), AudioPick { codec: AudioCodec::Flac, rate: None, number: 10, bits16: true });
         assert_eq!(o.pick(AudioCodec::Aac, Some(RateMode::Cbr), Some(5)), aac(RateMode::Cbr, 192));
+    }
+
+    #[test]
+    fn every_preset_has_a_label() {
+        for c in VideoCodec::ALL {
+            assert_eq!(c.preset_labels().len(), c.presets().len(), "{c:?}");
+        }
+        let nvenc = VideoCodec::NvencAv1.preset_labels();
+        assert_eq!((nvenc[0].as_str(), nvenc[6].as_str()), ("P1 (Performance)", "P7 (Quality)"));
+        assert_eq!(VideoCodec::X265.preset_labels(), VideoCodec::X265.presets());
     }
 
     #[test]
