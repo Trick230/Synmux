@@ -1,6 +1,9 @@
 // The texts the list and the track boxes show, made from the model: no GUI code in here.
 use synmux::model::{Aa, AudioCodec, Container, Crop, Deband, Deint, Denoise, Filters, Kind, Media, Mode, Options, State, Track, VideoCodec, Volume};
 
+/// What stands between the parts of one line: a wide space, no sign.
+pub const GAP: &str = "\u{2003}";
+
 /// 3:12 or 1:03:12.
 pub fn clock(seconds: u64) -> String {
     let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
@@ -63,17 +66,15 @@ fn rate(fps: (u32, u32)) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// `Audio · jpn · FLAC 5.1 · title (forced)`
-pub fn track_label(t: &Track) -> String {
+/// A track's columns: `Audio`, `jpn`, `FLAC 5.1`, `title (forced)`. The language is empty for video.
+pub fn track_label(t: &Track) -> Vec<String> {
     let mut parts: Vec<String> = vec![match t.kind {
         Kind::Video => "Video",
         Kind::Audio => "Audio",
         Kind::Subtitle => "Subtitle",
     }
     .to_string()];
-    if t.kind != Kind::Video {
-        parts.push(t.lang.clone());
-    }
+    parts.push(if t.kind == Kind::Video { String::new() } else { t.lang.clone() });
     let mut codec = codec_name(&t.codec);
     if t.kind == Kind::Audio && t.channels > 0 {
         codec = format!("{codec} {}", layout(t.channels));
@@ -85,15 +86,13 @@ pub fn track_label(t: &Track) -> String {
     if !t.title.is_empty() {
         parts.push(t.title.clone());
     }
-    let label = parts.join(" · ");
-    if t.forced {
-        format!("{label} (forced)")
-    } else {
-        label
+    if let Some(last) = parts.last_mut().filter(|_| t.forced) {
+        last.push_str(" (forced)");
     }
+    parts
 }
 
-/// `HEVC 1920x1080 23.976 HDR10 · 2 audio · 3 subtitles · 24:01`
+/// `HEVC 1920x1080 23.976 HDR10`, `2 audio`, `3 subtitles`, `24:01`, with a gap between them.
 pub fn summary(m: &Media) -> String {
     let own = || m.tracks.iter().filter(|t| t.file.is_none());
     let mut parts: Vec<String> = vec![];
@@ -127,7 +126,12 @@ pub fn summary(m: &Media) -> String {
     if m.duration > 0. {
         parts.push(clock(m.duration as u64));
     }
-    parts.join(" · ")
+    parts.join(GAP)
+}
+
+/// Rounded down, so that nothing says 100% before it is done.
+pub fn percent(done: f32) -> String {
+    format!("{:.0}%", (done.clamp(0., 1.) * 100.).floor())
 }
 
 /// What the right side of a row says: nothing while waiting.
@@ -135,22 +139,22 @@ pub fn status(state: &State) -> String {
     match state {
         State::Waiting => String::new(),
         State::Running { stage, progress, fps, started } => {
-            let mut s = format!("{stage} {:.0}%", progress.clamp(0., 1.) * 100.);
+            let mut s = format!("{stage} {}", percent(*progress));
             if *fps >= 1. {
-                s.push_str(&format!(" · {:.0} fps", fps));
+                s.push_str(&format!("{GAP}{:.0} fps", fps));
             }
             let done = *progress as f64;
             let elapsed = started.elapsed().as_secs_f64();
             // too early for a useful guess
             if done > 0.02 {
-                s.push_str(&format!(" · {} left", clock((elapsed * (1. - done) / done).round() as u64)));
+                s.push_str(&format!("{GAP}{} left", clock((elapsed * (1. - done) / done).round() as u64)));
             }
             s
         }
         State::Done { seconds, note, .. } => {
-            let mut s = format!("Done · {}", clock(*seconds as u64));
+            let mut s = format!("Done{GAP}{}", clock(*seconds as u64));
             if !note.is_empty() {
-                s.push_str(" · ");
+                s.push_str(GAP);
                 s.push_str(note);
             }
             s
@@ -218,19 +222,20 @@ pub fn ready(files: usize, o: &Options, own_audio: bool) -> String {
     let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     let files = count(files, "file");
     if o.mode == Mode::Extract {
-        return format!("{files} · the chosen tracks are extracted");
+        return format!("{files}{GAP}Extracts the chosen tracks");
     }
     if o.video == VideoCodec::Copy && o.audio == AudioCodec::Copy && !own_audio {
-        return format!("{files} · Copies the tracks without re-encoding");
+        return format!("{files}{GAP}Copies the tracks without re-encoding");
     }
     let container = if o.container == Container::Mp4 { "MP4" } else { "MKV" };
-    let mut s = format!("{files} · {}, {}, {container}", o.video.label(), o.audio.label());
+    let mut s = format!("{files}{GAP}{}, {}, {container}", o.video.label(), o.audio.label());
     let filters = in_use(&o.filters).len();
     if filters > 0 && o.video != VideoCodec::Copy {
-        s.push_str(&format!(" · {}", count(filters, "filter")));
+        s.push_str(&format!("{GAP}{}", count(filters, "filter")));
     }
     if own_audio && o.audio == AudioCodec::Copy {
-        s.push_str(" · some audio re-encoded");
+        s.push_str(GAP);
+        s.push_str("some audio re-encoded");
     }
     s
 }
@@ -282,14 +287,14 @@ mod tests {
         let mut a = track(Kind::Audio, "flac", "jpn");
         a.channels = 6;
         a.title = "Commentary".into();
-        assert_eq!(track_label(&a), "Audio · jpn · FLAC 5.1 · Commentary");
+        assert_eq!(track_label(&a), ["Audio", "jpn", "FLAC 5.1", "Commentary"]);
         let mut s = track(Kind::Subtitle, "ass", "eng");
         s.forced = true;
-        assert_eq!(track_label(&s), "Subtitle · eng · ASS (forced)");
+        assert_eq!(track_label(&s), ["Subtitle", "eng", "ASS (forced)"]);
         let mut v = track(Kind::Video, "hevc", "und");
         v.video = Some(VideoInfo { width: 1920, height: 1080, ..VideoInfo::default() });
-        assert_eq!(track_label(&v), "Video · HEVC · 1920x1080");
-        assert_eq!(track_label(&track(Kind::Subtitle, "xsub", "und")), "Subtitle · und · XSUB");
+        assert_eq!(track_label(&v), ["Video", "", "HEVC", "1920x1080"]);
+        assert_eq!(track_label(&track(Kind::Subtitle, "xsub", "und")), ["Subtitle", "und", "XSUB"]);
     }
 
     #[test]
@@ -312,7 +317,7 @@ mod tests {
             ext,
         ];
         let m = Media { path: PathBuf::from("a.mkv"), matroska: true, duration: 1441.2, start: 0., tracks, attachments: 0, chapters: 0 };
-        assert_eq!(summary(&m), "HEVC 1920x1080 23.976 HDR10 · 2 audio · 1 subtitle · 24:01");
+        assert_eq!(summary(&m), "HEVC 1920x1080 23.976 HDR10\u{2003}2 audio\u{2003}1 subtitle\u{2003}24:01");
     }
 
     #[test]
@@ -331,15 +336,15 @@ mod tests {
     fn the_footer_says_what_start_would_do() {
         let mut o = Options::default();
         o.filters.grain = true;
-        assert_eq!(ready(1, &o, false), "1 file · Copies the tracks without re-encoding");
-        assert_eq!(ready(2, &o, true), "2 files · Copy, Copy, MKV · some audio re-encoded");
+        assert_eq!(ready(1, &o, false), "1 file\u{2003}Copies the tracks without re-encoding");
+        assert_eq!(ready(2, &o, true), "2 files\u{2003}Copy, Copy, MKV\u{2003}some audio re-encoded");
         o.video = VideoCodec::X265;
         o.container = Container::Mp4;
-        assert_eq!(ready(2, &o, false), "2 files · HEVC (x265), Copy, MP4 · 1 filter");
+        assert_eq!(ready(2, &o, false), "2 files\u{2003}HEVC (x265), Copy, MP4\u{2003}1 filter");
         o.filters.dehalo = true;
-        assert_eq!(ready(1, &o, false), "1 file · HEVC (x265), Copy, MP4 · 2 filters");
+        assert_eq!(ready(1, &o, false), "1 file\u{2003}HEVC (x265), Copy, MP4\u{2003}2 filters");
         o.mode = Mode::Extract;
-        assert_eq!(ready(3, &o, false), "3 files · the chosen tracks are extracted");
+        assert_eq!(ready(3, &o, false), "3 files\u{2003}Extracts the chosen tracks");
     }
 
     #[test]
@@ -357,10 +362,12 @@ mod tests {
 
     #[test]
     fn statuses() {
+        assert_eq!(percent(0.996), "99%");
+        assert_eq!(percent(1.), "100%");
         assert_eq!(status(&State::Waiting), "");
         assert_eq!(status(&State::Cancelled), "Cancelled");
         assert_eq!(status(&State::Failed { error: "boom\nmore".into() }), "Failed: boom");
         let done = State::Done { output: PathBuf::new(), seconds: 310, note: "no chapters".into() };
-        assert_eq!(status(&done), "Done · 5:10 · no chapters");
+        assert_eq!(status(&done), "Done\u{2003}5:10\u{2003}no chapters");
     }
 }

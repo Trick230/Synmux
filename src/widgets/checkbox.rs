@@ -15,6 +15,7 @@ type OnChange = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 pub struct CheckBox {
     id: ElementId,
     label: SharedString,
+    columns: Vec<(f32, SharedString)>,
     checked: bool,
     enabled: bool,
     on_change: Option<OnChange>,
@@ -22,11 +23,17 @@ pub struct CheckBox {
 
 impl CheckBox {
     pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>, checked: bool) -> Self {
-        CheckBox { id: id.into(), label: label.into(), checked, enabled: true, on_change: None }
+        CheckBox { id: id.into(), label: label.into(), columns: vec![], checked, enabled: true, on_change: None }
     }
 
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
+        self
+    }
+
+    /// Shows the label as columns, each with its least width, so that the boxes of a list line up.
+    pub fn columns(mut self, columns: Vec<(f32, SharedString)>) -> Self {
+        self.columns = columns;
         self
     }
 
@@ -39,7 +46,7 @@ impl CheckBox {
 impl RenderOnce for CheckBox {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = theme::colors(cx);
-        let CheckBox { id, label, checked, enabled, on_change } = self;
+        let CheckBox { id, label, columns, checked, enabled, on_change } = self;
         let focus = window.use_keyed_state(id.clone(), cx, |_, cx| cx.focus_handle().tab_stop(true)).read(cx).clone();
         let ring = enabled && focus.is_focused(window) && super::keyboard(cx);
         if !enabled && focus.is_focused(window) {
@@ -124,7 +131,18 @@ impl RenderOnce for CheckBox {
                     })
             })
             .child(div().w(px(24.)).h_full().pl(px(2.)).flex().items_center().child(mark.child(outline).child(filled)))
-            .child(div().text_color(if enabled { c.text } else { c.disabled }).whitespace_nowrap().child(label))
+            .child(div().flex().flex_row().gap(px(12.)).text_color(if enabled { c.text } else { c.disabled }).whitespace_nowrap().map(|d| {
+                if columns.is_empty() {
+                    d.child(label)
+                } else {
+                    let last = columns.len() - 1;
+                    d.flex_1().min_w(px(0.)).children(columns.into_iter().enumerate().map(|(i, (w, text))| {
+                        // the last one gives way when there is no room
+                        let cell = div().child(text);
+                        if i == last { cell.flex_1().min_w(px(0.)).overflow_hidden().text_ellipsis() } else { cell.flex_none().min_w(px(w)) }
+                    }))
+                }
+            }))
             .when(ring, |d| d.child(div().absolute().inset_0().rounded(px(3.)).border_1().border_color(c.text)))
     }
 }

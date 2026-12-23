@@ -926,7 +926,7 @@ pub fn run(hidden: bool) {
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(900.), px(680.)), cx);
+        let bounds = Bounds::centered(None, size(px(900.), px(620.)), cx);
         let open = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

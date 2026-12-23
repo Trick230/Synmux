@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, px, AnimationExt, App, ElementId, IntoElement, KeyDownEvent,
+    div, prelude::*, px, AnimationExt, App, ElementId, FontWeight, IntoElement, KeyDownEvent,
     MouseButton, Role, SharedString, SpringAnimation, Window,
 };
 
@@ -76,6 +76,7 @@ impl RenderOnce for Radios {
                 .flex()
                 .items_center()
                 .whitespace_nowrap()
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if selected {
                     c.on_accent
                 } else if enabled {
@@ -108,10 +109,11 @@ impl RenderOnce for Radios {
 
         div()
             .id(ElementId::from(id.clone()))
+            .relative()
             .flex()
             .flex_row()
             .flex_none()
-            .h(px(30.))
+            .h(px(theme::HEIGHT))
             .p(px(2.))
             .rounded(px(theme::RADIUS))
             .bg(c.pick)
@@ -130,5 +132,6 @@ impl RenderOnce for Radios {
             })
             .child(item(0, items[0].clone()))
             .child(item(1, items[1].clone()))
+            .child(div().absolute().inset_0().rounded(px(theme::RADIUS)).border_1().border_color(c.ctl_line))
     }
 }

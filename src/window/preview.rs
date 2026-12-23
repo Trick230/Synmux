@@ -18,6 +18,7 @@ use synmux::preview::{self, Error, Picture, Request, Shown};
 use synmux::run::{self, Control};
 use synmux::tools::Tools;
 
+use super::text::GAP;
 use super::{Done, MainWindow, RunHandle, Slot, Tab, TabPrev};
 use crate::theme::{self, Theme};
 use crate::widgets::{self, Btn};
@@ -483,10 +484,11 @@ impl PreviewWindow {
             s.push_str(&format!(" -> {}x{}", i.after.0, i.after.1));
         }
         for n in &i.notes {
-            s.push_str(&format!(" \u{00b7} {n}"));
+            s.push_str(&format!("{GAP}{n}"));
         }
         if i.unfiltered {
-            s.push_str(" \u{00b7} No filters on: both are the same");
+            s.push_str(GAP);
+            s.push_str("No filters on: both are the same");
         }
         (s, false)
     }
@@ -606,7 +608,7 @@ impl PreviewWindow {
             .relative()
             .flex_1()
             .min_w(px(60.))
-            .h(px(30.))
+            .h(px(theme::HEIGHT))
             .px(px(5.))
             .rounded(px(theme::RADIUS))
             .on_mouse_down(
