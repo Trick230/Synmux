@@ -41,7 +41,9 @@ const FILTERS: &[&str] = &[
     "bwdif", "crop", "scale", "setpts", "scdet", "metadata", "cropdetect", "aresample", "aformat", "select", "zscale",
     "format", "settb", "setparams", "split", "libvmaf", "showinfo", "testsrc2", "anullsrc",
 ];
-const ENCODERS: &[&str] = &["ffv1", "rawvideo", "pcm_f32le", "srt", "mov_text"];
+const ENCODERS: &[&str] = &[
+    "ffv1", "rawvideo", "pcm_f32le", "srt", "mov_text", "h264_amf", "hevc_amf", "av1_amf", "h264_qsv", "hevc_qsv", "av1_qsv",
+];
 const DECODERS: &[&str] = &["h264", "hevc", "av1", "ffv1"];
 
 /// In the order they are updated: the others are tested with the ffmpeg then in use.
@@ -857,10 +859,10 @@ impl Op<'_> {
         match tool {
             Tool::Ffmpeg => self.test_ffmpeg(tools, work),
             Tool::Mkvtoolnix => self.test_mkvtoolnix(tools, work),
-            Tool::X264 => self.test_encoder(VideoCodec::X264, &tools.x264, tools, work),
-            Tool::X265 => self.test_encoder(VideoCodec::X265, &tools.x265, tools, work),
-            Tool::SvtAv1 => self.test_encoder(VideoCodec::SvtAv1, &tools.svtav1, tools, work),
-            Tool::Nvencc => self.test_encoder(VideoCodec::NvencAv1, &tools.nvencc, tools, work),
+            Tool::X264 => self.test_encoder(VideoCodec::X264, true, &tools.x264, tools, work),
+            Tool::X265 => self.test_encoder(VideoCodec::X265, true, &tools.x265, tools, work),
+            Tool::SvtAv1 => self.test_encoder(VideoCodec::SvtAv1, true, &tools.svtav1, tools, work),
+            Tool::Nvencc => self.test_nvencc(tools, work),
             Tool::Qaac => self.test_qaac(tools, work),
             Tool::Avisynth => self.test_avisynth(tools, work),
             Tool::Bestsource => self.test_bestsource(tools, work),
@@ -910,8 +912,9 @@ impl Op<'_> {
         Ok(())
     }
 
-    fn test_encoder(&self, codec: VideoCodec, exe: &Path, tools: &Tools, work: &Path) -> Result<(), Error> {
+    fn test_encoder(&self, codec: VideoCodec, ten_bit: bool, exe: &Path, tools: &Tools, work: &Path) -> Result<(), Error> {
         let mut options = codec.defaults();
+        options.ten_bit &= ten_bit;
         // the preset at which SVT-AV1 4.3.261225 reports its broken rate control, and still exits 0
         if codec == VideoCodec::SvtAv1 {
             options.preset = codec.presets().iter().position(|p| *p == "6").unwrap_or(options.preset);
@@ -931,6 +934,22 @@ impl Op<'_> {
         let n = self.hashes(tools, work, &out, true)?.len();
         if n != FRAMES {
             return Err(Error::Failed(format!("{n} pictures of {FRAMES}")));
+        }
+        Ok(())
+    }
+
+    /// H.264 on every card; HEVC and AV1, and their 10 bits, only where the card encodes them.
+    fn test_nvencc(&self, tools: &Tools, work: &Path) -> Result<(), Error> {
+        self.test_encoder(VideoCodec::NvencH264, false, &tools.nvencc, tools, work)?;
+        let mut c = tools::command(&tools.nvencc);
+        c.arg("--check-features");
+        let listed = self.ok(c, work, "NVEncC", MIN)?.stdout;
+        for (codec, name) in [(VideoCodec::NvencHevc, "Codec: H.265/HEVC"), (VideoCodec::NvencAv1, "Codec: AV1")] {
+            let mut section = listed.lines().map(str::trim).skip_while(|l| *l != name);
+            if section.next().is_some() {
+                let ten_bit = section.take_while(|l| !l.starts_with("Codec:")).any(|l| l.starts_with("10bit depth") && l.ends_with("yes"));
+                self.test_encoder(codec, ten_bit, &tools.nvencc, tools, work)?;
+            }
         }
         Ok(())
     }

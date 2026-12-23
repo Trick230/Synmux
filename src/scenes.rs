@@ -1,4 +1,4 @@
-// AV1 NVENC with Auto quality: the hard samples, the bitrate ceiling and the average cap of the one whole encode.
+// NVENC with Auto quality: the hard samples, the bitrate ceiling and the average cap of the one whole encode.
 // No process is started here.
 use std::io::BufRead;
 
@@ -82,7 +82,7 @@ pub fn samples(packets: &[(f64, u64)], dur: f64) -> Vec<f64> {
 
 // ---------- the bitrate limits ----------
 
-/// kb/s no second may pass: high, only against peaks a player cannot follow, and within AV1 level 5.x, which
+/// kb/s no second may pass: high, only against peaks a player cannot follow, and within level 5.x, which
 /// hardware decoders play. The user's own number wins.
 pub fn max_bitrate(width: u32, height: u32, extra: &str) -> u32 {
     let args = split_args(extra);

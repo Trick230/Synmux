@@ -323,6 +323,9 @@ struct Prog {
 
 const TAIL: usize = 40;
 
+const NO_AMF: &str = "No AMD graphics card or driver that can encode was found";
+const NO_QSV: &str = "No Intel graphics chip or driver that can encode was found";
+
 struct Proc {
     name: String,
     flavor: Flavor,
@@ -448,11 +451,29 @@ fn reader<S: Read + Send + 'static>(mut s: S, flavor: Flavor, tail: Arc<Mutex<Ve
     })
 }
 
+/// The last line that says what went wrong; ffmpeg's closing lines, which only say that something did, come second.
+fn telling<'a>(lines: impl DoubleEndedIterator<Item = &'a str> + Clone) -> Option<&'a str> {
+    const KEY: &[&str] = &["error", "fail", "invalid", "cannot", "unable", "not found", "no such", "denied"];
+    const CLOSING: &[&str] = &[
+        "task finished with error", "terminating thread with error", "error sending frames to consumers", "error while opening encoder",
+        "could not open encoder", "nothing was written into output file", "conversion failed!",
+    ];
+    let has = |l: &str, keys: &[&str]| {
+        let s = l.to_lowercase();
+        keys.iter().any(|k| s.contains(k))
+    };
+    let mut told = lines.clone().rev().filter(|l| !has(l, CLOSING));
+    told.find(|l| has(l, KEY) || has(l, &["is not supported by"])).or_else(|| lines.rev().find(|l| has(l, KEY)))
+}
+
 impl Proc {
     /// The one line worth showing when this child failed.
     fn error_line(&self) -> String {
         if let Some(m) = self.feeder.as_ref().and_then(|f| f.feeding_failed()) {
             return m;
+        }
+        if let Some(m) = self.no_device() {
+            return m.into();
         }
         let t = lock(&self.tail);
         if let Some(w) = &self.hosted {
@@ -461,17 +482,23 @@ impl Proc {
                 return m;
             }
         }
-        let key = ["error", "fail", "invalid", "cannot", "unable", "not found", "no such", "denied"];
-        let pick = t.iter().rev().find(|l| {
-            let s = l.to_lowercase();
-            key.iter().any(|k| s.contains(k))
-        });
-        let line = pick.or_else(|| t.back()).cloned().unwrap_or_else(|| match self.status.and_then(|s| s.code()) {
+        let line = telling(t.iter().map(String::as_str)).or_else(|| t.back().map(String::as_str)).map(str::to_string).unwrap_or_else(|| match self.status.and_then(|s| s.code()) {
             Some(c) => format!("exit code {c}"),
             None => "stopped".into(),
         });
         let line: String = line.chars().take(240).collect();
         format!("{}: {}", self.name, line)
+    }
+
+    /// The plain sentence when an AMF or QSV encoder found no device to run on.
+    fn no_device(&self) -> Option<&'static str> {
+        lock(&self.tail).iter().find_map(|l| {
+            if l.contains("DLL amfrt64.dll failed to open") || l.contains("hardware device context (AMF)") {
+                Some(NO_AMF)
+            } else {
+                l.contains("Error creating a MFX session").then_some(NO_QSV)
+            }
+        })
     }
 
     /// The last line it wrote: the filter script's says why it failed.
@@ -1107,7 +1134,7 @@ impl<'a> Runner<'a> {
             let g = lock(&decp.prog);
             g.frames > 0 || g.out_us > 0
         };
-        if !decp.ok() && !produced {
+        if !decp.ok() && !produced && encp.no_device().is_none() {
             return Err(Fail::msg(decp.error_line()));
         }
         if !encp.ok() {
@@ -1299,7 +1326,7 @@ impl<'a> Runner<'a> {
                 if enc_over && !x.enc.ok() {
                     self.check()?; // a cancel kills them too
                     // a decoder that never produced a picture is the root cause
-                    return Err(if dec_over && !x.dec.ok() && !produced {
+                    return Err(if dec_over && !x.dec.ok() && !produced && x.enc.no_device().is_none() {
                         Stop::Pictures(x.dec.error_line())
                     } else {
                         Stop::Encoder(x.enc.error_line())
@@ -1493,6 +1520,8 @@ impl<'a> Runner<'a> {
         match r {
             Ok(v) => Ok(Ok(v)),
             Err(Stop::Fail(Fail::Cancelled)) => Err(Fail::Cancelled),
+            // no other quality would do either: the file fails now
+            Err(Stop::Encoder(m)) if m == NO_AMF || m == NO_QSV => Err(Fail::Msg(m)),
             Err(Stop::Fail(Fail::Msg(m)) | Stop::Encoder(m) | Stop::Pictures(m)) => {
                 self.check()?;
                 Ok(Err(m))
@@ -1530,8 +1559,8 @@ impl<'a> Runner<'a> {
     fn search_quality(&mut self, s: &Source, decs: Vec<Vec<OsString>>, vo: &VideoOptions, exe: &Path) -> Result<i32, Stop> {
         let codec = self.o.video;
         let frames = quality::sample_frames(s.fps.0 as f64 / s.fps.1 as f64);
-        let workers = if codec == VideoCodec::NvencAv1 { 1 } else { chunk::workers(s.info.width, s.info.height, chunk::free_ram()) };
-        let share = if codec == VideoCodec::NvencAv1 {
+        let workers = if codec.hardware() { 1 } else { chunk::workers(s.info.width, s.info.height, chunk::free_ram()) };
+        let share = if codec.nvenc() {
             scenes::max_bitrate_args(scenes::max_bitrate(s.info.width, s.info.height, &vo.extra))
         } else {
             chunk::share(codec, workers, cores())
@@ -1579,13 +1608,13 @@ impl<'a> Runner<'a> {
         })
     }
 
-    /// Number, VMAF and banding (NVENC only, else 0) of a sample's pictures (None: the source's own) against those
+    /// Number, VMAF and banding (hardware encoders only, else 0) of a sample's pictures (None: the source's own) against those
     /// `dec` sends.
     fn score(&mut self, s: &Source, dec: &[OsString], sample: Option<&str>, frames: u64, span: (f32, f32)) -> Result<(u64, f64, f64), Stop> {
         let (sent, log) = self.compare(s, dec, sample, frames, span)?;
         match std::fs::read_to_string(&log).ok().and_then(|t| quality::parse_score(&t)) {
             Some((n, ..)) if n != sent => Err(Stop::Pictures("the samples' frame counts differ".into())),
-            Some((_, _, None)) if self.o.video == VideoCodec::NvencAv1 => Err(Stop::Pictures("no banding score".into())),
+            Some((_, _, None)) if self.o.video.hardware() => Err(Stop::Pictures("no banding score".into())),
             Some((n, v, cambi)) => Ok((n, v, cambi.unwrap_or(0.0))),
             None => Err(Stop::Pictures("no score".into())),
         }
@@ -1599,7 +1628,7 @@ impl<'a> Runner<'a> {
         let job = Pair {
             dec: dec.to_vec(),
             exe: self.tools.ffmpeg.clone(),
-            enc: quality::score_args(sample, s.info.height, s.fps, cores(), self.o.video == VideoCodec::NvencAv1, LOG),
+            enc: quality::score_args(sample, s.info.height, s.fps, cores(), self.o.video.hardware(), LOG),
             frames,
         };
         let sent = self.pairs(&[job], 1, span, &some_pictures)?;
@@ -1931,7 +1960,8 @@ impl<'a> Runner<'a> {
             return Err(Fail::msg("No track selected"));
         }
         let mp4 = o.container == Container::Mp4;
-        let vo = o.vo().clone();
+        let mut vo = o.vo().clone();
+        vo.ten_bit &= o.video.ten_bit_ok();
         let enc_video = o.video != VideoCodec::Copy;
 
         // what each kept track becomes
@@ -1980,6 +2010,7 @@ impl<'a> Runner<'a> {
                 VideoCodec::X264 => &tl.x264,
                 VideoCodec::X265 => &tl.x265,
                 VideoCodec::SvtAv1 => &tl.svtav1,
+                c if c.ffmpeg_hw() => &tl.ffmpeg,
                 _ => &tl.nvencc,
             };
             if !exe.exists() {
@@ -2039,7 +2070,7 @@ impl<'a> Runner<'a> {
                     // every worker would load a script again
                     let scan = engine.is_none()
                         && self.host.is_none()
-                        && o.video != VideoCodec::NvencAv1
+                        && !o.video.hardware()
                         && !filter::decoded(&v, v.fps.unwrap_or((25, 1)), &o.filters).interlaced
                         && !chunk::one_piece(o.video, &vo.extra)
                         && dur > chunk::WORTH
@@ -2055,7 +2086,7 @@ impl<'a> Runner<'a> {
                         w.push(left * 0.02);
                         left *= 0.98;
                     }
-                    let capped = o.video == VideoCodec::NvencAv1 && o.auto_quality && !quality::own_rate(o.video, &vo.extra);
+                    let capped = o.video.nvenc() && o.auto_quality && !quality::own_rate(o.video, &vo.extra);
                     if capped {
                         w.push(left * 0.01);
                         left *= 0.99;
@@ -2139,6 +2170,7 @@ impl<'a> Runner<'a> {
                         VideoCodec::X264 => tl.x264.clone(),
                         VideoCodec::X265 => tl.x265.clone(),
                         VideoCodec::SvtAv1 => tl.svtav1.clone(),
+                        c if c.ffmpeg_hw() => tl.ffmpeg.clone(),
                         _ => tl.nvencc.clone(),
                     };
                     let mut vo = vo.clone();
@@ -2148,7 +2180,7 @@ impl<'a> Runner<'a> {
                     } else {
                         None
                     };
-                    let capped = o.video == VideoCodec::NvencAv1 && o.auto_quality && !quality::own_rate(o.video, &vo.extra);
+                    let capped = o.video.nvenc() && o.auto_quality && !quality::own_rate(o.video, &vo.extra);
                     let mut starts = quality::starts(dur).to_vec();
                     let (mut source_bytes, mut source_span) = (0, None);
                     if capped {
@@ -2211,7 +2243,7 @@ impl<'a> Runner<'a> {
                         }
                     }
                     if !chunked {
-                        let mut limits = if o.video == VideoCodec::NvencAv1 {
+                        let mut limits = if o.video.nvenc() {
                             scenes::max_bitrate_args(scenes::max_bitrate(out.width, out.height, &vo.extra))
                         } else {
                             Vec::new()
@@ -2225,6 +2257,13 @@ impl<'a> Runner<'a> {
                     if capped {
                         let size = std::fs::metadata(self.tmp.join(&name)).map_or(0, |m| m.len());
                         self.notes.extend(scenes::size_note(size, source_bytes));
+                    }
+                    // some AMD cards encode AV1 in fixed blocks and leave the filling in the picture
+                    if o.video == VideoCodec::AmfAv1 {
+                        let made = probe::probe_any(&tl, &self.tmp.join(&name)).ok();
+                        if let Some(v) = made.as_ref().and_then(|m| m.tracks.first()?.video.as_ref()).filter(|v| v.width > out.width || v.height > out.height) {
+                            self.notes.push(format!("The AMD encoder enlarged the picture to {}x{}", v.width, v.height));
+                        }
                     }
                     if p.dup > 0 || p.drop > 0 {
                         self.notes.push(format!("Frame rate converted: {} frame(s) repeated, {} dropped", p.dup, p.drop));
@@ -2642,6 +2681,22 @@ fn preview_inner(tools: &Tools, req: &Request, ctl: &Control) -> R<Shown> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffmpegs_closing_lines_do_not_hide_the_cause() {
+        let closing = [
+            "[vost#0:0/av1_amf @ 0] Error while opening encoder - maybe incorrect parameters",
+            "[vost#0:0/av1_amf @ 0] Error sending frames to consumers: Invalid argument",
+            "[vost#0:0/av1_amf @ 0] Task finished with error code: -22 (Invalid argument)",
+            "[vost#0:0/av1_amf @ 0] Terminating thread with error: Invalid argument",
+        ];
+        for cause in ["[av1_amf @ 0] CreateComponent(AMFVideoEncoderHW_AV1) failed with error 30", "[hevc_amf @ 0] 10-bit encoder is not supported by AMD GPU drivers versions lower than 23.30."] {
+            assert_eq!(telling([cause].into_iter().chain(closing)), Some(cause));
+        }
+        assert_eq!(telling(closing.into_iter()), Some(closing[3]));
+        assert_eq!(telling(["fine", "x265 [error]: bad", "done"].into_iter()), Some("x265 [error]: bad"));
+        assert_eq!(telling(["fine"].into_iter()), None);
+    }
 
     #[test]
     fn progress_is_weighted_monotonic_and_never_one() {

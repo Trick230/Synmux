@@ -350,6 +350,7 @@ impl Steps for Fake {
         }
         let works = !self.bad.borrow().contains(&content);
         match name.as_str() {
+            "NVEncC64" if has("--check-features") => done(0, "NVEnc features\nCodec: H.264/AVC\nCodec: H.265/HEVC\n 10bit depth               no\nCodec: AV1\n 10bit depth               yes\n"),
             "NVEncC64" => {
                 assert_eq!(args, ["--check-device"]);
                 done(if self.gpu.get() { 0 } else { 1 }, if self.gpu.get() { "DeviceId #0: GPU" } else { "" })
@@ -426,6 +427,11 @@ impl Steps for Fake {
             if self.svt_error.borrow().contains(&content(&cmd)) {
                 result.as_mut().unwrap().stderr = "Encoding          Svt[error]: balancing qstep based RC".into();
             }
+        }
+        if name == "NVEncC64" {
+            // this card does 10 bits in AV1 only
+            let depth = if args.windows(2).any(|a| a == ["--codec", "av1"]) { "10" } else { "8" };
+            assert!(args.windows(2).any(|a| a == ["--output-depth", depth]), "{args:?}");
         }
         result
     }

@@ -96,6 +96,14 @@ pub enum VideoCodec {
     X265,
     SvtAv1,
     NvencAv1,
+    NvencHevc,
+    NvencH264,
+    AmfAv1,
+    AmfHevc,
+    AmfH264,
+    QsvAv1,
+    QsvHevc,
+    QsvH264,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,10 +123,48 @@ const X26X_PRESETS: &[&str] =
     &["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow", "placebo"];
 const SVT_PRESETS: &[&str] = &["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"];
 const NVENC_PRESETS: &[&str] = &["P1", "P2", "P3", "P4", "P5", "P6", "P7"];
+const AMF_PRESETS: &[&str] = &["speed", "balanced", "quality"];
+const AMF_AV1_PRESETS: &[&str] = &["speed", "balanced", "quality", "high_quality"];
+const QSV_PRESETS: &[&str] = &["veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"];
 
 impl VideoCodec {
-    pub const ALL: [VideoCodec; 5] =
-        [VideoCodec::Copy, VideoCodec::X264, VideoCodec::X265, VideoCodec::SvtAv1, VideoCodec::NvencAv1];
+    pub const ALL: [VideoCodec; 13] = [
+        VideoCodec::Copy,
+        VideoCodec::X264,
+        VideoCodec::X265,
+        VideoCodec::SvtAv1,
+        VideoCodec::NvencAv1,
+        VideoCodec::NvencHevc,
+        VideoCodec::NvencH264,
+        VideoCodec::AmfAv1,
+        VideoCodec::AmfHevc,
+        VideoCodec::AmfH264,
+        VideoCodec::QsvAv1,
+        VideoCodec::QsvHevc,
+        VideoCodec::QsvH264,
+    ];
+
+    /// Encoded by NVEncC.
+    pub fn nvenc(self) -> bool {
+        matches!(self, VideoCodec::NvencAv1 | VideoCodec::NvencHevc | VideoCodec::NvencH264)
+    }
+
+    /// Encoded by ffmpeg on the hardware: AMD AMF or Intel QSV.
+    pub fn ffmpeg_hw(self) -> bool {
+        matches!(
+            self,
+            VideoCodec::AmfAv1 | VideoCodec::AmfHevc | VideoCodec::AmfH264 | VideoCodec::QsvAv1 | VideoCodec::QsvHevc | VideoCodec::QsvH264
+        )
+    }
+
+    pub fn hardware(self) -> bool {
+        self.nvenc() || self.ffmpeg_hw()
+    }
+
+    /// The H.264 hardware encoders take 8 bits only.
+    pub fn ten_bit_ok(self) -> bool {
+        !matches!(self, VideoCodec::NvencH264 | VideoCodec::AmfH264 | VideoCodec::QsvH264)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -127,6 +173,14 @@ impl VideoCodec {
             VideoCodec::X265 => "HEVC (x265)",
             VideoCodec::SvtAv1 => "AV1 (SVT-AV1)",
             VideoCodec::NvencAv1 => "AV1 (NVENC)",
+            VideoCodec::NvencHevc => "HEVC (NVENC)",
+            VideoCodec::NvencH264 => "H.264 (NVENC)",
+            VideoCodec::AmfAv1 => "AV1 (AMD)",
+            VideoCodec::AmfHevc => "HEVC (AMD)",
+            VideoCodec::AmfH264 => "H.264 (AMD)",
+            VideoCodec::QsvAv1 => "AV1 (Intel)",
+            VideoCodec::QsvHevc => "HEVC (Intel)",
+            VideoCodec::QsvH264 => "H.264 (Intel)",
         }
     }
 
@@ -135,7 +189,10 @@ impl VideoCodec {
             VideoCodec::Copy => &[],
             VideoCodec::X264 | VideoCodec::X265 => X26X_PRESETS,
             VideoCodec::SvtAv1 => SVT_PRESETS,
-            VideoCodec::NvencAv1 => NVENC_PRESETS,
+            VideoCodec::NvencAv1 | VideoCodec::NvencHevc | VideoCodec::NvencH264 => NVENC_PRESETS,
+            VideoCodec::AmfHevc | VideoCodec::AmfH264 => AMF_PRESETS,
+            VideoCodec::AmfAv1 => AMF_AV1_PRESETS,
+            VideoCodec::QsvAv1 | VideoCodec::QsvHevc | VideoCodec::QsvH264 => QSV_PRESETS,
         }
     }
 
@@ -146,7 +203,14 @@ impl VideoCodec {
             VideoCodec::X264 => (15, 8, false),
             VideoCodec::X265 => (13, 7, true),
             VideoCodec::SvtAv1 => (18, 2, true),
-            VideoCodec::NvencAv1 => (24, 6, true),
+            VideoCodec::NvencAv1 | VideoCodec::NvencHevc | VideoCodec::NvencH264 => (24, 6, self.ten_bit_ok()),
+            // the slowest preset
+            VideoCodec::AmfAv1
+            | VideoCodec::AmfHevc
+            | VideoCodec::AmfH264
+            | VideoCodec::QsvAv1
+            | VideoCodec::QsvHevc
+            | VideoCodec::QsvH264 => (22, self.presets().len() - 1, self.ten_bit_ok()),
         };
         VideoOptions { quality, preset, ten_bit, extra: String::new() }
     }
@@ -464,7 +528,7 @@ pub struct Options {
     pub mode: Mode,
     pub video: VideoCodec,
     /// One set per encoder, in VideoCodec::ALL order, so switching encoders keeps each one's choices.
-    pub video_options: [VideoOptions; 5],
+    pub video_options: [VideoOptions; 13],
     pub content: Content,
     pub filters: Filters,
     /// The quality is found by measuring samples; the encoder's own number is used when that is not possible.
@@ -541,6 +605,23 @@ pub fn stem(p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hardware_encoders_ranges_presets_and_depths() {
+        for c in VideoCodec::ALL {
+            let d = c.defaults();
+            assert_eq!(c.hardware(), c.nvenc() || c.ffmpeg_hw());
+            assert!(c.ten_bit_ok() || !d.ten_bit, "{c:?}");
+            if c.hardware() {
+                assert_eq!(c.quality_range(), (1, if c == VideoCodec::NvencAv1 { 63 } else { 51 }), "{c:?}");
+                assert_eq!((d.preset, d.ten_bit), (c.presets().len() - 1, c.ten_bit_ok()), "{c:?}");
+                assert_eq!(d.quality, if c.nvenc() { 24 } else { 22 }, "{c:?}");
+            }
+        }
+        assert_eq!(VideoCodec::ALL.iter().filter(|c| !c.ten_bit_ok()).count(), 3);
+        assert_eq!(VideoCodec::AmfAv1.presets().last(), Some(&"high_quality"));
+        assert_eq!(VideoCodec::AmfHevc.presets().last(), Some(&"quality"));
+    }
 
     #[test]
     fn an_audio_track_follows_the_options_unless_it_has_its_own_format() {
