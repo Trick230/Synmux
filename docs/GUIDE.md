@@ -6,6 +6,7 @@ encoder is driven, the notes a job can show, and the test suite.
 - [Adding files](#adding-files)
 - [Tracks](#tracks)
 - [Convert](#convert)
+- [Profiles](#profiles)
 - [Extract](#extract)
 - [Video options](#video-options)
 - [Auto quality](#auto-quality)
@@ -86,6 +87,26 @@ both on Copy, nothing is encoded and the job is a remux.
   or an error.
 - The muxed MKV is read back before it gets its name: every track must be there, and the video
   must have every frame that was sent to the encoder.
+
+## Profiles
+
+The **Profiles** menu is in Convert mode, beside **Add**. It is off while a batch runs, and when
+profiles are off (see below).
+
+- Choosing a name applies that profile to the options.
+- **Save as new...** asks for a name of up to 40 characters, without `[`, `]` or control characters.
+  A name that exists (letters case aside) turns the button into **Replace**.
+- **(changed)** after the name means the options no longer match the profile; then **Update** saves
+  them to it.
+- **Delete...** asks first.
+
+A profile holds the chosen encoder with its options, the content, Auto quality, audio, container and
+filters, including a script's path. It does not hold the output folder, Convert or Extract, automatic
+updates, the other encoders' options or per-track choices.
+
+Profiles are kept in `profiles.txt` beside the settings file (also with `SYNMUX_SETTINGS`), as a
+`[Name]` line followed by its `key=value` lines. A missing key means the default. A file that cannot
+be read or is not UTF-8 turns profiles off, with a message, and the file is never overwritten.
 
 ## Extract
 
