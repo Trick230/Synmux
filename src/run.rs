@@ -82,6 +82,32 @@ mod winjob {
     }
 }
 
+/// Asks Windows to run `child` at full speed: a process without a window may be treated as background work, held
+/// to a low clock and the efficiency cores. Windows versions without the setting refuse it, and nothing is lost.
+#[cfg(windows)]
+fn full_speed(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::{
+        ProcessPowerThrottling, SetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_STATE,
+    };
+    // the bit in ControlMask and not in StateMask: throttling is off, not left to Windows
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: the child's own live handle, and a struct of the size given.
+    unsafe {
+        SetProcessInformation(
+            child.as_raw_handle() as _,
+            ProcessPowerThrottling,
+            &state as *const _ as *const _,
+            std::mem::size_of_val(&state) as u32,
+        );
+    }
+}
+
 struct Guard {
     cancelled: bool,
     #[cfg(windows)]
@@ -179,6 +205,7 @@ impl Control {
                 let _ = child.wait();
                 return Err(Fail::msg(format!("Cannot supervise {name}: {e}")));
             }
+            full_speed(&child);
         }
         #[cfg(not(windows))]
         g.pids.push(child.id());
