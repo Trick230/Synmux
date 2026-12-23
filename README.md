@@ -23,6 +23,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 ## Highlights
 
 - **One file or a batch.** Add sources to a list, set the options once and apply them to all.
+- **Named profiles.** Save the encoder, quality, audio, container and filter options under a name and bring them back from a menu.
 - **Convert or Extract.** Encode and mux into one file, or write each kept track to its own file, with chapters XML and attachments.
 - **Safe output.** Never overwrites: a taken name becomes `name (2).mkv`. Work happens in a temporary folder that is always removed.
 - **Checked results.** The output is verified after muxing (tracks present, frame count), so a damaged source is not reported as done.
@@ -38,7 +39,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 | --- | --- |
 | NVENC AV1, 1500-frame 1080p test pattern, RTX 4060, 24 threads | ~400 fps end to end (decode alone ~2390 fps); measured at 36a5baa with the older, lighter settings, not re-measured with the average cap |
 | A/V onset of a test beep, Opus and AAC, MKV and MP4, audio starting 0.5 s late | within 0.1 ms of the source (measured at 36a5baa) |
-| Tests passing | lib 101, bin 54, updates 31, engine 14, pipeline 117 (6 more are ignored by default: they need an NVIDIA GPU or large downloads) |
+| Tests passing | lib 101, bin 66, updates 31, engine 14, pipeline 117 (6 more are ignored by default: they need an NVIDIA GPU or large downloads) |
 
 Method: the NVENC job is the ignored `nvenc_throughput_over_the_pipe` test in `tests/pipeline.rs`, two interleaved runs; the onset cases are the `late_audio_*` tests, using generated clips with a 1 kHz beep.
 
@@ -96,7 +97,7 @@ Each source can pick its tracks, chapters and attachments. External audio and su
 
 The **Filters** tab works with any video encoder but Copy: **Add filter** adds the ones you want. None is on by default; interlaced video is deinterlaced automatically. They run in a fixed order, through the optional filter engine: **Install** sets up Python 3.14, VapourSynth and filter plugins in `<tools folder>/filters`, separate from the rest of the system (about 440 MB downloaded, 1 GB on disk). It needs Windows x64, the Microsoft Visual C++ x64 runtime and FFmpeg. **Script (.vpy)...** runs your own script in place of the filters from denoise on: a script is a program, so only use ones you trust. **Preview...** shows one picture before and after the filters. Details: [Video filters](docs/GUIDE.md#video-filters), [Preview](docs/GUIDE.md#preview) and [Filter engine](docs/GUIDE.md#filter-engine).
 
-The settings are kept in `%APPDATA%\Synmux\settings.txt`. Everything else, with exact limits, file names and environment variables: **[docs/GUIDE.md](docs/GUIDE.md)**.
+The settings are kept in `%APPDATA%\Synmux\settings.txt`, and the named profiles in `profiles.txt` beside it. Everything else, with exact limits, file names and environment variables: **[docs/GUIDE.md](docs/GUIDE.md)**.
 
 ## How it works
 
@@ -131,7 +132,7 @@ The settings are kept in `%APPDATA%\Synmux\settings.txt`. Everything else, with 
 | `src/filter.rs`, `src/filter.py` | Video filters: the plan and script arguments, crop detection; the VapourSynth script that runs the filters |
 | `src/script.rs`, `src/source.py` | Scripts as sources: how an `.avs` is opened and a `.vpy` is read |
 | `src/preview.rs`, `src/window/preview.rs` | Filter preview: the one-picture request and its arithmetic; the preview window |
-| `src/main.rs`, `window.rs`, `window/`, `widgets/`, `editor.rs`, `queue.rs`, `theme.rs`, `settings.rs` | Window: the GPUI front end, lists, widgets, themes, settings file |
+| `src/main.rs`, `window.rs`, `window/`, `widgets/`, `editor.rs`, `queue.rs`, `theme.rs`, `settings.rs`, `profiles.rs` | Window: the GPUI front end, lists, widgets, themes, settings file, named profiles |
 | `tests/pipeline.rs` | End-to-end tests with the real tools on generated clips |
 | `tests/engine.rs`, `tests/updates.rs` | Filter engine and tool update tests with fake tools and no network; the real installs are ignored by default |
 
