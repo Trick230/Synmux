@@ -188,9 +188,9 @@ pub fn more_set(o: &Options, used: &[AudioCodec]) -> Vec<String> {
     let mut set = Vec::new();
     if o.video != VideoCodec::Copy {
         let vo = o.vo();
-        let presets = o.video.presets();
+        let presets = o.video.preset_labels();
         set.push(o.content.label().to_string());
-        set.extend(presets.get(vo.preset.min(presets.len().saturating_sub(1))).map(|p| p.to_string()));
+        set.extend(presets.get(vo.preset.min(presets.len().saturating_sub(1))).cloned());
         if vo.ten_bit {
             set.push("10-bit".to_string());
         }
