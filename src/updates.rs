@@ -11,7 +11,7 @@ use serde_json::Value;
 use crate::encode;
 use crate::engine::{
     busy, curl, delete_dir, free_space, hex64, hold, is_id, new_dir, now, real_dir, reparse, save_state, sha256_hex,
-    system_dir, tail, value, write_synced, Done, Error, Real, Steps, DAY, FREE_NEEDED, MIN,
+    system_dir, tail, value, write_synced, Done, Error, Real, Steps, DAY, FREE_NEEDED, MIN, PASSED,
 };
 use crate::model::{Color, Content, VideoCodec};
 use crate::probe;
@@ -20,7 +20,6 @@ use crate::script;
 use crate::tools::{self, Tools};
 
 const MARKER: &str = "synmux-tool.txt";
-const PASSED: &str = "passed";
 const ORIGINAL: &str = "original";
 const AGE: u64 = 3 * DAY;
 const LIST_MAX: u64 = 20_000_000;
@@ -786,10 +785,7 @@ impl Op<'_> {
     fn fetch(&self, url: &str, work: &Path, to: &Path, max: u64, timeout: Duration) -> Result<(), Error> {
         let mut c = curl(work, to, timeout);
         c.args(["--globoff", "--max-filesize", &max.to_string()]).arg(url);
-        self.ok(c, work, "Download", timeout).map(drop).map_err(|e| match e {
-            Error::Failed(m) => Error::Failed(format!("{m}\n{url}\nBehind a proxy, set HTTPS_PROXY.")),
-            e => e,
-        })
+        self.ok(c, work, "Download", timeout).map(drop).map_err(|e| e.download(url))
     }
 
     fn read(&self, url: &str) -> Result<String, Error> {

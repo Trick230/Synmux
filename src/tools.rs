@@ -30,7 +30,7 @@ fn exe(dir: &Path, sub: &str, name: &str) -> PathBuf {
 }
 
 impl Tools {
-    /// The tools in `dir`, laid out as the old C++ app had them.
+    /// The tools in `dir`.
     pub fn at(dir: &Path) -> Tools {
         Tools {
             ffmpeg: exe(dir, "ffmpeg", "ffmpeg"),
