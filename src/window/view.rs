@@ -6,7 +6,7 @@ use gpui::{
     PathBuilder, PathStyle, Render, Rgba, Role, SharedString, StrokeOptions, TextRun, Window,
 };
 use synmux::engine;
-use synmux::updates::{Kind as Updates, Status, Target, Tool};
+use synmux::updates::{Kind as Updates, Status, Tool};
 use synmux::model::{
     Aa, AudioCodec, Container, Content, Crop, Deband, Deint, Denoise, Field, Job, Kind, Kernel, Mode, Options, RateMode, State, Strength, Track, VideoCodec,
     Volume, CROP_MAX, HEIGHTS,
@@ -442,11 +442,10 @@ impl MainWindow {
         let f = &self.filters;
         let free = !self.running && f.op().is_none();
         let click = |op: Op| act(this, move |t, _, cx| t.start_filters(op, cx));
-        if let Some(op) = f.op().filter(|op| !op.tools()) {
-            // going back cannot be cancelled
-            return row.child(div().flex_none().child(f.progress().unwrap_or_default())).when(op != Op::GoBack, |d| {
-                d.child(Btn::new("engine-cancel", "Cancel").on_click(act(this, |t, _, _| t.filters.cancel())))
-            });
+        if f.op().is_some_and(|op| !op.tools()) {
+            return row
+                .child(div().flex_none().child(f.progress().unwrap_or_default()))
+                .child(Btn::new("engine-cancel", "Cancel").on_click(act(this, |t, _, _| t.filters.cancel())));
         }
         let row = match &f.installed {
             None => row
@@ -456,14 +455,12 @@ impl MainWindow {
                 let gpu = if e.gpu { " (GPU)" } else { "" };
                 let said = status_text(&e.status, e.asked, engine::now());
                 let stale = engine::now().saturating_sub(e.asked) > 86_400;
-                let back = e.previous && self.settings && self.show_older;
                 row.child(div().flex_none().child(format!("VapourSynth R{}{gpu}", e.version)))
                     .child(div().flex_none().text_color(c.dim).child(said))
                     // "Update all" is for the tools only, and an automatic check may have failed
-                    .when(e.status != Status::Current || stale || !self.options.auto_update || self.show_older, |d| {
+                    .when(e.status != Status::Current || stale || !self.options.auto_update, |d| {
                         d.child(Btn::new("engine-update", "Update").enabled(free).on_click(click(Op::Update)))
                     })
-                    .when(back, |d| d.child(Btn::new("engine-back", "Go back").enabled(free).on_click(click(Op::GoBack))))
             }
         };
         // the status says "Up to date" already
@@ -487,12 +484,10 @@ impl MainWindow {
     fn tools_row(&self, row: Div, c: Colors, this: &Me) -> Div {
         let f = &self.filters;
         let free = !self.running && f.op().is_none();
-        if let Some(op) = f.op().filter(|op| op.tools()) {
-            // going back cannot be cancelled
-            let back = matches!(op, Op::Back(..));
+        if f.op().is_some_and(|op| op.tools()) {
             return row
                 .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(f.progress().unwrap_or_default()))
-                .when(!back, |d| d.child(Btn::new("tools-cancel", "Cancel").on_click(act(this, |t, _, _| t.filters.cancel()))));
+                .child(Btn::new("tools-cancel", "Cancel").on_click(act(this, |t, _, _| t.filters.cancel())));
         }
         // the summary stands where there is nothing else to say
         let said = match &f.tools_note {
@@ -533,7 +528,7 @@ impl MainWindow {
         let free = !self.running && self.filters.op().is_none();
         let cell = |width: f32, text: String| div().flex_none().w(px(width)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(text);
         let now = engine::now();
-        let mut rows: Vec<Div> = items
+        items
             .iter()
             .enumerate()
             .map(|(i, item)| {
@@ -560,18 +555,8 @@ impl MainWindow {
                 row.child(cell(110., version))
                     .child(cell(210., status_text(&item.status, item.asked, now)).text_color(color))
                     .when(item.status != Status::Current, |d| d.child(button("update", "Update", update)))
-                    .when(self.show_older && item.previous.is_some(), |d| d.child(button("back", "Go back", Op::Back(tool, Target::Previous))))
-                    .when(self.show_older && item.own && !item.previous_own, |d| {
-                        d.child(button("own", "Use my own", Op::Back(tool, Target::Original)))
-                    })
             })
-            .collect();
-        let engine_back = self.filters.installed.as_ref().is_some_and(|e| e.previous);
-        if engine_back || items.iter().any(|i| i.previous.is_some() || i.own) {
-            let label = if self.show_older { "Hide older versions" } else { "Older versions..." };
-            rows.push(row().child(Btn::new("older-versions", label).on_click(act(this, |t, _, _| t.show_older = !t.show_older))));
-        }
-        rows
+            .collect()
     }
 
     /// One line for all that is installed, and whether an update is among it.

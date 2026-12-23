@@ -9,7 +9,7 @@ use gpui::{Context, Task};
 use synmux::engine::{self, Engine, Error, Outcome};
 use synmux::run::{self, Control};
 use synmux::tools::Tools;
-use synmux::updates::{self, Kind, Report, Status, Target, Tool};
+use synmux::updates::{self, Kind, Report, Status};
 
 use super::{Dialog, Done, MainWindow, RunHandle, Slot};
 
@@ -19,17 +19,14 @@ pub enum Op {
     Update,
     /// The automatic check.
     Check,
-    GoBack,
     /// An update of the tools; `Kind::Check` is the automatic one.
     Tools(Kind),
-    /// A tool back to another version.
-    Back(Tool, Target),
 }
 
 impl Op {
     /// It works on the command-line tools, not on the engine.
     pub fn tools(self) -> bool {
-        matches!(self, Op::Tools(_) | Op::Back(..))
+        matches!(self, Op::Tools(_))
     }
 }
 
@@ -37,7 +34,6 @@ impl Op {
 pub struct Installed {
     pub version: String,
     pub gpu: bool,
-    pub previous: bool,
     pub status: Status,
     /// When the last check was; 0: never.
     pub asked: u64,
@@ -46,7 +42,7 @@ pub struct Installed {
 fn installed(tools: &Tools) -> Option<Installed> {
     Engine::find(tools).map(|e| {
         let (status, asked) = engine::status(tools);
-        Installed { version: e.version, gpu: e.gpu, previous: engine::has_previous(tools), status, asked }
+        Installed { version: e.version, gpu: e.gpu, status, asked }
     })
 }
 
@@ -54,7 +50,6 @@ fn installed(tools: &Tools) -> Option<Installed> {
 enum Ran {
     Engine(Result<Outcome, Error>),
     Tools(Result<Report, Error>),
-    Back(Result<(), String>),
 }
 
 /// The result of an operation and the engine installed after it; None until then, or after a panic.
@@ -107,11 +102,11 @@ impl Filters {
         self.live.as_ref().map(|l| l.op)
     }
 
-    /// The live operation's stage, with its percentage (going back has none).
+    /// The live operation's stage, with its percentage.
     pub fn progress(&self) -> Option<String> {
-        let op = self.op()?;
+        self.live.as_ref()?;
         let (stage, percent) = &self.shown;
-        Some(if matches!(op, Op::GoBack | Op::Back(..)) { stage.clone() } else { format!("{stage} {percent}%") })
+        Some(format!("{stage} {percent}%"))
     }
 
     /// An operation asked for by a click is running: Start waits for it.
@@ -132,7 +127,6 @@ fn note(op: Op, end: Option<&Result<Outcome, Error>>) -> Option<(String, bool)> 
     let (text, warn) = match end {
         Some(Err(Error::Cancelled)) => return None,
         Some(Ok(Outcome::Busy)) => ("Another Synmux window is updating", false),
-        Some(Ok(_)) if op == Op::GoBack => ("Went back", false),
         Some(Ok(Outcome::UpToDate | Outcome::Skipped)) => ("Up to date", false),
         Some(Ok(Outcome::Installed { .. })) if op == Op::Install => ("Installed", false),
         Some(Ok(Outcome::Installed { .. })) => ("Updated", false),
@@ -180,11 +174,6 @@ fn tools_note(op: Op, end: Option<&Ran>) -> Option<(String, bool)> {
             }
         }
         Some(Ran::Tools(Err(Error::Failed(m)))) if !auto => (line(m), true),
-        Some(Ran::Back(Err(m))) => (line(m), true),
-        Some(Ran::Back(Ok(()))) => match op {
-            Op::Back(tool, Target::Original) => (format!("Using your own {}", tool.name()), false),
-            _ => ("Went back".to_string(), false),
-        },
         None if !auto => ("The operation stopped unexpectedly".to_string(), true),
         _ => ("Could not check for updates".to_string(), false),
     };
@@ -338,11 +327,7 @@ impl MainWindow {
         let finished = Arc::new(AtomicBool::new(false));
         let handle = RunHandle { control: control.clone(), finished: finished.clone() };
         *self.filters.slot.lock().unwrap() = Some(handle.clone());
-        let first = match op {
-            Op::GoBack | Op::Back(..) => "Going back",
-            _ => "Starting",
-        };
-        let progress = Arc::new(Mutex::new((first.to_string(), 0)));
+        let progress = Arc::new(Mutex::new(("Starting".to_string(), 0)));
         let end = End::default();
         let (tools, at, result) = (self.tools.clone(), progress.clone(), end.clone());
         std::thread::spawn(move || {
@@ -350,9 +335,7 @@ impl MainWindow {
             let kind = if op == Op::Check { engine::Kind::Check } else { engine::Kind::Install };
             let mut report = |stage, f: f32| *at.lock().unwrap() = (stage, (f * 100.) as u32);
             let r = match op {
-                Op::GoBack => Ran::Engine(engine::rollback(&tools).map(|()| Outcome::UpToDate).map_err(Error::Failed)),
                 Op::Tools(kind) => Ran::Tools(updates::update(&tools, kind, &control, &mut report)),
-                Op::Back(tool, target) => Ran::Back(updates::rollback(&tools, tool, target)),
                 _ => Ran::Engine(engine::update(&tools, kind, &control, &mut report)),
             };
             let now = installed(&tools);
@@ -428,6 +411,7 @@ impl MainWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use synmux::updates::Tool;
 
     #[test]
     fn automatic_checks_fail_quietly_and_clicks_warn() {

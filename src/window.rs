@@ -126,7 +126,6 @@ struct MainWindow {
     tab: Pane,          // of the panel under the list
     settings: bool,     // the settings page is shown
     more: bool,         // the Output tab's less used options
-    show_older: bool,   // "go back" and "use my own" in the tools' rows
     tool_items: Option<Vec<synmux::updates::Item>>, // what those rows show
     listing: u32,       // the last read of them
     preview: Option<WindowHandle<preview::PreviewWindow>>,
@@ -250,7 +249,6 @@ impl MainWindow {
             tab: Pane::Output,
             settings: false,
             more: false,
-            show_older: false,
             tool_items: None,
             listing: 0,
             preview: None,
@@ -559,8 +557,6 @@ impl MainWindow {
         self.profile_row = None;
         if on {
             self.read_tools(cx);
-        } else {
-            self.show_older = false;
         }
         window.focus(&self.focus, cx);
         cx.notify();

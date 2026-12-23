@@ -467,8 +467,6 @@ does the first install, and **Start** cancels a check that is running.
   **Newer version skipped** or **Not checked yet**.
 - **Update** installs the newest engine at once. It is hidden while the engine is up to date, was
   checked in the last day and **Update automatically** is on. It also retries a version that an automatic check skipped.
-- **Go back**, under **Older versions...** in Settings, returns to the previous engine. The
-  engine left behind is not installed again by the automatic check.
 - A failed update leaves the current engine in place. Automatic attempts then wait 7 days.
 - A version whose self-test failed is not retried by the automatic check.
 
@@ -503,7 +501,7 @@ A dot shows on the gear when an update is available.
 Each tool has a line with its version and its state: **Up to date** (with the days
 since the last check, after the first day), a version **available**, a version **skipped**, or **Not
 checked yet**. A line has **Update** only when there is something to do, or **Install** when the tool
-is missing. **Go back** and **Use my own** are shown by **Older versions...**, below the list.
+is missing.
 
 Covered: FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC, qaac, and AviSynth+ and BestSource for
 `.avs` scripts. opusenc is not: it stays as you
@@ -527,17 +525,13 @@ MKVToolNix comes from [mkvtoolnix.download](https://mkvtoolnix.download).
   app's own arguments. Then it is used.
 - If the self-test fails, the version in use stays. The automatic check waits 7 days and does not
   try that version again.
+- **Update all** leaves a skipped version out too. The tool's own **Update** tries it again.
 - When a tool cannot be found at its source, Settings says so instead of the summary.
 
 **Your files**
 
 - Your own files are never changed or deleted. Updates live in `updates` inside the tools folder.
 - An FFmpeg of your own must be version 7.1 or newer: encoding audio needs it.
-- Under **Older versions...**, **Go back** returns to the version before and **Use my own** returns
-  to your file.
-- A version you leave is not installed again by **Update all** or by the automatic check. The tool's
-  own **Update** installs it. After you go back, automatic updates of that tool also wait: 30 days
-  for FFmpeg, 7 for the others.
 - A file you put in the tools folder by hand is used. If it reports an older version than the
   update, the next check puts the update back.
 
