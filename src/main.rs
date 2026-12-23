@@ -5,6 +5,7 @@
 #[cfg(feature = "drive")]
 mod drive;
 mod editor;
+mod profiles;
 mod queue;
 mod settings;
 mod theme;

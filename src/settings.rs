@@ -1,7 +1,7 @@
 // The options as a `key=value` text file: %APPDATA%\Synmux\settings.txt, else
 // $XDG_CONFIG_HOME/synmux or ~/.config/synmux; $SYNMUX_SETTINGS names the file itself.
 // Unknown keys and invalid values fall back to the defaults; presets are saved by name.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use synmux::model::{
     Aa, AudioCodec, Container, Content, Crop, Deband, Deint, Denoise, Field, Filters, Kernel, Mode, Options, RateMode, Strength, VideoCodec, Volume,
@@ -98,6 +98,17 @@ fn path() -> Option<PathBuf> {
     Some(dir.join("synmux").join("settings.txt"))
 }
 
+/// profiles.txt beside the settings; none when there is no place for it, or when the settings
+/// file itself has that name.
+pub fn profiles_path() -> Option<PathBuf> {
+    path().and_then(|p| beside(&p))
+}
+
+fn beside(settings: &Path) -> Option<PathBuf> {
+    let taken = settings.file_name().is_some_and(|n| n.eq_ignore_ascii_case("profiles.txt"));
+    (!taken).then(|| settings.with_file_name("profiles.txt"))
+}
+
 pub fn load() -> Options {
     path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| parse(&t)).unwrap_or_default()
 }
@@ -171,6 +182,71 @@ pub fn render(o: &Options) -> String {
     put("grain_strength", &f.grain_strength.to_string());
     put("script", &f.script.as_ref().map_or_else(String::new, |p| p.to_string_lossy().into_owned()));
     s
+}
+
+/// What a profile keeps: the lines of `render` but for what is done to the files, where they go,
+/// the updates and the other encoders' options.
+pub fn render_profile(o: &Options) -> String {
+    let own = codec_key(o.video);
+    render(o)
+        .split_inclusive('\n')
+        .filter(|line| {
+            let key = line.split_once('=').map_or("", |(k, _)| k);
+            let other = key.split_once('.').is_some_and(|(c, _)| c != own && CODECS.iter().any(|(_, n)| *n == c));
+            !matches!(key, "mode" | "out_dir" | "auto_update") && !other
+        })
+        .collect()
+}
+
+/// The options a profile gives: what it lacks is the default, never the current value, and what it
+/// does not keep stays as it is.
+pub fn apply_profile(text: &str, current: &Options) -> Options {
+    let mut o = parse(text);
+    // the slot of the profile's encoder, not of the current one
+    let own = o.vo().clone();
+    o.video_options = current.video_options.clone();
+    *o.vo_mut() = own;
+    o.mode = current.mode;
+    o.out_dir = current.out_dir.clone();
+    o.auto_update = current.auto_update;
+    o
+}
+
+/// Without what a filter that is off leaves behind: it changes nothing.
+fn comparable(mut o: Options) -> Options {
+    let d = Filters::default();
+    let f = &mut o.filters;
+    if f.denoise == Denoise::Off {
+        f.denoise_strength = d.denoise_strength;
+    }
+    if !f.dehalo {
+        f.dehalo_strength = d.dehalo_strength;
+    }
+    if f.aa == Aa::Off {
+        f.aa_strength = d.aa_strength;
+    }
+    if f.deband == Deband::Off {
+        f.deband_strength = d.deband_strength;
+    }
+    if !f.grain {
+        f.grain_strength = d.grain_strength;
+    }
+    if f.crop != Crop::Custom {
+        f.crop_px = d.crop_px;
+    }
+    if f.height == 0 {
+        f.kernel = d.kernel;
+    }
+    if !matches!(f.deint, Deint::Qtgmc | Deint::Ivtc) {
+        f.field = d.field;
+    }
+    f.script_text = None;
+    o
+}
+
+/// Whether choosing the profile would leave the options as they are.
+pub fn matches_profile(text: &str, current: &Options) -> bool {
+    comparable(apply_profile(text, current)) == comparable(current.clone())
 }
 
 pub fn parse(text: &str) -> Options {
@@ -419,5 +495,112 @@ mod tests {
         assert_eq!(p.video, VideoCodec::SvtAv1);
         assert_eq!(p.bitrate, Options::default().bitrate);
         assert_eq!(p.vo().quality, 33);
+    }
+
+    #[test]
+    fn a_profile_brings_back_its_options_for_every_encoder() {
+        for c in VideoCodec::ALL {
+            let mut o = Options { video: c, audio: AudioCodec::Opus, content: Content::Film, ..Options::default() };
+            o.bitrate = 256;
+            o.opus_rate = RateMode::Cbr;
+            o.aac_rate = RateMode::Abr;
+            o.aac_level = 91;
+            o.stereo = true;
+            o.volume = Volume::Gain(-3);
+            o.opus_extra = "--framesize 40".into();
+            o.qaac_extra = "--tvbr=91".into();
+            o.container = Container::Mp4;
+            o.auto_quality = false;
+            o.filters = Filters {
+                crop: Crop::Custom,
+                crop_px: [2, 140, 0, 2000],
+                deint: Deint::Ivtc,
+                field: Field::Bottom,
+                denoise: Denoise::Bm3d,
+                denoise_strength: 200,
+                dehalo: true,
+                dehalo_strength: 1,
+                aa: Aa::Eedi3,
+                aa_strength: 100,
+                height: 576,
+                kernel: Kernel::Sharp,
+                deband: Deband::Placebo,
+                deband_strength: 40,
+                grain: true,
+                grain_strength: 7,
+                script: Some(std::env::temp_dir().join("my script.vpy")),
+                script_text: None,
+            };
+            if c != VideoCodec::Copy {
+                o.vo_mut().quality = c.quality_range().0;
+                o.vo_mut().preset = 1;
+                o.vo_mut().ten_bit = false;
+                o.vo_mut().extra = "-x 1".into();
+            }
+            let mut current = Options { mode: Mode::Extract, out_dir: "D:\\Out".into(), auto_update: false, ..Options::default() };
+            current.video_options.iter_mut().for_each(|v| v.extra = "mine".into());
+            let mut expected = o.clone();
+            (expected.mode, expected.out_dir, expected.auto_update) = (Mode::Extract, "D:\\Out".into(), false);
+            expected.video_options = current.video_options.clone();
+            *expected.vo_mut() = o.vo().clone();
+            let text = render_profile(&o);
+            assert_eq!(apply_profile(&text, &current), expected, "{c:?}");
+            assert!(!text.lines().any(|l| ["mode=", "out_dir=", "auto_update="].iter().any(|k| l.starts_with(k))));
+            let encoders = CODECS.iter().filter(|(v, k)| *v != c && text.lines().any(|l| l.starts_with(&format!("{k}."))));
+            assert_eq!(encoders.count(), 0, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn a_profile_takes_the_slot_of_its_own_encoder_and_the_defaults_for_what_it_lacks() {
+        let mut current = Options { video: VideoCodec::X265, audio: AudioCodec::Aac, bitrate: 256, stereo: true, ..Options::default() };
+        current.vo_mut().quality = 20;
+        current.filters.grain = true;
+        let o = apply_profile("video=x264\nx264.quality=18\n", &current);
+        assert_eq!((o.video, o.vo().quality), (VideoCodec::X264, 18));
+        assert_eq!(o.video_options[2], current.video_options[2]);
+        assert_eq!((o.audio, o.bitrate, o.stereo, o.filters), (AudioCodec::Copy, 160, false, Filters::default()));
+    }
+
+    #[test]
+    fn what_a_filter_that_is_off_leaves_behind_still_matches() {
+        let mut o = Options { video: VideoCodec::X264, ..Options::default() };
+        let text = render_profile(&o);
+        let f = &mut o.filters;
+        (f.denoise_strength, f.dehalo_strength, f.aa_strength, f.deband_strength, f.grain_strength) = (55, 55, 55, 55, 55);
+        (f.crop_px, f.kernel, f.field) = ([2; 4], Kernel::Sharp, Field::Top);
+        f.script_text = Some(b"x".to_vec().into());
+        assert!(matches_profile(&text, &o));
+        o.filters.denoise = Denoise::Dfttest;
+        assert!(!matches_profile(&text, &o));
+        let text = render_profile(&o);
+        assert!(matches_profile(&text, &o));
+        o.filters.denoise_strength = 56;
+        assert!(!matches_profile(&text, &o));
+        // each of the others: turned on, then a value it uses changed
+        let cases: [(fn(&mut Filters), fn(&mut Filters)); 7] = [
+            (|f| f.dehalo = true, |f| f.dehalo_strength = 56),
+            (|f| f.aa = Aa::Nnedi3, |f| f.aa_strength = 56),
+            (|f| f.deband = Deband::F3k, |f| f.deband_strength = 56),
+            (|f| f.grain = true, |f| f.grain_strength = 56),
+            (|f| f.crop = Crop::Custom, |f| f.crop_px = [4; 4]),
+            (|f| f.height = 720, |f| f.kernel = Kernel::Soft),
+            (|f| f.deint = Deint::Qtgmc, |f| f.field = Field::Bottom),
+        ];
+        for (on, change) in cases {
+            let mut o = o.clone();
+            on(&mut o.filters);
+            let text = render_profile(&o);
+            assert!(matches_profile(&text, &o));
+            change(&mut o.filters);
+            assert!(!matches_profile(&text, &o));
+        }
+    }
+
+    #[test]
+    fn the_profiles_are_beside_the_settings() {
+        let dir = std::env::temp_dir();
+        assert_eq!(beside(&dir.join("settings.txt")), Some(dir.join("profiles.txt")));
+        assert_eq!(beside(&dir.join("profiles.txt")), None);
     }
 }
