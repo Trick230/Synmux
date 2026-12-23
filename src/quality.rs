@@ -71,13 +71,40 @@ pub fn uses_ffmpeg(extra: &str, options: &[&str]) -> bool {
     split_args(extra).iter().any(|a| options.contains(&a.split(':').next().unwrap_or(a)))
 }
 
+/// Whose options the extra arguments of an AMD or Intel encode are: VCEEncC's and QSVEncC's have two dashes.
+#[derive(Debug, PartialEq)]
+pub enum Style {
+    Rigaya,
+    Ffmpeg,
+    Neither,
+}
+
+pub fn extra_style(extra: &str) -> Style {
+    let args = split_args(extra);
+    // `-1` is a value
+    let has = |dashes: &str| args.iter().any(|a| a.strip_prefix(dashes).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_alphabetic())));
+    if has("--") {
+        Style::Rigaya
+    } else if has("-") {
+        Style::Ffmpeg
+    } else {
+        Style::Neither
+    }
+}
+
+/// Whether VCEEncC's or QSVEncC's rate mode is among the extra arguments.
+pub fn rigaya_rate(extra: &str) -> bool {
+    uses(extra, &["--cqp", "--icq", "--la-icq", "--cbr", "--vbr", "--qvbr", "--avbr", "--la", "--cbrhq", "--vbrhq", "--la-hrd", "--vcm"], &[])
+}
+
 /// Whether the extra arguments set the rate themselves.
 pub fn own_rate(codec: VideoCodec, extra: &str) -> bool {
     if codec.ffmpeg_hw() {
         return uses_ffmpeg(
             extra,
             &["-rc", "-qp_i", "-qp_p", "-qp_b", "-qvbr_quality_level", "-global_quality", "-q", "-qscale", "-b", "-maxrate", "-look_ahead"],
-        );
+        ) || rigaya_rate(extra)
+            || uses(extra, &["--dynamic-rc", "--qvbr-quality", "--qvbr-q", "--max-bitrate"], &[]);
     }
     const RATE: &[&str] = &[
         "--crf", "--qp", "--bitrate", "--lossless", "--rc", "--tbr", "--cqp", "--cbr", "--vbr", "--qvbr", "--vbr-quality", "--cbrhq", "--vbrhq",
@@ -200,6 +227,37 @@ mod tests {
         }
         for codec in [V::NvencHevc, V::NvencH264] {
             assert!(own_rate(codec, "--dynamic-rc 0:9,qvbr=20") && own_rate(codec, "--qvbr 20"));
+        }
+    }
+
+    #[test]
+    fn the_rates_of_vceencc_and_qsvencc() {
+        use VideoCodec as V;
+        for codec in [V::AmfAv1, V::AmfHevc, V::AmfH264, V::QsvAv1, V::QsvHevc, V::QsvH264] {
+            for s in [
+                "--cqp 20", "--icq 20", "--la-icq 20", "--cbr 900", "--vbr=900", "--qvbr 20", "--avbr 900", "--la 900", "--dynamic-rc 0:9,vbr=900",
+                "--cbrhq 900", "--vbrhq 900", "--qvbr-quality 20", "--qvbr-q 20", "--la-hrd 900", "--vcm 900", "--max-bitrate 900",
+            ] {
+                assert!(own_rate(codec, s), "{s}");
+            }
+            for s in ["--pa", "--vbaq", "--extbrc", "--la-depth 40", "--quality best"] {
+                assert!(!own_rate(codec, s), "{s}");
+            }
+        }
+    }
+
+    #[test]
+    fn whose_the_extra_arguments_are() {
+        for (extra, style) in [
+            ("-g 48", Style::Ffmpeg),
+            ("-bf -1", Style::Ffmpeg),
+            ("--pa", Style::Rigaya),
+            ("-g 48 --pa", Style::Rigaya),
+            ("--vpp-deband -1:-1", Style::Rigaya),
+            ("-1:-1", Style::Neither),
+            ("", Style::Neither),
+        ] {
+            assert_eq!(extra_style(extra), style, "{extra}");
         }
     }
 

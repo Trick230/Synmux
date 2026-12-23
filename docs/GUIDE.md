@@ -158,16 +158,20 @@ encoders.
 
 ### Hardware encoders
 
-NVENC runs through NVEncC; AMD (AMF) and Intel (Quick Sync) run through FFmpeg, so their extra
-arguments are FFmpeg options (`-g 48`), not NVEncC ones. The card and its driver decide which formats
-work: AV1 needs a recent card, for NVIDIA an RTX 40 or newer. When it starts, the app asks NVEncC
-which formats each NVIDIA card has, tries each AMD and Intel encoder, and lists only what works. With an
-NVIDIA driver but no NVEncC yet, all three NVENC ones are listed. 10-bit is not checked: if HEVC
-is listed but fails on an older card, turn 10-bit off. If the chosen encoder is gone, the file fails and
-says so. A bitrate of your own (`-b:v 5M`) replaces the quality number.
+NVENC runs through NVEncC. AMD (AMF) and Intel (Quick Sync) run through FFmpeg, or through VCEEncC
+and QSVEncC. With an AMD card or Intel graphics you can install VCEEncC or QSVEncC in Settings. The
+app uses it when it works, and FFmpeg otherwise. Extra arguments with two dashes go to it, also when
+some have one dash; if it is not installed, the file fails with "VCEEncC not found" (or "QSVEncC not
+found"). Extra arguments with only one dash (`-g 48`) go to FFmpeg, so they are also the way to force
+FFmpeg. The card and its driver decide which formats work: AV1 needs a recent card, for NVIDIA an RTX
+40 or newer. When it starts, the app asks NVEncC which formats each NVIDIA card has, tries each AMD
+and Intel encoder, and lists only what works. With an NVIDIA driver but no NVEncC yet, all three NVENC
+ones are listed. 10-bit is not checked: if HEVC is listed but fails on an older card, turn 10-bit off.
+If the chosen encoder is gone, the file fails and says so. A bitrate of your own (`-b:v 5M`) replaces
+the quality number.
 
-The AMD and Intel encoders have not been run on real hardware yet: only their arguments, the missing
-card and the rest of the job are tested.
+The AMD and Intel encoders, with FFmpeg, VCEEncC or QSVEncC, have not been run on real hardware
+yet: only their arguments, the missing card and the rest of the job are tested.
 
 ## Auto quality
 
@@ -507,7 +511,8 @@ see [Tool updates](#tool-updates).
 
 **Tools** in Settings (the gear), on Windows only, keeps the command-line tools current. It has
 **Update automatically** (on by default, setting `auto_update=1`) and **Update all**, which updates
-every tool now and installs the missing ones (except qaac, AviSynth+ and BestSource). Beside them a
+every tool now and installs the missing ones (except qaac, VCEEncC, QSVEncC, AviSynth+ and
+BestSource). Beside them a
 summary says whether everything is up to date, how many updates are available or skipped, or how
 many tools were not checked yet. After an update, its result takes the place of the summary.
 A dot shows on the gear when an update is available.
@@ -517,12 +522,12 @@ since the last check, after the first day), a version **available**, a version *
 checked yet**. A line has **Update** only when there is something to do, or **Install** when the tool
 is missing.
 
-Covered: FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC, qaac, and AviSynth+ and BestSource for
-`.avs` scripts. opusenc is not: it stays as you
+Covered: FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC, VCEEncC, QSVEncC, qaac, and AviSynth+ and
+BestSource for `.avs` scripts. opusenc is not: it stays as you
 placed it.
 
 Sources: FFmpeg from [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) releases, x264 and x265
-from Patman86's clang builds, SVT-AV1 from 5fish, NVEncC from rigaya, qaac from nu774, and
+from Patman86's clang builds, SVT-AV1 from 5fish, NVEncC, VCEEncC and QSVEncC from rigaya, qaac from nu774, and
 AviSynth+ and BestSource from their projects, all on GitHub.
 MKVToolNix comes from [mkvtoolnix.download](https://mkvtoolnix.download).
 
@@ -553,6 +558,8 @@ MKVToolNix comes from [mkvtoolnix.download](https://mkvtoolnix.download).
 
 - A missing tool shows **Install**, except qaac. qaac needs Apple's DLLs: add it by hand, with the
   `QTfiles64` folder beside `qaac64.exe`. An update of qaac brings that folder along.
+- VCEEncC and QSVEncC have a line only when they are installed, or with the graphics they are for.
+  Only their own **Install** adds them. After that they are updated like the rest.
 - AviSynth+ and BestSource are optional: only their own **Install** adds them, AviSynth+ first. After that
   they are updated like the rest.
 - opusenc is always added by hand.
