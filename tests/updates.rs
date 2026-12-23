@@ -585,10 +585,6 @@ impl Folder {
         self.up(f, Kind::Check).unwrap().tools.remove(tool as usize).1
     }
 
-    fn back(&self, f: &Fake, tool: Tool, target: Target) -> Result<(), String> {
-        rollback_with(f, &self.tools, tool, target)
-    }
-
     fn item(&self, f: &Fake, tool: Tool) -> Item {
         list_with(f, &self.tools, &Control::new()).remove(tool as usize)
     }
@@ -617,8 +613,7 @@ fn everything_updates_and_is_then_up_to_date() {
     for &(tool, ..) in TOOLS.iter().filter(|x| owned(x.0)) {
         assert_eq!(t.used(tool), newer(tool));
         let item = t.item(&f, tool);
-        assert!(item.present && item.updated && item.own, "{item:?}");
-        assert_eq!(item.previous.as_deref().unwrap().trim_start_matches("N-"), original(tool));
+        assert!(item.present, "{item:?}");
         assert_eq!(item.version.trim_start_matches("N-"), newer(tool));
         assert!(item.status == Status::Current && item.asked > 0, "{item:?}");
     }
@@ -758,40 +753,12 @@ fn the_daily_check_downloads_nothing_it_cannot_test() {
 }
 
 #[test]
-fn back_to_the_original_and_forth() {
-    let t = Folder::new("back");
-    let f = Fake::new();
-    let tool = Tool::X264;
-    assert!(t.back(&f, tool, Target::Previous).is_err() && t.back(&f, tool, Target::Original).is_err());
-    assert_eq!(t.item(&f, tool).status, Status::Unknown);
-    assert_eq!(t.one(&f, tool), updated(tool, "0.165.101"));
-    f.set(tool, vec![release("0.165.102")]);
-    assert_eq!(t.one(&f, tool), updated(tool, "0.165.102"));
-    assert_eq!(t.item(&f, tool).previous.as_deref(), Some("0.165.101"));
-    t.back(&f, tool, Target::Original).unwrap();
-    let item = t.item(&f, tool);
-    assert!(!item.updated && !item.own && item.previous.as_deref() == Some("0.165.102"), "{item:?}");
-    assert_eq!(item.status, Status::Skipped("0.165.102".into()));
-    assert_eq!(t.used(tool), original(tool));
-    // the version left is not installed again by itself
-    t.tomorrow(tool);
-    t.set_state(tool, "retry_after", "0");
-    assert_eq!(t.check(&f, tool), Outcome::Skipped);
-    t.back(&f, tool, Target::Previous).unwrap();
-    assert_eq!((t.used(tool), t.item(&f, tool).previous), ("0.165.102".into(), Some("0.165.100".into())));
-    t.back(&f, tool, Target::Previous).unwrap();
-    assert_eq!(t.used(tool), original(tool));
-    t.untouched();
-}
-
-#[test]
-fn a_current_version_that_does_not_start_is_not_gone_back_to() {
+fn an_own_file_that_does_not_start_is_updated_over() {
     let mut t = Folder::new("broken");
     let f = Fake::new();
     t.put(Tool::X264, "!");
     assert_eq!(t.one(&f, Tool::X264), updated(Tool::X264, "0.165.101"));
-    assert!(t.state(Tool::X264, "previous").is_empty());
-    assert!(t.back(&f, Tool::X264, Target::Original).unwrap_err().contains("does not start"));
+    assert_eq!(t.used(Tool::X264), "0.165.101");
     t.untouched();
 }
 
@@ -806,6 +773,10 @@ fn a_removed_program_is_not_downloaded_again() {
     let r = t.up(&f, Kind::All).unwrap();
     assert_eq!(r.tools[tool as usize].1, Outcome::Skipped);
     assert_eq!(f.count("download"), 7);
+    assert_eq!(t.item(&f, tool).status, Status::Skipped("0.165.101".into()));
+    t.set_state(tool, "retry_after", "0");
+    t.tomorrow(tool);
+    assert_eq!(t.check(&f, tool), Outcome::Skipped);
     t.untouched();
 }
 
@@ -826,7 +797,7 @@ fn a_file_put_there_by_hand_takes_over_if_it_is_not_older() {
     t.tomorrow(tool);
     assert_eq!(t.check(&f, tool), Outcome::UpToDate);
     let item = t.item(&f, tool);
-    assert!(!item.updated && item.version == "0.165.200" && item.previous.as_deref() == Some("0.165.101"), "{item:?}");
+    assert_eq!((item.version.as_str(), t.used(tool).as_str()), ("0.165.200", "0.165.200"), "{item:?}");
     assert_eq!(t.folders(tool), update);
     t.untouched();
 }
@@ -840,8 +811,6 @@ fn an_own_build_whose_version_cannot_be_read_waits_for_a_click() {
     assert!(!check_due(&t.tools) && t.folders(Tool::X264).is_empty());
     assert_eq!(t.item(&f, Tool::X264).status, Status::Unknown);
     assert_eq!(t.one(&f, Tool::X264), updated(Tool::X264, "0.165.101"));
-    t.back(&f, Tool::X264, Target::Original).unwrap();
-    assert_eq!(t.item(&f, Tool::X264).status, Status::Skipped("0.165.101".into()));
     t.untouched();
 }
 
@@ -856,8 +825,8 @@ fn missing_tools_are_installed_by_a_click_but_not_qaac() {
     assert!(!check_due(&t.tools) && !t.item(&f, Tool::X264).present);
     assert_eq!(t.one(&f, Tool::Qaac), Outcome::NotInstalled);
     assert_eq!(t.one(&f, Tool::X264), updated(Tool::X264, "0.165.101"));
-    let item = t.item(&f, Tool::X264);
-    assert!(item.updated && !item.own && item.previous.is_none(), "{item:?}");
+    assert!(t.item(&f, Tool::X264).present);
+    assert_eq!(t.used(Tool::X264), "0.165.101");
     t.untouched();
 }
 
@@ -941,11 +910,12 @@ fn a_folder_in_use_is_not_removed() {
         t.one(&f, tool);
     }
     assert_eq!(std::fs::read_to_string(&job.x264).unwrap(), "0.165.101");
-    drop(job);
-    f.set(tool, vec![release("0.165.105")]);
-    t.one(&f, tool);
-    // the current one, the previous one and what was left by the last run
+    // the current one, the held one and what was left by the last run
     assert_eq!(t.folders(tool).len(), 3);
+    drop(job);
+    // the next check: the held one goes too
+    assert_eq!(t.check(&f, tool), Outcome::UpToDate);
+    assert_eq!(t.folders(tool), [t.state(tool, "current")]);
     t.untouched();
 }
 
@@ -957,35 +927,94 @@ fn another_update_makes_it_busy() {
     lock.try_lock().unwrap();
     let f = Fake::new();
     assert_eq!(t.up(&f, Kind::All), Ok(Report { busy: true, tools: Vec::new() }));
-    assert!(t.back(&f, Tool::X264, Target::Original).is_err());
     assert!(f.calls.borrow().is_empty());
 }
 
 #[test]
-fn a_rollback_is_not_undone_by_the_next_build() {
+fn a_removed_program_waits_for_the_gap_before_a_newer_one() {
     let t = Folder::new("after");
     let f = Fake::new();
     let tool = Tool::X264;
     t.one(&f, tool);
-    for case in 0..2 {
-        if case == 0 {
-            t.back(&f, tool, Target::Original).unwrap();
-        } else {
-            // the program vanished
-            std::fs::remove_file(overlay(t.tools.clone()).x264).unwrap();
-        }
-        f.set(tool, vec![release(["0.165.102", "0.165.104"][case])]);
-        t.tomorrow(tool);
-        assert_eq!(t.check(&f, tool), Outcome::UpToDate, "case {case}");
-        assert_eq!(t.used(tool), original(tool));
-        t.set_state(tool, "retry_after", "1");
-        t.tomorrow(tool);
-        assert_eq!(t.check(&f, tool), updated(tool, ["0.165.102", "0.165.104"][case]), "case {case}");
-    }
+    std::fs::remove_file(overlay(t.tools.clone()).x264).unwrap();
+    f.set(tool, vec![release("0.165.102")]);
+    t.tomorrow(tool);
+    assert_eq!(t.check(&f, tool), Outcome::UpToDate);
+    assert_eq!(t.used(tool), original(tool));
+    t.set_state(tool, "retry_after", "1");
+    t.tomorrow(tool);
+    assert_eq!(t.check(&f, tool), updated(tool, "0.165.102"));
     // a click does not wait
-    t.back(&f, tool, Target::Original).unwrap();
+    std::fs::remove_file(overlay(t.tools.clone()).x264).unwrap();
     f.set(tool, vec![release("0.165.105")]);
     assert_eq!(t.one(&f, tool), updated(tool, "0.165.105"));
+    t.untouched();
+}
+
+#[test]
+fn after_an_update_the_next_check_leaves_only_the_new_folder() {
+    let t = Folder::new("only");
+    let f = Fake::new();
+    let tool = Tool::X264;
+    t.one(&f, tool);
+    let old = t.state(tool, "current");
+    f.set(tool, vec![release("0.165.102")]);
+    t.one(&f, tool);
+    assert_eq!(t.folders(tool).len(), 2);
+    // an older state file also names the previous version
+    let path = t.tool_dir(tool).join("state.txt");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(path, format!("{text}previous={old}\n")).unwrap();
+    // not due, and the old one goes all the same
+    assert_eq!(t.check(&f, tool), Outcome::UpToDate);
+    assert_eq!(t.folders(tool), [t.state(tool, "current")]);
+    assert_eq!(t.used(tool), "0.165.102");
+    t.untouched();
+}
+
+#[test]
+fn a_damaged_current_never_costs_the_last_good_copy() {
+    let t = Folder::new("last-good");
+    let f = Fake::new();
+    let tool = Tool::X264;
+    t.one(&f, tool);
+    f.set(tool, vec![release("0.165.102")]);
+    t.one(&f, tool);
+    let both = t.folders(tool);
+    assert_eq!(both.len(), 2);
+    std::fs::remove_file(t.tool_dir(tool).join(t.state(tool, "current")).join("passed")).unwrap();
+    // the check that finds it damaged waits; the next one leaves that version out
+    assert_eq!(t.check(&f, tool), Outcome::UpToDate);
+    assert_eq!(t.folders(tool), both);
+    t.set_state(tool, "retry_after", "0");
+    t.tomorrow(tool);
+    assert_eq!(t.check(&f, tool), Outcome::Skipped);
+    assert_eq!(t.folders(tool), both);
+    t.untouched();
+}
+
+#[test]
+fn an_unreadable_own_file_takes_over_and_the_last_update_stays() {
+    let mut t = Folder::new("unreadable");
+    let f = Fake::new();
+    let tool = Tool::X264;
+    t.one(&f, tool);
+    let update = t.folders(tool);
+    // an unfinished install: ours, never passed
+    let unfinished = t.tool_dir(tool).join("20200101-000000");
+    std::fs::create_dir(&unfinished).unwrap();
+    std::fs::write(unfinished.join("synmux-tool.txt"), "").unwrap();
+    t.put(tool, "custom");
+    for _ in 0..2 {
+        t.tomorrow(tool);
+        assert_eq!(t.check(&f, tool), Outcome::Own);
+    }
+    assert_eq!((t.used(tool), t.folders(tool)), ("custom".to_string(), update.clone()));
+    t.remove(tool);
+    assert_eq!(t.used(tool), "0.165.101");
+    t.tomorrow(tool);
+    assert_eq!(t.check(&f, tool), Outcome::UpToDate);
+    assert_eq!((t.used(tool), t.folders(tool)), ("0.165.101".to_string(), update));
     t.untouched();
 }
 
@@ -1072,29 +1101,6 @@ fn one_x265_build_is_chosen_among_its_siblings() {
 }
 
 #[test]
-fn an_older_file_put_by_hand_and_go_back_give_the_update_again() {
-    for older_previous in [false, true] {
-        let mut t = Folder::new("goback");
-        let f = Fake::new();
-        let tool = Tool::X264;
-        t.one(&f, tool);
-        let mut version = "0.165.101";
-        if older_previous {
-            version = "0.165.102";
-            f.set(tool, vec![release(version)]);
-            t.one(&f, tool);
-        }
-        t.put(tool, "0.165.90.0");
-        assert!(!t.item(&f, tool).updated);
-        assert_eq!(t.item(&f, tool).previous.as_deref(), Some(version));
-        t.back(&f, tool, Target::Previous).unwrap();
-        assert_eq!(t.used(tool), version);
-        assert!(t.state(tool, "skip").is_empty());
-        t.untouched();
-    }
-}
-
-#[test]
 fn times_from_a_clock_that_was_ahead_are_ignored() {
     let t = Folder::new("ahead");
     let f = Fake::new();
@@ -1129,7 +1135,7 @@ fn the_libraries_are_installed_only_by_their_own_click() {
         assert!(!t.item(&f, tool).present && t.folders(tool).is_empty());
         assert_eq!(t.one(&f, tool), updated(tool, newer(tool)));
         let item = t.item(&f, tool);
-        assert!(item.updated && !item.own && item.previous.is_none() && item.version == newer(tool), "{item:?}");
+        assert!(item.present && item.version == newer(tool), "{item:?}");
         assert_eq!(t.used(tool), newer(tool));
         let bin = overlay(t.tools.clone());
         let dll = if tool == Tool::Avisynth { bin.avisynth } else { bin.bestsource };
@@ -1185,7 +1191,7 @@ fn vceencc_and_qsvencc_wait_for_a_click_and_a_card() {
     assert_eq!(t.one(&f, Tool::Qsvencc), updated(Tool::Qsvencc, "8.41"));
     for (tool, _) in rigaya {
         let item = t.item(&f, tool);
-        assert!(item.present && item.updated && !item.own && item.version == newer(tool), "{item:?}");
+        assert!(item.present && item.version == newer(tool), "{item:?}");
         assert_eq!(t.used(tool), newer(tool));
         assert_eq!(t.up(&f, Kind::All).unwrap().tools[tool as usize].1, Outcome::UpToDate);
     }
@@ -1257,19 +1263,16 @@ fn bestsource_is_not_downloaded_without_avisynth() {
 }
 
 #[test]
-fn a_library_is_updated_and_rolled_back() {
-    let t = Folder::new("dll-back");
+fn a_library_is_updated() {
+    let t = Folder::new("dll-new");
     let f = Fake::new();
     for (tool, next) in [(Tool::Avisynth, "3.7.7"), (Tool::Bestsource, "24")] {
         assert_eq!(t.one(&f, tool), updated(tool, newer(tool)));
         f.set(tool, vec![release(next)]);
         assert_eq!(t.one(&f, tool), updated(tool, next));
-        assert_eq!(t.item(&f, tool).previous.as_deref(), Some(newer(tool)));
-        assert!(t.back(&f, tool, Target::Original).is_err());
-        t.back(&f, tool, Target::Previous).unwrap();
-        assert_eq!(t.used(tool), newer(tool));
-        assert!(!t.state(tool, "skip").is_empty());
-        assert_eq!(t.one(&f, tool), updated(tool, next));
+        assert_eq!(t.used(tool), next);
+        assert_eq!(t.check(&f, tool), Outcome::UpToDate);
+        assert_eq!(t.folders(tool), [t.state(tool, "current")]);
     }
 }
 
@@ -1391,12 +1394,13 @@ fn real_update() {
     let real = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime").join("tools");
     assert!(real.is_dir(), "runtime/tools not found");
     let dir = new_folder("upd-real");
-    for sub in ["ffmpeg", "mkvtools", "Video", "Audio"] {
+    let subs: Vec<_> = ["ffmpeg", "mkvtools", "Video", "Audio"].into_iter().filter(|s| real.join(s).is_dir()).collect();
+    for sub in &subs {
         copy(&real.join(sub), &dir.join(sub));
     }
     let hashes = || {
         let mut all = Vec::new();
-        for sub in ["ffmpeg", "mkvtools", "Video", "Audio"] {
+        for sub in &subs {
             files(&dir.join(sub), &mut all);
         }
         all.sort();

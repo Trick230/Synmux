@@ -39,7 +39,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 | --- | --- |
 | NVENC AV1, 1500-frame 1080p test pattern, RTX 4060, 24 threads | ~400 fps end to end (decode alone ~2390 fps); measured at 36a5baa with the older, lighter settings, not re-measured with the average cap |
 | A/V onset of a test beep, Opus and AAC, MKV and MP4, audio starting 0.5 s late | within 0.1 ms of the source (measured at 36a5baa) |
-| Tests passing | lib 107, bin 66, updates 35, engine 14, pipeline 120 (6 more are ignored by default: they need an NVIDIA GPU or large downloads) |
+| Tests passing | lib 107, bin 66, updates 36, engine 16, pipeline 120 (6 more are ignored by default: they need an NVIDIA GPU or large downloads) |
 
 Method: the NVENC job is the ignored `nvenc_throughput_over_the_pipe` test in `tests/pipeline.rs`, two interleaved runs; the onset cases are the `late_audio_*` tests, using generated clips with a 1 kHz beep.
 
@@ -130,8 +130,8 @@ The settings are kept in `%APPDATA%\Synmux\settings.txt`, and the named profiles
 | Path | Contents |
 | --- | --- |
 | `src/model.rs`, `probe.rs`, `encode.rs`, `run.rs`, `files.rs`, `tools.rs` | Engine (library): options, probing, encoder arguments, the job runner, file naming, tool lookup |
-| `src/engine.rs` | Filter engine (library): install, checks, self-test and rollback of its own Python folder |
-| `src/updates.rs` | Tool updates (library): sources, checks, self-tests and rollback of the command-line tools |
+| `src/engine.rs` | Filter engine (library): install, checks and self-test of its own Python folder |
+| `src/updates.rs` | Tool updates (library): sources, checks and self-tests of the command-line tools |
 | `src/filter.rs`, `src/filter.py` | Video filters: the plan and script arguments, crop detection; the VapourSynth script that runs the filters |
 | `src/script.rs`, `src/source.py` | Scripts as sources: how an `.avs` is opened and a `.vpy` is read |
 | `src/preview.rs`, `src/window/preview.rs` | Filter preview: the one-picture request and its arithmetic; the preview window |

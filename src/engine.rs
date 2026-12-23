@@ -164,7 +164,7 @@ pub enum Kind {
 pub enum Outcome {
     UpToDate,
     Installed { version: String },
-    /// The newest packages are the ones that failed the self-test or were rolled back.
+    /// The newest packages are the ones that failed the self-test.
     Skipped,
     /// Another window is working on the engine.
     Busy,
@@ -438,7 +438,6 @@ pub(crate) fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct State {
     current: String,
-    previous: String,
     checked: u64,
     skip: String,
     retry_after: u64,
@@ -454,13 +453,13 @@ impl State {
         let skip = s("skip");
         // missing in an older state
         let skipped = value(text, "skipped").map_or(!skip.is_empty(), |v| v == "1");
-        State { current: id("current"), previous: id("previous"), checked: n("checked"), skip, retry_after: n("retry_after"), skipped }
+        State { current: id("current"), checked: n("checked"), skip, retry_after: n("retry_after"), skipped }
     }
 
     fn text(&self) -> String {
         format!(
-            "current={}\nprevious={}\nchecked={}\nskip={}\nretry_after={}\nskipped={}\n",
-            self.current, self.previous, self.checked, self.skip, self.retry_after, u8::from(self.skipped)
+            "current={}\nchecked={}\nskip={}\nretry_after={}\nskipped={}\n",
+            self.current, self.checked, self.skip, self.retry_after, u8::from(self.skipped)
         )
     }
 }
@@ -481,9 +480,6 @@ fn read_state(root: &Path) -> std::io::Result<(State, bool)> {
         return Ok((s, false));
     }
     s.current = newest_passed(root)?.unwrap_or_default();
-    if s.previous == s.current {
-        s.previous.clear();
-    }
     let recovered = !s.current.is_empty();
     Ok((s, recovered))
 }
@@ -533,12 +529,6 @@ pub fn check_due(tools: &Tools) -> bool {
     Engine::find(tools).is_some() && read_state(&root).is_ok_and(|(s, _)| due(&s, now()))
 }
 
-/// Whether there is an engine to go back to.
-pub fn has_previous(tools: &Tools) -> bool {
-    let root = root(tools);
-    read_state(&root).is_ok_and(|(s, _)| has_passed(&root, &s.previous))
-}
-
 // ---------- deleting ----------
 
 /// Renames to <name>.del first, so a folder in use is left whole.
@@ -564,7 +554,7 @@ fn leftovers(root: &Path, s: &State, recovered: bool) -> Vec<PathBuf> {
             if let Some(id) = name.strip_suffix(".del") {
                 return is_id(id).then_some(path);
             }
-            let ours = is_id(&name) && path.join(MARKER).is_file() && name != s.current && name != s.previous;
+            let ours = is_id(&name) && path.join(MARKER).is_file() && name != s.current;
             (ours && !(recovered && has_passed(root, &name))).then_some(path)
         })
         .collect();
@@ -992,7 +982,7 @@ impl Op<'_> {
                 return Ok(Outcome::UpToDate);
             }
         }
-        for old in leftovers(&self.root, &state, recovered) {
+        for old in leftovers(&self.root, &state, recovered || current.is_none()) {
             delete_dir(&old);
         }
 
@@ -1024,8 +1014,7 @@ impl Op<'_> {
         let marker = format!("python={}\npython_sha256={}\n", python.version, python.sha256);
         write_synced(&self.dir.join(MARKER), &marker).map_err(|e| Error::Failed(format!("Cannot write the engine: {e}")))?;
 
-        // a broken current engine does not become `previous`
-        let mut broken = match &current {
+        let broken = match &current {
             Some(e) => !self.starts(&e.dir)?,
             None => false,
         };
@@ -1053,7 +1042,6 @@ impl Op<'_> {
                     write_state(&self.root, &state)?;
                     return Ok(Outcome::UpToDate);
                 }
-                broken = true;
             }
         }
         if kind == Kind::Check && digest == state.skip {
@@ -1102,9 +1090,6 @@ impl Op<'_> {
                 std::thread::sleep(Duration::from_millis(100));
             }
             write_synced(&self.dir.join(PASSED), &passed).map_err(failed)?;
-            if current.is_some() && !broken {
-                state.previous = std::mem::take(&mut state.current);
-            }
             state.current = self.dir.file_name().and_then(OsStr::to_str).unwrap_or_default().to_string();
             state.checked = now();
             state.retry_after = 0;
@@ -1160,40 +1145,6 @@ pub fn update_with(
     let Some(_lock) = busy(&root)? else { return Ok(Outcome::Busy) };
     let mut op = Op { steps, tools: tools.absolute(), root, ctl: control, progress, dir: PathBuf::new(), tmp: PathBuf::new() };
     op.update(kind)
-}
-
-/// Goes back to the previous engine; the one left is not installed again by the daily check.
-pub fn rollback(tools: &Tools) -> Result<(), String> {
-    rollback_with(&Real, tools)
-}
-
-#[doc(hidden)]
-pub fn rollback_with(steps: &dyn Steps, tools: &Tools) -> Result<(), String> {
-    if !cfg!(windows) {
-        return Err(NOT_AVAILABLE.into());
-    }
-    let root = root(tools);
-    let Some(_lock) = busy(&root).map_err(|e| e.to_string())? else { return Err("The filter engine is busy".into()) };
-    let (mut state, _) = read_state(&root).map_err(|e| format!("Cannot read the engine state: {e}"))?;
-    let previous = Engine::open(&root, &state.previous).ok_or("There is no previous engine")?;
-    let ctl = Control::new();
-    let mut progress = |_: String, _: f32| {};
-    let (dir, tmp) = (previous.dir.clone(), std::env::temp_dir());
-    let op = Op { steps, tools: tools.absolute(), root: root.clone(), ctl: &ctl, progress: &mut progress, dir, tmp };
-    if !op.starts(&previous.dir).map_err(|e| e.to_string())? {
-        return Err("The previous engine does not start".into());
-    }
-    let left = root.join(&state.current);
-    if let (Ok(lock), Ok(marker)) = (std::fs::read_to_string(left.join("lock.txt")), std::fs::read_to_string(left.join(MARKER))) {
-        state.skip = digest(&lock, value(&marker, "python").unwrap_or_default());
-        state.skipped = true;
-    }
-    if state.previous > state.current {
-        // forward again: only a new check can tell
-        state.checked = 0;
-    }
-    std::mem::swap(&mut state.current, &mut state.previous);
-    write_state(&root, &state).map_err(|e| e.to_string())
 }
 
 /// What the last completed check said, and when (0: never). Reads the state only.
@@ -1395,8 +1346,10 @@ mod tests {
         for bad in ["", "..", "20260101-00000", "20260101_000000", "20260101-000000.del", "..\\..\\x-000000"] {
             assert!(!is_id(bad), "{bad}");
         }
-        let s = State { current: A.into(), previous: B.into(), checked: 7, skip: "d".into(), retry_after: 9, skipped: true };
+        let s = State { current: A.into(), checked: 7, skip: "d".into(), retry_after: 9, skipped: true };
         assert_eq!(State::parse(&s.text()), s);
+        // an older state file also names the previous engine
+        assert_eq!(State::parse(&format!("previous={B}\n{}", s.text())), s);
         assert_eq!(State::parse("current=../x\nprevious=C:\\y\nchecked=z"), State::default());
         let root = dir("state");
         write_state(&root, &s).unwrap();
@@ -1434,8 +1387,8 @@ mod tests {
         folder(&root, "20260105-000000.del", &[]);
         folder(&root, "mine.del", &[MARKER]);
         folder(&root, "other", &[MARKER]);
-        let s = State { current: A.into(), previous: B.into(), ..State::default() };
-        assert_eq!(leftovers(&root, &s, false), [root.join("20260105-000000.del"), root.join(C)]);
+        let s = State { current: A.into(), ..State::default() };
+        assert_eq!(leftovers(&root, &s, false), [root.join("20260105-000000.del"), root.join(B), root.join(C)]);
     }
 
     #[test]

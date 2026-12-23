@@ -569,16 +569,6 @@ impl MainWindow {
         items
             .iter()
             .enumerate()
-            // VCEEncC and QSVEncC are offered only for their brand of graphics
-            .filter(|(_, item)| {
-                let found = |codecs: [VideoCodec; 3]| codecs.iter().any(|c| self.hardware.contains(c));
-                item.present
-                    || match item.tool {
-                        Tool::Vceencc => found([VideoCodec::AmfAv1, VideoCodec::AmfHevc, VideoCodec::AmfH264]),
-                        Tool::Qsvencc => found([VideoCodec::QsvAv1, VideoCodec::QsvHevc, VideoCodec::QsvH264]),
-                        _ => true,
-                    }
-            })
             .map(|(i, item)| {
                 let tool = item.tool;
                 let button = |id: &str, label: &'static str, op: Op| {
@@ -591,11 +581,18 @@ impl MainWindow {
                 if !item.present {
                     let row = row.child(cell(110., "Not installed".into()).text_color(c.dim));
                     let row = row.child(cell(210., String::new()));
-                    // useless without Apple's DLLs, which cannot be fetched
-                    return if tool == Tool::Qaac {
-                        row.child(div().flex_1().min_w(px(0.)).text_color(c.dim).child("Add it by hand: it needs Apple's DLLs"))
-                    } else {
-                        row.child(button("update", "Install", update))
+                    let found = |codecs: [VideoCodec; 3]| codecs.iter().any(|c| self.hardware.contains(c));
+                    let why = match tool {
+                        // useless without Apple's DLLs, which cannot be fetched
+                        Tool::Qaac => Some("Add it by hand: it needs Apple's DLLs"),
+                        // they cannot be tested, nor used, without their brand of graphics
+                        Tool::Vceencc if !found([VideoCodec::AmfAv1, VideoCodec::AmfHevc, VideoCodec::AmfH264]) => Some("Needs an AMD graphics card"),
+                        Tool::Qsvencc if !found([VideoCodec::QsvAv1, VideoCodec::QsvHevc, VideoCodec::QsvH264]) => Some("Needs Intel graphics"),
+                        _ => None,
+                    };
+                    return match why {
+                        Some(why) => row.child(div().flex_1().min_w(px(0.)).text_color(c.dim).child(why)),
+                        None => row.child(button("update", "Install", update)),
                     };
                 }
                 let version = if item.version.is_empty() { "Unknown version".to_string() } else { item.version.clone() };

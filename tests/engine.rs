@@ -281,10 +281,10 @@ fn folders(filters: &Path) -> Vec<String> {
 }
 
 #[test]
-fn install_then_up_to_date_then_update_and_rollback() {
+fn install_then_up_to_date_then_update() {
     let (t, filters) = tools("flow");
     let f = Fake::new();
-    assert!(Engine::find(&t).is_none() && !check_due(&t) && !has_previous(&t));
+    assert!(Engine::find(&t).is_none() && !check_due(&t));
     assert!(up(&f, &t, Kind::Check).is_err());
     assert_eq!(up(&f, &t, Kind::Install), installed());
     let first = Engine::find(&t).unwrap();
@@ -308,22 +308,7 @@ fn install_then_up_to_date_then_update_and_rollback() {
     tomorrow(&filters);
     assert_eq!(up(&f, &t, Kind::Check), installed());
     let second = Engine::find(&t).unwrap();
-    assert!(second.dir != first.dir && has_previous(&t));
-
-    rollback_with(&f, &t).unwrap();
-    assert_eq!(Engine::find(&t).unwrap().dir, first.dir);
-    assert_eq!(state(&filters, "skip").len(), 64);
-    assert_eq!(status(&t).0, Status::Skipped(String::new()));
-    // forward again: not known until the next check
-    rollback_with(&f, &t).unwrap();
-    assert_eq!((Engine::find(&t).unwrap().dir, status(&t).0), (second.dir, Status::Unknown));
-    rollback_with(&f, &t).unwrap();
-    // the daily check does not bring the left one back, a click does
-    tomorrow(&filters);
-    assert_eq!(up(&f, &t, Kind::Check), Ok(Outcome::Skipped));
-    assert!(!check_due(&t));
-    assert_eq!(up(&f, &t, Kind::Install), installed());
-    assert_eq!(state(&filters, "skip"), "");
+    assert!(second.dir != first.dir);
     assert_eq!(status(&t).0, Status::Current);
     // a newer one that cannot be installed; then the current one is lost
     f.version.set(3);
@@ -332,6 +317,20 @@ fn install_then_up_to_date_then_update_and_rollback() {
     assert_eq!(status(&t).0, Status::Skipped(String::new()));
     std::fs::remove_file(Engine::find(&t).unwrap().dir.join("passed")).unwrap();
     assert!(Engine::find(&t).is_some() && status(&t).0 == Status::Unknown);
+}
+
+#[test]
+fn after_an_update_the_next_check_leaves_only_the_new_engine() {
+    let (t, filters) = tools("only");
+    let f = Fake::new();
+    up(&f, &t, Kind::Install).unwrap();
+    f.version.set(2);
+    up(&f, &t, Kind::Install).unwrap();
+    assert_eq!(folders(&filters).len(), 2);
+    let new = Engine::find(&t).unwrap().dir.file_name().unwrap().to_string_lossy().into_owned();
+    tomorrow(&filters);
+    assert_eq!(up(&f, &t, Kind::Check), Ok(Outcome::UpToDate));
+    assert_eq!(folders(&filters), [new]);
 }
 
 #[test]
@@ -371,8 +370,10 @@ fn a_reported_self_test_failure_keeps_current_and_is_not_tried_again() {
         assert_eq!(f.calls.borrow().len(), calls);
         tomorrow(&filters);
         assert_eq!(up(&f, &t, Kind::Check), Ok(Outcome::Skipped));
+        assert_eq!(status(&t).0, Status::Skipped(String::new()));
         f.test.set(Test::Pass);
         assert_eq!(up(&f, &t, Kind::Install), installed());
+        assert_eq!((state(&filters, "skip"), status(&t).0), (String::new(), Status::Current));
     }
 }
 
@@ -417,14 +418,12 @@ fn a_broken_current_engine_is_replaced() {
     let (t, filters) = tools("broken");
     let f = Fake::new();
     up(&f, &t, Kind::Install).unwrap();
-    let good = Engine::find(&t).unwrap().dir;
     f.version.set(2);
     up(&f, &t, Kind::Install).unwrap();
     // same lock, but a plugin is gone
     f.names_ok.set(false);
     tomorrow(&filters);
     assert_eq!(up(&f, &t, Kind::Check), installed());
-    assert_eq!(filters.join(state(&filters, "previous")), good);
     // its python does not start: resolve with a new one
     f.names_ok.set(true);
     f.starts.set(false);
@@ -433,21 +432,26 @@ fn a_broken_current_engine_is_replaced() {
     tomorrow(&filters);
     assert_eq!(up(&f, &t, Kind::Check), installed());
     assert_eq!(f.count("get-python"), downloads + 1);
-    assert_eq!(filters.join(state(&filters, "previous")), good);
-    // the good one, the broken one just replaced and the new one: the older broken one is gone
-    assert_eq!(folders(&filters).len(), 3);
-    assert!(good.join("passed").is_file());
-    // and there is no going back while the previous one does not start
-    let current = Engine::find(&t).unwrap().dir;
-    assert!(rollback_with(&f, &t).unwrap_err().contains("does not start"));
-    assert_eq!(Engine::find(&t).unwrap().dir, current);
-    f.starts.set(true);
-    rollback_with(&f, &t).unwrap();
-    assert_eq!(Engine::find(&t).unwrap().dir, good);
-    let previous = filters.join(state(&filters, "previous"));
-    std::fs::remove_file(previous.join("passed")).unwrap();
-    assert!(!has_previous(&t));
-    assert!(rollback_with(&f, &t).is_err());
+    // the broken one just replaced and the new one: the one before is gone
+    assert_eq!(folders(&filters).len(), 2);
+}
+
+#[test]
+fn a_damaged_current_engine_costs_no_older_one() {
+    let (t, filters) = tools("damaged");
+    let f = Fake::new();
+    up(&f, &t, Kind::Install).unwrap();
+    f.version.set(2);
+    up(&f, &t, Kind::Install).unwrap();
+    let both = folders(&filters);
+    assert_eq!(both.len(), 2);
+    let python = Engine::find(&t).unwrap().python;
+    std::fs::remove_file(python).unwrap();
+    assert!(Engine::find(&t).is_none());
+    f.version.set(3);
+    f.test.set(Test::Crash);
+    assert!(up(&f, &t, Kind::Install).is_err());
+    assert_eq!(folders(&filters), both);
 }
 
 #[test]
@@ -471,13 +475,13 @@ fn a_failure_while_finishing_waits_a_week_and_keeps_the_state() {
     up(&f, &t, Kind::Install).unwrap();
     f.version.set(2);
     up(&f, &t, Kind::Install).unwrap();
-    let (current, previous) = (state(&filters, "current"), state(&filters, "previous"));
+    let current = state(&filters, "current");
     f.version.set(3);
     f.hold_tmp.set(true);
     tomorrow(&filters);
     let e = up(&f, &t, Kind::Check).unwrap_err().to_string();
     assert!(e.contains("Cannot finish"), "{e}");
-    assert_eq!((state(&filters, "current"), state(&filters, "previous")), (current, previous));
+    assert_eq!(state(&filters, "current"), current);
     assert_eq!(state(&filters, "skip"), "");
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     assert!(state(&filters, "retry_after").parse::<u64>().unwrap() > now + 6 * 24 * 3600);
@@ -513,7 +517,7 @@ fn an_engine_in_use_is_not_deleted_and_links_are_not_followed() {
         f.version.set(v);
         up(&f, &t, Kind::Install).unwrap();
     }
-    // neither current nor previous now; a junction and a half-deleted folder next to it
+    // not current now; a junction and a half-deleted folder next to it
     let outside = filters.parent().unwrap().join("outside");
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(outside.join("synmux-engine.txt"), "x").unwrap();
@@ -561,7 +565,6 @@ fn another_operation_makes_it_busy() {
     lock.try_lock().unwrap();
     let calls = f.calls.borrow().len();
     assert_eq!(up(&f, &t, Kind::Install), Ok(Outcome::Busy));
-    assert!(rollback_with(&f, &t).unwrap_err().contains("busy"));
     assert_eq!(f.calls.borrow().len(), calls);
 }
 

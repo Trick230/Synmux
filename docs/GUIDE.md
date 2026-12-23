@@ -473,7 +473,7 @@ Nothing is downloaded until **Install** is clicked. Then:
 - `vapoursynth-vszip` is held below version 25 until vsjetpack supports it.
 - Every download is checked against its published SHA-256 before it is used.
 - The engine is built in a new folder and must pass a self-test. Only then does it become the
-  engine in use. The previous one is kept.
+  engine in use. Only that one is kept: the old one is removed at a later check.
 
 **Updates**
 
@@ -546,6 +546,8 @@ MKVToolNix comes from [mkvtoolnix.download](https://mkvtoolnix.download).
   try that version again.
 - **Update all** leaves a skipped version out too. The tool's own **Update** tries it again.
 - When a tool cannot be found at its source, Settings says so instead of the summary.
+- Only the version in use is kept. The old copy is removed at a later check: usually the next day.
+  While your own file is in use, updates already installed stay.
 
 **Your files**
 
@@ -558,8 +560,8 @@ MKVToolNix comes from [mkvtoolnix.download](https://mkvtoolnix.download).
 
 - A missing tool shows **Install**, except qaac. qaac needs Apple's DLLs: add it by hand, with the
   `QTfiles64` folder beside `qaac64.exe`. An update of qaac brings that folder along.
-- VCEEncC and QSVEncC have a line only when they are installed, or with the graphics they are for.
-  Only their own **Install** adds them. After that they are updated like the rest.
+- VCEEncC and QSVEncC show **Install** only with the graphics they are for; without them, their line
+  says what is needed. Only their own **Install** adds them. After that they are updated like the rest.
 - AviSynth+ and BestSource are optional: only their own **Install** adds them, AviSynth+ first. After that
   they are updated like the rest.
 - opusenc is always added by hand.
