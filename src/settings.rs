@@ -8,12 +8,20 @@ use synmux::model::{
     HEIGHTS,
 };
 
-const CODECS: [(VideoCodec, &str); 5] = [
+const CODECS: [(VideoCodec, &str); 13] = [
     (VideoCodec::Copy, "copy"),
     (VideoCodec::X264, "x264"),
     (VideoCodec::X265, "x265"),
     (VideoCodec::SvtAv1, "svtav1"),
     (VideoCodec::NvencAv1, "nvencav1"),
+    (VideoCodec::NvencHevc, "nvenchevc"),
+    (VideoCodec::NvencH264, "nvench264"),
+    (VideoCodec::AmfAv1, "amfav1"),
+    (VideoCodec::AmfHevc, "amfhevc"),
+    (VideoCodec::AmfH264, "amfh264"),
+    (VideoCodec::QsvAv1, "qsvav1"),
+    (VideoCodec::QsvHevc, "qsvhevc"),
+    (VideoCodec::QsvH264, "qsvh264"),
 ];
 
 const CONTENTS: [(Content, &str); 3] = [(Content::Anime, "anime"), (Content::Film, "film"), (Content::Grain, "grain")];
@@ -235,7 +243,7 @@ pub fn parse(text: &str) -> Options {
                         }
                     }
                     "ten_bit" => match v {
-                        "1" => vo.ten_bit = true,
+                        "1" => vo.ten_bit = c.ten_bit_ok(),
                         "0" => vo.ten_bit = false,
                         _ => {}
                     },
@@ -311,6 +319,24 @@ mod tests {
         assert_eq!(p.video_options[2].preset, 8);
         assert_eq!(p.video_options[3].preset, 9);
         assert_eq!(p.video_options[4].preset, 0);
+    }
+
+    #[test]
+    fn the_hardware_encoders_keep_their_choices() {
+        let mut o = Options::default();
+        for c in VideoCodec::ALL.into_iter().filter(|c| c.hardware()) {
+            o.video = c;
+            o.vo_mut().quality = 33;
+            o.vo_mut().preset = 1;
+            o.vo_mut().ten_bit = false;
+            o.vo_mut().extra = "-g 48".into();
+            assert_eq!(parse(&render(&o)), o, "{c:?}");
+        }
+        for (c, key) in [(VideoCodec::NvencH264, "nvench264"), (VideoCodec::AmfH264, "amfh264"), (VideoCodec::QsvH264, "qsvh264")] {
+            let p = parse(&format!("video={key}\n{key}.ten_bit=1\n{key}.quality=52"));
+            assert_eq!((p.video, p.vo().ten_bit, p.vo().quality), (c, false, c.defaults().quality));
+        }
+        assert!(parse("video=qsvhevc\nqsvhevc.ten_bit=1").vo().ten_bit);
     }
 
     #[test]

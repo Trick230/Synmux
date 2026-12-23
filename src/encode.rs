@@ -4,6 +4,7 @@ use std::path::Path;
 
 use crate::chunk;
 use crate::model::{AudioCodec, Color, Content, Kind, Mastering, Track, VideoCodec, VideoInfo, VideoOptions};
+use crate::quality;
 
 fn os(s: &str) -> OsString {
     OsString::from(s)
@@ -181,9 +182,9 @@ pub fn ffv1_args(out: &str) -> Vec<OsString> {
 /// The file extension the encoder's output has.
 pub fn video_ext(c: VideoCodec) -> &'static str {
     match c {
-        VideoCodec::X264 => "264",
-        VideoCodec::X265 => "265",
-        VideoCodec::SvtAv1 | VideoCodec::NvencAv1 => "ivf",
+        VideoCodec::X264 | VideoCodec::NvencH264 | VideoCodec::AmfH264 | VideoCodec::QsvH264 => "264",
+        VideoCodec::X265 | VideoCodec::NvencHevc | VideoCodec::AmfHevc | VideoCodec::QsvHevc => "265",
+        VideoCodec::SvtAv1 | VideoCodec::NvencAv1 | VideoCodec::AmfAv1 | VideoCodec::QsvAv1 => "ivf",
         VideoCodec::Copy => "",
     }
 }
@@ -341,14 +342,21 @@ fn profile_args(codec: VideoCodec, content: Content, fps: (u32, u32), tune: bool
             };
             push(&mut a, &["--lineart-psy-bias", line, "--texture-psy-bias", texture]);
         }
-        VideoCodec::NvencAv1 => {
-            push(&mut a, &["--tune", "uhq", "--multipass", "2pass-full", "--lookahead", "32"]);
+        VideoCodec::NvencAv1 | VideoCodec::NvencHevc | VideoCodec::NvencH264 => {
+            let h264 = codec == VideoCodec::NvencH264; // it has no UHQ tune and no temporal filter
+            push(&mut a, &["--tune", if h264 { "hq" } else { "uhq" }, "--multipass", "2pass-full", "--lookahead", "32"]);
             push(&mut a, &["--lookahead-level", "3", "--aq", "--aq-temporal"]);
-            if content == Content::Grain {
+            if content == Content::Grain && !h264 {
                 push(&mut a, &["--tf-level", "0"]); // the temporal filter removes grain
             }
         }
-        VideoCodec::Copy => {}
+        VideoCodec::Copy
+        | VideoCodec::AmfAv1
+        | VideoCodec::AmfHevc
+        | VideoCodec::AmfH264
+        | VideoCodec::QsvAv1
+        | VideoCodec::QsvHevc
+        | VideoCodec::QsvH264 => {}
     }
     a
 }
@@ -366,7 +374,8 @@ pub fn encoder_args(
     out: &str,
 ) -> Vec<OsString> {
     let preset = codec.presets().get(vo.preset).copied().unwrap_or("medium");
-    let depth = if vo.ten_bit { "10" } else { "8" };
+    let ten_bit = vo.ten_bit && codec.ten_bit_ok();
+    let depth = if ten_bit { "10" } else { "8" };
     let q = vo.quality.to_string();
     let extra = split_args(&vo.extra);
     let mut tuned = profile_args(codec, content, fps, own_tune(codec, &vo.extra));
@@ -426,8 +435,14 @@ pub fn encoder_args(
             a.extend(extra.iter().map(|s| os(s)));
             push(&mut a, &["-b", out]);
         }
-        VideoCodec::NvencAv1 => {
-            push(&mut a, &["--y4m", "-i", "-", "--codec", "av1", "--qvbr", &q, "--preset", preset, "--output-depth", depth, "--log-level", "warn"]);
+        VideoCodec::NvencAv1 | VideoCodec::NvencHevc | VideoCodec::NvencH264 => {
+            let name = match codec {
+                VideoCodec::NvencHevc => "hevc",
+                VideoCodec::NvencH264 => "h264",
+                _ => "av1",
+            };
+            let hdr = codec != VideoCodec::NvencH264;
+            push(&mut a, &["--y4m", "-i", "-", "--codec", name, "--qvbr", &q, "--preset", preset, "--output-depth", depth, "--log-level", "warn"]);
             if let Some(n) = color.primaries.and_then(nv_prim) {
                 push(&mut a, &["--colorprim", n]);
             }
@@ -437,15 +452,63 @@ pub fn encoder_args(
             if let Some(n) = color.matrix.and_then(nv_matrix) {
                 push(&mut a, &["--colormatrix", n]);
             }
-            if let Some(m) = &color.mastering {
+            if let Some(m) = color.mastering.as_ref().filter(|_| hdr) {
                 push(&mut a, &["--master-display", &mastering_int(m)]);
             }
-            if let Some((c, f)) = color.cll {
+            if let Some((c, f)) = color.cll.filter(|_| hdr) {
                 push(&mut a, &["--max-cll", &format!("{c},{f}")]);
             }
             a.extend(tuned);
             a.extend(extra.iter().map(|s| os(s)));
             push(&mut a, &["-o", out]);
+        }
+        VideoCodec::AmfAv1 | VideoCodec::AmfHevc | VideoCodec::AmfH264 | VideoCodec::QsvAv1 | VideoCodec::QsvHevc | VideoCodec::QsvH264 => {
+            push(&mut a, &["-hide_banner", "-loglevel", "warning", "-nostdin", "-y", "-f", "yuv4mpegpipe", "-i", "-", "-map", "0:v"]);
+            // HDR's static metadata is not in y4m: mkvmerge is told it
+            let mut tags: Vec<String> = [
+                ("color_primaries", color.primaries.and_then(prim_name)),
+                ("color_trc", color.transfer.and_then(transfer_name)),
+                ("colorspace", color.matrix.and_then(matrix_name)),
+            ]
+            .iter()
+            .filter_map(|(k, v)| v.map(|v| format!("{k}={v}")))
+            .collect();
+            // these encoders take whole pictures: a source's field flags would only confuse them
+            tags.push("field_mode=prog".into());
+            push(&mut a, &["-vf", &format!("setparams={},format={}", tags.join(":"), if ten_bit { "p010le" } else { "nv12" })]);
+            let name = match codec {
+                VideoCodec::AmfAv1 => "av1_amf",
+                VideoCodec::AmfHevc => "hevc_amf",
+                VideoCodec::AmfH264 => "h264_amf",
+                VideoCodec::QsvAv1 => "av1_qsv",
+                VideoCodec::QsvHevc => "hevc_qsv",
+                _ => "h264_qsv",
+            };
+            push(&mut a, &["-c:v", name]);
+            // a constant quality would win over the user's own bitrate
+            let bitrate = quality::uses_ffmpeg(&vo.extra, &["-b"]);
+            if matches!(codec, VideoCodec::AmfAv1 | VideoCodec::AmfHevc | VideoCodec::AmfH264) {
+                // AV1's QP goes from 0 to 255
+                let qp = if codec == VideoCodec::AmfAv1 { (vo.quality * 4).to_string() } else { q.clone() };
+                push(&mut a, &["-usage", "transcoding", "-quality", preset]);
+                if !bitrate {
+                    push(&mut a, &["-rc", "cqp", "-qp_i", &qp, "-qp_p", &qp]);
+                    if codec != VideoCodec::AmfHevc {
+                        push(&mut a, &["-qp_b", &qp]);
+                    }
+                }
+            } else {
+                push(&mut a, &["-preset", preset]);
+                if !bitrate {
+                    push(&mut a, &["-global_quality", &q]);
+                }
+            }
+            if ten_bit && matches!(codec, VideoCodec::AmfHevc | VideoCodec::QsvHevc) {
+                push(&mut a, &["-profile:v", "main10"]);
+            }
+            a.extend(tuned);
+            a.extend(extra.iter().map(|s| os(s)));
+            push(&mut a, &[out]);
         }
         VideoCodec::Copy => {}
     }
@@ -855,6 +918,61 @@ mod tests {
         assert!(s.starts_with("--y4m -i - --codec av1 --qvbr 24 --preset P7 --output-depth 10"));
         assert!(s.contains("--colormatrix bt2020nc") && s.contains("--max-cll 1000,400"));
         assert!(s.ends_with("-o v.ivf"));
+    }
+
+    #[test]
+    fn nvenc_hevc_and_h264_lines() {
+        let s = line(VC::NvencHevc, &VC::NvencHevc.defaults(), &hdr(), "v.265");
+        assert!(s.starts_with("--y4m -i - --codec hevc --qvbr 24 --preset P7 --output-depth 10"), "{s}");
+        assert!(s.contains("--master-display G(13250,34500)") && s.contains("--max-cll 1000,400") && s.contains("--tune uhq"), "{s}");
+        let mut vo = VC::NvencH264.defaults();
+        vo.ten_bit = true; // not taken
+        let s = line(VC::NvencH264, &vo, &hdr(), "v.264");
+        assert!(s.starts_with("--y4m -i - --codec h264 --qvbr 24 --preset P7 --output-depth 8"), "{s}");
+        assert!(s.contains("--colormatrix bt2020nc") && s.contains("--tune hq") && s.ends_with("-o v.264"), "{s}");
+        assert!(!s.contains("--master-display") && !s.contains("--max-cll"), "{s}");
+        assert_eq!((video_ext(VC::NvencHevc), video_ext(VC::NvencH264)), ("265", "264"));
+    }
+
+    #[test]
+    fn amf_and_qsv_lines() {
+        let head = "-hide_banner -loglevel warning -nostdin -y -f yuv4mpegpipe -i - -map 0:v -vf";
+        let tags = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:field_mode=prog";
+        for (codec, out, want) in [
+            (
+                VC::AmfAv1,
+                "v.ivf",
+                format!("{tags},format=p010le -c:v av1_amf -usage transcoding -quality high_quality -rc cqp -qp_i 88 -qp_p 88 -qp_b 88"),
+            ),
+            (
+                VC::AmfHevc,
+                "v.265",
+                format!("{tags},format=p010le -c:v hevc_amf -usage transcoding -quality quality -rc cqp -qp_i 22 -qp_p 22 -profile:v main10"),
+            ),
+            (
+                VC::AmfH264,
+                "v.264",
+                format!("{tags},format=nv12 -c:v h264_amf -usage transcoding -quality quality -rc cqp -qp_i 22 -qp_p 22 -qp_b 22"),
+            ),
+            (VC::QsvAv1, "v.ivf", format!("{tags},format=p010le -c:v av1_qsv -preset veryslow -global_quality 22")),
+            (VC::QsvHevc, "v.265", format!("{tags},format=p010le -c:v hevc_qsv -preset veryslow -global_quality 22 -profile:v main10")),
+            (VC::QsvH264, "v.264", format!("{tags},format=nv12 -c:v h264_qsv -preset veryslow -global_quality 22")),
+        ] {
+            assert_eq!(video_ext(codec), &out[2..]);
+            let mut vo = codec.defaults();
+            vo.extra = "-g 48".into();
+            assert_eq!(line(codec, &vo, &hdr(), out), format!("{head} {want} -g 48 {out}"));
+        }
+        let mut vo = VC::QsvHevc.defaults();
+        vo.ten_bit = false;
+        let s = line(VC::QsvHevc, &vo, &Color::default(), "v.265");
+        assert!(s.starts_with(&format!("{head} setparams=field_mode=prog,format=nv12 -c:v hevc_qsv")) && !s.contains("main10"), "{s}");
+        for codec in [VC::AmfAv1, VC::AmfHevc, VC::AmfH264, VC::QsvAv1, VC::QsvHevc, VC::QsvH264] {
+            let mut vo = codec.defaults();
+            vo.extra = "-b:v 5M".into();
+            let s = line(codec, &vo, &Color::default(), "v");
+            assert!(s.contains("-b:v 5M") && !s.contains("-rc") && !s.contains("-qp_") && !s.contains("-global_quality"), "{s}");
+        }
     }
 
     #[test]

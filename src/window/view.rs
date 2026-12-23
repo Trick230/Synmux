@@ -878,7 +878,7 @@ impl Render for MainWindow {
                             )
                             .child(
                                 CheckBox::new("ten-bit", "10-bit", vo.ten_bit)
-                                    .enabled(!running)
+                                    .enabled(!running && o.video.ten_bit_ok())
                                     .on_change(act1(&this, |t, on: bool, _, _| t.options.vo_mut().ten_bit = on)),
                             )
                     }),

@@ -112,6 +112,13 @@ Writes each kept track to its own file, without encoding.
 | HEVC (x265) | 1 to 51 | 13 | ultrafast to placebo | slower | on |
 | AV1 (SVT-AV1) | 1 to 70 | 18 | 0 to 13 | 2 | on |
 | AV1 (NVENC) | 1 to 63 | 24 | P1 to P7 | P7 | on |
+| HEVC (NVENC) | 1 to 51 | 24 | P1 to P7 | P7 | on |
+| H.264 (NVENC) | 1 to 51 | 24 | P1 to P7 | P7 | not available |
+| AV1 (AMD) | 1 to 51 | 22 | speed to high_quality | high_quality | on |
+| HEVC (AMD) | 1 to 51 | 22 | speed to quality | quality | on |
+| H.264 (AMD) | 1 to 51 | 22 | speed to quality | quality | not available |
+| AV1, HEVC (Intel) | 1 to 51 | 22 | veryfast to veryslow | veryslow | on |
+| H.264 (Intel) | 1 to 51 | 22 | veryfast to veryslow | veryslow | not available |
 
 Lower quality numbers are better. Each encoder keeps its own choices when you switch. The quality
 number is used when Auto quality is off or cannot be used.
@@ -122,7 +129,18 @@ choose from. With x264 and x265, a `--tune` in the extra arguments replaces most
 **Extra arguments** go to the encoder as typed. Spaces separate, single and double quotes group,
 and a backslash is plain, so Windows paths work.
 
-HDR10 mastering and light-level data are passed on to x265, SVT-AV1 and NVENC.
+HDR10 mastering and light-level data are passed on to x265, SVT-AV1 and the HEVC and AV1 hardware
+encoders.
+
+### Hardware encoders
+
+NVENC runs through NVEncC; AMD (AMF) and Intel (Quick Sync) run through FFmpeg, so their extra
+arguments are FFmpeg options (`-g 48`), not NVEncC ones. The card and its driver decide which formats
+work: AV1 needs a recent card, for NVIDIA an RTX 40 or newer. With no AMD or Intel encoder found, the
+file fails and says so. A bitrate of your own (`-b:v 5M`) replaces the quality number.
+
+The AMD and Intel encoders have not been run on real hardware yet: only their arguments, the missing
+card and the rest of the job are tested.
 
 ## Auto quality
 
@@ -135,17 +153,19 @@ when none does.
 | x264 | 12 to 17 | 12 to 18 | 12 to 16 |
 | x265 | 11 to 15 | 11 to 16 | 11 to 14 |
 | SVT-AV1 | 12 to 22 | 12 to 23 | 12 to 21 |
-| NVENC AV1 | 20 to 27 | 20 to 28 | 20 to 26 |
+| NVENC AV1, HEVC | 20 to 27 | 20 to 28 | 20 to 26 |
+| NVENC H.264 | 21 to 28 | 21 to 29 | 21 to 27 |
+| AMD, Intel | 16 to 28 | 16 to 29 | 16 to 27 |
 
 It is skipped, with a note saying why, for HDR, an unknown length, files under 10 seconds, and
 extra arguments that set the rate (`--crf`, `--qp`, `--bitrate`, `--vbr` and similar).
 
-**x264, x265 and SVT-AV1** use five samples of 3 seconds spread over the file. There is no size
-limit.
+**x264, x265, SVT-AV1, AMD and Intel** use five samples of 3 seconds spread over the file. There is no
+size limit. AMD and Intel, like NVENC, are also checked for banding (CAMBI, at most 0.5 above the
+source).
 
-**NVENC AV1** takes up to five samples: the three heaviest places of the source and two usual ones.
-Banding is measured too (CAMBI, at most 0.5 above the source). The track is then encoded once,
-with two limits:
+**NVENC** takes up to five samples: the three heaviest places of the source and two usual ones. The
+track is then encoded once, with two limits:
 
 - **Average:** 3900 kb/s at 1920x1080, scaled with the picture size and never above the source
   video's own average. It also applies when the samples are skipped. It does not apply with Auto
@@ -164,7 +184,7 @@ above that; fewer when free memory is short (about 2.5 GB each at 1080p, with 2 
 Every piece's pictures are compared, by checksum, with a scan of the source. If they do not match
 or the pieces cannot be joined, the track is encoded whole and a note says why. Interlaced video,
 and extra arguments that only make sense for the whole file (`--pass`, `--zones`, `--bitrate`,
-an endless `--keyint`), are always encoded whole. So is NVENC.
+an endless `--keyint`), are always encoded whole. So are the hardware encoders.
 
 ## Audio
 

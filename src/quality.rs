@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 
 use crate::chunk::uses;
+use crate::encode::split_args;
 use crate::model::{Color, Content, VideoCodec};
 
 pub const SAMPLES: usize = 5;
@@ -17,6 +18,8 @@ pub fn range(codec: VideoCodec, content: Content) -> (i32, i32) {
         VideoCodec::X264 => (12, 17),
         VideoCodec::X265 => (11, 15),
         VideoCodec::SvtAv1 => (12, 22),
+        VideoCodec::NvencH264 => (21, 28),
+        c if c.ffmpeg_hw() => (16, 28), // unmeasured: wide, the search decides
         _ => (20, 27),
     };
     (lo, match content {
@@ -63,14 +66,25 @@ pub fn skip_reason(codec: VideoCodec, color: &Color, dur: f64, extra: &str) -> O
     None
 }
 
+/// Whether one of ffmpeg's options is there, with or without its stream (`-b:v`, `-b:v:0`): -quality is not -q.
+pub fn uses_ffmpeg(extra: &str, options: &[&str]) -> bool {
+    split_args(extra).iter().any(|a| options.contains(&a.split(':').next().unwrap_or(a)))
+}
+
 /// Whether the extra arguments set the rate themselves.
 pub fn own_rate(codec: VideoCodec, extra: &str) -> bool {
+    if codec.ffmpeg_hw() {
+        return uses_ffmpeg(
+            extra,
+            &["-rc", "-qp_i", "-qp_p", "-qp_b", "-qvbr_quality_level", "-global_quality", "-q", "-qscale", "-b", "-maxrate", "-look_ahead"],
+        );
+    }
     const RATE: &[&str] = &[
         "--crf", "--qp", "--bitrate", "--lossless", "--rc", "--tbr", "--cqp", "--cbr", "--vbr", "--qvbr", "--vbr-quality", "--cbrhq", "--vbrhq",
     ];
     uses(extra, RATE, &["-q", "-B"])
         || (codec == VideoCodec::SvtAv1 && uses(extra, &["--config"], &["-c"]))
-        || (codec == VideoCodec::NvencAv1 && uses(extra, &["--dynamic-rc"], &[]))
+        || (codec.nvenc() && uses(extra, &["--dynamic-rc"], &[]))
 }
 
 /// Where the samples start (seconds), spread over 10..90 % of the length.
@@ -90,10 +104,11 @@ pub fn good(score: f64, ceiling: f64) -> bool {
 
 /// What the encoder calls its quality number.
 pub fn scale_name(codec: VideoCodec) -> &'static str {
-    if codec == VideoCodec::NvencAv1 {
-        "QVBR"
-    } else {
-        "CRF"
+    match codec {
+        c if c.nvenc() => "QVBR",
+        VideoCodec::AmfAv1 | VideoCodec::AmfHevc | VideoCodec::AmfH264 => "QP",
+        c if c.ffmpeg_hw() => "ICQ",
+        _ => "CRF",
     }
 }
 
@@ -163,6 +178,29 @@ mod tests {
         assert_eq!(range(VideoCodec::X265, Content::Film), (11, 16));
         assert_eq!(range(VideoCodec::SvtAv1, Content::Grain), (12, 21));
         assert_eq!(range(VideoCodec::NvencAv1, Content::Anime), (20, 27));
+        assert_eq!(range(VideoCodec::NvencHevc, Content::Anime), (20, 27));
+        assert_eq!(range(VideoCodec::NvencH264, Content::Anime), (21, 28));
+        assert_eq!(range(VideoCodec::AmfAv1, Content::Anime), (16, 28));
+        assert_eq!(range(VideoCodec::QsvH264, Content::Anime), (16, 28));
+    }
+
+    #[test]
+    fn the_hardware_encoders_scales_and_own_rates() {
+        use VideoCodec as V;
+        for (codec, name) in [(V::NvencHevc, "QVBR"), (V::NvencH264, "QVBR"), (V::AmfHevc, "QP"), (V::QsvAv1, "ICQ"), (V::X265, "CRF")] {
+            assert_eq!(scale_name(codec), name);
+        }
+        for codec in [V::AmfAv1, V::AmfHevc, V::AmfH264, V::QsvAv1, V::QsvHevc, V::QsvH264] {
+            for s in ["-rc cbr", "-qp_i 20", "-qp_p 20", "-qp_b 20", "-qvbr_quality_level 20", "-global_quality 20", "-q 20", "-q:v 20", "-qscale:v 20", "-b 2M", "-b:v 2M", "-maxrate 3M", "-look_ahead 1", "-rc:v vbr_peak", "-qp_i:v 20", "-b:v:0 5M"] {
+                assert!(own_rate(codec, s), "{s}");
+            }
+            for s in ["-quality speed", "-g 48", "-bf 0", "-c:v libx265 -preset ultrafast -x265-params log-level=none"] {
+                assert!(!own_rate(codec, s), "{s}");
+            }
+        }
+        for codec in [V::NvencHevc, V::NvencH264] {
+            assert!(own_rate(codec, "--dynamic-rc 0:9,qvbr=20") && own_rate(codec, "--qvbr 20"));
+        }
     }
 
     #[test]

@@ -224,6 +224,7 @@ fn opts(v: VideoCodec, ten_bit: bool, a: AudioCodec, cont: Container, out: &Path
         vo.quality = match v {
             VideoCodec::SvtAv1 => 40,
             VideoCodec::NvencAv1 => 36,
+            c if c.hardware() => 30,
             _ => 28,
         };
     }
@@ -302,7 +303,7 @@ fn kinds(m: &Media) -> Vec<Kind> {
 
 fn encode_case(name: &str, v: VideoCodec, need: &str, ten: bool) {
     let Some(c) = ctx(name, &[need]) else { return };
-    if v == VideoCodec::NvencAv1 && !gpu(&c.t) {
+    if v.nvenc() && !gpu(&c.t) {
         eprintln!("SKIP {name}: no NVIDIA GPU");
         return;
     }
@@ -315,8 +316,8 @@ fn encode_case(name: &str, v: VideoCodec, need: &str, ten: bool) {
     let m = probe::probe(&c.t, &out).unwrap();
     assert_eq!(kinds(&m), kinds(&j.media));
     let want = match v {
-        VideoCodec::X264 => "h264",
-        VideoCodec::X265 => "hevc",
+        VideoCodec::X264 | VideoCodec::NvencH264 => "h264",
+        VideoCodec::X265 | VideoCodec::NvencHevc => "hevc",
         _ => "av1",
     };
     assert_eq!(m.tracks[0].codec, want);
@@ -362,6 +363,119 @@ fn svt_10bit() {
 #[test]
 fn nvenc_10bit() {
     encode_case("nvenc_10bit", VideoCodec::NvencAv1, "NVEncC", true);
+}
+
+#[test]
+fn nvenc_hevc_10bit() {
+    encode_case("nvenc_hevc_10bit", VideoCodec::NvencHevc, "NVEncC", true);
+}
+
+#[test]
+fn nvenc_h264() {
+    encode_case("nvenc_h264", VideoCodec::NvencH264, "NVEncC", false);
+}
+
+#[test]
+fn mp4_of_nvenc_hevc_and_h264() {
+    let Some(c) = ctx("mp4_nvenc_hevc_h264", &["NVEncC"]) else { return };
+    if !gpu(&c.t) {
+        eprintln!("SKIP: no NVIDIA GPU");
+        return;
+    }
+    let src = make(&c, "src.mkv", &Spec::default());
+    let j = job(&c, &src);
+    for (v, ten, codec) in [(VideoCodec::NvencHevc, true, "hevc"), (VideoCodec::NvencH264, false, "h264")] {
+        let out_dir = c.dir.join(codec);
+        let (out, _) = done(run(&c, &j, &opts(v, ten, AudioCodec::Copy, Container::Mp4, &out_dir), &[]));
+        let m = probe::probe(&c.t, &out).unwrap();
+        assert_eq!(m.tracks[0].codec, codec);
+        assert_eq!(frames_of(&c, &out), frames_of(&c, &src), "{codec}");
+        no_temp(&out_dir);
+    }
+}
+
+// ------------------------------------------------------------------ AMD and Intel
+
+const FFMPEG_HW: [VideoCodec; 6] =
+    [VideoCodec::AmfAv1, VideoCodec::AmfHevc, VideoCodec::AmfH264, VideoCodec::QsvAv1, VideoCodec::QsvHevc, VideoCodec::QsvH264];
+
+/// A software encoder in the extra arguments wins over the hardware one, so the whole path runs without the hardware.
+#[test]
+fn amf_and_qsv_paths_with_a_software_encoder_in_their_place() {
+    let Some(c) = ctx("ffmpeg_hw", &[]) else { return };
+    let src = make(&c, "src.mkv", &Spec { vcodec: "hdr265", ten_bit: true, ..Default::default() });
+    let j = job(&c, &src);
+    let m0 = j.media.tracks[0].video.as_ref().unwrap().color.mastering.clone().expect("source mastering data");
+    for cont in [Container::Mkv, Container::Mp4] {
+        for (i, v) in FFMPEG_HW.into_iter().enumerate() {
+            let (extra, codec) = match v {
+                VideoCodec::AmfHevc | VideoCodec::QsvHevc => ("-c:v libx265 -preset ultrafast -x265-params log-level=none", "hevc"),
+                VideoCodec::AmfH264 | VideoCodec::QsvH264 => ("-c:v libx264 -preset ultrafast", "h264"),
+                _ => ("-c:v libsvtav1 -preset 12", "av1"),
+            };
+            let name = format!("{v:?} {cont:?}");
+            let out_dir = c.dir.join(format!("{}-{i}", cont == Container::Mp4));
+            let mut o = opts(v, v.ten_bit_ok(), AudioCodec::Copy, cont, &out_dir);
+            o.vo_mut().extra = extra.into();
+            let (out, _) = done(run(&c, &j, &o, &[]));
+            let m = probe::probe(&c.t, &out).unwrap();
+            assert_eq!(m.tracks[0].codec, codec, "{name}");
+            assert_eq!(frames_of(&c, &out), frames_of(&c, &src), "{name}");
+            let text = ff_text(&c.t, &out);
+            assert_eq!(text.contains("10le"), v.ten_bit_ok(), "{name}: {text}");
+            let vi = m.tracks[0].video.as_ref().unwrap();
+            assert_eq!((vi.color.primaries, vi.color.transfer, vi.color.matrix), (Some(9), Some(16), Some(9)), "{name}");
+            let got = vi.color.mastering.clone().unwrap_or_else(|| panic!("{name}: mastering data lost"));
+            for (a, b) in [(got.r, m0.r), (got.g, m0.g), (got.b, m0.b), (got.white, m0.white)] {
+                assert!((a.0 - b.0).abs() < 0.001 && (a.1 - b.1).abs() < 0.001, "{name}: {got:?} vs {m0:?}");
+            }
+            assert!((got.max - m0.max).abs() < 1.0 && (got.min - m0.min).abs() < 0.001, "{name}: {got:?}");
+            assert_eq!(vi.color.cll, Some((1000, 400)), "{name}");
+            no_temp(&out_dir);
+        }
+    }
+}
+
+#[test]
+fn an_enlarged_amd_picture_is_told() {
+    let Some(c) = ctx("ffmpeg_hw_enlarged", &[]) else { return };
+    let j = job(&c, &make(&c, "src.mkv", &Spec::default()));
+    for (pad, told) in [("8", true), ("0", false)] {
+        let out_dir = c.dir.join(pad);
+        let mut o = opts(VideoCodec::AmfAv1, false, AudioCodec::Copy, Container::Mkv, &out_dir);
+        o.vo_mut().extra = format!("-c:v libsvtav1 -preset 12 -vf pad=iw:ih+{pad},format=yuv420p");
+        let (_, note) = done(run(&c, &j, &o, &[]));
+        assert_eq!(note.contains("The AMD encoder enlarged the picture to "), told, "{note}");
+    }
+}
+
+#[test]
+fn amf_and_qsv_without_their_hardware_fail_with_a_plain_sentence() {
+    let Some(c) = ctx("ffmpeg_hw_missing", &[]) else { return };
+    let src = make(&c, "src.mkv", &Spec::default());
+    let j = job(&c, &src);
+    for (i, v) in FFMPEG_HW.into_iter().enumerate() {
+        for auto in [false, true] {
+            let out_dir = c.dir.join(format!("{auto}-{i}"));
+            let mut o = opts(v, v.ten_bit_ok(), AudioCodec::Copy, Container::Mkv, &out_dir);
+            o.auto_quality = auto;
+            let st = run(&c, &j, &o, &[]);
+            if let State::Done { .. } = st {
+                eprintln!("SKIP {v:?}: this machine has the hardware");
+                continue;
+            }
+            let want = if matches!(v, VideoCodec::AmfAv1 | VideoCodec::AmfHevc | VideoCodec::AmfH264) {
+                "No AMD graphics card or driver that can encode was found"
+            } else {
+                "No Intel graphics chip or driver that can encode was found"
+            };
+            assert_eq!(failed(st), want, "{v:?} auto={auto}");
+            if out_dir.exists() {
+                assert!(!out_dir.join("src.mkv").exists(), "{v:?}");
+                no_temp(&out_dir);
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------ audio
