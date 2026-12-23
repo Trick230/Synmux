@@ -1357,8 +1357,7 @@ impl Render for MainWindow {
         // ---- the footer
         let last_output = self.last_output();
         let missing = || {
-            // opusenc has no row there
-            let hint = if cfg!(windows) && self.missing.iter().any(|m| !m.starts_with("opusenc")) { " (see Settings)" } else { "" };
+            let hint = if cfg!(windows) { " (see Settings)" } else { "" };
             (format!("Missing tools: {}{hint}", self.missing.join(", ")), true)
         };
         let (status, warn) = if profiles::is_error(&self.message) {

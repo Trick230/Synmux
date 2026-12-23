@@ -18,7 +18,7 @@ static N: AtomicU32 = AtomicU32::new(0);
 
 const DAY: u64 = 86_400;
 /// Tool, repository, folder of the user's own file, its programs.
-const TOOLS: [(Tool, &str, &str, &[&str]); 11] = [
+const TOOLS: [(Tool, &str, &str, &[&str]); 12] = [
     (Tool::Ffmpeg, "FFmpeg-Builds/FFmpeg-Builds", "ffmpeg", &["ffmpeg.exe"]),
     (Tool::Mkvtoolnix, "", "mkvtoolnix", &["mkvmerge.exe", "mkvextract.exe"]),
     (Tool::X264, "Patman86/x264-Mod-by-Patman", "x264", &["x264.exe"]),
@@ -28,11 +28,12 @@ const TOOLS: [(Tool, &str, &str, &[&str]); 11] = [
     (Tool::Vceencc, "rigaya/VCEEnc", "vceencc", &["VCEEncC64.exe"]),
     (Tool::Qsvencc, "rigaya/QSVEnc", "qsvencc", &["QSVEncC64.exe"]),
     (Tool::Qaac, "nu774/qaac", "qaac", &["qaac64.exe"]),
+    (Tool::Opus, "", "opus", &["opusenc.exe"]),
     (Tool::Avisynth, "AviSynth/AviSynthPlus", "avisynth", &["AviSynth.dll"]),
     (Tool::Bestsource, "vapoursynth/bestsource", "bestsource", &["BestSource.dll"]),
 ];
 /// The programs: the user has no file of their own for the two DLLs after them.
-const PROGRAMS: usize = 9;
+const PROGRAMS: usize = 10;
 
 /// Whether the user has a file of their own: not for the DLLs, nor for VCEEncC and QSVEncC.
 fn owned(tool: Tool) -> bool {
@@ -40,11 +41,25 @@ fn owned(tool: Tool) -> bool {
 }
 
 fn original(tool: Tool) -> &'static str {
-    ["100", "102.0", "0.165.100", "4.3+1", "2.3.1", "9.35", "9.25", "8.40", "3.07", "3.7.5", "22"][tool as usize]
+    ["100", "102.0", "0.165.100", "4.3+1", "2.3.1", "9.35", "9.25", "8.40", "3.07", "1.5.2+0", "3.7.5", "22"][tool as usize]
 }
 
 fn newer(tool: Tool) -> &'static str {
-    ["101", "104.0", "0.165.101", "4.3+2", "2.3.2", "9.44", "9.26", "8.41", "3.08", "3.7.6", "23"][tool as usize]
+    ["101", "104.0", "0.165.101", "4.3+2", "2.3.2", "9.44", "9.26", "8.41", "3.08", "1.6.1+11", "3.7.6", "23"][tool as usize]
+}
+
+/// An opusenc version "1.6.1+11" as its file name and --version write it.
+fn libopus(version: &str) -> String {
+    format!("{}-gabc", version.replacen('+', "-", 1))
+}
+
+/// RareWares' page with these releases.
+fn page(list: &[Release]) -> String {
+    let item = |r: &Release| {
+        let url = r.url(Tool::Opus).replace("%20", " ");
+        format!("<div class=\"item\">\n<span class=\"itemDate\">{}</span>\n<a href=\"{url}\">x64</a>\n</div>\n", &iso(r.age)[..10])
+    };
+    list.iter().map(item).collect()
 }
 
 fn unix_now() -> u64 {
@@ -118,6 +133,7 @@ impl Release {
             Tool::Vceencc => format!("VCEEncC_{v}_x64.7z"),
             Tool::Qsvencc => format!("QSVEncC_{v}_x64.7z"),
             Tool::Qaac => format!("qaac_{v}.zip"),
+            Tool::Opus => format!("opus-tools-0.2-52-gabc(using libopus {})-x64.zip", libopus(v)),
             Tool::Mkvtoolnix => format!("mkvtoolnix-64-bit-{v}.7z"),
             Tool::Avisynth => format!("AviSynthPlus_{v}_20261025-filesonly.7z"),
             Tool::Bestsource => format!("BestSource-R{v}-win64-msvc.zip"),
@@ -126,13 +142,18 @@ impl Release {
 
     fn url(&self, tool: Tool) -> String {
         self.url.clone().unwrap_or_else(|| {
+            if tool == Tool::Opus {
+                return format!("https://www.rarewares.org/files/opus/{}", self.name(tool).replace(' ', "%20"));
+            }
             let repo = TOOLS[tool as usize].1;
             format!("https://github.com/{repo}/releases/download/{}/{}", self.tag(tool), self.name(tool).replace('+', "%2B"))
         })
     }
 
     fn archive(&self, tool: Tool) -> Vec<u8> {
-        format!("{}|{}", tool as usize, self.version).into_bytes()
+        // only opusenc's is looked into: it must be a zip
+        let zip = if tool == Tool::Opus { "PK\u{3}\u{4}" } else { "" };
+        format!("{zip}{}|{}", tool as usize, self.version).into_bytes()
     }
 
     fn json(&self, tool: Tool) -> serde_json::Value {
@@ -163,11 +184,13 @@ enum At {
 }
 
 struct Fake {
-    releases: RefCell<[Vec<Release>; 11]>,
+    releases: RefCell<[Vec<Release>; 12]>,
     /// ffmpeg versions that cannot open an .avs
     no_demuxer: RefCell<Vec<String>>,
     offline: RefCell<Vec<Tool>>,
     tampered: Cell<bool>,
+    /// the download cannot be read, as when an antivirus holds it
+    unreadable: Cell<bool>,
     missing_exe: Cell<bool>,
     link: Cell<bool>,
     wrong_version: Cell<bool>,
@@ -197,6 +220,7 @@ impl Fake {
             no_demuxer: RefCell::default(),
             offline: RefCell::default(),
             tampered: Cell::new(false),
+            unreadable: Cell::new(false),
             missing_exe: Cell::new(false),
             link: Cell::new(false),
             wrong_version: Cell::new(false),
@@ -239,6 +263,8 @@ impl Fake {
         let found = TOOLS.iter().find_map(|&(tool, repo, ..)| {
             let listed = if tool == Tool::Mkvtoolnix {
                 url.starts_with("https://mkvtoolnix.download/") && !url.ends_with(".7z")
+            } else if tool == Tool::Opus {
+                url == "https://www.rarewares.org/opus.php"
             } else {
                 url.starts_with(&format!("https://api.github.com/repos/{repo}/releases?"))
             };
@@ -251,7 +277,9 @@ impl Fake {
                 return done(6, "");
             }
             let list = &releases[tool as usize];
-            let text = if tool != Tool::Mkvtoolnix {
+            let text = if tool == Tool::Opus {
+                page(list)
+            } else if tool != Tool::Mkvtoolnix {
                 serde_json::Value::from(list.iter().map(|r| r.json(tool)).collect::<Vec<_>>()).to_string()
             } else if url.ends_with("sha256sums.txt") {
                 list.iter().map(|r| format!("{}  {}\n", sha256_hex(&r.archive(tool)), r.name(tool))).collect()
@@ -274,6 +302,10 @@ impl Fake {
             };
             if let Some(r) = list.iter().find(is) {
                 self.log("download");
+                if self.unreadable.get() {
+                    std::fs::create_dir(to).unwrap();
+                    return done(0, "");
+                }
                 std::fs::write(to, if self.tampered.get() { b"other".to_vec() } else { r.archive(tool) }).unwrap();
                 return done(0, "");
             }
@@ -308,6 +340,9 @@ impl Steps for Fake {
         let cwd = cmd.get_current_dir().unwrap().to_path_buf();
         if name == "curl" {
             assert!(args[0] == "-q" && has("--globoff") && has("--max-filesize"));
+            let url = args.last().unwrap();
+            assert_eq!(has("--max-redirs"), url.starts_with("https://www.rarewares.org/"), "{url}");
+            assert!(!has("--max-redirs") || after("--max-redirs") == "0");
             return self.curl(args.last().unwrap(), Path::new(&after("-o")), ctl);
         }
         if name == "tar" {
@@ -321,7 +356,7 @@ impl Steps for Fake {
                 return done(1, "");
             }
             let archive = std::fs::read_to_string(cwd.join("../tmp/archive")).unwrap();
-            let (i, v) = archive.split_once('|').unwrap();
+            let (i, v) = archive.trim_start_matches("PK\u{3}\u{4}").split_once('|').unwrap();
             let (tool, _, _, exes) = TOOLS[i.parse::<usize>().unwrap()];
             if self.link.get() {
                 let target = cwd.parent().unwrap().join("tmp");
@@ -353,6 +388,7 @@ impl Steps for Fake {
             "VCEEncC64" if has("--version") => Some(format!("VCEEnc (x64) {content} (r1) by rigaya")),
             "QSVEncC64" if has("--version") => Some(format!("QSVEncC (x64) {content} (r1) by rigaya")),
             "qaac64" if has("--check") => Some(format!("qaac {content}, CoreAudioToolbox 7.10.9.0")),
+            "opusenc" if has("--version") => Some(format!("opusenc opus-tools 0.2-52-gabc (using libopus {})", libopus(&content))),
             _ => None,
         };
         if let Some(line) = version {
@@ -538,8 +574,7 @@ impl Folder {
     }
 
     fn tool_dir(&self, tool: Tool) -> PathBuf {
-        let name = ["ffmpeg", "mkvtoolnix", "x264", "x265", "svtav1", "nvencc", "vceencc", "qsvencc", "qaac", "avisynth", "bestsource"][tool as usize];
-        self.dir.join(name)
+        self.dir.join(TOOLS[tool as usize].2)
     }
 
     /// The version folders.
@@ -577,7 +612,8 @@ impl Folder {
     fn used(&self, tool: Tool) -> String {
         let t = overlay(self.tools.clone());
         let exe = [
-            &t.ffmpeg, &t.mkvmerge, &t.x264, &t.x265, &t.svtav1, &t.nvencc, &t.vceencc, &t.qsvencc, &t.qaac, &t.avisynth, &t.bestsource,
+            &t.ffmpeg, &t.mkvmerge, &t.x264, &t.x265, &t.svtav1, &t.nvencc, &t.vceencc, &t.qsvencc, &t.qaac, &t.opusenc, &t.avisynth,
+            &t.bestsource,
         ][tool as usize];
         std::fs::read_to_string(exe).unwrap()
     }
@@ -617,8 +653,13 @@ fn everything_updates_and_is_then_up_to_date() {
     let f = Fake::new();
     assert!(check_due(&t.tools));
     let r = t.up(&f, Kind::Check).unwrap();
-    let outcome = |t: Tool| (t, if owned(t) { updated(t, newer(t)) } else { Outcome::NotInstalled });
+    // the check leaves a new opusenc alone for a while
+    let outcome = |t: Tool| match t {
+        Tool::Opus => (t, Outcome::UpToDate),
+        _ => (t, if owned(t) { updated(t, newer(t)) } else { Outcome::NotInstalled }),
+    };
     assert_eq!(r, Report { busy: false, tools: TOOLS.iter().map(|x| outcome(x.0)).collect() });
+    assert_eq!(t.one(&f, Tool::Opus), updated(Tool::Opus, newer(Tool::Opus)));
     for &(tool, ..) in TOOLS.iter().filter(|x| owned(x.0)) {
         assert_eq!(t.used(tool), newer(tool));
         let item = t.item(&f, tool);
@@ -782,7 +823,7 @@ fn a_removed_program_is_not_downloaded_again() {
     assert_eq!(t.used(tool), original(tool));
     let r = t.up(&f, Kind::All).unwrap();
     assert_eq!(r.tools[tool as usize].1, Outcome::Skipped);
-    assert_eq!(f.count("download"), 7);
+    assert_eq!(f.count("download"), 8);
     assert_eq!(t.item(&f, tool).status, Status::Skipped("0.165.101".into()));
     t.set_state(tool, "retry_after", "0");
     t.tomorrow(tool);
@@ -876,15 +917,16 @@ fn offline_waits_a_day_and_one_tool_does_not_stop_the_rest() {
 
 #[test]
 fn cancel_at_any_stage_leaves_nothing() {
-    for at in [At::List, At::Download, At::Unpack, At::Version, At::Test, At::AfterTest] {
+    let stages = [At::List, At::Download, At::Unpack, At::Version, At::Test, At::AfterTest];
+    for (at, tool) in stages.into_iter().flat_map(|at| [(at, Tool::X264), (at, Tool::Opus)]) {
         let t = Folder::new("cancel");
         let f = Fake::new();
         f.cancel.set(Some(at));
-        assert_eq!(t.up(&f, Kind::One(Tool::X264)), Err(Error::Cancelled), "{at:?}");
-        assert!(t.folders(Tool::X264).is_empty() && t.state(Tool::X264, "skip").is_empty(), "{at:?}");
-        assert_eq!(t.used(Tool::X264), original(Tool::X264));
+        assert_eq!(t.up(&f, Kind::One(tool)), Err(Error::Cancelled), "{at:?}");
+        assert!(t.folders(tool).is_empty() && t.state(tool, "skip").is_empty(), "{at:?}");
+        assert_eq!(t.used(tool), original(tool));
         if at != At::List {
-            assert_eq!(t.item(&f, Tool::X264).status, Status::Newer(newer(Tool::X264).into()), "{at:?}");
+            assert_eq!(t.item(&f, tool).status, Status::Newer(newer(tool).into()), "{at:?}");
             assert!(check_due(&t.tools), "{at:?}");
         }
         t.untouched();
@@ -1373,6 +1415,104 @@ fn an_ffmpeg_without_the_demuxer_blocks_the_avisynth_download() {
     assert!(t.state(Tool::Avisynth, "skip").is_empty());
 }
 
+#[test]
+fn opusenc_is_installed_when_missing() {
+    let mut t = Folder::new("opus-missing");
+    let f = Fake::new();
+    let tool = Tool::Opus;
+    t.remove(tool);
+    assert_eq!(t.check(&f, tool), Outcome::NotInstalled);
+    assert_eq!(t.one(&f, tool), updated(tool, newer(tool)));
+    assert!(t.item(&f, tool).present);
+    assert_eq!(t.used(tool), newer(tool));
+    // the same version: up to date
+    assert_eq!(t.one(&f, tool), Outcome::UpToDate);
+    assert_eq!(t.folders(tool).len(), 1);
+    t.untouched();
+}
+
+#[test]
+fn a_blocked_opusenc_is_skipped_until_its_date_changes() {
+    let t = Folder::new("opus-blocked");
+    let f = Fake::new();
+    let tool = Tool::Opus;
+    f.missing_exe.set(true);
+    failed(t.one(&f, tool));
+    assert!(t.folders(tool).is_empty() && t.state(tool, "skip").starts_with("unverified https://www.rarewares.org/"));
+    assert_eq!(t.used(tool), original(tool));
+    assert_eq!(t.up(&f, Kind::All).unwrap().tools[tool as usize].1, Outcome::Skipped);
+    // the same URL with a new date is another download
+    f.missing_exe.set(false);
+    f.set(tool, vec![Release { age: 9, ..release(newer(tool)) }]);
+    assert_eq!(t.up(&f, Kind::All).unwrap().tools[tool as usize].1, updated(tool, newer(tool)));
+    t.untouched();
+}
+
+#[test]
+fn an_opusenc_download_that_cannot_be_read_waits() {
+    let t = Folder::new("opus-unreadable");
+    let f = Fake::new();
+    let tool = Tool::Opus;
+    f.unreadable.set(true);
+    assert!(failed(t.one(&f, tool)).contains("read the download"));
+    assert!(t.folders(tool).is_empty() && t.state(tool, "skip").is_empty() && t.state(tool, "retry_after") != "0");
+    assert_eq!(t.used(tool), original(tool));
+    t.untouched();
+}
+
+#[test]
+fn an_opusenc_download_that_is_not_a_zip_is_tried_again() {
+    let t = Folder::new("opus-html");
+    let f = Fake::new();
+    let tool = Tool::Opus;
+    f.tampered.set(true);
+    assert!(failed(t.one(&f, tool)).contains("not a zip file"));
+    assert!(t.folders(tool).is_empty() && t.state(tool, "skip").is_empty() && f.count("tar") == 0);
+    assert_eq!((t.state(tool, "retry_after"), t.used(tool)), ("0".into(), original(tool).into()));
+    f.tampered.set(false);
+    assert_eq!(t.one(&f, tool), updated(tool, newer(tool)));
+    t.untouched();
+}
+
+#[test]
+fn a_changed_opusenc_page_is_shown() {
+    let t = Folder::new("opus-page");
+    let f = Fake::new();
+    let tool = Tool::Opus;
+    for list in [vec![], vec![release("1.6.1-rc1")]] {
+        f.set(tool, list);
+        assert!(failed(t.one(&f, tool)).contains("No usable release found on rarewares.org"));
+    }
+    assert_eq!(f.count("download"), 0);
+    t.untouched();
+}
+
+#[test]
+fn the_check_waits_after_it_first_sees_an_opusenc_and_a_click_does_not() {
+    let t = Folder::new("opus-seen");
+    let f = Fake::new();
+    let tool = Tool::Opus;
+    for _ in 0..2 {
+        assert_eq!(t.check(&f, tool), Outcome::UpToDate);
+        assert!(t.folders(tool).is_empty());
+        assert_eq!(t.item(&f, tool).status, Status::Newer(newer(tool).into()));
+        t.tomorrow(tool);
+    }
+    t.set_state(tool, "seen", &(unix_now() - 4 * DAY).to_string());
+    assert_eq!(t.check(&f, tool), updated(tool, newer(tool)));
+    f.set(tool, vec![release("1.7.0+0")]);
+    assert_eq!(t.one(&f, tool), updated(tool, "1.7.0+0"));
+    // the same for an update of an installed one, once its 7 days are over
+    t.installed_ago(tool, 8);
+    t.tomorrow(tool);
+    f.set(tool, vec![release("1.8.0+0")]);
+    assert_eq!(t.check(&f, tool), Outcome::UpToDate);
+    t.set_state(tool, "seen", &(unix_now() - 4 * DAY).to_string());
+    t.tomorrow(tool);
+    assert_eq!(t.check(&f, tool), updated(tool, "1.8.0+0"));
+    t.untouched();
+}
+
 /// Everything is real but the fetching, which serves the two local archives.
 struct Local {
     /// the list's URL, the archive's URL and the archive
@@ -1479,7 +1619,7 @@ fn copy(from: &Path, to: &Path) {
 }
 
 #[test]
-#[ignore = "downloads about 520 MB from GitHub and mkvtoolnix.download"]
+#[ignore = "downloads about 520 MB from GitHub, mkvtoolnix.download and rarewares.org"]
 fn real_update() {
     let real = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime").join("tools");
     assert!(real.is_dir(), "runtime/tools not found");
