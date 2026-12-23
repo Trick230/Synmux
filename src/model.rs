@@ -654,7 +654,7 @@ impl Default for Options {
             audio: AudioCodec::Copy,
             bitrate: 160,
             opus_rate: RateMode::Vbr,
-            aac_rate: RateMode::Cvbr,
+            aac_rate: RateMode::Vbr,
             aac_level: 109,
             stereo: false,
             volume: Volume::Original,
@@ -763,7 +763,7 @@ mod tests {
 
     #[test]
     fn an_audio_track_follows_the_options_unless_it_has_its_own_format() {
-        let o = Options { audio: AudioCodec::Aac, bitrate: 192, ..Options::default() };
+        let o = Options { audio: AudioCodec::Aac, aac_rate: RateMode::Cvbr, bitrate: 192, ..Options::default() };
         let mut t = Track {
             kind: Kind::Audio,
             index: 1,

@@ -1212,13 +1212,14 @@ mod tests {
 
     #[test]
     fn audio_rate_modes() {
+        assert_eq!((Options::default().opus_rate, Options::default().aac_rate), (RateMode::Vbr, RateMode::Vbr));
         let o = Options::default();
         let opus = |rate, extra| strs(&opus_args(rate, 160, extra, "a.opus")).join(" ");
         assert_eq!(opus(o.opus_rate, ""), "--quiet --ignorelength --bitrate 160 - a.opus");
         assert_eq!(opus(RateMode::Cvbr, ""), "--quiet --ignorelength --bitrate 160 --cvbr - a.opus");
         assert_eq!(opus(RateMode::Cbr, "--framesize 40"), "--quiet --ignorelength --bitrate 160 --hard-cbr --framesize 40 - a.opus");
         let qaac = |rate, n| strs(&qaac_args(rate, n, "", "a.m4a")).join(" ");
-        assert_eq!(qaac(o.aac_rate, 160), "--silent --ignorelength --no-delay -v 160 -o a.m4a -");
+        assert_eq!(qaac(RateMode::Cvbr, 160), "--silent --ignorelength --no-delay -v 160 -o a.m4a -");
         assert_eq!(qaac(RateMode::Vbr, 109), "--silent --ignorelength --no-delay -V 109 -o a.m4a -");
         assert_eq!(qaac(RateMode::Abr, 160), "--silent --ignorelength --no-delay -a 160 -o a.m4a -");
         assert_eq!(qaac(RateMode::Cbr, 160), "--silent --ignorelength --no-delay -c 160 -o a.m4a -");
