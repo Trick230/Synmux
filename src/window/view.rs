@@ -253,7 +253,8 @@ fn file_row(r: Row, pos: usize, total: usize, c: Colors, this: &Me) -> impl Into
         .aria_selected(r.selected)
         .aria_position_in_set(pos + 1)
         .aria_size_of_set(total)
-        .rounded(px(5.))
+        .rounded(px(3.))
+        .when(!r.selected, |d| d.hover(|s| s.bg(c.ctl_hover)))
         .when(r.selected, |d| {
             d.bg(c.pick).child(div().absolute().left_0().top(px(15.)).w(px(3.)).h(px(14.)).rounded(px(1.5)).bg(c.accent))
         })

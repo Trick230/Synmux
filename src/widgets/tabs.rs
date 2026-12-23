@@ -1,6 +1,9 @@
 use std::rc::Rc;
 
-use gpui::{div, prelude::*, px, App, ElementId, IntoElement, KeyDownEvent, MouseButton, Role, SharedString, Window};
+use gpui::{
+    div, prelude::*, px, relative, AnimationExt, App, ElementId, IntoElement, KeyDownEvent,
+    MouseButton, Role, SharedString, SpringAnimation, Window,
+};
 
 use super::set_keyboard;
 use crate::theme;
@@ -74,7 +77,15 @@ impl RenderOnce for Tabs {
                             .when(!selected, |d| d.group_hover(group, |s| s.text_color(c.text)))
                             .child(text),
                     )
-                    .when(selected, |d| d.child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(c.accent)))
+                    // the chosen one's line grows from its middle
+                    .child(div().absolute().bottom_0().h(px(2.)).bg(c.accent).with_spring(
+                        "line",
+                        SpringAnimation::new(super::QUICK).to(selected),
+                        |d, p| {
+                            let w = p.0.clamp(0., 1.);
+                            d.left(relative((1. - w) / 2.)).w(relative(w))
+                        },
+                    ))
                     .when(focused && selected, |d| {
                         d.child(div().absolute().top(px(4.)).bottom(px(4.)).left(px(-4.)).right(px(-4.)).rounded(px(3.)).border_1().border_color(c.text))
                     })

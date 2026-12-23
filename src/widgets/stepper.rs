@@ -96,7 +96,7 @@ impl RenderOnce for Stepper {
                 .top(px(2. + k as f32 * 10.))
                 .w(px(18.))
                 .h(px(10.))
-                .rounded(px(4.))
+                .rounded(px(2.))
                 .flex()
                 .items_center()
                 .justify_center()

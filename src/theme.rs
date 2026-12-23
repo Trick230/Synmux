@@ -2,7 +2,7 @@
 use gpui::{rgb, rgba, App, Global, Rgba, Window, WindowAppearance};
 
 /// The corners of the buttons, boxes and lists.
-pub const RADIUS: f32 = 8.;
+pub const RADIUS: f32 = 4.;
 
 /// The colours of one scheme. Only what the controls in use draw with.
 #[derive(Clone, Copy)]
@@ -73,6 +73,21 @@ fn forced_scheme() -> Option<bool> {
     }
 }
 
+/// The system's "Animation effects" setting, read when the window is made.
+#[cfg(windows)]
+fn animations_on() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
+    let mut on = 1i32;
+    // SAFETY: the call writes one BOOL to the pointer, which outlives it; on failure `on` stays 1.
+    unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut on as *mut i32 as *mut _, 0) };
+    on != 0
+}
+
+#[cfg(not(windows))]
+fn animations_on() -> bool {
+    true
+}
+
 fn is_dark(a: WindowAppearance) -> bool {
     matches!(a, WindowAppearance::Dark | WindowAppearance::VibrantDark)
 }
@@ -80,6 +95,7 @@ fn is_dark(a: WindowAppearance) -> bool {
 impl Theme {
     pub fn install(window: &Window, cx: &mut App) {
         cx.set_global(Theme { system_dark: is_dark(window.appearance()), forced: forced_scheme() });
+        cx.set_reduce_motion(!animations_on());
     }
 
     pub fn dark(&self) -> bool {

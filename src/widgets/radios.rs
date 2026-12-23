@@ -1,6 +1,9 @@
 use std::rc::Rc;
 
-use gpui::{div, prelude::*, px, App, ElementId, IntoElement, KeyDownEvent, MouseButton, Role, SharedString, Window};
+use gpui::{
+    div, prelude::*, px, AnimationExt, App, ElementId, IntoElement, KeyDownEvent,
+    MouseButton, Role, SharedString, SpringAnimation, Window,
+};
 
 use super::set_keyboard;
 use crate::theme;
@@ -80,7 +83,15 @@ impl RenderOnce for Radios {
                 } else {
                     c.disabled
                 })
-                .when(selected, |d| d.bg(if enabled { c.accent } else { c.disabled }))
+                // the fill fades from the old choice to the new one
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(theme::RADIUS - 2.))
+                        .bg(if enabled { c.accent } else { c.disabled })
+                        .with_spring("chosen", SpringAnimation::new(super::QUICK).to(selected), |d, p| d.opacity(p.0.clamp(0., 1.))),
+                )
                 .when(!selected && enabled, |d| d.group_hover(group, |s| s.text_color(c.text)))
                 .role(Role::Tab)
                 .aria_label(text.clone())

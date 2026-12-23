@@ -71,6 +71,7 @@ impl RenderOnce for Btn {
         };
         let click = press.clone();
         let (rest, hover, down) = if solid { (if enabled { c.accent } else { c.disabled }, c.accent_hover, c.accent_press) } else { (c.ctl, c.ctl_hover, c.ctl_press) };
+        let fill = super::hover_fill(&id, enabled, "btn", hover, down, window, cx);
         div()
             .id(id)
             .group("btn")
@@ -84,12 +85,11 @@ impl RenderOnce for Btn {
             .items_center()
             .justify_center()
             .bg(rest)
+            .child(fill)
             .role(Role::Button)
             .aria_label(text.clone())
             .when(enabled, |d| {
-                d.group_hover("btn", |s| s.bg(hover))
-                    .group_active("btn", |s| s.bg(down))
-                    .track_focus(&focus)
+                d.track_focus(&focus)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| set_keyboard(false, cx))
                     // Enter and Space act on key down; gpui also clicks when they are released
                     .on_click(move |e, window, cx| {
@@ -170,6 +170,7 @@ impl RenderOnce for IconButton {
             }
         };
         let click = press.clone();
+        let fill = super::hover_fill(&id, enabled, "icon-btn", c.ctl_hover, c.ctl_press, window, cx);
         div()
             .id(id)
             .group("icon-btn")
@@ -183,10 +184,9 @@ impl RenderOnce for IconButton {
             .justify_center()
             .role(Role::Button)
             .aria_label(label)
+            .child(fill)
             .when(enabled, |d| {
-                d.group_hover("icon-btn", |s| s.bg(c.ctl_hover))
-                    .group_active("icon-btn", |s| s.bg(c.ctl_press))
-                    .track_focus(&focus)
+                d.track_focus(&focus)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| set_keyboard(false, cx))
                     .on_click(move |e, window, cx| {
                         if !e.is_keyboard() {
