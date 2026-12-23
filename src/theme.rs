@@ -1,5 +1,8 @@
-// The colours of the window's theme, light and dark, and the title bar's scheme.
+// The colours of the window's theme, black on white and white on black, and the title bar's scheme.
 use gpui::{rgb, rgba, App, Global, Rgba, Window, WindowAppearance};
+
+/// The corners of the buttons, boxes and lists.
+pub const RADIUS: f32 = 8.;
 
 /// The colours of one scheme. Only what the controls in use draw with.
 #[derive(Clone, Copy)]
@@ -8,7 +11,6 @@ pub struct Colors {
     pub panel_line: Rgba,
     pub edit: Rgba,
     pub edit_line: Rgba,
-    pub edit_base: Rgba, // a text box's bottom border
     pub ctl: Rgba,
     pub ctl_hover: Rgba,
     pub ctl_press: Rgba,
@@ -31,27 +33,26 @@ impl Colors {
     fn of(dark: bool) -> Colors {
         let c = |d: u32, l: u32| rgb(if dark { d } else { l });
         Colors {
-            window: c(0x202020, 0xf0f0f0),
-            panel_line: c(0x3a3a3a, 0xdcdcdc),
-            edit: c(0x2d2d2d, 0xffffff),
-            edit_line: c(0x3f3f3f, 0xc8c8c8),
-            edit_base: c(0x9a9a9a, 0x868686),
-            ctl: c(0x2d2d2d, 0xfdfdfd),
-            ctl_hover: c(0x323232, 0xf6f6f6),
-            ctl_press: c(0x272727, 0xf0f0f0),
-            ctl_line: c(0x3f3f3f, 0xd0d0d0),
-            text: c(0xffffff, 0x1b1b1b),
-            dim: c(0xc5c5c5, 0x5c5c5c),
-            disabled: c(0x7d7d7d, 0xa0a0a0),
+            window: c(0x000000, 0xffffff),
+            panel_line: c(0x2a2a2a, 0xdedede),
+            edit: c(0x000000, 0xffffff),
+            edit_line: c(0x3a3a3a, 0xcfcfcf),
+            ctl: c(0x000000, 0xffffff),
+            ctl_hover: c(0x1a1a1a, 0xf2f2f2),
+            ctl_press: c(0x262626, 0xe6e6e6),
+            ctl_line: c(0x3a3a3a, 0xcfcfcf),
+            text: c(0xffffff, 0x000000),
+            dim: c(0xa6a6a6, 0x5c5c5c),
+            disabled: c(0x666666, 0xa0a0a0),
             warn: c(0xffb340, 0x9a5200),
-            accent: c(0x60cdff, 0x0067c0),
-            accent_hover: c(0x53b9ea, 0x005aa8),
-            accent_press: c(0x47a7d4, 0x004d90),
+            accent: c(0xffffff, 0x000000),
+            accent_hover: c(0xd9d9d9, 0x333333),
+            accent_press: c(0xb8b8b8, 0x4d4d4d),
             on_accent: c(0x000000, 0xffffff),
-            mark: c(0x9a9a9a, 0x6b6b6b),
-            popup: c(0x2c2c2c, 0xfcfcfc),
-            pick: rgba(if dark { 0xffffff14 } else { 0x0000000d }),
-            track: c(0x404040, 0xd6d6d6),
+            mark: c(0x8a8a8a, 0x767676),
+            popup: c(0x0f0f0f, 0xffffff),
+            pick: rgba(if dark { 0xffffff21 } else { 0x00000012 }),
+            track: c(0x333333, 0xdadada),
         }
     }
 }
@@ -95,18 +96,21 @@ pub fn colors(cx: &App) -> Colors {
     Colors::of(cx.global::<Theme>().dark())
 }
 
-/// The title bar's light or dark scheme (Windows). gpui sets it from the system when the window
-/// is made and again when the system's scheme changes, so the caller applies it deferred.
+/// The title bar's light or dark scheme (Windows) and its colour, the window's (Windows 11). gpui sets
+/// the scheme from the system when the window is made and again when the system's scheme changes, so
+/// the caller applies it deferred.
 #[cfg(windows)]
 pub fn apply_caption(window: &Window, cx: &App) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE};
     let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
     let RawWindowHandle::Win32(h) = handle.as_raw() else { return };
     let dark = i32::from(cx.global::<Theme>().dark());
-    // SAFETY: the window's own HWND and a 4-byte BOOL, as DWMWA_USE_IMMERSIVE_DARK_MODE wants.
+    let caption: u32 = if dark != 0 { 0x000000 } else { 0xffffff }; // Colors::window
+    // SAFETY: the window's own HWND, a 4-byte BOOL and a 4-byte COLORREF, as the two attributes want.
     unsafe {
         DwmSetWindowAttribute(h.hwnd.get() as _, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &dark as *const i32 as *const _, 4);
+        DwmSetWindowAttribute(h.hwnd.get() as _, DWMWA_CAPTION_COLOR as u32, &caption as *const u32 as *const _, 4);
     }
 }
 
@@ -120,9 +124,10 @@ mod tests {
     #[test]
     fn the_colours_are_the_theme_ones() {
         let (d, l) = (Colors::of(true), Colors::of(false));
-        assert_eq!(d.window, rgb(0x202020));
-        assert_eq!(l.accent, rgb(0x0067c0));
-        assert_eq!(d.pick, rgba(0xffffff14));
-        assert_eq!(l.pick, rgba(0x0000000d));
+        assert_eq!(d.window, rgb(0x000000));
+        assert_eq!(l.accent, rgb(0x000000));
+        assert_eq!(l.window, d.accent);
+        assert_eq!(d.pick, rgba(0xffffff21));
+        assert_eq!(l.pick, rgba(0x00000012));
     }
 }

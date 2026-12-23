@@ -15,7 +15,7 @@ impl Section {
         Section { title: title.into(), min_height: 0., children: vec![] }
     }
 
-    /// The bordered panel alone.
+    /// The panel alone, with neither header nor border.
     pub fn panel() -> Self {
         Section::new("")
     }
@@ -35,22 +35,24 @@ impl ParentElement for Section {
 impl RenderOnce for Section {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = theme::colors(cx);
+        let framed = !self.title.is_empty();
         div()
             .flex()
             .flex_col()
             .gap(px(3.))
-            .when(!self.title.is_empty(), |d| d.child(div().h(px(16.)).flex().items_center().text_color(c.dim).child(self.title)))
+            .when(framed, |d| d.child(div().h(px(16.)).flex().items_center().text_color(c.dim).child(self.title)))
             .child(
                 div()
                     .relative()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .p(px(10.))
+                    .py(px(10.))
+                    .when(framed, |d| d.px(px(10.)))
                     .when(self.min_height > 0., |d| d.min_h(px(self.min_height)))
                     .children(self.children)
                     // the border is drawn over the padding, like the others: it adds nothing to the size
-                    .child(div().absolute().inset_0().rounded(px(2.)).border_1().border_color(c.panel_line)),
+                    .when(framed, |d| d.child(div().absolute().inset_0().rounded(px(theme::RADIUS)).border_1().border_color(c.panel_line))),
             )
     }
 }

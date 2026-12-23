@@ -1,6 +1,5 @@
-// The single-line text box: Windows 11 style (a darker bottom border, accent while it has the
-// focus). The editing is crate::editor; this draws it, takes the keys and the mouse and
-// speaks to the IME.
+// The single-line text box: an outline (the accent while it has the focus). The editing is
+// crate::editor; this draws it, takes the keys and the mouse and speaks to the IME.
 //
 // The element is derived from the text input of gpui's examples/input.rs.
 // Copyright 2022 - 2025 Zed Industries, Inc. Licensed under the Apache License, Version 2.0
@@ -590,7 +589,7 @@ impl Render for TextBox {
             .flex_1()
             .min_w(px(80.))
             .h(px(30.))
-            .rounded(px(4.))
+            .rounded(px(theme::RADIUS))
             .bg(c.edit)
             .role(Role::TextInput)
             .aria_label(self.label.clone())
@@ -660,16 +659,14 @@ impl Render for TextBox {
                         )
                     }),
             )
-            // the base line: darker, and the accent while the box has the focus
+            // the border: the accent while the box has the focus
             .child(
                 div()
                     .absolute()
-                    .left(px(3.))
-                    .right(px(3.))
-                    .bottom(px(1.))
-                    .h(px(if focused { 2. } else { 1. }))
-                    .bg(if focused { c.accent } else { c.edit_base }),
+                    .inset_0()
+                    .rounded(px(theme::RADIUS))
+                    .border(px(if focused { 2. } else { 1. }))
+                    .border_color(if focused { c.accent } else { c.edit_line }),
             )
-            .child(div().absolute().inset_0().rounded(px(4.)).border_1().border_color(c.edit_line))
     }
 }
