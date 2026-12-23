@@ -268,15 +268,31 @@ impl VideoCodec {
         }
     }
 
-    /// What the presets are called on screen; NVENC's numbers alone say little to most people.
+    /// What the presets are called on screen; numbers alone say little to most people.
     pub fn preset_labels(self) -> Vec<String> {
-        const NVENC_NAMES: [&str; 7] = ["Performance", "Faster", "Fast", "Medium", "Slow", "Slower", "Quality"];
-        let presets = self.presets().iter();
-        if self.nvenc() {
-            presets.zip(NVENC_NAMES).map(|(p, name)| format!("{p} ({name})")).collect()
-        } else {
-            presets.map(|p| p.to_string()).collect()
-        }
+        const NVENC_NAMES: &[&str] = &["Performance", "Faster", "Fast", "Medium", "Slow", "Slower", "Quality"];
+        const SVT_NAMES: &[&str] = &[
+            "Slowest",
+            "Extreme Slow",
+            "Ultra Slow",
+            "Very Slow",
+            "Slower",
+            "Slow",
+            "Medium",
+            "Fast",
+            "Faster",
+            "Very Fast",
+            "Mega Fast",
+            "Ultra Fast",
+            "Extreme Fast",
+            "Fastest",
+        ];
+        let names = match self {
+            VideoCodec::SvtAv1 => SVT_NAMES,
+            _ if self.nvenc() => NVENC_NAMES,
+            _ => return self.presets().iter().map(|p| p.to_string()).collect(),
+        };
+        self.presets().iter().zip(names).map(|(p, name)| format!("{p} ({name})")).collect()
     }
 
     /// The choices an encoder starts with.
@@ -686,7 +702,7 @@ impl Default for Options {
             video_options: VideoCodec::ALL.map(VideoCodec::defaults),
             content: Content::Anime,
             filters: Filters::default(),
-            auto_quality: true,
+            auto_quality: false,
             auto_update: true,
             audio: AudioCodec::Copy,
             bitrate: 160,
@@ -850,6 +866,8 @@ mod tests {
         }
         let nvenc = VideoCodec::NvencAv1.preset_labels();
         assert_eq!((nvenc[0].as_str(), nvenc[6].as_str()), ("P1 (Performance)", "P7 (Quality)"));
+        let svt = VideoCodec::SvtAv1.preset_labels();
+        assert_eq!((svt[0].as_str(), svt[4].as_str(), svt[13].as_str()), ("0 (Slowest)", "4 (Slower)", "13 (Fastest)"));
         assert_eq!(VideoCodec::X265.preset_labels(), VideoCodec::X265.presets());
     }
 

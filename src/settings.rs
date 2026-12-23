@@ -403,7 +403,7 @@ mod tests {
         o.container = Container::Mp4;
         o.out_dir = "D:\\Out dir".into();
         o.content = Content::Grain;
-        o.auto_quality = false;
+        o.auto_quality = true;
         o.auto_update = false;
         o.vo_mut().quality = 17;
         o.vo_mut().preset = 8;
@@ -492,7 +492,7 @@ mod tests {
     fn old_files_keep_their_values_and_get_the_new_defaults() {
         let p = parse("video=x264\nx264.quality=18\nx264.preset=slow\n");
         assert_eq!((p.vo().quality, p.vo().preset), (18, 6));
-        assert_eq!((p.content, p.auto_quality), (Content::Anime, true));
+        assert_eq!((p.content, p.auto_quality), (Content::Anime, false));
         assert_eq!(parse("content=film\nauto_quality=0").content, Content::Film);
         assert!(p.auto_update);
         assert!(!parse("auto_update=0").auto_update);
@@ -520,7 +520,7 @@ mod tests {
             o.opus_extra = "--framesize 40".into();
             o.qaac_extra = "--tvbr=91".into();
             o.container = Container::Mp4;
-            o.auto_quality = false;
+            o.auto_quality = true;
             o.filters = Filters {
                 crop: Crop::Custom,
                 crop_px: [2, 140, 0, 2000],

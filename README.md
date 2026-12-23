@@ -87,7 +87,7 @@ Start the app with `build/app/synmux.exe`, add sources, choose the options, and 
 | Video | Copy | Copy, H.264 (x264), HEVC (x265), AV1 (SVT-AV1); and, when found, H.264, HEVC and AV1 on NVIDIA (NVENC), AMD or Intel graphics |
 | Quality | per encoder | Lower is better; used when Auto quality is off or not possible |
 | Content | Anime | Anime, Film or Grain: the encoder's fine tuning and the range Auto quality searches |
-| Auto quality | on | Encodes short samples and picks the number by VMAF. NVENC also gets an average bitrate cap (3900 kb/s at 1080p) |
+| Auto quality | off | Encodes short samples and picks the number by VMAF. NVENC also gets an average bitrate cap (3900 kb/s at 1080p) |
 | Audio | Copy | Copy, Opus (opusenc), AAC (qaac), FLAC; a source already in the target codec is copied unless its channels, volume or bit depth change |
 | Bitrate | 160 kb/s (AAC: 256 kb/s) | Stereo rate, 96 to 320 kb/s, scaled by channel count, or an approximate one, 128 to 320 kb/s, for AAC in VBR; the rate mode (VBR, constrained VBR, ABR, CBR) depends on the encoder. Each track can have its own format, mode and bitrate |
 | FLAC | Same as source, Normal | Bit depth (same as source or 16-bit) and compression (Fast, Normal, Maximum); also per track |

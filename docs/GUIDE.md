@@ -171,9 +171,9 @@ card and the rest of the job are tested.
 
 ## Auto quality
 
-Short samples are encoded and compared with the source by VMAF; the highest number whose samples
-all stay within 1 point of the source's score against itself is used, or the lowest of the range
-when none does.
+It starts off. When on, short samples are encoded and compared with the source by VMAF; the highest
+number whose samples all stay within 1 point of the source's score against itself is used, or the
+lowest of the range when none does.
 
 | Encoder | Anime | Film | Grain |
 | --- | --- | --- | --- |
