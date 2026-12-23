@@ -72,7 +72,7 @@ pub fn apply_to_all(from: &Job, to: &mut Job) {
 mod tests {
     use super::*;
     use std::time::Instant;
-    use synmux::model::{AudioCodec, Media};
+    use synmux::model::{AudioCodec, AudioPick, Media, RateMode};
 
     fn track(kind: Kind, lang: &str, keep: bool, file: Option<&str>) -> Track {
         Track {
@@ -150,8 +150,9 @@ mod tests {
             ],
             false,
         );
-        from.media.tracks[1].audio = Some((AudioCodec::Opus, 128));
-        from.media.tracks[2].audio = Some((AudioCodec::Aac, 192));
+        let own = |codec, number| AudioPick { codec, rate: Some(RateMode::Cbr), number };
+        from.media.tracks[1].audio = Some(own(AudioCodec::Opus, 128));
+        from.media.tracks[2].audio = Some(own(AudioCodec::Aac, 192));
         let mut to = job(
             vec![
                 track(Kind::Video, "und", false, None),
@@ -164,17 +165,17 @@ mod tests {
             ],
             true,
         );
-        to.media.tracks[1].audio = Some((AudioCodec::Aac, 96));
-        to.media.tracks[4].audio = Some((AudioCodec::Aac, 96));
+        to.media.tracks[1].audio = Some(own(AudioCodec::Aac, 96));
+        to.media.tracks[4].audio = Some(own(AudioCodec::Aac, 96));
         apply_to_all(&from, &mut to);
         let keep: Vec<bool> = to.media.tracks.iter().map(|t| t.keep).collect();
         // video kept; eng audio absent in `from`; first jpn kept, second not, third has no match;
         // the external subtitle is left alone; the own eng subtitle is kept
         assert_eq!(keep, vec![true, false, true, false, false, false, true]);
         // own formats follow the matching track; a track with no match keeps its own
-        let own: Vec<_> = to.media.tracks.iter().map(|t| t.audio).collect();
-        let (opus, aac96) = (Some((AudioCodec::Opus, 128)), Some((AudioCodec::Aac, 96)));
-        assert_eq!(own, vec![None, aac96, opus, Some((AudioCodec::Aac, 192)), aac96, None, None]);
+        let got: Vec<_> = to.media.tracks.iter().map(|t| t.audio).collect();
+        let (opus, aac96) = (Some(own(AudioCodec::Opus, 128)), Some(own(AudioCodec::Aac, 96)));
+        assert_eq!(got, vec![None, aac96, opus, Some(own(AudioCodec::Aac, 192)), aac96, None, None]);
         assert!(!to.keep_chapters && !to.keep_attachments);
     }
 }

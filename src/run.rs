@@ -15,7 +15,7 @@ use crate::encode::{self, EncodedVideo, MuxInput, MuxTrack, Source};
 use crate::engine::{self, Engine};
 use crate::files;
 use crate::filter;
-use crate::model::{AudioCodec, Container, Crop, Filters, Job, Kind, Media, Mode, Options, RateMode, State, Track, VideoCodec, VideoInfo, VideoOptions, Volume};
+use crate::model::{AudioCodec, AudioPick, Container, Crop, Filters, Job, Kind, Media, Mode, Options, RateMode, State, Track, VideoCodec, VideoInfo, VideoOptions, Volume};
 use crate::preview::{self, Picture, Request, Shown};
 use crate::probe::{self, MkAttachment};
 use crate::quality;
@@ -2040,7 +2040,7 @@ impl<'a> Runner<'a> {
             let t = &media.tracks[i];
             act[i] = match t.kind {
                 Kind::Video if enc_video => Act::Video,
-                Kind::Audio if encode::audio_reencodes(&t.codec, t.channels, o.audio_for(t).0, o.stereo, o.volume) => Act::Audio,
+                Kind::Audio if encode::audio_reencodes(&t.codec, t.channels, o.audio_for(t).codec, o.stereo, o.volume) => Act::Audio,
                 _ => Act::Copy,
             };
             if mp4 && act[i] == Act::Copy {
@@ -2095,7 +2095,7 @@ impl<'a> Runner<'a> {
         }
         if kept.iter().any(|&i| act[i] == Act::Audio) {
             for codec in [AudioCodec::Opus, AudioCodec::Aac] {
-                if !kept.iter().any(|&i| act[i] == Act::Audio && o.audio_for(&media.tracks[i]).0 == codec) {
+                if !kept.iter().any(|&i| act[i] == Act::Audio && o.audio_for(&media.tracks[i]).codec == codec) {
                     continue;
                 }
                 let exe = if codec == AudioCodec::Opus { &tl.opusenc } else { &tl.qaac };
@@ -2343,7 +2343,8 @@ impl<'a> Runner<'a> {
                 }
                 Act::Audio => {
                     an += 1;
-                    let (codec, number) = o.audio_for(&t);
+                    let AudioPick { codec, rate, number } = o.audio_for(&t);
+                    let rate = rate.unwrap_or(RateMode::Vbr); // only Opus and AAC use it
                     let ext = encode::audio_ext(codec);
                     let name = format!("a{}.{ext}", an - 1);
                     let dur = if t.duration > 0.0 { t.duration } else { media.duration };
@@ -2373,11 +2374,11 @@ impl<'a> Runner<'a> {
                         let dec = encode::audio_decoder_args(&src, t.index, &af);
                         let kbps = encode::audio_bitrate(number, channels, codec);
                         let (exe, enc) = if codec == AudioCodec::Opus {
-                            (tl.opusenc.clone(), encode::opus_args(o.opus_rate, kbps, &o.opus_extra, &name))
+                            (tl.opusenc.clone(), encode::opus_args(rate, kbps, &o.opus_extra, &name))
                         } else {
                             // a -V level does not scale with the channels
-                            let n = if o.aac_rate == RateMode::Vbr { number } else { kbps };
-                            (tl.qaac.clone(), encode::qaac_args(o.aac_rate, n, &o.qaac_extra, &name))
+                            let n = if rate == RateMode::Vbr { number } else { kbps };
+                            (tl.qaac.clone(), encode::qaac_args(rate, n, &o.qaac_extra, &name))
                         };
                         self.pipeline((&tl.ffmpeg, dec), None, (&exe, enc), &name, dur)?;
                     }

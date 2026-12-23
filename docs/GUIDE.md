@@ -37,7 +37,7 @@ An external file goes to a source by itself when its name is the source's name, 
 followed by `.`, `-`, `_`, a space, `[` or `(`: `Show 01.eng.srt` goes with `Show 01.mkv`, and
 `Show 010.srt` does not. The language comes from the rest of the name, as a code or an English
 word (`en`, `eng`, `English`, `pt-BR`), and can be changed in the list. **Add track** adds one
-by hand.
+by hand; Extract does not have it.
 
 One source in the list is a single job; several are a batch, done one after the other.
 
@@ -70,8 +70,8 @@ out, with a note; add them as files or drop them on the list.
 ## Tracks
 
 The **Tracks** tab shows the selected source. Each track, the chapters and the attachments have
-a checkbox. An audio track can also have its own format and bitrate; without them it follows the
-**Output** tab.
+a checkbox. An audio track can also have its own format, rate mode and bitrate; without them it
+follows the **Output** tab.
 
 **Apply to all** copies these choices to the matching tracks of the other sources. Their external
 files are left alone.
@@ -224,15 +224,15 @@ copied, unless Channels or Volume change its sound. Copy never touches the audio
 | AAC | VBR, Constrained VBR, ABR, CBR | VBR |
 | FLAC | None: 16 and 24-bit sound is kept exactly, anything else becomes 24-bit | |
 
-AAC in VBR keeps a constant quality, so its bitrates are approximate (marked `~`, for stereo) and the
+AAC in VBR keeps a constant quality, so its bitrates are approximate, for stereo, and the
 real one depends on the sound and the channels. They stand for qaac's levels:
 
-| Shown | ~128 | ~144 | ~160 | ~192 | ~224 | ~256 (default) | ~288 | ~320 |
+| Shown | 128 | 144 | 160 | 192 | 224 | 256 (default) | 288 | 320 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | qaac `-V` | 63 | 73 | 82 | 91 | 100 | 109 | 118 | 127 |
 
-Everything else takes a stereo bitrate (96, 128, 160, 192, 256 or 320 kb/s) that scales with the
-channels:
+Everything else takes a bitrate (96, 128, 160, 192, 256 or 320 kb/s). It is the one for stereo, and
+scales with the channels:
 
 | Channels | Factor | At 160 kb/s |
 | --- | --- | --- |
@@ -242,8 +242,7 @@ channels:
 | 5 or 6 | 2.5 | 400 |
 | 7 or 8 | 3.25 | 520 |
 
-In Tracks, a track can have its own format and bitrate. The rate mode belongs to the
-encoder, so all its tracks share it.
+In Tracks, a track can have its own format, rate mode and bitrate.
 
 These are in **More options** and apply to every track that is encoded:
 
