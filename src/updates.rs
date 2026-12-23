@@ -994,6 +994,10 @@ impl Op<'_> {
         let mut c = tools::command(&tools.nvencc);
         c.arg("--check-features");
         let listed = self.ok(c, work, "NVEncC", MIN)?.stdout;
+        // the app's encoder list reads the same lines
+        if !listed.lines().any(|l| l.trim() == "Codec: H.264/AVC") {
+            return Err(Error::Failed("NVEncC does not list its encoders as expected".into()));
+        }
         for (codec, name) in [(VideoCodec::NvencHevc, "Codec: H.265/HEVC"), (VideoCodec::NvencAv1, "Codec: AV1")] {
             let mut section = listed.lines().map(str::trim).skip_while(|l| *l != name);
             if section.next().is_some() {

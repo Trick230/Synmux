@@ -230,9 +230,8 @@ pub trait Steps {
         crate::updates::signed(exe)
     }
 
-    /// Whether the NVIDIA driver's encoder library is there.
     fn nvenc(&self) -> bool {
-        system_dir().join("nvEncodeAPI64.dll").is_file()
+        nvidia_driver()
     }
 }
 
@@ -1244,6 +1243,11 @@ fn quiet_errors() {
 
 #[cfg(not(windows))]
 fn quiet_errors() {}
+
+/// Whether the NVIDIA driver's encoder library is there.
+pub fn nvidia_driver() -> bool {
+    system_dir().join("nvEncodeAPI64.dll").is_file()
+}
 
 #[cfg(windows)]
 pub fn system_dir() -> PathBuf {
