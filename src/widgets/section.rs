@@ -2,16 +2,27 @@ use gpui::{div, prelude::*, px, AnyElement, App, IntoElement, ParentElement, Sha
 
 use crate::theme;
 
-/// A group box: a dim header and a thin bordered panel under it.
+/// A group box: a dim header (none when the title is empty) and a thin bordered panel under it.
 #[derive(IntoElement)]
 pub struct Section {
     title: SharedString,
+    min_height: f32, // of the panel
     children: Vec<AnyElement>,
 }
 
 impl Section {
     pub fn new(title: impl Into<SharedString>) -> Self {
-        Section { title: title.into(), children: vec![] }
+        Section { title: title.into(), min_height: 0., children: vec![] }
+    }
+
+    /// The bordered panel alone.
+    pub fn panel() -> Self {
+        Section::new("")
+    }
+
+    pub fn min_height(mut self, height: f32) -> Self {
+        self.min_height = height;
+        self
     }
 }
 
@@ -28,7 +39,7 @@ impl RenderOnce for Section {
             .flex()
             .flex_col()
             .gap(px(3.))
-            .child(div().h(px(16.)).flex().items_center().text_color(c.dim).child(self.title))
+            .when(!self.title.is_empty(), |d| d.child(div().h(px(16.)).flex().items_center().text_color(c.dim).child(self.title)))
             .child(
                 div()
                     .relative()
@@ -36,6 +47,7 @@ impl RenderOnce for Section {
                     .flex_col()
                     .gap(px(6.))
                     .p(px(10.))
+                    .when(self.min_height > 0., |d| d.min_h(px(self.min_height)))
                     .children(self.children)
                     // the border is drawn over the padding, like the others: it adds nothing to the size
                     .child(div().absolute().inset_0().rounded(px(2.)).border_1().border_color(c.panel_line)),

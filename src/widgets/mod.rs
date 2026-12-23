@@ -6,6 +6,7 @@ mod radios;
 mod scroll;
 mod section;
 mod stepper;
+mod tabs;
 mod textbox;
 
 pub use button::{Btn, IconButton};
@@ -15,6 +16,7 @@ pub use radios::Radios;
 pub use scroll::ScrollView;
 pub use section::Section;
 pub use stepper::Stepper;
+pub use tabs::Tabs;
 pub use textbox::{bind_keys, TextBox, TextBoxEvent};
 
 use gpui::{App, Global};

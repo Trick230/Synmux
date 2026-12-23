@@ -1,5 +1,5 @@
 // The texts the list and the track boxes show, made from the model: no GUI code in here.
-use synmux::model::{Kind, Media, State, Track};
+use synmux::model::{Aa, AudioCodec, Container, Crop, Deband, Deint, Denoise, Filters, Kind, Media, Mode, Options, State, Track, VideoCodec};
 
 /// 3:12 or 1:03:12.
 pub fn clock(seconds: u64) -> String {
@@ -160,6 +160,47 @@ pub fn status(state: &State) -> String {
     }
 }
 
+/// The filters in use, in the rows' order. A script takes the place of those from denoise on.
+pub fn in_use(f: &Filters) -> Vec<&'static str> {
+    let rows = f.script.is_none();
+    [
+        (f.crop != Crop::Off, "Crop"),
+        (f.deint != Deint::Auto, "Deinterlace"),
+        (rows && f.denoise != Denoise::Off, "Denoise"),
+        (rows && f.dehalo, "Dehalo"),
+        (rows && f.aa != Aa::Off, "Anti-aliasing"),
+        (rows && f.height > 0, "Resize"),
+        (rows && f.deband != Deband::Off, "Deband"),
+        (rows && f.grain, "Grain"),
+        (!rows, "Script"),
+    ]
+    .into_iter()
+    .filter_map(|(on, name)| on.then_some(name))
+    .collect()
+}
+
+/// The footer's line when there are sources and nothing else to say: what Start would do.
+pub fn ready(files: usize, o: &Options, own_audio: bool) -> String {
+    let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    let files = count(files, "file");
+    if o.mode == Mode::Extract {
+        return format!("{files} · the chosen tracks are extracted");
+    }
+    if o.video == VideoCodec::Copy && o.audio == AudioCodec::Copy && !own_audio {
+        return format!("{files} · Copies the tracks without re-encoding");
+    }
+    let container = if o.container == Container::Mp4 { "MP4" } else { "MKV" };
+    let mut s = format!("{files} · {}, {}, {container}", o.video.label(), o.audio.label());
+    let filters = in_use(&o.filters).len();
+    if filters > 0 && o.video != VideoCodec::Copy {
+        s.push_str(&format!(" · {}", count(filters, "filter")));
+    }
+    if own_audio && o.audio == AudioCodec::Copy {
+        s.push_str(" · some audio re-encoded");
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,6 +278,33 @@ mod tests {
         ];
         let m = Media { path: PathBuf::from("a.mkv"), matroska: true, duration: 1441.2, start: 0., tracks, attachments: 0, chapters: 0 };
         assert_eq!(summary(&m), "HEVC 1920x1080 23.976 HDR10 · 2 audio · 1 subtitle · 24:01");
+    }
+
+    #[test]
+    fn a_script_takes_the_place_of_the_filters_from_denoise_on() {
+        let mut f = Filters::default();
+        assert!(in_use(&f).is_empty());
+        f.deint = Deint::Off;
+        f.denoise = Denoise::Dfttest;
+        f.grain = true;
+        assert_eq!(in_use(&f), ["Deinterlace", "Denoise", "Grain"]);
+        f.script = Some(PathBuf::from("a.vpy"));
+        assert_eq!(in_use(&f), ["Deinterlace", "Script"]);
+    }
+
+    #[test]
+    fn the_footer_says_what_start_would_do() {
+        let mut o = Options::default();
+        o.filters.grain = true;
+        assert_eq!(ready(1, &o, false), "1 file · Copies the tracks without re-encoding");
+        assert_eq!(ready(2, &o, true), "2 files · Copy, Copy, MKV · some audio re-encoded");
+        o.video = VideoCodec::X265;
+        o.container = Container::Mp4;
+        assert_eq!(ready(2, &o, false), "2 files · HEVC (x265), Copy, MP4 · 1 filter");
+        o.filters.dehalo = true;
+        assert_eq!(ready(1, &o, false), "1 file · HEVC (x265), Copy, MP4 · 2 filters");
+        o.mode = Mode::Extract;
+        assert_eq!(ready(3, &o, false), "3 files · the chosen tracks are extracted");
     }
 
     #[test]

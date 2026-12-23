@@ -107,6 +107,13 @@ impl Filters {
         self.live.as_ref().map(|l| l.op)
     }
 
+    /// The live operation's stage, with its percentage (going back has none).
+    pub fn progress(&self) -> Option<String> {
+        let op = self.op()?;
+        let (stage, percent) = &self.shown;
+        Some(if matches!(op, Op::GoBack | Op::Back(..)) { stage.clone() } else { format!("{stage} \u{00b7} {percent}%") })
+    }
+
     /// An operation asked for by a click is running: Start waits for it.
     pub fn clicked(&self) -> bool {
         self.op().is_some_and(|op| !matches!(op, Op::Check | Op::Tools(Kind::Check)))
@@ -324,6 +331,9 @@ impl MainWindow {
         if !cfg!(windows) || self.running || self.filters.live.is_some() {
             return;
         }
+        if !matches!(op, Op::Check | Op::Tools(Kind::Check)) {
+            self.message.clear(); // the footer has the progress to show
+        }
         let control = Control::new();
         let finished = Arc::new(AtomicBool::new(false));
         let handle = RunHandle { control: control.clone(), finished: finished.clone() };
@@ -401,6 +411,11 @@ impl MainWindow {
         }
         if let Some((_, now)) = end {
             self.filters.installed = now;
+        }
+        // off the settings page a failure would go unseen
+        let said = if op.tools() { &self.filters.tools_note } else { &self.filters.note };
+        if let Some((text, true)) = said.as_ref().filter(|_| !self.settings) {
+            self.message = text.clone();
         }
         if op == Op::Check && !cancelled {
             self.auto_check_tools(cx);

@@ -16,9 +16,9 @@ use crate::run::{self, Control};
 use crate::tools::{self, Tools};
 use crate::updates;
 
-const NO_ENGINE: &str = "This script needs the filter engine (Filters > Install)";
-const OLD_FFMPEG: &str = "This script needs a newer FFmpeg (Tools > Update)";
-const NO_AVISYNTH: &str = "This script needs AviSynth+ (Tools > Install)";
+const NO_ENGINE: &str = "This script needs the filter engine (Settings > Install)";
+const OLD_FFMPEG: &str = "This script needs a newer FFmpeg (Settings > Update)";
+const NO_AVISYNTH: &str = "This script needs AviSynth+ (Settings > Install)";
 pub(crate) const SHARED: &str = "AviSynth scripts need an FFmpeg that is one file, without DLLs beside it";
 pub(crate) const CHANGED: &str = "The script changed since it was added: add it again";
 
