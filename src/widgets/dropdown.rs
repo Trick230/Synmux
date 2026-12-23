@@ -334,7 +334,7 @@ impl RenderOnce for Dropdown {
                             click(i, window, cx);
                         }
                     })
-                    .child(text.clone())
+                    .child(div().flex_1().min_w(px(0.)).pr(px(8.)).overflow_hidden().text_ellipsis().child(text.clone()))
             });
             let list = div()
                 .id(ElementId::from(SharedString::from(format!("{id}-list"))))

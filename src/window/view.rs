@@ -3,7 +3,7 @@ use std::path::Path;
 
 use gpui::{
     canvas, div, point, prelude::*, px, relative, App, Context, Div, ElementId, Entity, ExternalPaths, IntoElement, KeyDownEvent, LineCap, LineJoin, MouseButton,
-    PathBuilder, PathStyle, Render, Rgba, Role, SharedString, StrokeOptions, Window,
+    PathBuilder, PathStyle, Render, Rgba, Role, SharedString, StrokeOptions, TextRun, Window,
 };
 use synmux::engine;
 use synmux::updates::{Kind as Updates, Status, Target, Tool};
@@ -13,7 +13,9 @@ use synmux::model::{
 };
 
 use super::filters::{status_text, summary, Op};
-use super::{text, Dialog, MainWindow, Pane, Tab, TabPrev};
+use super::{text, Dialog, MainWindow, Pane, ProfileRow, Tab, TabPrev};
+use crate::profiles;
+use crate::settings;
 use crate::theme::{self, Colors};
 use crate::widgets::{self, Btn, CheckBox, Dropdown, IconButton, Radios, ScrollView, Section, Stepper, Tabs};
 
@@ -24,6 +26,34 @@ const LANGS: [&str; 9] = ["und", "eng", "por", "pt-BR", "jpn", "spa", "fre", "ge
 
 const LEAD: f32 = 64.; // the width of a row's caption
 const FILTER_LEAD: f32 = 84.; // the same in the filters' rows
+/// The room for the text in the profiles' menu: its width less the padding, the gap and the arrow.
+const CAPTION: f32 = 126.;
+
+/// What an item of the profiles' menu does; it goes with the name, as the list may be read again.
+#[derive(Clone, Copy)]
+enum ProfileAct {
+    Choose,
+    SaveAs,
+    Update,
+    Delete,
+}
+
+/// The menu's caption: the name, cut so that " (changed)" always fits after it.
+fn profile_caption(name: &str, changed: bool, window: &Window) -> SharedString {
+    let tail = if changed { " (changed)" } else { "" };
+    let style = window.text_style();
+    let width = |s: &str| {
+        let run = TextRun { len: s.len(), font: style.font(), color: style.color, background_color: None, underline: None, strikethrough: None };
+        window.text_system().shape_line(SharedString::from(s.to_string()), px(13.), &[run], None).width
+    };
+    let short: String = name.chars().take(60).collect();
+    let mut full = if short.len() < name.len() { format!("{}\u{2026}{tail}", short.trim_end()) } else { format!("{name}{tail}") };
+    let mut cut = short.chars();
+    while width(&full) > px(CAPTION) && cut.next_back().is_some() {
+        full = format!("{}\u{2026}{tail}", cut.as_str().trim_end());
+    }
+    full.into()
+}
 
 /// A handler for a button: runs on the window and repaints it.
 fn act(this: &Me, f: impl Fn(&mut MainWindow, &mut Window, &mut Context<MainWindow>) + 'static) -> impl Fn(&mut Window, &mut App) + 'static {
@@ -602,6 +632,74 @@ impl MainWindow {
         panel
     }
 
+    /// The menu of the named profiles, in the top row.
+    fn profile_menu(&self, window: &Window, this: &Me) -> Dropdown {
+        // the chosen one and whether the options no longer match it
+        let chosen = self.profile.as_deref().map(|name| {
+            let listed = self.profiles.get(name);
+            let changed = !listed.is_some_and(|(_, text)| settings::matches_profile(text, &self.options));
+            (listed.map_or(name, |(n, _)| n), changed)
+        });
+        let mut acts: Vec<(ProfileAct, String)> = self.profiles.names().into_iter().map(|n| (ProfileAct::Choose, n.to_string())).collect();
+        let mut items: Vec<SharedString> = acts.iter().map(|(_, n)| n.clone().into()).collect();
+        let mut add = |act: ProfileAct, name: &str, text: &'static str| {
+            acts.push((act, name.to_string()));
+            items.push(text.into());
+        };
+        add(ProfileAct::SaveAs, "", "Save as new...");
+        if let Some((name, changed)) = chosen {
+            if changed {
+                add(ProfileAct::Update, name, "Update");
+            }
+            add(ProfileAct::Delete, name, "Delete...");
+        }
+        let caption = chosen.map_or_else(|| "Profiles".into(), |(name, changed)| profile_caption(name, changed, window));
+        let on = !self.running && !self.filters.script_saving && !self.browsing && self.profiles_path.is_some();
+        Dropdown::menu("profile", caption, items).width(160.).enabled(on).on_select(act1(this, move |t, i: usize, w, cx| {
+            let (act, name) = &acts[i];
+            match act {
+                ProfileAct::Choose => t.choose_profile(name, w, cx),
+                ProfileAct::SaveAs => t.ask_profile_name(w, cx),
+                ProfileAct::Update => t.update_profile(name),
+                ProfileAct::Delete => t.ask_delete_profile(name.clone(), w, cx),
+            }
+        }))
+    }
+
+    /// The row under the top row that names a profile to save, or asks before one is deleted.
+    fn profile_ask(&self, c: Colors, this: &Me, cx: &mut Context<Self>) -> Option<Div> {
+        let row = div().flex().flex_row().items_center().gap(px(8.));
+        let cancel = Btn::new("profile-cancel", "Cancel").on_click(act(this, |t, w, cx| t.close_profile_row(w, cx)));
+        let error = self.profile_error.clone().map(|e| div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(c.warn).child(e));
+        Some(match self.profile_row.as_ref()? {
+            ProfileRow::Save => {
+                self.name_box.update(cx, |t, _| t.configure("Profile name".into(), "Profile name".into(), true));
+                let typed = self.name_box.read(cx).text().to_string();
+                let name = profiles::valid_name(&typed);
+                let known = name.is_some_and(|n| self.profiles.get(n).is_some());
+                row.child(self.name_box.clone())
+                    .children(error)
+                    .child(
+                        Btn::new("profile-save", if known { "Replace" } else { "Save" })
+                            .enabled(name.is_some())
+                            .on_click(act(this, |t, w, cx| t.save_profile(w, cx))),
+                    )
+                    .child(cancel)
+                    // only the box lets Enter through: the buttons keep theirs
+                    .on_key_down(cx.listener(|t, e: &KeyDownEvent, window, cx| {
+                        if e.keystroke.key == "enter" && !e.is_held {
+                            t.save_profile(window, cx);
+                        }
+                    }))
+            }
+            ProfileRow::Delete(name) => row
+                .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("Delete {name}?")))
+                .children(error)
+                .child(Btn::new("profile-delete", "Delete").on_click(act(this, |t, w, cx| t.delete_profile(w, cx))))
+                .child(cancel.focus(&self.delete_cancel)),
+        })
+    }
+
     /// What is written and where.
     fn output_tab(&self, mut panel: Section, own_codecs: &[AudioCodec], c: Colors, this: &Me, cx: &mut Context<Self>) -> Section {
         let o = &self.options;
@@ -1091,9 +1189,15 @@ impl Render for MainWindow {
                 .child(
                     Radios::new("mode", "Mode", "Convert", "Extract", i32::from(o.mode == Mode::Extract))
                         .enabled(!running)
-                        .on_change(act1(&this, |t, i: i32, _, _| t.options.mode = if i == 0 { Mode::Convert } else { Mode::Extract })),
+                        .on_change(act1(&this, |t, i: i32, _, _| {
+                            t.options.mode = if i == 0 { Mode::Convert } else { Mode::Extract };
+                            if i != 0 {
+                                t.profile_row = None;
+                            }
+                        })),
                 )
                 .child(div().flex_1())
+                .when(o.mode == Mode::Convert, |d| d.child(self.profile_menu(window, &this)))
                 .child(Dropdown::menu("add", "Add", vec!["Files...".into(), "Folder...".into()]).width(90.).on_select(act1(
                     &this,
                     |t, i: usize, w, cx| t.browse(if i == 0 { Dialog::Files } else { Dialog::Folder }, w, cx),
@@ -1188,6 +1292,8 @@ impl Render for MainWindow {
             (top, middle)
         };
 
+        let profile_row = if self.settings { None } else { self.profile_ask(c, &this, cx) };
+
         // ---- the footer
         let last_output = self.last_output();
         let missing = || {
@@ -1195,7 +1301,9 @@ impl Render for MainWindow {
             let hint = if cfg!(windows) && self.missing.iter().any(|m| !m.starts_with("opusenc")) { " (see Settings)" } else { "" };
             (format!("Missing tools: {}{hint}", self.missing.join(", ")), true)
         };
-        let (status, warn) = if self.blocked {
+        let (status, warn) = if profiles::is_error(&self.message) {
+            (self.message.clone(), true)
+        } else if self.blocked {
             missing()
         } else if !self.message.is_empty() {
             (self.message.clone(), true)
@@ -1207,6 +1315,8 @@ impl Render for MainWindow {
                 s.push_str(&format!(" \u{00b7} {} failed", snap.failed));
             }
             (s, false)
+        } else if let Some(off) = &self.profiles_off {
+            (off.clone(), true)
         } else if good > 0 {
             (text::ready(good, o, !snap.own_codecs.is_empty()), false)
         } else if sources == 0 && !self.missing.is_empty() {
@@ -1260,10 +1370,13 @@ impl Render for MainWindow {
                 widgets::set_keyboard(true, cx);
                 window.focus_prev(cx);
             }))
-            // Esc leaves the settings page (an open dropdown keeps it to itself)
+            // Esc leaves the settings page or closes the profiles' row (an open dropdown keeps it to itself)
             .on_key_down(cx.listener(|t, e: &KeyDownEvent, window, cx| {
                 if t.settings && e.keystroke.key == "escape" {
                     t.show_settings(false, window, cx);
+                } else if t.profile_row.is_some() && e.keystroke.key == "escape" {
+                    t.close_profile_row(window, cx);
+                    cx.notify();
                 }
             }))
             // the whole window takes files and folders
@@ -1277,6 +1390,7 @@ impl Render for MainWindow {
             .text_color(c.text)
             .text_size(px(13.))
             .child(top)
+            .children(profile_row)
             // what is between the top row and the footer scrolls when the window is too low for it
             .child(middle)
             .child(footer)

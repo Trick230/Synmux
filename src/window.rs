@@ -3,11 +3,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    actions, px, size, App, AppContext, Bounds, Context, Entity, FocusHandle, KeyBinding, Subscription, Task, TitlebarOptions, Window,
-    WindowBounds, WindowHandle, WindowOptions,
+    actions, px, size, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, KeyBinding, Subscription, Task, TitlebarOptions,
+    Window, WindowBounds, WindowHandle, WindowOptions,
 };
 use gpui_platform::application;
 use synmux::files;
@@ -16,6 +16,7 @@ use synmux::probe;
 use synmux::run::{self, Control, NO_ENGINE};
 use synmux::tools::Tools;
 
+use crate::profiles::{self, Profiles};
 use crate::queue;
 use crate::settings;
 use crate::theme::{self, Theme};
@@ -96,6 +97,13 @@ enum Pane {
     Filters,
 }
 
+/// The row under the top row, about the profiles.
+#[derive(Clone)]
+enum ProfileRow {
+    Save,
+    Delete(String),
+}
+
 struct MainWindow {
     tools: Tools,
     missing: Vec<String>,
@@ -132,6 +140,15 @@ struct MainWindow {
     extra_box: Entity<TextBox>,
     opus_box: Entity<TextBox>,
     qaac_box: Entity<TextBox>,
+    profiles: Profiles,
+    profiles_path: Option<PathBuf>, // none: profiles are off
+    profile: Option<String>,        // the chosen one's name
+    profile_row: Option<ProfileRow>,
+    profile_error: Option<String>, // why the row's change was not written
+    profile_refused: Option<Instant>, // when a save last found the name taken
+    profiles_off: Option<String>,     // why the profiles could not be read
+    name_box: Entity<TextBox>,
+    delete_cancel: FocusHandle,
     _appearance: Subscription,
     _focus_lost: Subscription,
     _boxes: Vec<Subscription>,
@@ -176,6 +193,7 @@ impl MainWindow {
         opus_box.update(cx, |t, cx| t.set_text(&options.opus_extra, window, cx));
         let qaac_box = cx.new(|cx| TextBox::new(window, cx));
         qaac_box.update(cx, |t, cx| t.set_text(&options.qaac_extra, window, cx));
+        let name_box = cx.new(|cx| TextBox::new(window, cx));
         let _boxes = vec![
             cx.subscribe_in(&out_box, window, |this, b, ev: &TextBoxEvent, _, cx| {
                 if matches!(ev, TextBoxEvent::Changed) {
@@ -201,10 +219,32 @@ impl MainWindow {
                     cx.notify();
                 }
             }),
+            cx.subscribe_in(&name_box, window, |this, _, ev: &TextBoxEvent, _, cx| {
+                if matches!(ev, TextBoxEvent::Changed) {
+                    this.profile_error = None;
+                    cx.notify();
+                }
+            }),
         ];
         // a focused button that goes away (its row turned into a progress line) would leave the keys with nobody
         let _focus_lost = cx.on_focus_lost(window, |t, window, cx| window.focus(&t.focus, cx));
         let filters = Filters::new(&tools, engine_slot);
+        let (mut profiles_path, mut profiles_off) = (settings::profiles_path(), None);
+        let profiles = match profiles_path.as_deref().map(Profiles::load) {
+            Some(Ok(p)) => p,
+            Some(Err(e)) => {
+                profiles_off = Some(format!("Profiles are off: {e}"));
+                profiles_path = None;
+                Profiles::default()
+            }
+            None => Profiles::default(),
+        };
+        // the one that gives the saved options is shown as chosen
+        let profile = profiles
+            .names()
+            .into_iter()
+            .find(|n| profiles.get(n).is_some_and(|(_, text)| settings::matches_profile(text, &options)))
+            .map(String::from);
         let mut this = MainWindow {
             filters,
             tab: Pane::Output,
@@ -240,6 +280,15 @@ impl MainWindow {
             extra_box,
             opus_box,
             qaac_box,
+            profiles,
+            profiles_path,
+            profile,
+            profile_row: None,
+            profile_error: None,
+            profile_refused: None,
+            profiles_off,
+            name_box,
+            delete_cancel: cx.focus_handle().tab_stop(true),
             _appearance,
             _focus_lost,
             _boxes,
@@ -507,6 +556,7 @@ impl MainWindow {
     /// To the settings page or back. The window takes the focus, as what had it is gone.
     fn show_settings(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.settings = on;
+        self.profile_row = None;
         if on {
             self.read_tools(cx);
         } else {
@@ -514,6 +564,93 @@ impl MainWindow {
         }
         window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    // ---- the profiles
+
+    fn choose_profile(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((name, text)) = self.profiles.get(name).map(|(n, t)| (n.to_string(), t.to_string())) else { return };
+        self.filters.script_error = None;
+        self.forget_script_gone();
+        self.options = settings::apply_profile(&text, &self.options);
+        self.sync_extra(window, cx);
+        let (opus, qaac) = (self.options.opus_extra.clone(), self.options.qaac_extra.clone());
+        self.opus_box.update(cx, |t, cx| t.set_text(&opus, window, cx));
+        self.qaac_box.update(cx, |t, cx| t.set_text(&qaac, window, cx));
+        self.check_script(cx);
+        self.save();
+        self.profile = Some(name);
+        self.profile_row = None;
+    }
+
+    /// Opens the row that saves the options as a new profile, on an empty name.
+    fn ask_profile_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.profile_row = Some(ProfileRow::Save);
+        self.profile_error = None;
+        self.name_box.update(cx, |t, cx| t.set_text("", window, cx));
+        let focus = self.name_box.focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
+    fn ask_delete_profile(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.profile_row = Some(ProfileRow::Delete(name));
+        self.profile_error = None;
+        window.focus(&self.delete_cancel, cx);
+    }
+
+    fn close_profile_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.profile_row = None;
+        window.focus(&self.focus, cx);
+    }
+
+    /// The row's Save or Replace, when the name can be one.
+    fn save_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.profile_row, Some(ProfileRow::Save)) {
+            return;
+        }
+        if self.profile_refused.is_some_and(|at| at.elapsed() < Duration::from_millis(500)) {
+            return;
+        }
+        let Some(path) = self.profiles_path.clone() else { return };
+        let typed = self.name_box.read(cx).text().to_string();
+        let Some(name) = profiles::valid_name(&typed) else { return };
+        match self.profiles.save(&path, name, &settings::render_profile(&self.options)) {
+            Ok(true) => {
+                self.profile = Some(name.to_string());
+                self.close_profile_row(window, cx);
+            }
+            // it turned up in the file: the list has it now and the button says Replace
+            Ok(false) => {
+                self.profile_error = Some(format!("{name} already exists"));
+                self.profile_refused = Some(Instant::now());
+            }
+            Err(e) => self.profile_error = Some(e),
+        }
+        cx.notify();
+    }
+
+    fn update_profile(&mut self, name: &str) {
+        let Some(path) = &self.profiles_path else { return };
+        match self.profiles.update(path, name, &settings::render_profile(&self.options)) {
+            Ok(()) if profiles::is_error(&self.message) => self.message.clear(),
+            Ok(()) => {}
+            Err(e) => self.message = e,
+        }
+    }
+
+    /// The options on screen stay as they are.
+    fn delete_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ProfileRow::Delete(name)) = self.profile_row.clone() else { return };
+        let Some(path) = &self.profiles_path else { return };
+        match self.profiles.delete(path, &name) {
+            Ok(()) => {
+                if self.profile.as_deref().is_some_and(|p| p.to_lowercase() == name.to_lowercase()) {
+                    self.profile = None;
+                }
+                self.close_profile_row(window, cx);
+            }
+            Err(e) => self.profile_error = Some(e),
+        }
     }
 
     // ---- the list
@@ -638,6 +775,7 @@ impl MainWindow {
         if !self.can_start() {
             return;
         }
+        self.profile_row = None;
         let o = &self.options;
         if o.mode == Mode::Convert && o.video != VideoCodec::Copy && o.filters.needs_engine() && self.filters.installed.is_none() {
             self.message = NO_ENGINE.into();

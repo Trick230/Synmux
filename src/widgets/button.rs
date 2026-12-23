@@ -30,11 +30,12 @@ pub struct Btn {
     solid: bool,
     on_click: Option<OnClick>,
     min_width: Option<f32>,
+    focus: Option<gpui::FocusHandle>,
 }
 
 impl Btn {
     pub fn new(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Self {
-        Btn { id: id.into(), text: text.into(), enabled: true, solid: true, on_click: None, min_width: None }
+        Btn { id: id.into(), text: text.into(), enabled: true, solid: true, on_click: None, min_width: None, focus: None }
     }
 
     pub fn min_width(mut self, width: f32) -> Self {
@@ -44,6 +45,12 @@ impl Btn {
 
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
+        self
+    }
+
+    /// The owner's handle, to give the button the focus.
+    pub fn focus(mut self, focus: &gpui::FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
         self
     }
 
@@ -61,8 +68,8 @@ impl Btn {
 impl RenderOnce for Btn {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = theme::colors(cx);
-        let Btn { id, text, enabled, solid, on_click, min_width } = self;
-        let focus = focus_of(&id, None, enabled, window, cx);
+        let Btn { id, text, enabled, solid, on_click, min_width, focus } = self;
+        let focus = focus_of(&id, focus, enabled, window, cx);
         let ring = enabled && focus.is_focused(window) && super::keyboard(cx);
         let press = move |window: &mut Window, cx: &mut App| {
             if let Some(f) = &on_click {
