@@ -199,7 +199,7 @@ copied, unless Channels or Volume change its sound. Copy never touches the audio
 | Format | Rate modes | Default |
 | --- | --- | --- |
 | Opus | VBR, Constrained VBR, CBR | VBR |
-| AAC | VBR, Constrained VBR, ABR, CBR | Constrained VBR |
+| AAC | VBR, Constrained VBR, ABR, CBR | VBR |
 | FLAC | None: 16 and 24-bit sound is kept exactly, anything else becomes 24-bit | |
 
 AAC in VBR takes a quality level, V63 to V127 (V109 by default), and the size depends on the sound.
