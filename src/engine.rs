@@ -53,7 +53,7 @@ const API: &str = "https://www.python.org/api/v2/downloads";
 /// Raise it when the self-test changes: a lock that failed the old one is tried again.
 const SELFTEST_REV: u32 = 1;
 const MARKER: &str = "synmux-engine.txt";
-const PASSED: &str = "passed";
+pub(crate) const PASSED: &str = "passed";
 const RESULT: &str = "SYNMUX-RESULT ";
 pub(crate) const DAY: u64 = 24 * 3600;
 pub(crate) const FREE_NEEDED: u64 = 3 << 30;
@@ -180,6 +180,16 @@ impl std::fmt::Display for Error {
         match self {
             Error::Cancelled => f.write_str("Cancelled"),
             Error::Failed(m) => f.write_str(m),
+        }
+    }
+}
+
+impl Error {
+    /// With the address that failed and a hint.
+    pub(crate) fn download(self, url: &str) -> Error {
+        match self {
+            Error::Failed(m) => Error::Failed(format!("{m}\n{url}\nBehind a proxy, set HTTPS_PROXY.")),
+            e => e,
         }
     }
 }
@@ -796,12 +806,7 @@ impl Op<'_> {
     fn download(&self, url: &str, to: &Path, timeout: Duration) -> Result<(), Error> {
         let mut c = curl(&self.tmp, to, timeout);
         c.arg(url);
-        self.ok(c, "Download", timeout)
-            .map(drop)
-            .map_err(|e| match e {
-                Error::Failed(m) => Error::Failed(format!("{m}\n{url}\nBehind a proxy, set HTTPS_PROXY.")),
-                e => e,
-            })
+        self.ok(c, "Download", timeout).map(drop).map_err(|e| e.download(url))
     }
 
     fn read(&self, url: &str, name: &str) -> Result<String, Error> {
