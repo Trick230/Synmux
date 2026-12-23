@@ -508,7 +508,7 @@ Covered: FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC, qaac, and AviSynth+ an
 placed it.
 
 Sources: FFmpeg from [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) releases, x264 and x265
-from Patman86's builds, SVT-AV1 from 5fish, NVEncC from rigaya, qaac from nu774, and
+from Patman86's clang builds, SVT-AV1 from 5fish, NVEncC from rigaya, qaac from nu774, and
 AviSynth+ and BestSource from their projects, all on GitHub.
 MKVToolNix comes from [mkvtoolnix.download](https://mkvtoolnix.download).
 
