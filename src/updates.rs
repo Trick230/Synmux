@@ -1,5 +1,6 @@
 // Updates of the command-line tools, in each tool's folder: each version is a new folder, used only after its
-// sha256 matched and it passed its self-test. The files put in the tools folder by hand are never touched.
+// sha256 matched (opusenc has none published) and it passed its self-test. The files put in the tools folder by
+// hand are never touched.
 // Windows only.
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,6 +27,8 @@ const LIST_MAX: u64 = 20_000_000;
 const MKV_MAX: u64 = 100_000_000;
 const ASSET_MAX: u64 = 1_000_000_000;
 const MKV_URL: &str = "https://mkvtoolnix.download/windows/releases/";
+const OPUS_MAX: u64 = 30_000_000;
+const RAREWARES: &str = "https://www.rarewares.org/";
 const DOWNLOAD_TIME: Duration = Duration::from_secs(30 * 60);
 const UNPACK_TIME: Duration = Duration::from_secs(10 * 60);
 const TEST_TIME: Duration = Duration::from_secs(5 * 60);
@@ -60,6 +63,7 @@ pub enum Tool {
     Vceencc,
     Qsvencc,
     Qaac,
+    Opus,
     Avisynth,
     Bestsource,
 }
@@ -67,7 +71,7 @@ pub enum Tool {
 struct Spec {
     name: &'static str,
     dir: &'static str,
-    /// on GitHub; "" for MKVToolNix, which has its own site
+    /// on GitHub; "" for MKVToolNix and opusenc, which have their own sites
     repo: &'static str,
     per_page: u32,
     /// what tar takes out of the archive
@@ -79,7 +83,7 @@ struct Spec {
     gap: u64,
 }
 
-const SPECS: [Spec; 11] = [
+const SPECS: [Spec; 12] = [
     Spec {
         name: "FFmpeg",
         dir: "ffmpeg",
@@ -172,6 +176,17 @@ const SPECS: [Spec; 11] = [
         gap: 7,
     },
     Spec {
+        name: "opusenc",
+        dir: "opus",
+        repo: "",
+        per_page: 0,
+        tar: &["opusenc.exe"],
+        probe: "--version",
+        // the version is its libopus's
+        prefix: "",
+        gap: 7,
+    },
+    Spec {
         name: "AviSynth+",
         dir: "avisynth",
         repo: "AviSynth/AviSynthPlus",
@@ -195,7 +210,7 @@ const SPECS: [Spec; 11] = [
 ];
 
 impl Tool {
-    pub const ALL: [Tool; 11] = [
+    pub const ALL: [Tool; 12] = [
         Tool::Ffmpeg,
         Tool::Mkvtoolnix,
         Tool::X264,
@@ -205,6 +220,7 @@ impl Tool {
         Tool::Vceencc,
         Tool::Qsvencc,
         Tool::Qaac,
+        Tool::Opus,
         Tool::Avisynth,
         Tool::Bestsource,
     ];
@@ -247,6 +263,7 @@ impl Tool {
             Tool::Vceencc => vec![&mut tools.vceencc],
             Tool::Qsvencc => vec![&mut tools.qsvencc],
             Tool::Qaac => vec![&mut tools.qaac],
+            Tool::Opus => vec![&mut tools.opusenc],
             Tool::Avisynth => vec![&mut tools.avisynth],
             Tool::Bestsource => vec![&mut tools.bestsource],
         }
@@ -362,10 +379,12 @@ struct State {
     current_sha256: String,
     original_stamp: String,
     original_version: String,
-    /// The last check the source answered, the newest usable version it found and that one's hash.
+    /// The last check the source answered, the newest usable version it found and that one's `Candidate::sha256`.
     asked: u64,
     latest: String,
     latest_sha256: String,
+    /// When `latest_sha256` last changed.
+    seen: u64,
 }
 
 impl State {
@@ -384,12 +403,13 @@ impl State {
             asked: n("asked"),
             latest: s("latest"),
             latest_sha256: s("latest_sha256"),
+            seen: n("seen"),
         }
     }
 
     fn text(&self) -> String {
         format!(
-            "current={}\nchecked={}\nretry_after={}\nskip={}\ncurrent_sha256={}\noriginal_stamp={}\noriginal_version={}\nasked={}\nlatest={}\nlatest_sha256={}\n",
+            "current={}\nchecked={}\nretry_after={}\nskip={}\ncurrent_sha256={}\noriginal_stamp={}\noriginal_version={}\nasked={}\nlatest={}\nlatest_sha256={}\nseen={}\n",
             self.current,
             self.checked,
             self.retry_after,
@@ -399,7 +419,8 @@ impl State {
             self.original_version,
             self.asked,
             self.latest,
-            self.latest_sha256
+            self.latest_sha256,
+            self.seen
         )
     }
 }
@@ -583,6 +604,8 @@ fn old_enough(time: Option<u64>, now: u64) -> bool {
 struct Candidate {
     version: String,
     number: Vec<u64>,
+    /// The archive's published hash. opusenc has none: "unverified <URL> <date>", which only tells one download from
+    /// another and is never compared with the file.
     sha256: String,
     url: String,
     max: u64,
@@ -625,7 +648,7 @@ fn asset(tool: Tool, name: &str) -> Option<&str> {
             (number(v).is_some() && digits(day)).then_some(v)
         }
         Tool::Bestsource => between("BestSource-R", "-win64-msvc.zip").filter(|v| digits(v)),
-        Tool::Mkvtoolnix => None,
+        Tool::Mkvtoolnix | Tool::Opus => None,
     }
 }
 
@@ -705,6 +728,52 @@ fn mkv_sha(sums: &str, file: &str) -> Option<String> {
         let (sha, name) = (w.next()?, w.next()?);
         (name.trim_start_matches('*') == file && hex64(sha)).then(|| sha.to_ascii_lowercase())
     })
+}
+
+/// The version of the libopus an opus-tools names: "1.6.1-11-g788cc89" -> "1.6.1+11".
+fn libopus(name: &str) -> Option<String> {
+    let mut parts = name.split('-');
+    let mut release: Vec<&str> = parts.next()?.split('.').collect();
+    if release.len() == 2 {
+        release.push("0");
+    }
+    let hash = |g: &str| g.strip_prefix('g').is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    let commits = match (parts.next(), parts.next(), parts.next()) {
+        (None, ..) => "0",
+        (Some(n), Some(g), None) if digits(n) && hash(g) => n,
+        _ => return None,
+    };
+    (release.len() == 3 && release.iter().all(|p| digits(p))).then(|| format!("{}+{commits}", release.join(".")))
+}
+
+/// The x64 zips of RareWares' page; of those old enough, the one with the greatest libopus.
+fn rarewares(html: &str, now: u64) -> Result<Option<Candidate>, String> {
+    let none = || "No usable release found on rarewares.org".to_string();
+    let files = format!("{RAREWARES}files/opus/");
+    let mut found = Vec::new();
+    for item in html.split("<div class=\"item\">").skip(1) {
+        for href in item.split("href=\"").skip(1).filter_map(|r| Some(r.split_once('"')?.0)) {
+            let name = href.strip_prefix(&files).and_then(|n| n.strip_prefix("opus-tools-")?.strip_suffix(")-x64.zip"));
+            let Some((tools, lib)) = name.and_then(|n| n.split_once("(using libopus ")) else { continue };
+            if !plain(tools) || !plain(lib) {
+                continue;
+            }
+            let day = item.split_once("<span class=\"itemDate\">").and_then(|(_, r)| Some(r.split_once("</span>")?.0));
+            let day = day.filter(|d| d.len() == 10).ok_or_else(none)?;
+            // the page gives no time: counted from the end of that day
+            let published = date(&format!("{day}T00:00:00Z")).ok_or_else(none)? + DAY;
+            let version = libopus(lib).ok_or_else(none)?;
+            let url = format!("{files}opus-tools-{tools}(using%20libopus%20{lib})-x64.zip");
+            let sha256 = format!("unverified {url} {day}");
+            let number = number(&version).ok_or_else(none)?;
+            found.push((published, Candidate { version, number, sha256, url, max: OPUS_MAX }));
+        }
+    }
+    if found.is_empty() {
+        return Err(none());
+    }
+    let old = found.into_iter().filter(|(published, _)| old_enough(Some(*published), now));
+    Ok(old.map(|(_, c)| c).max_by(|a, b| a.number.cmp(&b.number)))
 }
 
 // ---------- running ----------
@@ -819,7 +888,10 @@ impl Op<'_> {
         match self.run(c, &self.tmp()?, tool.name(), MIN) {
             Ok(d) => {
                 let text = format!("{}\n{}", d.stdout, d.stderr);
-                Ok(version_in(&text, tool.spec().prefix))
+                Ok(match tool {
+                    Tool::Opus => text.split_once("(using libopus ").and_then(|(_, r)| libopus(r.split_once(')')?.0)),
+                    _ => version_in(&text, tool.spec().prefix),
+                })
             }
             Err(Error::Cancelled) => Err(Error::Cancelled),
             Err(_) => Ok(None),
@@ -835,7 +907,12 @@ impl Op<'_> {
 
     fn fetch(&self, url: &str, work: &Path, to: &Path, max: u64, timeout: Duration) -> Result<(), Error> {
         let mut c = curl(work, to, timeout);
-        c.args(["--globoff", "--max-filesize", &max.to_string()]).arg(url);
+        c.args(["--globoff", "--max-filesize", &max.to_string()]);
+        // opusenc has no hash: nothing but that host is accepted
+        if url.starts_with(RAREWARES) {
+            c.args(["--max-redirs", "0"]);
+        }
+        c.arg(url);
         self.ok(c, work, "Download", timeout).map(drop).map_err(|e| e.download(url))
     }
 
@@ -850,6 +927,9 @@ impl Op<'_> {
 
     fn latest(&self, tool: Tool) -> Result<Option<Candidate>, Error> {
         let spec = tool.spec();
+        if tool == Tool::Opus {
+            return Ok(rarewares(&self.read(&format!("{RAREWARES}opus.php"))?, now())?);
+        }
         if tool != Tool::Mkvtoolnix {
             let url = format!("https://api.github.com/repos/{}/releases?per_page={}", spec.repo, spec.per_page);
             return Ok(github(tool, &self.read(&url)?, now())?);
@@ -916,6 +996,7 @@ impl Op<'_> {
             Tool::Vceencc => self.test_encoder(VideoCodec::AmfH264, false, &tools.vceencc, tools, work),
             Tool::Qsvencc => self.test_encoder(VideoCodec::QsvH264, false, &tools.qsvencc, tools, work),
             Tool::Qaac => self.test_qaac(tools, work),
+            Tool::Opus => self.test_opus(tools, work),
             Tool::Avisynth => self.test_avisynth(tools, work),
             Tool::Bestsource => self.test_bestsource(tools, work),
         }
@@ -1107,6 +1188,21 @@ impl Op<'_> {
         Ok(())
     }
 
+    fn test_opus(&self, tools: &Tools, work: &Path) -> Result<(), Error> {
+        self.ffmpeg(tools, work, &["-f", "lavfi", "-i", "sine=duration=1", "-c:a", "pcm_f32le", "sound.wav"])?;
+        let mut c = tools::command(&tools.opusenc);
+        c.args(encode::opus_args(RateMode::Vbr, 128, "", "out.opus"));
+        let c = Self::prepare(c, work);
+        let done = self.steps.run_input(c, &work.join("sound.wav"), "opusenc", TEST_TIME, self.ctl)?;
+        if done.code != Some(0) {
+            return Err(Error::Failed(format!("opusenc failed: {}", tail(&done.stderr))));
+        }
+        if self.hashes(tools, work, "out.opus", false)?.is_empty() {
+            return Err(Error::Failed("opusenc wrote no sound".into()));
+        }
+        Ok(())
+    }
+
     fn has_gpu(&self, exe: &Path) -> Result<(), Error> {
         let mut c = tools::command(exe);
         c.arg("--check-device");
@@ -1221,13 +1317,22 @@ impl Op<'_> {
             }
         };
         s.asked = now();
+        let before = std::mem::take(&mut s.latest_sha256);
         (s.latest, s.latest_sha256) = found.as_ref().map(|c| (c.version.clone(), c.sha256.clone())).unwrap_or_default();
+        if s.latest_sha256 != before || s.seen > now() {
+            s.seen = now();
+        }
         let newer = found.filter(|c| installed.is_none_or(|i| c.number > i));
         let skipped = newer.as_ref().is_some_and(|c| c.sha256 == s.skip && !matches!(kind, Kind::One(_)));
         let Some(c) = newer.filter(|_| !skipped) else {
             self.save(&dir, &s)?;
             return Ok(if skipped { Outcome::Skipped } else { Outcome::UpToDate });
         };
+        // opusenc has no published hash: the daily check also waits since it first saw the download
+        if check && tool == Tool::Opus && now().abs_diff(s.seen) < AGE {
+            self.save(&dir, &s)?;
+            return Ok(Outcome::UpToDate);
+        }
         // after a cancel: still due, but what was found is known
         let cancelled = State { checked, ..s.clone() };
         match self.install(tool, &dir, &mut s, &used, &c, check, stage) {
@@ -1304,8 +1409,17 @@ impl Op<'_> {
         stage("Downloading", 0.1);
         let archive = tmp.join("archive");
         self.fetch(&c.url, &tmp, &archive, c.max, DOWNLOAD_TIME)?;
-        let data = std::fs::read(&archive).map_err(|e| cannot("read the download", e))?;
-        if sha256_hex(&data) != c.sha256 {
+        let data = std::fs::read(&archive).map_err(|e| {
+            // removed or blocked by an antivirus: not downloaded again every day
+            s.retry_after = now() + 7 * DAY;
+            cannot("read the download", e)
+        })?;
+        // opusenc has no published hash: only that it is a zip
+        if tool == Tool::Opus {
+            if !data.starts_with(b"PK\x03\x04") {
+                return Err(Why::Pc("opusenc: the download is not a zip file".into()));
+            }
+        } else if sha256_hex(&data) != c.sha256 {
             return Err(Why::Pc(format!("{}: the download does not match its sha256", tool.name())));
         }
         drop(data);
@@ -1542,8 +1656,75 @@ pub(crate) fn signed(_: &Path) -> bool {
 
 #[cfg(all(test, windows))]
 mod tests {
+    use super::{libopus, number, rarewares, unix, DAY};
+
     #[test]
     fn an_unsigned_file_is_not_signed() {
         assert!(!super::signed(&std::env::current_exe().unwrap()));
+    }
+
+    const X64: &str = "https://www.rarewares.org/files/opus/opus-tools-0.2-52-g5f894e9(using libopus 1.6.1-11-g788cc89)-x64.zip";
+
+    fn item(date: &str, links: &[&str]) -> String {
+        let links: String = links.iter().map(|l| format!("<li><a href=\"{l}\">Download</a></li>\n")).collect();
+        format!(
+            "<div class=\"item\">\n   <a name=\"opus-tools\"></a><h3><a href=\"#opus-tools\">opus-tools-0.2-52-g5f894e9</a></h3>\n   \
+             <span class=\"itemDate\">{date}</span>\n{links}</div>\n"
+        )
+    }
+
+    #[test]
+    fn rarewares_page_gives_the_x64_zip() {
+        let now = unix(2026, 12, 23, 0, 0, 0).unwrap();
+        let page = item("2026-03-30", &[&X64.replace("-x64", "-win32"), X64]);
+        let c = rarewares(&page, now).unwrap().unwrap();
+        let url = X64.replace(' ', "%20");
+        assert_eq!((c.version.as_str(), &c.number), ("1.6.1+11", &vec![1, 6, 1, 11]));
+        assert_eq!((c.sha256, c.url), (format!("unverified {url} 2026-03-30"), url));
+        // the greatest that is old enough, whatever the order
+        let other = |lib: &str| X64.replace("1.6.1-11-g788cc89", lib);
+        let two = item("2026-03-30", &[X64]) + &item("2026-04-30", &[&other("1.7")]);
+        assert_eq!(rarewares(&two, now).unwrap().unwrap().version, "1.7.0+0");
+        let two = item("2026-12-20", &[&other("1.7")]) + &item("2026-03-30", &[X64]);
+        assert_eq!(rarewares(&two, now).unwrap().unwrap().version, "1.6.1+11");
+        // three days from the end of its day
+        let page = item("2026-03-30", &[X64]);
+        let end = unix(2026, 3, 31, 0, 0, 0).unwrap();
+        assert!(rarewares(&page, end + 3 * DAY - 1).unwrap().is_none());
+        assert!(rarewares(&page, end + 3 * DAY).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_changed_rarewares_page_is_an_error() {
+        let now = unix(2026, 12, 23, 0, 0, 0).unwrap();
+        let bad = [
+            String::new(),
+            item("2026-03-30", &[]),
+            item("2026-03-30", &[&X64.replace("-x64", "-win32")]),
+            item("", &[X64]),
+            item("30-03-2026", &[X64]),
+            item("2026-03-30", &[&X64.replace("www.rarewares.org", "example.com")]),
+            item("2026-03-30", &[&X64.replace("https:", "http:")]),
+            item("2026-03-30", &[&X64.replace("g5f894e9", "g5f894e9;x")]),
+            item("2026-03-30", &[&X64.replace("g5f894e9", "../x")]),
+            item("2026-03-30", &[&X64.replace("1.6.1-11-g788cc89", "1.6.1-rc1")]),
+            // the date of another item is not this one's
+            item("2026-03-30", &[]) + &format!("<div class=\"item\"><a href=\"{X64}\">x</a></div>"),
+        ];
+        for page in bad {
+            assert!(rarewares(&page, now).is_err(), "{page}");
+        }
+    }
+
+    #[test]
+    fn libopus_versions() {
+        for (name, version) in [("1.6.1-11-g788cc89", "1.6.1+11"), ("1.6.1", "1.6.1+0"), ("1.7", "1.7.0+0")] {
+            assert_eq!(libopus(name).as_deref(), Some(version));
+        }
+        for name in ["", "1", "1.6.1.2", "1.6-rc", "1.6.1-11", "1.6.1-11-788cc89", "1.6.1-x-g788cc89", "1.6.1-11-g788cc89-dirty"] {
+            assert_eq!(libopus(name), None, "{name}");
+        }
+        let n = |name: &str| number(&libopus(name).unwrap()).unwrap();
+        assert!(n("1.6.1") < n("1.6.1-2-gab") && n("1.6.1-2-gab") < n("1.6.1-11-gab") && n("1.6.1-11-gab") < n("1.7"));
     }
 }

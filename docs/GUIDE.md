@@ -522,24 +522,31 @@ since the last check, after the first day), a version **available**, a version *
 checked yet**. A line has **Update** only when there is something to do, or **Install** when the tool
 is missing.
 
-Covered: FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC, VCEEncC, QSVEncC, qaac, and AviSynth+ and
-BestSource for `.avs` scripts. opusenc is not: it stays as you
-placed it.
+Covered: FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC, VCEEncC, QSVEncC, qaac, opusenc, and AviSynth+
+and BestSource for `.avs` scripts.
 
 Sources: FFmpeg from [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) releases, x264 and x265
 from Patman86's clang builds, SVT-AV1 from 5fish, NVEncC, VCEEncC and QSVEncC from rigaya, qaac from nu774, and
 AviSynth+ and BestSource from their projects, all on GitHub.
-MKVToolNix comes from [mkvtoolnix.download](https://mkvtoolnix.download).
+MKVToolNix comes from [mkvtoolnix.download](https://mkvtoolnix.download), and opusenc from
+[RareWares](https://www.rarewares.org/opus.php) (the x64 build). Its version is that of its libopus,
+so a new build of opus-tools alone is not an update.
 
 **Checks**
 
 - At most once a day, when the app opens or a run ends, and never during a conversion.
 - FFmpeg is updated at most every 30 days, the others every 7.
-- A version is used only 3 days after it was published.
+- A version is used only 3 days after it was published. For opusenc the page gives only a date, so the
+  3 days count from the end of that day, and the automatic check also waits 3 days after it first
+  saw that link and date. A click does not wait for that.
 
 **Installing**
 
 - Each download's SHA-256 is checked against the published one. MKVToolNix's signature is checked too.
+- **opusenc has no published hash**, so its download is not verified against one. What is checked
+  instead: it comes over HTTPS from www.rarewares.org with no redirect, is at most 30 MB, is a zip
+  without links, reports the libopus version of the page and passes the self-test. The 3 days and your
+  antivirus are the other protections.
 - The archive is unpacked into a new folder inside the tool's folder, and must pass a self-test with the
   app's own arguments. Then it is used.
 - If the self-test fails, the version in use stays. The automatic check waits 7 days and does not
@@ -565,13 +572,13 @@ MKVToolNix comes from [mkvtoolnix.download](https://mkvtoolnix.download).
   says what is needed. Only their own **Install** adds them. After that they are updated like the rest.
 - AviSynth+ and BestSource are optional: only their own **Install** adds them, AviSynth+ first. After that
   they are updated like the rest.
-- opusenc is always added by hand.
+- An `opusenc.exe` you put in the `opus` folder by hand is used like any other file of your own.
 - Install and updates need 3 GB free on the drive of the tools folder.
 
 **Network**
 
-Downloads go to GitHub (its API and its release downloads) and to mkvtoolnix.download, through the
-system's `curl.exe`. Behind a proxy set `HTTPS_PROXY`. No video or file name is sent.
+Downloads go to GitHub (its API and its release downloads), to mkvtoolnix.download and to
+www.rarewares.org, through the system's `curl.exe`. Behind a proxy set `HTTPS_PROXY`. No video or file name is sent.
 
 To be fully offline, clear **Update automatically** and do not click **Update** or **Install**.
 
