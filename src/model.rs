@@ -76,7 +76,8 @@ pub struct Track {
 pub struct AudioPick {
     pub codec: AudioCodec,
     pub rate: Option<RateMode>, // None for Copy and FLAC
-    pub number: u32,            // stereo kb/s, or qaac's -V level for AAC in VBR
+    pub number: u32,            // stereo kb/s, qaac's -V level for AAC in VBR, or FLAC's level
+    pub bits16: bool,           // FLAC only: deeper samples become 16-bit
 }
 
 /// A source as probed.
@@ -317,12 +318,13 @@ impl AudioCodec {
         }
     }
 
-    /// The numbers that go with the codec in a mode: stereo kb/s, or qaac's -V level; none for Copy and FLAC.
+    /// The numbers that go with the codec in a mode: stereo kb/s, qaac's -V level or FLAC's level; none for Copy.
     pub fn choices(self, rate: Option<RateMode>) -> &'static [u32] {
         match self {
             AudioCodec::Aac if rate == Some(RateMode::Vbr) => &AAC_LEVELS,
             AudioCodec::Opus | AudioCodec::Aac => &BITRATES,
-            AudioCodec::Copy | AudioCodec::Flac => &[],
+            AudioCodec::Flac => &FLAC_LEVELS,
+            AudioCodec::Copy => &[],
         }
     }
 
@@ -333,6 +335,12 @@ impl AudioCodec {
                 let i = AAC_LEVELS.iter().position(|l| *l == n).unwrap_or(0);
                 format!("{} kb/s", AAC_LEVEL_RATES[i])
             }
+            (AudioCodec::Flac, _) => match n {
+                5 => "Fast",
+                10 => "Maximum",
+                _ => "Normal",
+            }
+            .to_string(),
             _ => format!("{n} kb/s"),
         }
     }
@@ -364,6 +372,8 @@ pub const BITRATES: [u32; 6] = [96, 128, 160, 192, 256, 320];
 pub const AAC_LEVELS: [u32; 8] = [63, 73, 82, 91, 100, 109, 118, 127];
 /// About what each level gives in stereo, kb/s; the sound decides the real rate.
 const AAC_LEVEL_RATES: [u32; AAC_LEVELS.len()] = [128, 144, 160, 192, 224, 256, 288, 320];
+/// FFmpeg's FLAC levels offered. Those over 10 are much slower, save about 1% and leave the subset every player reads.
+pub const FLAC_LEVELS: [u32; 3] = [5, 8, 10];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VideoOptions {
@@ -645,6 +655,9 @@ pub struct Options {
     pub opus_rate: RateMode,
     pub aac_rate: RateMode,
     pub aac_level: u32, // qaac's -V, for AAC in VBR
+    pub flac_level: u32,
+    /// FLAC never has more than 16 bits.
+    pub flac_16: bool,
     /// More than two channels are mixed down to stereo.
     pub stereo: bool,
     pub volume: Volume,
@@ -669,6 +682,8 @@ impl Default for Options {
             opus_rate: RateMode::Vbr,
             aac_rate: RateMode::Vbr,
             aac_level: 109,
+            flac_level: 8,
+            flac_16: false,
             stereo: false,
             volume: Volume::Original,
             opus_extra: String::new(),
@@ -699,10 +714,10 @@ impl Options {
 
     /// The number the Output tab has for a codec in a mode.
     pub fn number(&self, codec: AudioCodec, rate: Option<RateMode>) -> u32 {
-        if codec == AudioCodec::Aac && rate == Some(RateMode::Vbr) {
-            self.aac_level
-        } else {
-            self.bitrate
+        match codec {
+            AudioCodec::Aac if rate == Some(RateMode::Vbr) => self.aac_level,
+            AudioCodec::Flac => self.flac_level,
+            _ => self.bitrate,
         }
     }
 
@@ -712,7 +727,7 @@ impl Options {
         let kbps = |n: u32| AAC_LEVELS.iter().position(|l| *l == n).map_or(n, |i| AAC_LEVEL_RATES[i]);
         let same = number.and_then(|n| codec.choices(rate).iter().copied().find(|c| kbps(*c) == kbps(n)));
         let number = same.unwrap_or(self.number(codec, rate));
-        AudioPick { codec, rate, number }
+        AudioPick { codec, rate, number, bits16: codec == AudioCodec::Flac && self.flac_16 }
     }
 
     /// What an audio track becomes: its own choice, else the Output tab's.
@@ -782,7 +797,7 @@ mod tests {
 
     #[test]
     fn an_audio_track_follows_the_options_unless_it_has_its_own_format() {
-        let o = Options { audio: AudioCodec::Aac, aac_rate: RateMode::Cvbr, bitrate: 192, ..Options::default() };
+        let mut o = Options { audio: AudioCodec::Aac, aac_rate: RateMode::Cvbr, bitrate: 192, ..Options::default() };
         let mut t = Track {
             kind: Kind::Audio,
             index: 1,
@@ -800,7 +815,7 @@ mod tests {
             audio: None,
             keep: true,
         };
-        let aac = |rate, number| AudioPick { codec: AudioCodec::Aac, rate: Some(rate), number };
+        let aac = |rate, number| AudioPick { codec: AudioCodec::Aac, rate: Some(rate), number, bits16: false };
         assert_eq!(o.audio_for(&t), aac(RateMode::Cvbr, 192));
         // its own mode, whatever the Output tab's is
         t.audio = Some(aac(RateMode::Cbr, 96));
@@ -811,7 +826,10 @@ mod tests {
         assert_eq!(o.pick(AudioCodec::Aac, Some(RateMode::Cbr), Some(127)), aac(RateMode::Cbr, 320));
         assert_eq!(o.pick(AudioCodec::Aac, Some(RateMode::Vbr), Some(320)), aac(RateMode::Vbr, 127));
         assert_eq!(o.pick(AudioCodec::Aac, Some(RateMode::Cbr), Some(118)), aac(RateMode::Cbr, 192));
-        assert_eq!(o.pick(AudioCodec::Flac, None, Some(96)).rate, None);
+        // FLAC has a level and a depth instead, and gives neither to another format
+        (o.flac_level, o.flac_16) = (10, true);
+        assert_eq!(o.pick(AudioCodec::Flac, None, Some(96)), AudioPick { codec: AudioCodec::Flac, rate: None, number: 10, bits16: true });
+        assert_eq!(o.pick(AudioCodec::Aac, Some(RateMode::Cbr), Some(5)), aac(RateMode::Cbr, 192));
     }
 
     #[test]
@@ -819,7 +837,8 @@ mod tests {
         assert_eq!(AudioCodec::Opus.choices(Some(RateMode::Vbr)), BITRATES);
         assert_eq!(AudioCodec::Aac.choices(Some(RateMode::Cvbr)), BITRATES);
         assert_eq!(AudioCodec::Aac.choices(Some(RateMode::Vbr)), AAC_LEVELS);
-        assert!(AudioCodec::Copy.choices(None).is_empty() && AudioCodec::Flac.choices(None).is_empty());
+        assert!(AudioCodec::Copy.choices(None).is_empty());
+        assert_eq!(AudioCodec::Flac.choices(None).iter().map(|n| AudioCodec::Flac.choice_label(None, *n)).collect::<Vec<_>>(), ["Fast", "Normal", "Maximum"]);
         assert_eq!(AudioCodec::Aac.choice_label(Some(RateMode::Abr), 160), "160 kb/s");
         assert_eq!(AudioCodec::Aac.choice_label(Some(RateMode::Vbr), 127), "320 kb/s");
         assert_eq!(AudioCodec::Aac.choice_label(Some(RateMode::Vbr), 109), "256 kb/s");

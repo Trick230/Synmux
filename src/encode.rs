@@ -622,11 +622,13 @@ pub fn audio_decoder_args(src: &Path, index: u32, af: &str) -> Vec<OsString> {
     a
 }
 
-/// `exact16`: the samples come out as the 16 bits they are in the source; else as 24 bits.
-pub fn flac_args(src: &Path, index: u32, af: &str, exact16: bool, out: &str) -> Vec<OsString> {
-    let mut a = audio_input_args(src, index, "error", af);
-    push(&mut a, &["-map_metadata", "-1", "-map_chapters", "-1", "-c:a", "flac", "-compression_level", "8"]);
-    if exact16 {
+/// `exact16`: the samples come out as the 16 bits they are in the source; else as 24 bits, or as 16 where `to16`.
+pub fn flac_args(src: &Path, index: u32, af: &str, level: u32, exact16: bool, to16: bool, out: &str) -> Vec<OsString> {
+    // cutting samples to 16 bits without dither distorts quiet sound
+    let dither = if to16 && !exact16 { ",aresample=out_sample_fmt=s16:dither_method=triangular" } else { "" };
+    let mut a = audio_input_args(src, index, "error", &format!("{af}{dither}"));
+    push(&mut a, &["-map_metadata", "-1", "-map_chapters", "-1", "-c:a", "flac", "-compression_level", &level.to_string()]);
+    if exact16 || to16 {
         push(&mut a, &["-sample_fmt", "s16"]);
     } else {
         push(&mut a, &["-sample_fmt", "s32", "-bits_per_raw_sample", "24"]);
@@ -1202,10 +1204,12 @@ mod tests {
                  -filter_complex [dec:0]aresample=async=1:first_pts=0,aformat=channel_layouts=5.1[a] -map [a] -c:a pcm_f32le -f wav pipe:1"
             );
         }
-        let s = strs(&flac_args(Path::new("s.mkv"), 1, "x", true, "a.flac")).join(" ");
+        let s = strs(&flac_args(Path::new("s.mkv"), 1, "x", 8, true, true, "a.flac")).join(" ");
         assert!(s.ends_with("[dec:0]x[a] -map [a] -map_metadata -1 -map_chapters -1 -c:a flac -compression_level 8 -sample_fmt s16 a.flac"), "{s}");
-        let s = strs(&flac_args(Path::new("s.mkv"), 1, "x", false, "a.flac")).join(" ");
-        assert!(s.ends_with("-compression_level 8 -sample_fmt s32 -bits_per_raw_sample 24 a.flac"), "{s}");
+        let s = strs(&flac_args(Path::new("s.mkv"), 1, "x", 10, false, false, "a.flac")).join(" ");
+        assert!(s.contains("[dec:0]x[a]") && s.ends_with("-compression_level 10 -sample_fmt s32 -bits_per_raw_sample 24 a.flac"), "{s}");
+        let s = strs(&flac_args(Path::new("s.mkv"), 1, "x", 5, false, true, "a.flac")).join(" ");
+        assert!(s.contains("[dec:0]x,aresample=out_sample_fmt=s16:dither_method=triangular[a]") && s.ends_with("-compression_level 5 -sample_fmt s16 a.flac"), "{s}");
         let s = strs(&peak_args(Path::new("s.mkv"), 1, "x")).join(" ");
         assert!(s.contains("-loglevel info") && s.ends_with("[dec:0]x,aformat=sample_fmts=flt,astats=measure_overall=Peak_level:measure_perchannel=none[a] -map [a] -f null -"), "{s}");
     }
