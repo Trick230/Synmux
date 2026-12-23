@@ -3,14 +3,14 @@ use std::rc::Rc;
 
 use gpui::{
     anchored, canvas, deferred, div, ease_out_quint, point, prelude::*, px, Anchor, Animation, AnimationExt, App, Bounds,
-    Context, ElementId, FocusHandle, IntoElement, KeyDownEvent, LineCap, LineJoin, MouseButton, PathBuilder, PathStyle,
-    Pixels, Role, ScrollHandle, SharedString, StrokeOptions, Subscription, Window,
+    Context, ElementId, FocusHandle, FontWeight, IntoElement, KeyDownEvent, LineCap, LineJoin, MouseButton, PathBuilder, PathStyle,
+    Pixels, Rgba, Role, ScrollHandle, SharedString, StrokeOptions, Subscription, Window,
 };
 
 use super::{keyboard, set_keyboard};
 use crate::theme;
 
-const ROW: f32 = 28.;
+const ROW: f32 = theme::HEIGHT;
 /// How long a list takes to open.
 const OPENING: std::time::Duration = std::time::Duration::from_millis(110);
 
@@ -208,13 +208,14 @@ impl RenderOnce for Dropdown {
             .when(stretch, |d| d.flex_1())
             .when(!stretch, |d| d.w(px(width)).flex_shrink(1.))
             .min_w(px(min_width))
-            .h(px(30.))
+            .h(px(theme::HEIGHT))
             .rounded(px(theme::RADIUS))
             .flex()
             .flex_row()
             .items_center()
             .gap(px(6.))
-            .px(px(8.))
+            .px(px(if menu { 12. } else { 8. }))
+            .when(menu, |d| d.justify_center())
             .bg(rest)
             .role(Role::ComboBox)
             .aria_label(label)
@@ -224,8 +225,8 @@ impl RenderOnce for Dropdown {
             .child(measure)
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(20.))
+                    .when(!menu, |d| d.flex_1().min_w(px(20.)))
+                    .when(menu, |d| d.min_w(px(0.)).font_weight(FontWeight::SEMIBOLD))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
@@ -312,10 +313,11 @@ impl RenderOnce for Dropdown {
                     .relative()
                     .flex_none()
                     .h(px(ROW))
-                    .pl(px(12.))
+                    // without the list's border: the text is under the control's, the tick under its chevron
+                    .px(px(if menu { 11. } else { 7. }))
                     .flex()
                     .items_center()
-                    .rounded(px(3.))
+                    .gap(px(6.))
                     .whitespace_nowrap()
                     .text_color(c.text)
                     .when(hi == i, |d| d.bg(c.pick))
@@ -324,9 +326,6 @@ impl RenderOnce for Dropdown {
                     .aria_selected(!menu && index == i)
                     .aria_position_in_set(i + 1)
                     .aria_size_of_set(n)
-                    .when(!menu && index == i, |d| {
-                        d.child(div().absolute().left_0().top(px((ROW - 14.) / 2.)).w(px(3.)).h(px(14.)).rounded(px(1.5)).bg(c.accent))
-                    })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| set_keyboard(false, cx))
                     .on_mouse_move(move |_, _, cx| hover.update(cx, |s, cx| s.hover(i, cx)))
                     .on_click(move |e, window, cx| {
@@ -334,7 +333,8 @@ impl RenderOnce for Dropdown {
                             click(i, window, cx);
                         }
                     })
-                    .child(div().flex_1().min_w(px(0.)).pr(px(8.)).overflow_hidden().text_ellipsis().child(text.clone()))
+                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().text_ellipsis().child(text.clone()))
+                    .when(!menu, |d| d.child(div().flex_none().w(px(10.)).h(px(10.)).when(index == i, |d| d.child(tick(c.text)))))
             });
             let list = div()
                 .id(ElementId::from(SharedString::from(format!("{id}-list"))))
@@ -358,7 +358,7 @@ impl RenderOnce for Dropdown {
                     div()
                         .id(ElementId::from(SharedString::from(format!("{id}-scroll"))))
                         .size_full()
-                        .p(px(4.))
+                        .py(px(4.))
                         .flex()
                         .flex_col()
                         .overflow_y_scroll()
@@ -376,4 +376,27 @@ impl RenderOnce for Dropdown {
         }
         root
     }
+}
+
+/// The mark of the chosen item.
+fn tick(color: Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let at = |x: f32, y: f32| b.origin + point(px(x), px(y));
+            let mut path = PathBuilder::stroke(px(1.5)).with_style(PathStyle::Stroke(StrokeOptions {
+                line_width: 1.5,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..StrokeOptions::default()
+            }));
+            path.move_to(at(1., 5.5));
+            path.line_to(at(4., 8.5));
+            path.line_to(at(9., 2.));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size_full()
 }

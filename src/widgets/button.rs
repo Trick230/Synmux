@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use gpui::{div, prelude::*, px, AnyElement, App, ElementId, IntoElement, KeyDownEvent, MouseButton, Role, SharedString, Window};
+use gpui::{div, prelude::*, px, AnyElement, App, ElementId, FontWeight, IntoElement, KeyDownEvent, MouseButton, Role, SharedString, Window};
 
 use super::set_keyboard;
 use crate::theme;
@@ -19,7 +19,7 @@ fn focus_of(id: &ElementId, own: Option<gpui::FocusHandle>, enabled: bool, windo
     focus
 }
 
-/// The one button style: 30px, flat and solid. One of a set of choices that is not the chosen one is
+/// The one button style: 32px, flat and solid. One of a set of choices that is not the chosen one is
 /// an outline instead.
 /// Enter and Space press it.
 #[derive(IntoElement)]
@@ -84,8 +84,8 @@ impl RenderOnce for Btn {
             .group("btn")
             .relative()
             .flex_none()
-            .h(px(30.))
-            .min_w(px(min_width.unwrap_or(80.)))
+            .h(px(theme::HEIGHT))
+            .min_w(px(min_width.unwrap_or(90.)))
             .px(px(12.))
             .rounded(px(theme::RADIUS))
             .flex()
@@ -116,6 +116,7 @@ impl RenderOnce for Btn {
                 div()
                     .id("btn-text")
                     .whitespace_nowrap()
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(if solid {
                         c.on_accent
                     } else if !enabled {
@@ -138,7 +139,7 @@ impl RenderOnce for Btn {
     }
 }
 
-/// A small flat button (28x30) whose glyph is its child.
+/// A small flat button (32x32) whose glyph is its child.
 #[derive(IntoElement)]
 pub struct IconButton {
     id: ElementId,
@@ -183,8 +184,8 @@ impl RenderOnce for IconButton {
             .group("icon-btn")
             .relative()
             .flex_none()
-            .w(px(28.))
-            .h(px(30.))
+            .w(px(32.))
+            .h(px(theme::HEIGHT))
             .rounded(px(theme::RADIUS))
             .flex()
             .items_center()

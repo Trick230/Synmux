@@ -1,8 +1,8 @@
-use gpui::{div, prelude::*, px, AnyElement, App, IntoElement, ParentElement, SharedString, Window};
+use gpui::{div, prelude::*, px, AnyElement, App, FontWeight, IntoElement, ParentElement, SharedString, Window};
 
 use crate::theme;
 
-/// A group box: a dim header (none when the title is empty) and a thin bordered panel under it.
+/// A group box: a bold header (none when the title is empty) and a thin bordered panel under it.
 #[derive(IntoElement)]
 pub struct Section {
     title: SharedString,
@@ -40,7 +40,7 @@ impl RenderOnce for Section {
             .flex()
             .flex_col()
             .gap(px(3.))
-            .when(framed, |d| d.child(div().h(px(16.)).flex().items_center().text_color(c.dim).child(self.title)))
+            .when(framed, |d| d.child(div().h(px(16.)).flex().items_center().font_weight(FontWeight::SEMIBOLD).text_color(c.text).child(self.title)))
             .child(
                 div()
                     .relative()

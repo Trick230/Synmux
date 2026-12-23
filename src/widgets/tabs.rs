@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, px, relative, AnimationExt, App, ElementId, IntoElement, KeyDownEvent,
+    div, prelude::*, px, relative, AnimationExt, App, ElementId, FontWeight, IntoElement, KeyDownEvent,
     MouseButton, Role, SharedString, SpringAnimation, Window,
 };
 
@@ -73,6 +73,7 @@ impl RenderOnce for Tabs {
                     .child(
                         div()
                             .whitespace_nowrap()
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if selected { c.text } else { c.dim })
                             .when(!selected, |d| d.group_hover(group, |s| s.text_color(c.text)))
                             .child(text),
@@ -99,7 +100,7 @@ impl RenderOnce for Tabs {
             .flex_row()
             .flex_none()
             .gap(px(20.))
-            .h(px(30.))
+            .h(px(34.))
             .role(Role::TabList)
             .aria_label(label)
             .track_focus(&focus)

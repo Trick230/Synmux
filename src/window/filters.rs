@@ -111,7 +111,7 @@ impl Filters {
     pub fn progress(&self) -> Option<String> {
         let op = self.op()?;
         let (stage, percent) = &self.shown;
-        Some(if matches!(op, Op::GoBack | Op::Back(..)) { stage.clone() } else { format!("{stage} \u{00b7} {percent}%") })
+        Some(if matches!(op, Op::GoBack | Op::Back(..)) { stage.clone() } else { format!("{stage} {percent}%") })
     }
 
     /// An operation asked for by a click is running: Start waits for it.
@@ -195,8 +195,8 @@ fn tools_note(op: Op, end: Option<&Ran>) -> Option<(String, bool)> {
 fn age(asked: u64, now: u64) -> String {
     match now.saturating_sub(asked) / 86_400 {
         0 => String::new(),
-        1 => " \u{00b7} checked 1 day ago".to_string(),
-        n => format!(" \u{00b7} checked {n} days ago"),
+        1 => ", checked 1 day ago".to_string(),
+        n => format!(", checked {n} days ago"),
     }
 }
 
@@ -451,8 +451,8 @@ mod tests {
         let text = |s: Status, ago| status_text(&s, 10 * day, 10 * day + ago);
         assert_eq!(text(Status::Unknown, 0), "Not checked yet");
         assert_eq!(text(Status::Current, day - 1), "Up to date");
-        assert_eq!(text(Status::Current, day), "Up to date \u{00b7} checked 1 day ago");
-        assert_eq!(text(Status::Current, 2 * day), "Up to date \u{00b7} checked 2 days ago");
+        assert_eq!(text(Status::Current, day), "Up to date, checked 1 day ago");
+        assert_eq!(text(Status::Current, 2 * day), "Up to date, checked 2 days ago");
         assert_eq!(status_text(&Status::Current, day, 0), "Up to date");
         assert_eq!(text(Status::Newer("2".into()), 0), "2 available");
         assert_eq!(text(Status::Skipped("2".into()), 0), "2 skipped");
@@ -472,7 +472,7 @@ mod tests {
         assert_eq!(text(&[&current, &skipped]), Some(("Up to date, 1 skipped".into(), false)));
         assert_eq!(text(&[&current]), Some(("Everything is up to date".into(), false)));
         let old = summary([(&current, 200_000), (&current, 90_000)], 200_000).unwrap().0;
-        assert_eq!(old, "Everything is up to date \u{00b7} checked 1 day ago");
+        assert_eq!(old, "Everything is up to date, checked 1 day ago");
     }
 
     #[test]

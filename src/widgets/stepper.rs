@@ -10,7 +10,7 @@ use crate::theme;
 
 type OnChange = Rc<dyn Fn(i32, &mut Window, &mut App)>;
 
-/// A number box (64x30) with a small arrow above and below: the arrows, the up/down keys and the
+/// A number box (64x32) with a small arrow above and below: the arrows, the up/down keys and the
 /// left/right keys step it.
 #[derive(IntoElement)]
 pub struct Stepper {
@@ -93,9 +93,9 @@ impl RenderOnce for Stepper {
                 .group(group.clone())
                 .absolute()
                 .right(px(3.))
-                .top(px(2. + k as f32 * 10.))
+                .top(px(3. + k as f32 * 13.))
                 .w(px(18.))
-                .h(px(10.))
+                .h(px(13.))
                 .rounded(px(2.))
                 .flex()
                 .items_center()
@@ -119,7 +119,7 @@ impl RenderOnce for Stepper {
             .relative()
             .flex_none()
             .w(px(64.))
-            .h(px(30.))
+            .h(px(theme::HEIGHT))
             .rounded(px(theme::RADIUS))
             .bg(c.edit)
             .role(Role::SpinButton)

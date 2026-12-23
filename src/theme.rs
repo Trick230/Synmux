@@ -3,6 +3,8 @@ use gpui::{rgb, rgba, App, Global, Rgba, Window, WindowAppearance};
 
 /// The corners of the buttons, boxes and lists.
 pub const RADIUS: f32 = 4.;
+/// The height of the buttons, boxes and lists' rows.
+pub const HEIGHT: f32 = 32.;
 
 /// The colours of one scheme. Only what the controls in use draw with.
 #[derive(Clone, Copy)]
@@ -34,13 +36,13 @@ impl Colors {
         let c = |d: u32, l: u32| rgb(if dark { d } else { l });
         Colors {
             window: c(0x000000, 0xffffff),
-            panel_line: c(0x2a2a2a, 0xdedede),
+            panel_line: c(0x444444, 0xc4c4c4),
             edit: c(0x000000, 0xffffff),
-            edit_line: c(0x3a3a3a, 0xcfcfcf),
+            edit_line: c(0x5c5c5c, 0x9e9e9e),
             ctl: c(0x000000, 0xffffff),
             ctl_hover: c(0x1a1a1a, 0xf2f2f2),
             ctl_press: c(0x262626, 0xe6e6e6),
-            ctl_line: c(0x3a3a3a, 0xcfcfcf),
+            ctl_line: c(0x5c5c5c, 0x9e9e9e),
             text: c(0xffffff, 0x000000),
             dim: c(0xa6a6a6, 0x5c5c5c),
             disabled: c(0x666666, 0xa0a0a0),
@@ -50,8 +52,8 @@ impl Colors {
             accent_press: c(0xb8b8b8, 0x4d4d4d),
             on_accent: c(0x000000, 0xffffff),
             mark: c(0x8a8a8a, 0x767676),
-            popup: c(0x0f0f0f, 0xffffff),
-            pick: rgba(if dark { 0xffffff21 } else { 0x00000012 }),
+            popup: c(0x1c1c1c, 0xffffff),
+            pick: rgba(if dark { 0xffffff2e } else { 0x0000001f }),
             track: c(0x333333, 0xdadada),
         }
     }
@@ -143,7 +145,7 @@ mod tests {
         assert_eq!(d.window, rgb(0x000000));
         assert_eq!(l.accent, rgb(0x000000));
         assert_eq!(l.window, d.accent);
-        assert_eq!(d.pick, rgba(0xffffff21));
-        assert_eq!(l.pick, rgba(0x00000012));
+        assert_eq!(d.pick, rgba(0xffffff2e));
+        assert_eq!(l.pick, rgba(0x0000001f));
     }
 }

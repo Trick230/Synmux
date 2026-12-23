@@ -588,7 +588,7 @@ impl Render for TextBox {
             .relative()
             .flex_1()
             .min_w(px(80.))
-            .h(px(30.))
+            .h(px(theme::HEIGHT))
             .rounded(px(theme::RADIUS))
             .bg(c.edit)
             .role(Role::TextInput)

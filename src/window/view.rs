@@ -2,7 +2,7 @@
 use std::path::Path;
 
 use gpui::{
-    canvas, div, point, prelude::*, px, relative, App, Context, Div, ElementId, Entity, ExternalPaths, IntoElement, KeyDownEvent, LineCap, LineJoin, MouseButton,
+    canvas, div, point, prelude::*, px, relative, App, Context, Div, ElementId, Entity, ExternalPaths, FontWeight, IntoElement, KeyDownEvent, LineCap, LineJoin, MouseButton,
     PathBuilder, PathStyle, Render, Rgba, Role, SharedString, StrokeOptions, TextRun, Window,
 };
 use synmux::engine;
@@ -24,10 +24,10 @@ type Me = Entity<MainWindow>;
 /// The languages an external track can be set to (the current one is added when it is another).
 const LANGS: [&str; 9] = ["und", "eng", "por", "pt-BR", "jpn", "spa", "fre", "ger", "ita"];
 
-const LEAD: f32 = 64.; // the width of a row's caption
+const LEAD: f32 = 72.; // the width of a row's caption
 const FILTER_LEAD: f32 = 84.; // the same in the filters' rows
 /// The room for the text in the profiles' menu: its width less the padding, the gap and the arrow.
-const CAPTION: f32 = 126.;
+const CAPTION: f32 = 120.;
 
 /// What an item of the profiles' menu does; it goes with the name, as the list may be read again.
 #[derive(Clone, Copy)]
@@ -42,8 +42,10 @@ enum ProfileAct {
 fn profile_caption(name: &str, changed: bool, window: &Window) -> SharedString {
     let tail = if changed { " (changed)" } else { "" };
     let style = window.text_style();
+    let mut font = style.font();
+    font.weight = FontWeight::SEMIBOLD;
     let width = |s: &str| {
-        let run = TextRun { len: s.len(), font: style.font(), color: style.color, background_color: None, underline: None, strikethrough: None };
+        let run = TextRun { len: s.len(), font: font.clone(), color: style.color, background_color: None, underline: None, strikethrough: None };
         window.text_system().shape_line(SharedString::from(s.to_string()), px(13.), &[run], None).width
     };
     let short: String = name.chars().take(60).collect();
@@ -272,7 +274,7 @@ fn file_row(r: Row, pos: usize, total: usize, c: Colors, this: &Me) -> impl Into
         .id(ElementId::from(SharedString::from(format!("source-{id}"))))
         .relative()
         .flex_none()
-        .h(px(44.))
+        .h(px(48.))
         .px(px(12.))
         .flex()
         .flex_row()
@@ -283,11 +285,11 @@ fn file_row(r: Row, pos: usize, total: usize, c: Colors, this: &Me) -> impl Into
         .aria_selected(r.selected)
         .aria_position_in_set(pos + 1)
         .aria_size_of_set(total)
-        .rounded(px(3.))
+        // the first one stays inside the frame's corners
+        .when(pos == 0, |d| d.rounded_t(px(theme::RADIUS)))
         .when(!r.selected, |d| d.hover(|s| s.bg(c.ctl_hover)))
-        .when(r.selected, |d| {
-            d.bg(c.pick).child(div().absolute().left_0().top(px(15.)).w(px(3.)).h(px(14.)).rounded(px(1.5)).bg(c.accent))
-        })
+        .when(r.selected, |d| d.bg(c.pick))
+        .child(div().absolute().left_0().right_0().bottom_0().h(px(1.)).bg(c.panel_line))
         .on_mouse_down(MouseButton::Left, |_, _, cx| widgets::set_keyboard(false, cx))
         .on_click(move |_, window, cx| {
             select.update(cx, |t, cx| t.select(id, window, cx)).ok();
@@ -298,7 +300,7 @@ fn file_row(r: Row, pos: usize, total: usize, c: Colors, this: &Me) -> impl Into
                 .min_w(px(0.))
                 .flex()
                 .flex_col()
-                .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(r.name.clone()))
+                .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::SEMIBOLD).child(r.name.clone()))
                 .child(
                     div()
                         .overflow_hidden()
@@ -324,7 +326,7 @@ fn file_row(r: Row, pos: usize, total: usize, c: Colors, this: &Me) -> impl Into
         .when(!r.running, |d| {
             d.child(
                 IconButton::new(format!("remove-{id}"), format!("Remove {}", r.name))
-                    .glyph(div().text_color(c.dim).child("\u{00d7}"))
+                    .glyph(cross(c.dim))
                     .on_click(remove),
             )
         })
@@ -342,12 +344,16 @@ fn file_row(r: Row, pos: usize, total: usize, c: Colors, this: &Me) -> impl Into
         })
 }
 
-fn track_row(i: usize, t: &Track, id: u64, locked: bool, o: &Options, this: &Me) -> impl IntoElement {
+fn track_row(i: usize, t: &Track, id: u64, locked: bool, o: &Options, c: Colors, this: &Me) -> impl IntoElement {
     let convert = o.mode == Mode::Convert;
-    let mut label = text::track_label(t);
+    let mut parts = text::track_label(t);
     if let Some(name) = t.file.as_ref().and_then(|f| f.file_name()) {
-        label = format!("{label} \u{00b7} {}", name.to_string_lossy());
+        parts.push(name.to_string_lossy().into_owned());
     }
+    let label = parts.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join(", ");
+    // the kind, the language and the format line up from row to row
+    let widths = [56., 40., 88.].into_iter().chain(std::iter::repeat(0.));
+    let columns = widths.zip(parts).map(|(w, p)| (w, p.into())).collect();
     let mut langs: Vec<String> = LANGS.iter().map(|l| l.to_string()).collect();
     if !langs.contains(&t.lang) {
         langs.push(t.lang.clone());
@@ -356,6 +362,7 @@ fn track_row(i: usize, t: &Track, id: u64, locked: bool, o: &Options, this: &Me)
     let items: Vec<SharedString> = langs.iter().map(|l| SharedString::from(l.clone())).collect();
     div()
         .flex_none()
+        .min_h(px(theme::HEIGHT))
         .flex()
         .flex_row()
         .items_center()
@@ -363,6 +370,7 @@ fn track_row(i: usize, t: &Track, id: u64, locked: bool, o: &Options, this: &Me)
         .child(
             div().flex_1().min_w(px(0.)).overflow_hidden().child(
                 CheckBox::new(format!("track-{id}-{i}"), label, t.keep)
+                    .columns(columns)
                     .enabled(!locked)
                     .on_change(act1(this, move |t, on: bool, _, _| t.set_keep(id, i, on))),
             ),
@@ -405,7 +413,7 @@ fn track_row(i: usize, t: &Track, id: u64, locked: bool, o: &Options, this: &Me)
             )
             .child(
                 IconButton::new(format!("track-remove-{id}-{i}"), "Remove track")
-                    .glyph(div().child("\u{00d7}"))
+                    .glyph(cross(c.dim))
                     .on_click(act(this, move |t, _, _| t.remove_track(id, i))),
             )
         })
@@ -417,7 +425,7 @@ fn rate_pick(codec: AudioCodec, rate: Option<RateMode>, enabled: bool, this: &Me
     let labels: Vec<SharedString> = rates.iter().map(|r| SharedString::from(r.label())).collect();
     let id = if codec == AudioCodec::Opus { "opus-rate" } else { "aac-rate" };
     Dropdown::new(id, "Rate mode", labels, rates.iter().position(|r| Some(*r) == rate).unwrap_or(0))
-        .width(140.)
+        .width(150.)
         .enabled(enabled)
         .on_select(act1(this, move |t, i: usize, _, _| {
             if codec == AudioCodec::Opus {
@@ -445,7 +453,7 @@ impl MainWindow {
                 .child(div().flex_none().text_color(c.dim).child("VapourSynth is not installed (440 MB download, 1 GB on disk)"))
                 .child(Btn::new("engine-install", "Install").enabled(free).on_click(click(Op::Install))),
             Some(e) => {
-                let gpu = if e.gpu { " \u{00b7} GPU" } else { "" };
+                let gpu = if e.gpu { " (GPU)" } else { "" };
                 let said = status_text(&e.status, e.asked, engine::now());
                 let stale = engine::now().saturating_sub(e.asked) > 86_400;
                 let back = e.previous && self.settings && self.show_older;
@@ -536,7 +544,7 @@ impl MainWindow {
                         .on_click(act(this, move |t, _, cx| t.start_filters(op, cx)))
                 };
                 let update = Op::Tools(Updates::One(tool));
-                let row = row().flex_wrap().min_h(px(30.)).child(cell(90., item.name.to_string()));
+                let row = row().flex_wrap().min_h(px(theme::HEIGHT)).child(cell(90., item.name.to_string()));
                 if !item.present {
                     let row = row.child(cell(110., "Not installed".into()).text_color(c.dim));
                     let row = row.child(cell(210., String::new()));
@@ -600,24 +608,23 @@ impl MainWindow {
             Some(Picked { id, job: Some(job), running: locked, .. }) => {
                 let (id, locked) = (*id, *locked);
                 let mut rows: Vec<gpui::AnyElement> = vec![];
+                let line = |b: CheckBox| div().flex_none().h(px(theme::HEIGHT)).flex().items_center().child(div().flex_1().min_w(px(0.)).child(b)).into_any_element();
                 for (i, t) in job.media.tracks.iter().enumerate() {
-                    rows.push(track_row(i, t, id, locked, o, this).into_any_element());
+                    rows.push(track_row(i, t, id, locked, o, c, this).into_any_element());
                 }
                 if job.media.chapters > 0 {
-                    rows.push(
+                    rows.push(line(
                         CheckBox::new(format!("chapters-{id}"), format!("Chapters ({})", job.media.chapters), job.keep_chapters)
                             .enabled(!locked)
-                            .on_change(act1(this, move |t, on: bool, _, _| t.edit(id, |j| j.keep_chapters = on)))
-                            .into_any_element(),
-                    );
+                            .on_change(act1(this, move |t, on: bool, _, _| t.edit(id, |j| j.keep_chapters = on))),
+                    ));
                 }
                 if job.media.attachments > 0 {
-                    rows.push(
+                    rows.push(line(
                         CheckBox::new(format!("attachments-{id}"), format!("Attachments ({})", job.media.attachments), job.keep_attachments)
                             .enabled(!locked)
-                            .on_change(act1(this, move |t, on: bool, _, _| t.edit(id, |j| j.keep_attachments = on)))
-                            .into_any_element(),
-                    );
+                            .on_change(act1(this, move |t, on: bool, _, _| t.edit(id, |j| j.keep_attachments = on))),
+                    ));
                 }
                 panel = panel.child(
                     div().id("tracks").max_h(px(170.)).flex().flex_col().gap(px(4.)).overflow_y_scroll().children(rows),
@@ -718,7 +725,7 @@ impl MainWindow {
             panel = panel.child(
                 row()
                     .child(lead("Video"))
-                    .child(Dropdown::new("video-codec", "Video codec", codecs, at).width(150.).enabled(!running).on_select(act1(
+                    .child(Dropdown::new("video-codec", "Video codec", codecs, at).width(160.).enabled(!running).on_select(act1(
                         this,
                         move |t, i: usize, w, cx| {
                             t.options.video = offered[i];
@@ -749,14 +756,14 @@ impl MainWindow {
                     .child(lead("Audio"))
                     .child(
                         Dropdown::new("audio-codec", "Audio codec", audios, AudioCodec::ALL.iter().position(|a| *a == o.audio).unwrap_or(0))
-                            .width(150.)
+                            .width(160.)
                             .enabled(!running)
                             .on_select(act1(this, |t, i: usize, _, _| t.options.audio = AudioCodec::ALL[i])),
                     )
                     .when(!choices.is_empty(), |d| {
                         d.child(rate_pick(codec, rate, !running, this)).child(
                             Dropdown::new("bitrate", "Audio bitrate", numbers, choices.iter().position(|b| *b == o.number(codec)).unwrap_or(0))
-                                .width(150.)
+                                .width(160.)
                                 .enabled(!running)
                                 .on_select(act1(this, move |t, i: usize, _, _| {
                                     if codec == AudioCodec::Aac && t.options.aac_rate == RateMode::Vbr {
@@ -776,7 +783,7 @@ impl MainWindow {
                 .when(convert, |d| {
                     d.child(
                         Dropdown::new("container", "Container", vec!["MKV".into(), "MP4".into()], usize::from(o.container == Container::Mp4))
-                            .width(90.)
+                            .width(160.)
                             .enabled(!running)
                             .on_select(act1(this, |t, i: usize, _, _| t.options.container = if i == 0 { Container::Mkv } else { Container::Mp4 })),
                     )
@@ -802,6 +809,7 @@ impl MainWindow {
                 .child(spacer())
                 .child(
                     Btn::new("more-options", if more { "Fewer options" } else { "More options" })
+                        .min_width(160.)
                         .on_click(act(this, |t, _, _| t.more = !t.more)),
                 )
                 .when(!more && !set.is_empty(), |d| {
@@ -813,7 +821,7 @@ impl MainWindow {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_color(c.dim)
-                            .child(set.join(" \u{00b7} ")),
+                            .child(set.join(text::GAP)),
                     )
                 }),
         );
@@ -826,18 +834,17 @@ impl MainWindow {
             panel = panel
                 .child(
                     row()
-                        .child(spacer())
-                        .child(cap("Content"))
+                        .child(lead("Content"))
                         .child(
                             Dropdown::new("content", "Content", contents, Content::ALL.iter().position(|k| *k == o.content).unwrap_or(0))
-                                .width(90.)
+                                .width(160.)
                                 .enabled(!running)
                                 .on_select(act1(this, |t, i: usize, _, _| t.options.content = Content::ALL[i])),
                         )
-                        .child(cap("Preset"))
+                        .child(cap("Preset").w(px(56.)))
                         .child(
                             Dropdown::new("preset", "Preset", presets, preset)
-                                .width(110.)
+                                .width(150.)
                                 .enabled(!running)
                                 .on_select(act1(this, |t, i: usize, _, _| t.options.vo_mut().preset = i)),
                         )
@@ -853,18 +860,17 @@ impl MainWindow {
             let volumes: Vec<SharedString> = Volume::ALL.iter().map(|v| SharedString::from(v.label())).collect();
             panel = panel.child(
                 row()
-                    .child(lead("Audio"))
-                    .child(cap("Channels"))
+                    .child(lead("Channels"))
                     .child(
                         Dropdown::new("channels", "Channels", vec!["Original".into(), "Stereo".into()], usize::from(o.stereo))
-                            .width(90.)
+                            .width(160.)
                             .enabled(!running)
                             .on_select(act1(this, |t, i: usize, _, _| t.options.stereo = i == 1)),
                     )
-                    .child(cap("Volume"))
+                    .child(cap("Volume").w(px(56.)))
                     .child(
                         Dropdown::new("volume", "Volume", volumes, Volume::ALL.iter().position(|v| *v == o.volume).unwrap_or(0))
-                            .width(110.)
+                            .width(150.)
                             .enabled(!running)
                             .on_select(act1(this, |t, i: usize, _, _| t.options.volume = Volume::ALL[i])),
                     ),
@@ -902,11 +908,11 @@ impl MainWindow {
         let row = |t: &'static str| line().child(div().flex_none().w(px(FILTER_LEAD)).text_color(c.dim).child(t));
         let cap = |t: &'static str| div().flex_none().text_color(c.dim).child(t);
         // a list of one choice has nothing to pick
-        let pick = |d: Dropdown, n: usize| d.width(140.).enabled(free && n > 1);
+        let pick = |d: Dropdown, n: usize| d.width(160.).enabled(free && n > 1);
         // the button that ends a row
         let remove = |row: Div, id: &'static str, label: &'static str, off: fn(&mut MainWindow)| {
             row.when(free, |d| {
-                d.child(IconButton::new(id, label).glyph(div().text_color(c.dim).child("\u{00d7}")).on_click(act(this, move |t, w, cx| {
+                d.child(IconButton::new(id, label).glyph(cross(c.dim)).on_click(act(this, move |t, w, cx| {
                     off(t);
                     w.focus(&t.focus, cx);
                 })))
@@ -1127,6 +1133,31 @@ impl MainWindow {
     }
 }
 
+/// The mark of the buttons that remove a row.
+fn cross(color: Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let at = |x: f32, y: f32| b.origin + point(px(x), px(y));
+            let mut path = PathBuilder::stroke(px(1.5)).with_style(PathStyle::Stroke(StrokeOptions {
+                line_width: 1.5,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..StrokeOptions::default()
+            }));
+            path.move_to(at(1.5, 1.5));
+            path.line_to(at(8.5, 8.5));
+            path.move_to(at(8.5, 1.5));
+            path.line_to(at(1.5, 8.5));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(10.))
+    .h(px(10.))
+}
+
 /// The gear of the Settings button: eight teeth around a hole.
 fn gear(color: Rgba) -> impl IntoElement {
     canvas(
@@ -1233,7 +1264,7 @@ impl Render for MainWindow {
                     .into_any_element()
             } else {
                 let rows = snap.rows.into_iter().enumerate().map(|(i, r)| file_row(r, i, sources, c, &this));
-                ScrollView::new("sources").child(div().flex().flex_col().p(px(4.)).children(rows)).into_any_element()
+                ScrollView::new("sources").child(div().flex().flex_col().children(rows)).into_any_element()
             };
             let pick = c.pick;
             let list = div()
@@ -1266,7 +1297,7 @@ impl Render for MainWindow {
                         .inset_0()
                         .rounded(px(theme::RADIUS))
                         .border(px(if ring { 2. } else { 1. }))
-                        .border_color(if ring { c.accent } else { c.panel_line }),
+                        .border_color(if ring { c.accent } else { c.edit_line }),
                 );
 
             // ---- the tabs and their panel
@@ -1312,7 +1343,7 @@ impl Render for MainWindow {
         } else if snap.runs > 0 {
             let mut s = format!("{} of {}", snap.done, snap.runs);
             if snap.failed > 0 {
-                s.push_str(&format!(" \u{00b7} {} failed", snap.failed));
+                s.push_str(&format!(", {} failed", snap.failed));
             }
             (s, false)
         } else if let Some(off) = &self.profiles_off {
@@ -1337,7 +1368,12 @@ impl Render for MainWindow {
                     .text_color(if warn { c.warn } else { c.dim })
                     .child(status),
             )
-            // the rail only while a run is live; its room stays, so nothing moves
+            // the percentage and the rail only while a run is live; their room stays, so nothing moves
+            .child(
+                div().flex_none().w(px(36.)).flex().justify_end().text_size(px(12.)).text_color(c.dim).when(running, |d| {
+                    d.child(text::percent(overall))
+                }),
+            )
             .child(
                 div().relative().flex_none().w(px(200.)).h(px(4.)).rounded(px(2.)).when(running, |d| {
                     d.bg(c.track).child(div().absolute().top_0().left_0().h_full().w(relative(overall)).rounded(px(2.)).bg(c.accent))
@@ -1348,7 +1384,7 @@ impl Render for MainWindow {
             })
             .child(
                 Btn::new("start", if running { "Cancel" } else { "Start" })
-                    .min_width(96.)
+                    .min_width(120.)
                     .enabled(running || can_start)
                     .on_click(act(&this, |t, _, cx| {
                         if t.running {
