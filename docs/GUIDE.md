@@ -224,7 +224,13 @@ copied, unless Channels or Volume change its sound. Copy never touches the audio
 | AAC | VBR, Constrained VBR, ABR, CBR | VBR |
 | FLAC | None: 16 and 24-bit sound is kept exactly, anything else becomes 24-bit | |
 
-AAC in VBR takes a quality level, V63 to V127 (V109 by default), and the size depends on the sound.
+AAC in VBR keeps a constant quality, so its bitrates are approximate (marked `~`, for stereo) and the
+real one depends on the sound and the channels. They stand for qaac's levels:
+
+| Shown | ~128 | ~144 | ~160 | ~192 | ~224 | ~256 (default) | ~288 | ~320 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| qaac `-V` | 63 | 73 | 82 | 91 | 100 | 109 | 118 | 127 |
+
 Everything else takes a stereo bitrate (96, 128, 160, 192, 256 or 320 kb/s) that scales with the
 channels:
 
@@ -236,7 +242,7 @@ channels:
 | 5 or 6 | 2.5 | 400 |
 | 7 or 8 | 3.25 | 520 |
 
-In Tracks, a track can have its own format and bitrate or level. The rate mode belongs to the
+In Tracks, a track can have its own format and bitrate. The rate mode belongs to the
 encoder, so all its tracks share it.
 
 These are in **More options** and apply to every track that is encoded:
