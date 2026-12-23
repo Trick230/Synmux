@@ -18,7 +18,7 @@
 Synmux is a small desktop app, written in Rust with GPUI, for people who want to convert one file or a whole batch without writing command lines. It does not encode anything itself: it runs FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC, qaac and the Opus tools, and checks the result.
 
 > [!IMPORTANT]
-> Synmux does not include the encoders or muxers. The Tools row installs FFmpeg, MKVToolNix, x264, x265, SVT-AV1 and NVEncC; opusenc and qaac you add by hand (see [Tools layout](#tools-layout)). Only FFmpeg, mkvmerge and mkvextract are required.
+> Synmux does not include the encoders or muxers. Settings (the gear) installs FFmpeg, MKVToolNix, x264, x265, SVT-AV1 and NVEncC; opusenc and qaac you add by hand (see [Tools layout](#tools-layout)). Only FFmpeg, mkvmerge and mkvextract are required.
 
 ## Highlights
 
@@ -38,7 +38,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 | --- | --- |
 | NVENC AV1, 1500-frame 1080p test pattern, RTX 4060, 24 threads | ~400 fps end to end (decode alone ~2390 fps); measured at 36a5baa with the older, lighter settings, not re-measured with the average cap |
 | A/V onset of a test beep, Opus and AAC, MKV and MP4, audio starting 0.5 s late | within 0.1 ms of the source (measured at 36a5baa) |
-| Tests passing | lib 94, bin 51, updates 31, engine 14, pipeline 106 (6 more are ignored by default: they need an NVIDIA GPU or large downloads) |
+| Tests passing | lib 94, bin 53, updates 31, engine 14, pipeline 106 (6 more are ignored by default: they need an NVIDIA GPU or large downloads) |
 
 Method: the NVENC job is the ignored `nvenc_throughput_over_the_pipe` test in `tests/pipeline.rs`, two interleaved runs; the onset cases are the `late_audio_*` tests, using generated clips with a 1 kHz beep.
 
@@ -70,8 +70,8 @@ tools/
 ├── Audio/opus/opusenc.exe
 ├── avisynth/AviSynth.dll        optional, for .avs scripts
 ├── bestsource/BestSource.dll    optional, so that .avs scripts can open videos
-├── updates/                 tools installed or updated by the app, from the Tools row
-└── filters/                 the optional filter engine, installed from the Filters row
+├── updates/                 tools installed or updated by the app, from Settings
+└── filters/                 the optional filter engine, installed from Settings
 ```
 
 An encoder that is missing only disables its own choice. ffprobe is not needed.
@@ -93,7 +93,7 @@ Start the app with `build/app/synmux.exe`, add sources, choose the options, and 
 
 Each source can pick its tracks, chapters and attachments. External audio and subtitle files whose names match the source are attached automatically, with the language taken from the file name.
 
-Convert mode has a **Show filters** button for any video encoder but Copy. Its rows are off by default, except deinterlace, which is automatic. They run in a fixed order, through the optional filter engine: **Install** sets up Python 3.14, VapourSynth and filter plugins in `<tools folder>/filters`, separate from the rest of the system (about 440 MB downloaded, 1 GB on disk). It needs Windows x64, the Microsoft Visual C++ x64 runtime and FFmpeg. The **Script** row runs your own `.vpy` instead of the rows: a script is a program, so only use ones you trust. **Preview...** shows one picture before and after the filters. Details: [Video filters](docs/GUIDE.md#video-filters), [Preview](docs/GUIDE.md#preview) and [Filter engine](docs/GUIDE.md#filter-engine).
+The **Filters** tab works with any video encoder but Copy: **Add filter** adds the ones you want. None is on by default; interlaced video is deinterlaced automatically. They run in a fixed order, through the optional filter engine: **Install** sets up Python 3.14, VapourSynth and filter plugins in `<tools folder>/filters`, separate from the rest of the system (about 440 MB downloaded, 1 GB on disk). It needs Windows x64, the Microsoft Visual C++ x64 runtime and FFmpeg. **Script (.vpy)...** runs your own script in place of the filters from denoise on: a script is a program, so only use ones you trust. **Preview...** shows one picture before and after the filters. Details: [Video filters](docs/GUIDE.md#video-filters), [Preview](docs/GUIDE.md#preview) and [Filter engine](docs/GUIDE.md#filter-engine).
 
 The settings are kept in `%APPDATA%\Synmux\settings.txt`. Everything else, with exact limits, file names and environment variables: **[docs/GUIDE.md](docs/GUIDE.md)**.
 
@@ -108,7 +108,7 @@ The settings are kept in `%APPDATA%\Synmux\settings.txt`. Everything else, with 
 ## Security and data
 
 - The conversions make no network connection: every encoder runs locally.
-- Tool updates contact GitHub and mkvtoolnix.download; the filter engine contacts python.org and PyPI. A tool or engine you do not have is installed only by a click; what is installed is updated automatically unless **Update automatically** in the Tools row is cleared (on by default). Behind a proxy, set `HTTPS_PROXY`. No video or file name is sent.
+- Tool updates contact GitHub and mkvtoolnix.download; the filter engine contacts python.org and PyPI. A tool or engine you do not have is installed only by a click; what is installed is updated automatically unless **Update automatically** in Settings is cleared (on by default). Behind a proxy, set `HTTPS_PROXY`. No video or file name is sent.
 - Tools are never bundled: the app downloads them, checks each download against its published SHA-256 (MKVToolNix's signature too), and runs only the files it finds in the lookup order above. Filter engine packages are downloaded the same way.
 - `build/` (build output) and `runtime/` (your tools) are git-ignored and are never committed.
 

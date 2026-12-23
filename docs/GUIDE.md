@@ -23,7 +23,7 @@ encoder is driven, the notes a job can show, and the test suite.
 
 ## Adding files
 
-Use **Add files**, **Add folder**, or drop files and folders on the list. A folder is read one
+Use **Add** (files or a folder), or drop files and folders on the list. A folder is read one
 level deep, in natural order (`ep2` before `ep10`).
 
 | Kind | Extensions |
@@ -46,14 +46,14 @@ A VapourSynth (`.vpy`) or AviSynth (`.avs`) script can be a source like any vide
 filtered and shown in **Preview...** the same way.
 
 **A script is a program.** It runs with your permissions and is not sandboxed, and it runs as soon as you
-add it, to read its size and length: only add ones you trust. That is why **Add folder** leaves scripts
-out, with a note; add them with **Add files** or drop them on the list.
+add it, to read its size and length: only add ones you trust. That is why adding a folder leaves scripts
+out, with a note; add them as files or drop them on the list.
 
 | | `.vpy` | `.avs` |
 | --- | --- | --- |
-| Needs | The filter engine (**Install** in the Filters row) | AviSynth+ (**Install** in the Tools list) and an FFmpeg that is one file, without DLLs beside it |
+| Needs | The filter engine (**Install** in Settings) | AviSynth+ (**Install** in Settings) and an FFmpeg that is one file, without DLLs beside it |
 | Gives | Video, from output 0 | Video and audio |
-| Opens videos with | `vs.core.bs.VideoSource("ep1.mkv", cachemode=0)` | `BSVideoSource("ep1.mkv", cachemode=0)`, with BestSource (**Install** in the Tools list) |
+| Opens videos with | `vs.core.bs.VideoSource("ep1.mkv", cachemode=0)` | `BSVideoSource("ep1.mkv", cachemode=0)`, with BestSource (**Install** in Settings) |
 
 - The script's folder is the current folder, so names beside it need no path. `cachemode=0` leaves no
   index file beside the video.
@@ -68,16 +68,16 @@ out, with a note; add them with **Add files** or drop them on the list.
 
 ## Tracks
 
-The Tracks section shows the selected source. Each track, the chapters and the attachments have
+The **Tracks** tab shows the selected source. Each track, the chapters and the attachments have
 a checkbox. An audio track can also have its own format and bitrate; without them it follows the
-Output section.
+**Output** tab.
 
 **Apply to all** copies these choices to the matching tracks of the other sources. Their external
 files are left alone.
 
 ## Convert
 
-Encodes what the Output section says and muxes everything into one file. With Video and Audio
+Encodes what the **Output** tab says and muxes everything into one file. With Video and Audio
 both on Copy, nothing is encoded and the job is a remux.
 
 - The result is `<source name>.mkv` or `.mp4`, next to the source or in the chosen folder. A
@@ -121,7 +121,10 @@ Writes each kept track to its own file, without encoding.
 | HEVC, AV1 (Intel) | 1 to 51 | 22 | veryfast to veryslow | veryslow | on |
 
 Lower quality numbers are better. Each encoder keeps its own choices when you switch. The quality
-number is used when Auto quality is off or cannot be used.
+number is shown when **Auto quality** is off; it is also used when Auto quality cannot be.
+
+**More options** opens the content, the preset, 10-bit and the extra encoder arguments. While it is
+closed, what is set there is listed beside it.
 
 **Content** (Anime, Film, Grain) sets the encoder's fine tuning and the range Auto quality may
 choose from. With x264 and x265, a `--tune` in the extra arguments replaces most of that tuning.
@@ -239,34 +242,34 @@ A finished job can carry a note about what was changed or left out.
 | Source list | Up and Down select, Delete removes the source |
 | Buttons, checkboxes | Space (buttons also Enter) |
 | Dropdowns | Enter, Space or Down open; Up and Down choose; Escape closes |
-| Number fields, radio buttons | Arrow keys |
+| Number fields, radio buttons, tabs | Arrow keys |
+| Settings page | Escape goes back |
 
 ## Video filters
 
-In Convert mode, with a video encoder other than Copy, **Show filters** opens a row per filter. The
-names of the filters that are on are listed beside the button. All are off by default, except
-**Deinterlace**, which is Automatic. With all off, the conversion is the same as before and does not
-use the engine.
+The **Filters** tab of Convert mode works with any video encoder but Copy. **Add filter** adds a row
+for a filter, with its choices; the × at the end of the row takes it out. The tab shows how many are in
+use. None is by default, and interlaced video is then deinterlaced automatically, without the engine.
 
 The filters run in this order: deinterlace, crop, denoise, dehalo, anti-aliasing, resize, deband,
 grain. FFmpeg decodes the source, the VapourSynth script (`src/filter.py`) filters the pictures at 16
 bits, and the encoder gets the result.
 
 The choices that need VapourSynth are offered only when the [filter engine](#filter-engine) is
-installed. Without it, only Automatic, Off and BWDIF deinterlacing are offered. If the settings still
+installed. Without it, only BWDIF deinterlacing, Off and a script of your own are offered. If the settings still
 ask for an engine choice, **Start** does not run.
 
 | Filter | Choices | Notes |
 | --- | --- | --- |
-| Deinterlace | Automatic, Off, BWDIF, QTGMC, Inverse telecine | Automatic and BWDIF use FFmpeg's bwdif; Automatic only for sources flagged interlaced. QTGMC keeps the frame rate. |
+| Deinterlace | Off, BWDIF, QTGMC, Inverse telecine; Automatic when not added | Automatic and BWDIF use FFmpeg's bwdif; Automatic only for sources flagged interlaced. QTGMC keeps the frame rate. |
 | Field order | Automatic, top first, bottom first | Only for QTGMC and inverse telecine |
-| Crop | Off, Automatic, Custom | Custom takes left, top, right and bottom in pixels: even numbers, up to 2000 |
-| Denoise | Off, DFTTest, NLMeans, BM3D | Strength below |
-| Dehalo | Off, On | Strength below |
-| Anti-aliasing | Off, NNEDI3, EEDI3 | Works on the luma only, along the edges |
-| Resize | Off, or a maximum height of 2160, 1440, 1080, 900, 720, 576, 540 or 480 | Never enlarges. Pixels become square. Kernel: Neutral (Spline36), Soft (Hermite) or Sharp (Lanczos) |
-| Deband | Off, f3kdb, Placebo | Strength below |
-| Grain | Off, On | Strength below |
+| Crop | Automatic, Custom | Custom takes left, top, right and bottom in pixels: even numbers, up to 2000 |
+| Denoise | DFTTest, NLMeans, BM3D | Strength below |
+| Dehalo | | Strength below |
+| Anti-aliasing | NNEDI3, EEDI3 | Works on the luma only, along the edges |
+| Resize | A maximum height of 2160, 1440, 1080, 900, 720, 576, 540 or 480 | Never enlarges. Pixels become square. Kernel: Neutral (Spline36), Soft (Hermite) or Sharp (Lanczos) |
+| Deband | f3kdb, Placebo | Strength below |
+| Grain | | Strength below |
 
 - **Automatic crop** looks at nine places over the video and crops only the border that all of them
   share. Black pictures are ignored. It is skipped, with a note, when the length is unknown. A result
@@ -297,16 +300,16 @@ a conversion much slower: BM3D is by far the slowest, and several filters togeth
 
 ### Your own script
 
-The **Script** row puts a VapourSynth script (`.vpy`) of your own in the place of the rows from Denoise
-to Grain. Deinterlace and Crop still run before it. The replaced rows are greyed out and keep their
-values.
+**Add filter**, **Script (.vpy)...** puts a VapourSynth script of your own in the place of the filters
+from Denoise to Grain. Deinterlace and Crop still run before it. The replaced rows are hidden and keep
+their values.
 
 | Button | What it does |
 | --- | --- |
-| Choose... | Uses a script you have |
+| Choose... | Uses another script |
 | Save as script... | Writes the rows' filters to a `.vpy` and uses it: a starting point to edit |
 | Edit | Opens the script in Notepad |
-| Remove | Goes back to the rows |
+| × | Goes back to the rows |
 
 **A script is a program.** It runs with your permissions and is not sandboxed: only use ones you trust.
 It runs after **Start**, and while the preview window is open. Choosing or editing it runs nothing by
@@ -348,7 +351,7 @@ clip.set_output()
 
 | Message | Meaning |
 | --- | --- |
-| The filters need VapourSynth: install it in the Filters row | A choice that needs the engine is set and the engine is not installed. Install it, or turn those filters off |
+| The filters need VapourSynth: install it in Settings | A choice that needs the engine is set and the engine is not installed. Install it, or turn those filters off |
 | The crop leaves no picture | A custom crop leaves less than 64 pixels in width or height. Make it smaller |
 | The filters lost pictures (N of M) | The script gave N pictures where M were expected. The job fails |
 | Filters: input: the decoder gives WxH instead of WxH | The decoder's picture size is not the probed one. The job fails |
@@ -360,7 +363,7 @@ clip.set_output()
 
 ## Preview
 
-In Convert mode, with a video encoder other than Copy, **Preview...** beside **Show filters** opens a
+In the **Filters** tab, with a video encoder other than Copy, **Preview...** opens a
 second window with one picture of the selected source, before and after the filters. It is disabled
 while a job runs. Without a selected video that is re-encoded, the window says so. Dolby Vision
 profile 5 is refused, as in a conversion.
@@ -386,7 +389,7 @@ after the last change. One picture typically takes about 0.4 to 1.4 s at 1080p o
 
 ## Filter engine
 
-The Filters row appears in Convert mode, on Windows only. It installs an isolated Python 3.14 with
+**Filter engine** in Settings (the gear), on Windows only, installs an isolated Python 3.14 with
 VapourSynth and filter plugins into `<tools folder>/filters`. Nothing is installed in or changed on
 the system. Only the video filters that need VapourSynth use it; see [Video filters](#video-filters).
 
@@ -420,12 +423,12 @@ does the first install, and **Start** cancels a check that is running.
   **Newer version skipped** or **Not checked yet**.
 - **Update** installs the newest engine at once. It is hidden while the engine is up to date, was
   checked in the last day and **Update automatically** is on. It also retries a version that an automatic check skipped.
-- **Go back**, under **Older versions...** in the tool list, returns to the previous engine. The
+- **Go back**, under **Older versions...** in Settings, returns to the previous engine. The
   engine left behind is not installed again by the automatic check.
 - A failed update leaves the current engine in place. Automatic attempts then wait 7 days.
 - A version whose self-test failed is not retried by the automatic check.
 
-To stop the automatic check, clear **Update automatically** in the Tools row, or set
+To stop the automatic check, clear **Update automatically** in Settings, or set
 `auto_update=0` in the settings file. The same switch covers the tool updates.
 
 **Network**
@@ -446,17 +449,17 @@ see [Tool updates](#tool-updates).
 
 ## Tool updates
 
-The Tools row in Convert mode keeps the command-line tools current. It has **Update automatically**
-(on by default, setting `auto_update=1`), **Update all**, which updates every tool now and
-installs the missing ones (except qaac, AviSynth+ and BestSource), and **Show tools**. Beside them a
+**Tools** in Settings (the gear), on Windows only, keeps the command-line tools current. It has
+**Update automatically** (on by default, setting `auto_update=1`) and **Update all**, which updates
+every tool now and installs the missing ones (except qaac, AviSynth+ and BestSource). Beside them a
 summary says whether everything is up to date, how many updates are available or skipped, or how
 many tools were not checked yet. After an update, its result takes the place of the summary.
+The gear changes colour when an update is available.
 
-**Show tools** lists one line per tool, with its version and its state: **Up to date** (with the days
+Each tool has a line with its version and its state: **Up to date** (with the days
 since the last check, after the first day), a version **available**, a version **skipped**, or **Not
 checked yet**. A line has **Update** only when there is something to do, or **Install** when the tool
 is missing. **Go back** and **Use my own** are shown by **Older versions...**, below the list.
-**Hide tools** closes the list.
 
 Covered: FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC, qaac, and AviSynth+ and BestSource for
 `.avs` scripts. opusenc is not: it stays as you
@@ -480,7 +483,7 @@ MKVToolNix comes from [mkvtoolnix.download](https://mkvtoolnix.download).
   app's own arguments. Then it is used.
 - If the self-test fails, the version in use stays. The automatic check waits 7 days and does not
   try that version again.
-- When a tool cannot be found at its source, the Tools row says so instead of the summary.
+- When a tool cannot be found at its source, Settings says so instead of the summary.
 
 **Your files**
 

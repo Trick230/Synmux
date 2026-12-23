@@ -24,7 +24,7 @@ use crate::script::{self, Host};
 use crate::tools::{self, Tools};
 
 /// Why a job (and a Start) with filters cannot run without the engine.
-pub const NO_ENGINE: &str = "The filters need VapourSynth: install it in the Filters row";
+pub const NO_ENGINE: &str = "The filters need VapourSynth: install it in Settings";
 const DOVI_5: &str = "Dolby Vision profile 5 cannot be re-encoded without wrong colours";
 const FPS_ASSUMED: &str = "Frame rate unknown, 25 fps assumed";
 

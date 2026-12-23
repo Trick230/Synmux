@@ -88,6 +88,14 @@ enum Dialog {
     SaveScript,
 }
 
+/// The tabs under the list, in their order.
+#[derive(Clone, Copy, PartialEq)]
+enum Pane {
+    Output,
+    Tracks,
+    Filters,
+}
+
 struct MainWindow {
     tools: Tools,
     missing: Vec<String>,
@@ -107,9 +115,10 @@ struct MainWindow {
     slot: Slot,
     running: bool,
     filters: Filters,
-    show_filters: bool, // the video filters' rows
-    show_tools: bool,   // a row for each command-line tool
-    show_older: bool,   // "go back" and "use my own" in those rows
+    tab: Pane,          // of the panel under the list
+    settings: bool,     // the settings page is shown
+    more: bool,         // the Output tab's less used options
+    show_older: bool,   // "go back" and "use my own" in the tools' rows
     tool_items: Option<Vec<synmux::updates::Item>>, // what those rows show
     listing: u32,       // the last read of them
     preview: Option<WindowHandle<preview::PreviewWindow>>,
@@ -122,6 +131,7 @@ struct MainWindow {
     out_box: Entity<TextBox>,
     extra_box: Entity<TextBox>,
     _appearance: Subscription,
+    _focus_lost: Subscription,
     _boxes: Vec<Subscription>,
 }
 
@@ -174,11 +184,14 @@ impl MainWindow {
                 }
             }),
         ];
+        // a focused button that goes away (its row turned into a progress line) would leave the keys with nobody
+        let _focus_lost = cx.on_focus_lost(window, |t, window, cx| window.focus(&t.focus, cx));
         let filters = Filters::new(&tools, engine_slot);
         let mut this = MainWindow {
             filters,
-            show_filters: false,
-            show_tools: false,
+            tab: Pane::Output,
+            settings: false,
+            more: false,
             show_older: false,
             tool_items: None,
             listing: 0,
@@ -208,6 +221,7 @@ impl MainWindow {
             out_box,
             extra_box,
             _appearance,
+            _focus_lost,
             _boxes,
         };
         this.check_script(cx);
@@ -468,6 +482,18 @@ impl MainWindow {
             .ok();
         })
         .detach();
+    }
+
+    /// To the settings page or back. The window takes the focus, as what had it is gone.
+    fn show_settings(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings = on;
+        if on {
+            self.read_tools(cx);
+        } else {
+            self.show_older = false;
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
     }
 
     // ---- the list
@@ -765,7 +791,7 @@ pub fn run(hidden: bool) {
                     cx.new(|cx| MainWindow::new(options, tools, slot.clone(), engine_slot.clone(), preview_slot.clone(), window, cx));
                 view.update(cx, |t, cx| {
                     t.auto_check(cx);
-                    // for the summary in the Tools row
+                    // for the gear's colour and the settings page
                     if cfg!(windows) {
                         t.read_tools(cx);
                     }

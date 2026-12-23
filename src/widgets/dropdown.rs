@@ -19,6 +19,7 @@ struct State {
     open: bool,
     hi: usize, // the highlighted item
     at: usize, // the choice when it opened
+    n: usize,  // the number of items then
     scroll: ScrollHandle,
     control: Rc<Cell<Bounds<Pixels>>>, // where the control was painted, to anchor the list to
     focus: FocusHandle,
@@ -30,13 +31,14 @@ impl State {
         let focus = cx.focus_handle().tab_stop(true);
         // Tab (or anything else) taking the focus away closes the list
         let _blur = cx.on_focus_out(&focus, window, |s, _, _, cx| s.close(cx));
-        State { open: false, hi: 0, at: 0, scroll: ScrollHandle::new(), control: Rc::default(), focus, _blur }
+        State { open: false, hi: 0, at: 0, n: 0, scroll: ScrollHandle::new(), control: Rc::default(), focus, _blur }
     }
 
-    fn open(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn open(&mut self, index: usize, n: usize, cx: &mut Context<Self>) {
         self.open = true;
         self.hi = index;
         self.at = index;
+        self.n = n;
         self.scroll.set_offset(point(px(0.), px(0.)));
         self.scroll.scroll_to_item(index);
         cx.notify();
@@ -80,11 +82,17 @@ pub struct Dropdown {
     stretch: bool,
     enabled: bool,
     on_select: Option<OnSelect>,
+    menu: bool,
 }
 
 impl Dropdown {
     pub fn new(id: impl Into<SharedString>, label: impl Into<SharedString>, items: Vec<SharedString>, index: usize) -> Self {
-        Dropdown { id: id.into(), label: label.into(), items, index, width: 160., min_width: 40., stretch: false, enabled: true, on_select: None }
+        Dropdown { id: id.into(), label: label.into(), items, index, width: 160., min_width: 40., stretch: false, enabled: true, on_select: None, menu: false }
+    }
+
+    /// The same list under a button that always shows `caption`: no item is the chosen one.
+    pub fn menu(id: impl Into<SharedString>, caption: impl Into<SharedString>, items: Vec<SharedString>) -> Self {
+        Dropdown { menu: true, ..Dropdown::new(id, caption, items, 0) }
     }
 
     pub fn width(mut self, width: f32) -> Self {
@@ -107,11 +115,11 @@ impl Dropdown {
 impl RenderOnce for Dropdown {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = theme::colors(cx);
-        let Dropdown { id, label, items, index, width, min_width, stretch, enabled, on_select } = self;
+        let Dropdown { id, label, items, index, width, min_width, stretch, enabled, on_select, menu } = self;
         let state = window.use_keyed_state(ElementId::from(id.clone()), cx, State::new);
-        let (open, hi, at, focus, scroll, control) = {
+        let (open, hi, at, count, focus, scroll, control) = {
             let s = state.read(cx);
-            (s.open, s.hi, s.at, s.focus.clone(), s.scroll.clone(), s.control.clone())
+            (s.open, s.hi, s.at, s.n, s.focus.clone(), s.scroll.clone(), s.control.clone())
         };
         let ring = enabled && focus.is_focused(window) && keyboard(cx);
         if !enabled {
@@ -125,12 +133,13 @@ impl RenderOnce for Dropdown {
         }
         let n = items.len();
         // the list changed under the highlight: Enter would choose another item
-        let moved = at != index.min(n.saturating_sub(1));
+        let moved = at != index.min(n.saturating_sub(1)) || count != n;
         if open && moved {
             state.update(cx, |s, cx| s.close(cx));
         }
         let open = open && enabled && !moved;
-        let shown = items.get(index).cloned().unwrap_or_default();
+        let shown = if menu { label.clone() } else { items.get(index).cloned().unwrap_or_default() };
+        let (rest, line) = if menu { (c.ctl, c.ctl_line) } else { (c.edit, c.edit_line) };
 
         let choose = {
             let state = state.clone();
@@ -196,7 +205,7 @@ impl RenderOnce for Dropdown {
             .items_center()
             .gap(px(6.))
             .px(px(8.))
-            .bg(c.edit)
+            .bg(rest)
             .role(Role::ComboBox)
             .aria_label(label)
             .aria_value(shown.clone())
@@ -220,7 +229,7 @@ impl RenderOnce for Dropdown {
                     .inset_0()
                     .rounded(px(4.))
                     .border(px(if ring { 2. } else { 1. }))
-                    .border_color(if ring { c.accent } else { c.edit_line }),
+                    .border_color(if ring { c.accent } else { line }),
             );
         if enabled {
             root = root
@@ -239,7 +248,7 @@ impl RenderOnce for Dropdown {
                         if e.is_keyboard() {
                             return;
                         }
-                        st.update(cx, |s, cx| if s.open { s.close(cx) } else { s.open(index.min(n.saturating_sub(1)), cx) });
+                        st.update(cx, |s, cx| if s.open { s.close(cx) } else { s.open(index.min(n.saturating_sub(1)), n, cx) });
                     }
                 })
                 .on_key_down(move |e: &KeyDownEvent, window, cx| {
@@ -252,7 +261,7 @@ impl RenderOnce for Dropdown {
                     let last = n.saturating_sub(1);
                     if !open {
                         if matches!(key, "enter" | "space" | "down") && n > 0 {
-                            st.update(cx, |s, cx| s.open(index.min(last), cx));
+                            st.update(cx, |s, cx| s.open(index.min(last), n, cx));
                             cx.stop_propagation();
                         }
                         return;
@@ -301,10 +310,10 @@ impl RenderOnce for Dropdown {
                     .when(hi == i, |d| d.bg(c.pick))
                     .role(Role::ListItem)
                     .aria_label(text.clone())
-                    .aria_selected(index == i)
+                    .aria_selected(!menu && index == i)
                     .aria_position_in_set(i + 1)
                     .aria_size_of_set(n)
-                    .when(index == i, |d| {
+                    .when(!menu && index == i, |d| {
                         d.child(div().absolute().left_0().top(px((ROW - 14.) / 2.)).w(px(3.)).h(px(14.)).rounded(px(1.5)).bg(c.accent))
                     })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| set_keyboard(false, cx))

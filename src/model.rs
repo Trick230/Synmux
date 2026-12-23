@@ -586,7 +586,7 @@ impl Options {
         &self.video_options[self.slot()]
     }
 
-    /// The format and stereo kb/s for an audio track: its own choice, else the Output section's.
+    /// The format and stereo kb/s for an audio track: its own choice, else the Output tab's.
     pub fn audio_for(&self, t: &Track) -> (AudioCodec, u32) {
         t.audio.unwrap_or((self.audio, self.bitrate))
     }
