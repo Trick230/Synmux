@@ -109,7 +109,7 @@ struct MainWindow {
     missing: Vec<String>,
     /// ffmpeg, mkvmerge or mkvextract is absent: Start stays off.
     blocked: bool,
-    hardware: Vec<VideoCodec>, // the AMD and Intel encoders that work here
+    hardware: Vec<VideoCodec>, // the hardware encoders that work here
     finding: Option<Task<()>>, // the look for them; a newer one replaces it
     options: Options,
     list: List,
@@ -296,7 +296,7 @@ impl MainWindow {
         this
     }
 
-    /// Looks for AMD and Intel encoders, off the UI thread: it runs programs.
+    /// Looks for hardware encoders, off the UI thread: it runs programs.
     fn find_hardware(&mut self, cx: &mut Context<Self>) {
         let tools = self.tools.clone();
         self.finding = Some(cx.spawn(async move |this, cx| {

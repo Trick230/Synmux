@@ -2736,9 +2736,47 @@ pub fn encoder_works(tools: &Tools, name: &str, ctl: &Control) -> bool {
     capture_scoped(ctl, c).is_ok_and(|r| r.code == 0)
 }
 
-/// The AMD and Intel encoders this computer has. It runs programs: not for the UI thread.
+/// The hardware encoders this computer has. It runs programs: not for the UI thread.
 pub fn hardware_encoders(tools: &Tools, ctl: &Control) -> Vec<VideoCodec> {
-    VideoCodec::ALL.into_iter().filter(|c| c.ffmpeg_name().is_some_and(|n| encoder_works(tools, n, ctl))).collect()
+    let nvidia = nvenc_encoders(tools, engine::nvidia_driver(), ctl);
+    let works = |c: &VideoCodec| c.ffmpeg_name().map_or_else(|| nvidia.contains(c), |n| encoder_works(tools, n, ctl));
+    VideoCodec::ALL.into_iter().filter(works).collect()
+}
+
+/// The NVIDIA encoders the cards have. While NVEncC is missing the driver alone tells: all of them, or none.
+pub fn nvenc_encoders(tools: &Tools, driver: bool, ctl: &Control) -> Vec<VideoCodec> {
+    let all = VideoCodec::ALL.into_iter().filter(|c| c.nvenc());
+    if !driver {
+        return Vec::new();
+    }
+    if !tools.nvencc.is_file() {
+        return all.collect();
+    }
+    let ask = |args: &[&str]| {
+        let mut c = tools::command(&tools.nvencc);
+        c.args(args);
+        capture_scoped(ctl, c).ok().filter(|r| r.code == 0).map(|r| r.stdout).unwrap_or_default()
+    };
+    // it tells of one card at a time, and picks a fitting one by itself when it encodes
+    let listed: String = card_ids(&ask(&["--check-device"])).iter().map(|id| ask(&["--check-features", id])).collect();
+    all.filter(|c| lists_codec(&listed, *c)).collect()
+}
+
+/// The card numbers in NVEncC's list, from lines such as "DeviceId #0: NVIDIA GeForce RTX 4060".
+fn card_ids(listed: &str) -> Vec<&str> {
+    let ids = listed.lines().filter_map(|l| l.trim().strip_prefix("DeviceId #")?.split(':').next());
+    ids.filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).collect()
+}
+
+/// Whether NVEncC's list of features has a section for this encoder.
+fn lists_codec(listed: &str, codec: VideoCodec) -> bool {
+    let name = match codec {
+        VideoCodec::NvencH264 => "Codec: H.264/AVC",
+        VideoCodec::NvencHevc => "Codec: H.265/HEVC",
+        VideoCodec::NvencAv1 => "Codec: AV1",
+        _ => return false,
+    };
+    listed.lines().any(|l| l.trim() == name)
 }
 
 /// One picture of a source before and after the filters, on the calling thread. Writes nothing next to the source.
@@ -2786,6 +2824,17 @@ fn preview_inner(tools: &Tools, req: &Request, ctl: &Control) -> R<Shown> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_formats_of_an_nvidia_card() {
+        let old = "#0: NVIDIA GeForce GTX 960\r\nreader: raw, avhw [H.264/AVC, AV1]\r\nCodec: H.264/AVC\r\nMax Bframes 4\r\n\r\nCodec: H.265/HEVC\r\n  AV1:        nv12\r\n";
+        let has = |text: &str| VideoCodec::ALL.into_iter().filter(|c| lists_codec(text, *c)).count();
+        assert!(lists_codec(old, VideoCodec::NvencH264) && lists_codec(old, VideoCodec::NvencHevc));
+        assert_eq!((has(old), has(&format!("{old}Codec: AV1\r\n")), has("")), (2, 3, 0));
+        let two = "DeviceId #0: NVIDIA GeForce GTX 1060 (PCI Bus ID: 0000:01:00.0)\r\nDeviceId #1: NVIDIA GeForce RTX 4060\r\n";
+        assert_eq!(card_ids(two), ["0", "1"]);
+        assert!(card_ids("No device\nDeviceId #\n").is_empty());
+    }
 
     #[test]
     fn ffmpegs_closing_lines_do_not_hide_the_cause() {

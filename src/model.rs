@@ -215,9 +215,9 @@ impl VideoCodec {
         })
     }
 
-    /// The encoders to offer: AMD and Intel ones only where `found` has them. The chosen one always stays.
+    /// The encoders to offer: hardware ones only where `found` has them. The chosen one always stays.
     pub fn offered(found: &[VideoCodec], chosen: VideoCodec) -> Vec<VideoCodec> {
-        VideoCodec::ALL.into_iter().filter(|c| !c.ffmpeg_hw() || *c == chosen || found.contains(c)).collect()
+        VideoCodec::ALL.into_iter().filter(|c| !c.hardware() || *c == chosen || found.contains(c)).collect()
     }
 
     pub fn hardware(self) -> bool {
@@ -739,12 +739,15 @@ mod tests {
 
     #[test]
     fn the_hardware_encoders_ranges_presets_and_depths() {
-        let known = |c: &VideoCodec| !c.ffmpeg_hw();
+        let known = |c: &VideoCodec| !c.hardware();
         assert!(VideoCodec::offered(&[], VideoCodec::Copy).iter().all(known));
-        assert_eq!(VideoCodec::offered(&[], VideoCodec::Copy).len(), 7);
+        assert_eq!(VideoCodec::offered(&[], VideoCodec::Copy).len(), 4);
+        assert!(VideoCodec::offered(&[], VideoCodec::NvencAv1).contains(&VideoCodec::NvencAv1));
+        let nvidia = VideoCodec::offered(&[VideoCodec::NvencH264, VideoCodec::NvencHevc], VideoCodec::Copy);
+        assert!(nvidia.len() == 6 && !nvidia.contains(&VideoCodec::NvencAv1));
         assert_eq!(VideoCodec::offered(&[], VideoCodec::QsvHevc).last(), Some(&VideoCodec::QsvHevc));
         let two = VideoCodec::offered(&[VideoCodec::AmfHevc, VideoCodec::AmfH264], VideoCodec::X264);
-        assert_eq!(two[7..], [VideoCodec::AmfH264, VideoCodec::AmfHevc]);
+        assert_eq!(two[4..], [VideoCodec::AmfH264, VideoCodec::AmfHevc]);
         for c in VideoCodec::ALL {
             assert_eq!(c.ffmpeg_name().is_some(), c.ffmpeg_hw());
             let d = c.defaults();

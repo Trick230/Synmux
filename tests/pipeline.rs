@@ -11,7 +11,7 @@ use synmux::engine::Engine;
 use synmux::model::*;
 use synmux::preview::{Request, Shown};
 use synmux::probe;
-use synmux::run::{encoder_works, hardware_encoders, place, preview, read_script, run_job, write_script, Control};
+use synmux::run::{encoder_works, hardware_encoders, nvenc_encoders, place, preview, read_script, run_job, write_script, Control};
 use synmux::script::Host;
 use synmux::tools::Tools;
 
@@ -442,11 +442,18 @@ fn only_working_encoders_are_found() {
     assert!(encoder_works(&c.t, "libx264", &Control::new()));
     assert!(!encoder_works(&c.t, "no_such_encoder", &Control::new()));
     let found = hardware_encoders(&c.t, &Control::new());
-    eprintln!("AMD and Intel encoders here: {found:?}");
-    assert!(found.iter().all(|v| v.ffmpeg_hw()));
+    eprintln!("Hardware encoders here: {found:?}");
+    assert!(found.iter().all(|v| v.hardware()));
     let mut missing = c.t.clone();
     missing.ffmpeg = c.dir.join("none.exe");
-    assert!(hardware_encoders(&missing, &Control::new()).is_empty());
+    assert!(hardware_encoders(&missing, &Control::new()).iter().all(|v| v.nvenc()));
+
+    // no driver: none; a driver and no NVEncC yet: all three; an NVEncC that finds no card: none
+    assert!(nvenc_encoders(&c.t, false, &Control::new()).is_empty());
+    missing.nvencc = c.dir.join("none.exe");
+    assert_eq!(nvenc_encoders(&missing, true, &Control::new()).len(), 3);
+    missing.nvencc = c.t.ffmpeg.clone();
+    assert!(nvenc_encoders(&missing, true, &Control::new()).is_empty());
 }
 
 #[test]

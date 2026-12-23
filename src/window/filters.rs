@@ -379,7 +379,7 @@ impl MainWindow {
             self.filters.tools_note = tools_note(op, ran);
             // also after a failure or a cancel: some tools may have changed
             let before = std::mem::replace(&mut self.tools, Tools::find());
-            if self.tools.ffmpeg != before.ffmpeg {
+            if self.tools.ffmpeg != before.ffmpeg || self.tools.nvencc != before.nvencc {
                 self.find_hardware(cx);
             }
             self.missing = self.tools.missing();
