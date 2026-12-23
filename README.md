@@ -26,7 +26,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 - **Convert or Extract.** Encode and mux into one file, or write each kept track to its own file, with chapters XML and attachments.
 - **Safe output.** Never overwrites: a taken name becomes `name (2).mkv`. Work happens in a temporary folder that is always removed.
 - **Checked results.** The output is verified after muxing (tracks present, frame count), so a damaged source is not reported as done.
-- **Hardware encoding.** H.264, HEVC and AV1 on NVIDIA, AMD and Intel graphics, where the card has the encoder. AMD and Intel are not tested on real hardware yet.
+- **Hardware encoding.** H.264, HEVC and AV1 on NVIDIA, AMD and Intel graphics. AMD and Intel encoders are listed only when they work on your PC, and are not tested on real hardware yet.
 - **HDR10 kept.** Mastering and light-level metadata go to x265, SVT-AV1 and the HEVC and AV1 hardware encoders. Dolby Vision profile 5 is refused, since re-encoding it gives wrong colours.
 - **Video filters.** Deinterlace, crop, denoise, dehalo, anti-aliasing, resize, deband and grain, through the optional engine and off by default. Or a VapourSynth script of your own in their place.
 - **Scripts as sources.** Convert `.vpy` and `.avs` scripts like any video, with VapourSynth from the filter engine and optional AviSynth+.
@@ -38,7 +38,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 | --- | --- |
 | NVENC AV1, 1500-frame 1080p test pattern, RTX 4060, 24 threads | ~400 fps end to end (decode alone ~2390 fps); measured at 36a5baa with the older, lighter settings, not re-measured with the average cap |
 | A/V onset of a test beep, Opus and AAC, MKV and MP4, audio starting 0.5 s late | within 0.1 ms of the source (measured at 36a5baa) |
-| Tests passing | lib 94, bin 49, updates 31, engine 14, pipeline 105 (6 more are ignored by default: they need an NVIDIA GPU or large downloads) |
+| Tests passing | lib 94, bin 49, updates 31, engine 14, pipeline 106 (6 more are ignored by default: they need an NVIDIA GPU or large downloads) |
 
 Method: the NVENC job is the ignored `nvenc_throughput_over_the_pipe` test in `tests/pipeline.rs`, two interleaved runs; the onset cases are the `late_audio_*` tests, using generated clips with a 1 kHz beep.
 
@@ -83,7 +83,7 @@ Start the app with `build/app/synmux.exe`, add sources, choose the options, and 
 | Option | Default | Description |
 | --- | --- | --- |
 | Mode | Convert | Convert encodes and muxes (Copy and Copy only remuxes); Extract writes each kept track to its own file |
-| Video | Copy | Copy, H.264 (x264), HEVC (x265), AV1 (SVT-AV1); AV1, HEVC and H.264 on NVIDIA (NVENC), AMD or Intel graphics |
+| Video | Copy | Copy, H.264 (x264), HEVC (x265), AV1 (SVT-AV1); AV1, HEVC and H.264 on NVIDIA (NVENC) or, when found, AMD or Intel graphics |
 | Quality | per encoder | Lower is better; used when Auto quality is off or not possible |
 | Content | Anime | Anime, Film or Grain: the encoder's fine tuning and the range Auto quality searches |
 | Auto quality | on | Encodes short samples and picks the number by VMAF. NVENC also gets an average bitrate cap (3900 kb/s at 1080p) |

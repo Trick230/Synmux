@@ -18,6 +18,7 @@ type OnSelect = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 struct State {
     open: bool,
     hi: usize, // the highlighted item
+    at: usize, // the choice when it opened
     scroll: ScrollHandle,
     control: Rc<Cell<Bounds<Pixels>>>, // where the control was painted, to anchor the list to
     focus: FocusHandle,
@@ -29,12 +30,13 @@ impl State {
         let focus = cx.focus_handle().tab_stop(true);
         // Tab (or anything else) taking the focus away closes the list
         let _blur = cx.on_focus_out(&focus, window, |s, _, _, cx| s.close(cx));
-        State { open: false, hi: 0, scroll: ScrollHandle::new(), control: Rc::default(), focus, _blur }
+        State { open: false, hi: 0, at: 0, scroll: ScrollHandle::new(), control: Rc::default(), focus, _blur }
     }
 
     fn open(&mut self, index: usize, cx: &mut Context<Self>) {
         self.open = true;
         self.hi = index;
+        self.at = index;
         self.scroll.set_offset(point(px(0.), px(0.)));
         self.scroll.scroll_to_item(index);
         cx.notify();
@@ -107,9 +109,9 @@ impl RenderOnce for Dropdown {
         let c = theme::colors(cx);
         let Dropdown { id, label, items, index, width, min_width, stretch, enabled, on_select } = self;
         let state = window.use_keyed_state(ElementId::from(id.clone()), cx, State::new);
-        let (open, hi, focus, scroll, control) = {
+        let (open, hi, at, focus, scroll, control) = {
             let s = state.read(cx);
-            (s.open, s.hi, s.focus.clone(), s.scroll.clone(), s.control.clone())
+            (s.open, s.hi, s.at, s.focus.clone(), s.scroll.clone(), s.control.clone())
         };
         let ring = enabled && focus.is_focused(window) && keyboard(cx);
         if !enabled {
@@ -121,8 +123,13 @@ impl RenderOnce for Dropdown {
                 window.defer(cx, |window, cx| window.focus_next(cx));
             }
         }
-        let open = open && enabled;
         let n = items.len();
+        // the list changed under the highlight: Enter would choose another item
+        let moved = at != index.min(n.saturating_sub(1));
+        if open && moved {
+            state.update(cx, |s, cx| s.close(cx));
+        }
+        let open = open && enabled && !moved;
         let shown = items.get(index).cloned().unwrap_or_default();
 
         let choose = {

@@ -849,16 +849,17 @@ impl Render for MainWindow {
             let (lo, hi) = o.video.quality_range();
             let presets: Vec<SharedString> = o.video.presets().iter().map(|p| SharedString::from(*p)).collect();
             let preset = vo.preset.min(presets.len().saturating_sub(1));
-            let codecs: Vec<SharedString> = VideoCodec::ALL.iter().map(|v| SharedString::from(v.label())).collect();
-            let at = VideoCodec::ALL.iter().position(|v| *v == o.video).unwrap_or(0);
+            let offered = VideoCodec::offered(&self.hardware, o.video);
+            let codecs: Vec<SharedString> = offered.iter().map(|v| SharedString::from(v.label())).collect();
+            let at = offered.iter().position(|v| *v == o.video).unwrap_or(0);
             let encoding = o.video != VideoCodec::Copy;
             output = output.child(
                 row()
                     .child(lead("Video"))
                     .child(Dropdown::new("video-codec", "Video codec", codecs, at).width(150.).enabled(!running).on_select(act1(
                         &this,
-                        |t, i: usize, w, cx| {
-                            t.options.video = VideoCodec::ALL[i];
+                        move |t, i: usize, w, cx| {
+                            t.options.video = offered[i];
                             t.sync_extra(w, cx);
                         },
                     )))

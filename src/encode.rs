@@ -476,14 +476,7 @@ pub fn encoder_args(
             // these encoders take whole pictures: a source's field flags would only confuse them
             tags.push("field_mode=prog".into());
             push(&mut a, &["-vf", &format!("setparams={},format={}", tags.join(":"), if ten_bit { "p010le" } else { "nv12" })]);
-            let name = match codec {
-                VideoCodec::AmfAv1 => "av1_amf",
-                VideoCodec::AmfHevc => "hevc_amf",
-                VideoCodec::AmfH264 => "h264_amf",
-                VideoCodec::QsvAv1 => "av1_qsv",
-                VideoCodec::QsvHevc => "hevc_qsv",
-                _ => "h264_qsv",
-            };
+            let name = codec.ffmpeg_name().unwrap_or_default();
             push(&mut a, &["-c:v", name]);
             // a constant quality would win over the user's own bitrate
             let bitrate = quality::uses_ffmpeg(&vo.extra, &["-b"]);
