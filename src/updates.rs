@@ -272,24 +272,17 @@ impl Tool {
 pub enum Kind {
     /// The daily check: only what is installed and due.
     Check,
-    /// A click: everything, except what failed its self-test or was rolled back.
+    /// A click: everything, except what failed its self-test.
     All,
     /// A click on one tool: that one even so.
     One(Tool),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Target {
-    Previous,
-    /// The file the user put in the tools folder.
-    Original,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     UpToDate,
     Updated { version: String },
-    /// The newest version is one that failed its self-test or was rolled back.
+    /// The newest version is one that failed its self-test.
     Skipped,
     NotInstalled,
     /// The user's own build, whose version cannot be read: only a click replaces it.
@@ -311,14 +304,6 @@ pub struct Item {
     pub present: bool,
     /// "" when it cannot be read.
     pub version: String,
-    /// an update is in use, not the user's own file
-    pub updated: bool,
-    /// What "go back" would return to.
-    pub previous: Option<String>,
-    /// "go back" would return to the user's own file
-    pub previous_own: bool,
-    /// The user's own file exists and is not the one in use.
-    pub own: bool,
     pub status: Status,
     /// When the source last answered; 0: never.
     pub asked: u64,
@@ -330,7 +315,7 @@ pub enum Status {
     Unknown,
     Current,
     Newer(String),
-    /// The newest version is one that failed its self-test or was rolled back.
+    /// The newest version is one that failed its self-test.
     Skipped(String),
 }
 
@@ -361,7 +346,6 @@ fn stamp(tool: Tool, originals: &Tools) -> String {
 struct State {
     /// an id, "original" or ""
     current: String,
-    previous: String,
     checked: u64,
     retry_after: u64,
     skip: String,
@@ -381,7 +365,6 @@ impl State {
         let n = |k| s(k).parse().unwrap_or(0);
         State {
             current: id("current"),
-            previous: id("previous"),
             checked: n("checked"),
             retry_after: n("retry_after"),
             skip: s("skip"),
@@ -396,9 +379,8 @@ impl State {
 
     fn text(&self) -> String {
         format!(
-            "current={}\nprevious={}\nchecked={}\nretry_after={}\nskip={}\ncurrent_sha256={}\noriginal_stamp={}\noriginal_version={}\nasked={}\nlatest={}\nlatest_sha256={}\n",
+            "current={}\nchecked={}\nretry_after={}\nskip={}\ncurrent_sha256={}\noriginal_stamp={}\noriginal_version={}\nasked={}\nlatest={}\nlatest_sha256={}\n",
             self.current,
-            self.previous,
             self.checked,
             self.retry_after,
             self.skip,
@@ -445,16 +427,6 @@ enum Use {
     Nothing,
 }
 
-impl Use {
-    fn id(&self) -> &str {
-        match self {
-            Use::Update(id) => id,
-            Use::Original => ORIGINAL,
-            Use::Nothing => "",
-        }
-    }
-}
-
 /// What is used: the current update, unless the user's own file changed since it was last looked at; else that
 /// file; else the newest update there is.
 fn choose(dir: &Path, tool: Tool, s: &State, stamp: &str) -> Use {
@@ -472,14 +444,6 @@ fn choose(dir: &Path, tool: Tool, s: &State, stamp: &str) -> Use {
         .filter(|n| has(dir, tool, n))
         .max();
     newest.map_or(Use::Nothing, Use::Update)
-}
-
-/// What "go back" returns to: an id or "original".
-fn previous(dir: &Path, tool: Tool, s: &State, used: &Use, stamp: &str) -> Option<String> {
-    // the user's own file took over from the current update
-    let id = if used.id() != s.current && has(dir, tool, &s.current) { &s.current } else { &s.previous };
-    let there = if id == ORIGINAL { !stamp.is_empty() } else { has(dir, tool, id) };
-    (there && id != used.id()).then(|| id.clone())
 }
 
 fn due(s: &State, tool: Tool, used: &Use, now: u64) -> bool {
@@ -771,7 +735,7 @@ pub(crate) fn no_links(dir: &Path) -> bool {
     })
 }
 
-fn leftovers(dir: &Path, s: &State) {
+fn leftovers(dir: &Path, tool: Tool, s: &State) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut old: Vec<PathBuf> = entries
         .flatten()
@@ -784,7 +748,9 @@ fn leftovers(dir: &Path, s: &State) {
             if let Some(id) = name.strip_suffix(".del") {
                 return is_id(id).then_some(path);
             }
-            (is_id(&name) && path.join(MARKER).is_file() && name != s.current && name != s.previous).then_some(path)
+            // with the user's own file in use, the whole updates stay: they are used again without it
+            let kept = name == s.current || (s.current == ORIGINAL && has(dir, tool, &name));
+            (is_id(&name) && path.join(MARKER).is_file() && !kept).then_some(path)
         })
         .collect();
     // old .del folders first: they would block the rename
@@ -836,30 +802,17 @@ impl Op<'_> {
         Ok(tmp)
     }
 
-    /// The version `exe` prints, and whether it starts.
-    fn probe(&self, tool: Tool, exe: &Path) -> Result<(Option<String>, bool), Error> {
+    /// The version `exe` prints.
+    fn probe(&self, tool: Tool, exe: &Path) -> Result<Option<String>, Error> {
         let mut c = tools::command(exe);
         c.arg(tool.spec().probe);
         match self.run(c, &self.tmp()?, tool.name(), MIN) {
             Ok(d) => {
                 let text = format!("{}\n{}", d.stdout, d.stderr);
-                Ok((version_in(&text, tool.spec().prefix), d.code == Some(0)))
+                Ok(version_in(&text, tool.spec().prefix))
             }
             Err(Error::Cancelled) => Err(Error::Cancelled),
-            Err(_) => Ok((None, false)),
-        }
-    }
-
-    /// Whether it starts; a DLL has nothing to start, so its self-test is run instead.
-    fn starts(&self, tool: Tool, tools: &Tools) -> Result<bool, Error> {
-        if !tool.is_dll() {
-            return Ok(self.probe(tool, &tool.exe(tools))?.1);
-        }
-        let work = new_dir(&self.tmp()?, MARKER, "test")?;
-        match self.test(tool, tools, &work.0.join("tmp")) {
-            Ok(()) => Ok(true),
-            Err(Error::Cancelled) => Err(Error::Cancelled),
-            Err(Error::Failed(_)) => Ok(false),
+            Err(_) => Ok(None),
         }
     }
 
@@ -1191,13 +1144,13 @@ impl Op<'_> {
         if stamp != s.original_stamp {
             s.original_version = match stamp.is_empty() {
                 true => String::new(),
-                false => self.probe(tool, &tool.exe(&self.originals))?.0.unwrap_or_default(),
+                false => self.probe(tool, &tool.exe(&self.originals))?.unwrap_or_default(),
             };
             // the user put another file there: it takes over, unless it is older than the update
             if !stamp.is_empty() && has(dir, tool, &s.current) {
                 let update = number(&passed(dir, &s.current, "version"));
                 if number(&s.original_version).is_none_or(|own| update.is_none_or(|u| own >= u)) {
-                    s.previous = std::mem::replace(&mut s.current, ORIGINAL.into());
+                    s.current = ORIGINAL.into();
                     s.current_sha256.clear();
                 }
             }
@@ -1215,7 +1168,7 @@ impl Op<'_> {
             Use::Original if !s.original_version.is_empty() && s.original_stamp == stamp(tool, &self.originals) => {
                 s.original_version.clone()
             }
-            Use::Original => self.probe(tool, &tool.exe(&self.originals))?.0.unwrap_or_default(),
+            Use::Original => self.probe(tool, &tool.exe(&self.originals))?.unwrap_or_default(),
             Use::Nothing => String::new(),
         })
     }
@@ -1225,6 +1178,9 @@ impl Op<'_> {
         let mut s = self.state(tool, &dir)?;
         let used = choose(&dir, tool, &s, &stamp(tool, &self.originals));
         let check = kind == Kind::Check;
+        if has(&dir, tool, &s.current) || (s.current == ORIGINAL && !s.original_stamp.is_empty()) {
+            leftovers(&dir, tool, &s);
+        }
         if check && !due(&s, tool, &used, now()) {
             return Ok(if used == Use::Nothing { Outcome::NotInstalled } else { Outcome::UpToDate });
         }
@@ -1236,9 +1192,6 @@ impl Op<'_> {
         // nothing is asked of GitHub for a card that is not there
         if used == Use::Nothing && tool.is_rigaya() {
             self.has_card(tool, &overlay(self.originals.clone()).ffmpeg)?;
-        }
-        if has(&dir, tool, &s.current) || (s.current == ORIGINAL && !s.original_stamp.is_empty()) {
-            leftovers(&dir, &s);
         }
         stage("Checking", 0.0);
         let installed = number(&self.version(tool, &dir, &s, &used)?);
@@ -1384,11 +1337,11 @@ impl Op<'_> {
         }
         if !tool.is_dll() {
             let started = Instant::now();
-            let (version, _) = self.probe(tool, &tool.exe(&new_tools))?;
+            let version = self.probe(tool, &tool.exe(&new_tools))?;
             if version.as_deref().and_then(number).as_ref() != Some(&c.number) {
                 // nothing read, and nothing from the current one either: the PC's fault
                 let pc = version.is_none()
-                    && (started.elapsed() >= MIN || (exists && self.probe(tool, &tool.exe(&in_use))?.0.is_none()));
+                    && (started.elapsed() >= MIN || (exists && self.probe(tool, &tool.exe(&in_use))?.is_none()));
                 let why = format!("its version reads {}, not {}", version.unwrap_or_else(|| "nothing".into()), c.version);
                 return Err(if pc { Why::Pc(why) } else { Why::Bad(why) });
             }
@@ -1417,8 +1370,6 @@ impl Op<'_> {
         }
 
         stage("Finishing", 0.95);
-        // a current one that does not start is not something to go back to
-        let keep = exists && self.starts(tool, &in_use)?;
         // a scanner may hold a new file for a moment
         let mut tries = 0;
         while let Err(e) = std::fs::remove_dir_all(&tmp) {
@@ -1432,9 +1383,6 @@ impl Op<'_> {
             .map_err(|e| cannot("finish the update", e))?;
         self.check_cancel()?;
         let mut next = s.clone();
-        if keep {
-            next.previous = used.id().to_string();
-        }
         next.current = folder.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
         next.current_sha256 = c.sha256.clone();
         next.retry_after = 0;
@@ -1447,71 +1395,18 @@ impl Op<'_> {
         Ok(())
     }
 
-    fn rollback(&self, tool: Tool, target: Target) -> Result<(), Error> {
-        let name = tool.name();
-        let dir = self.root.join(tool.spec().dir);
-        let stamp = stamp(tool, &self.originals);
-        // what the row showed: from before the state records a file put there by hand
-        let seen = read_state(&dir).map_err(|e| cannot("read the tool state", e))?;
-        let shown = choose(&dir, tool, &seen, &stamp);
-        let to = match target {
-            Target::Previous => previous(&dir, tool, &seen, &shown, &stamp),
-            Target::Original => (!stamp.is_empty() && shown != Use::Original).then(|| ORIGINAL.to_string()),
-        };
-        let to = to.ok_or_else(|| Error::Failed(format!("There is no other {name} to go back to")))?;
-        let mut s = self.state(tool, &dir)?;
-        let used = choose(&dir, tool, &s, &stamp);
-        if to == used.id() {
-            return Ok(());
-        }
-        let in_use = overlay(self.originals.clone());
-        let mut back = in_use.clone();
-        match to.as_str() {
-            ORIGINAL => tool.exes(&mut back).into_iter().zip(tool.files(&self.originals)).for_each(|(p, own)| *p = own),
-            id => tool.set(&mut back, &dir.join(id).join("bin")),
-        }
-        if !self.starts(tool, &back)? {
-            return Err(Error::Failed(format!("The {name} to go back to does not start")));
-        }
-        let keep = used != Use::Nothing && self.starts(tool, &in_use)?;
-        if let Use::Update(id) = &used {
-            s.skip = passed(&dir, id, "sha256");
-        }
-        s.previous = if keep { used.id().to_string() } else { String::new() };
-        s.current_sha256 = if to == ORIGINAL { String::new() } else { passed(&dir, &to, "sha256") };
-        s.current = to;
-        // or the daily check would undo this with the next build
-        s.retry_after = now() + tool.spec().gap * DAY;
-        if s.skip == s.current_sha256 {
-            s.skip.clear();
-        }
-        self.save(&dir, &s)
-    }
-
     fn item(&self, tool: Tool) -> Item {
         let dir = self.root.join(tool.spec().dir);
         let s = read_state(&dir).unwrap_or_default();
         let stamp = stamp(tool, &self.originals);
         let used = choose(&dir, tool, &s, &stamp);
-        let raw = |used: &Use| self.version(tool, &dir, &s, used).unwrap_or_default();
-        let version = |used: &Use| tool.label(&raw(used));
-        let previous = previous(&dir, tool, &s, &used, &stamp);
-        let previous_own = previous.as_deref() == Some(ORIGINAL);
-        let previous = previous.map(|p| match p.as_str() {
-            ORIGINAL => version(&Use::Original),
-            id => version(&Use::Update(id.to_string())),
-        });
-        let in_use = raw(&used);
+        let in_use = self.version(tool, &dir, &s, &used).unwrap_or_default();
         let (status, asked) = status(tool, &s, &used, &in_use);
         Item {
             tool,
             name: tool.name(),
             present: used != Use::Nothing,
             version: tool.label(&in_use),
-            updated: matches!(used, Use::Update(_)),
-            previous,
-            previous_own,
-            own: !stamp.is_empty() && used != Use::Original,
             status,
             asked,
         }
@@ -1586,22 +1481,6 @@ pub fn update_with(
     }
     progress("Done".to_string(), 1.0);
     Ok(report)
-}
-
-/// Goes back to the previous version or to the user's own; the update left is not installed again by itself.
-pub fn rollback(tools: &Tools, tool: Tool, target: Target) -> Result<(), String> {
-    rollback_with(&Real, tools, tool, target)
-}
-
-#[doc(hidden)]
-pub fn rollback_with(steps: &dyn Steps, tools: &Tools, tool: Tool, target: Target) -> Result<(), String> {
-    if !cfg!(windows) {
-        return Err(NOT_AVAILABLE.into());
-    }
-    let ctl = Control::new();
-    let op = op(steps, tools, &ctl);
-    let Some(_lock) = busy(&op.root).map_err(|e| e.to_string())? else { return Err("The tools are being updated".into()) };
-    op.rollback(tool, target).map_err(|e| e.to_string())
 }
 
 /// Whether the file carries a valid Authenticode signature; revocation is not looked up.
