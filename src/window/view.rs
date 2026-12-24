@@ -982,18 +982,17 @@ impl MainWindow {
             ("Sharpen", engine && rows_free),
             ("Deband", engine && rows_free),
             ("Grain", engine && rows_free),
-            ("Script", rows_free && !saving),
         ]
         .into_iter()
         .filter_map(|(name, can)| (can && !used.contains(&name)).then_some(name))
         .collect();
-        let items: Vec<SharedString> = add.iter().map(|name| if *name == "Script" { "Script (.vpy)...".into() } else { (*name).into() }).collect();
+        let items: Vec<SharedString> = add.iter().map(|name| (*name).into()).collect();
         let any = !add.is_empty();
         panel = panel.child(
             line()
                 .child(Dropdown::menu("filter-add", "Add filter", items).width(130.).enabled(free && any).on_select(act1(
                     this,
-                    move |t, i: usize, w, cx| {
+                    move |t, i: usize, _, _| {
                         let f = &mut t.options.filters;
                         match add[i] {
                             "Crop" => f.crop = Crop::Auto,
@@ -1024,16 +1023,22 @@ impl MainWindow {
                                 f.deband = Deband::F3k;
                                 f.deband_strength = Deband::F3k.strength().profiles[1];
                             }
-                            "Grain" => {
+                            _ => {
                                 f.grain = true;
                                 f.grain_strength = Strength::GRAIN.profiles[1];
                             }
-                            _ => t.browse(Dialog::Script, w, cx),
                         }
                     },
                 )))
                 .child(Btn::new("preview", "Preview...").enabled(!self.running && self.preview_source().is_some()).on_click(act(this, |t, _, cx| t.open_preview(cx))))
-                .when(script.is_none() && engine, |d| {
+                .when(rows_free, |d| {
+                    d.child(
+                        Btn::new("script-load", "Load script...")
+                            .enabled(free && !saving)
+                            .on_click(act(this, |t, w, cx| t.browse(Dialog::Script, w, cx))),
+                    )
+                })
+                .when(rows_free && engine, |d| {
                     d.child(
                         Btn::new("script-save", "Save as script...")
                             .enabled(free && !engine_busy && !saving)
