@@ -374,7 +374,7 @@ a conversion much slower: BM3D and SMDegrain are the slowest, and several filter
 
 ### Your own script
 
-**Add filter**, **Script (.vpy)...** puts a VapourSynth script of your own in the place of the filters
+**Load script...** puts a VapourSynth script of your own in the place of the filters
 from Denoise to Grain. Deinterlace, Deblock, Crop and Rotate still run before it. The replaced rows are hidden and keep
 their values.
 
