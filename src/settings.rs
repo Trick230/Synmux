@@ -394,7 +394,7 @@ mod tests {
         o.bitrate = 256;
         o.opus_rate = RateMode::Cbr;
         o.aac_rate = RateMode::Abr;
-        o.aac_level = 91;
+        o.aac_level = 118;
         (o.flac_level, o.flac_16) = (10, true);
         o.stereo = true;
         o.volume = Volume::Gain(-3);
@@ -513,7 +513,7 @@ mod tests {
             o.bitrate = 256;
             o.opus_rate = RateMode::Cbr;
             o.aac_rate = RateMode::Abr;
-            o.aac_level = 91;
+            o.aac_level = 118;
             (o.flac_level, o.flac_16) = (5, true);
             o.stereo = true;
             o.volume = Volume::Gain(-3);
