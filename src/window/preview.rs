@@ -422,7 +422,6 @@ impl PreviewWindow {
             Err(Error::Failed(m)) => self.error = Some(m.lines().collect::<Vec<_>>().join(" ")),
             Ok(shown) => {
                 let v = &request.video;
-                let fps = v.fps.unwrap_or((25, 1));
                 let turned = filter::turned(v, request.filters.rotate);
                 self.info = Some(Info {
                     source: (turned.width & !1, turned.height & !1),
@@ -430,7 +429,7 @@ impl PreviewWindow {
                     kept: shown.kept,
                     dar_before: shown.dar_before,
                     notes: shown.notes,
-                    unfiltered: request.filters.rotate == Rotate::Off && !request.filters.needs_engine() && !filter::decoded(v, fps, &request.filters).interlaced,
+                    unfiltered: request.filters.rotate == Rotate::Off && !request.filters.needs_engine() && !filter::decoded(v, &request.filters).bwdif,
                 });
                 if self.deint == Some(request.filters.deint) {
                     self.crop = shown.crop;

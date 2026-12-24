@@ -1070,7 +1070,6 @@ impl MainWindow {
         }
 
         if used.contains(&"Deinterlace") {
-            // without Automatic: that is what removing the row gives
             let items = allowed(&Deint::ALL[1..], f.deint, engine, Deint::needs_engine, |v| v.label().into());
             let n = items.len();
             let mut deint = row("Deinterlace").child(pick(choice("deint", "Deinterlace", items, f.deint, this, |f, v| f.deint = v), n));
@@ -1078,7 +1077,7 @@ impl MainWindow {
                 let items = Field::ALL.iter().map(|v| (*v, v.label().into())).collect();
                 deint = deint.child(choice("field", "Field order", items, f.field, this, |f, v| f.field = v).width(150.).enabled(free && engine));
             }
-            panel = panel.child(remove(deint, "filter-remove-deint", "Remove Deinterlace", |t: &mut MainWindow| t.options.filters.deint = Deint::Auto));
+            panel = panel.child(remove(deint, "filter-remove-deint", "Remove Deinterlace", |t: &mut MainWindow| t.options.filters.deint = Deint::Off));
         }
 
         if used.contains(&"Deblock") {
@@ -1190,7 +1189,7 @@ impl MainWindow {
         }
 
         if used.is_empty() {
-            panel = panel.child(dim("No filters. Interlaced video is deinterlaced automatically."));
+            panel = panel.child(dim("No filters"));
         }
         panel
     }

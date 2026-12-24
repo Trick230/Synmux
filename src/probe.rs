@@ -764,6 +764,8 @@ fn vpy_track(j: &serde_json::Value) -> Option<(Track, f64)> {
         fps: Some(fps),
         dar: (n != d && n > 0 && d > 0).then(|| filter::reduced(width as u64 * n, height as u64 * d)),
         interlaced: matches!(prop("_FieldBased"), Some(1 | 2)),
+        bwdif: false,
+        unmark: false,
         color,
         dovi_profile: None,
         turn: Default::default(),

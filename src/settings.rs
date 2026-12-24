@@ -35,8 +35,8 @@ const ROTATES: [(Rotate, &str); 6] = [
     (Rotate::FlipH, "fliph"),
     (Rotate::FlipV, "flipv"),
 ];
-const DEINTS: [(Deint, &str); 5] =
-    [(Deint::Auto, "auto"), (Deint::Off, "off"), (Deint::Bwdif, "bwdif"), (Deint::Qtgmc, "qtgmc"), (Deint::Ivtc, "ivtc")];
+const DEINTS: [(Deint, &str); 4] =
+    [(Deint::Off, "off"), (Deint::Bwdif, "bwdif"), (Deint::Qtgmc, "qtgmc"), (Deint::Ivtc, "ivtc")];
 const FIELDS: [(Field, &str); 3] = [(Field::Auto, "auto"), (Field::Top, "top"), (Field::Bottom, "bottom")];
 const DENOISES: [(Denoise, &str); 5] = [
     (Denoise::Off, "off"),
@@ -509,6 +509,8 @@ mod tests {
         let expected = Filters { denoise: Denoise::Nlmeans, denoise_strength: 20, ..Filters::default() };
         assert_eq!(parse(text).filters, expected);
         assert_eq!(parse("crop_px=2,4,6").filters, Filters::default());
+        // the automatic choice of older versions
+        assert_eq!(parse("deint=auto").filters, Filters::default());
         assert_eq!(parse("crop_px=2,4,6,2002").filters, Filters::default());
         // the method may come after its strength
         assert_eq!(parse("denoise_strength=150\ndenoise=dfttest").filters.denoise_strength, 150);

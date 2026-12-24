@@ -100,7 +100,7 @@ Start the app with `build/app/synmux.exe`, add sources, choose the options, and 
 
 Each source can pick its tracks, chapters and attachments. External audio and subtitle files whose names match the source are attached automatically, with the language taken from the file name.
 
-The **Filters** tab works with any video encoder but Copy: **Add filter** adds the ones you want. None is on by default; interlaced video is deinterlaced automatically. They run in a fixed order, through the optional filter engine (rotate alone does not need it): **Install** sets up Python 3.14, VapourSynth and filter plugins in `<tools folder>/filters`, separate from the rest of the system (about 440 MB downloaded, 1 GB on disk). It needs Windows x64, the Microsoft Visual C++ x64 runtime and FFmpeg. **Script (.vpy)...** runs your own script in place of the filters from denoise on: a script is a program, so only use ones you trust. **Preview...** shows one picture before and after the filters. Details: [Video filters](docs/GUIDE.md#video-filters), [Preview](docs/GUIDE.md#preview) and [Filter engine](docs/GUIDE.md#filter-engine).
+The **Filters** tab works with any video encoder but Copy: **Add filter** adds the ones you want. None is on by default, so interlaced video stays interlaced unless you add **Deinterlace**. They run in a fixed order, through the optional filter engine (rotate alone does not need it): **Install** sets up Python 3.14, VapourSynth and filter plugins in `<tools folder>/filters`, separate from the rest of the system (about 440 MB downloaded, 1 GB on disk). It needs Windows x64, the Microsoft Visual C++ x64 runtime and FFmpeg. **Script (.vpy)...** runs your own script in place of the filters from denoise on: a script is a program, so only use ones you trust. **Preview...** shows one picture before and after the filters. Details: [Video filters](docs/GUIDE.md#video-filters), [Preview](docs/GUIDE.md#preview) and [Filter engine](docs/GUIDE.md#filter-engine).
 
 The settings are kept in `%APPDATA%\Synmux\settings.txt`, and the named profiles in `profiles.txt` beside it. Everything else, with exact limits, file names and environment variables: **[docs/GUIDE.md](docs/GUIDE.md)**.
 
@@ -145,7 +145,7 @@ The settings are kept in `%APPDATA%\Synmux\settings.txt`, and the named profiles
 
 - Linux is untested: the code is there, but it has never been built or run.
 - The filter engine and the tool updates are Windows only.
-- Every source is decoded to 4:2:0 before the filters, so 4:2:2 colour is reduced first; with QTGMC or inverse telecine this can blur colour between fields.
+- Every source is decoded to 4:2:0 before the filters, so 4:2:2 colour is reduced first; in interlaced video whose height is not divisible by 4 this can blur colour between fields.
 - A video that uses the engine is encoded in one piece, never in chunks.
 - Attachments of a source that mkvmerge cannot read (WMV, for example) are left out, with a note.
 - Picture subtitles (PGS, VobSub, DVB) and attachments are dropped for MP4.
