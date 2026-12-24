@@ -148,6 +148,8 @@ struct MainWindow {
     profile_error: Option<String>, // why the row's change was not written
     profile_refused: Option<Instant>, // when a save last found the name taken
     profiles_off: Option<String>,     // why the profiles could not be read
+    settings_path: Option<PathBuf>,   // none when there is nowhere to save, or the file cannot be read
+    settings_off: Option<String>,     // why the settings could not be read
     name_box: Entity<TextBox>,
     delete_cancel: FocusHandle,
     _appearance: Subscription,
@@ -169,7 +171,7 @@ fn running(e: &Entry) -> bool {
 
 impl MainWindow {
     fn new(
-        options: Options,
+        loaded: settings::Loaded,
         tools: Tools,
         slot: Slot,
         engine_slot: Slot,
@@ -177,6 +179,7 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let settings::Loaded { options, save_to: settings_path, off: settings_off } = loaded;
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let list_focus = cx.focus_handle().tab_stop(true);
@@ -288,6 +291,8 @@ impl MainWindow {
             profile_error: None,
             profile_refused: None,
             profiles_off,
+            settings_path,
+            settings_off,
             name_box,
             delete_cancel: cx.focus_handle().tab_stop(true),
             _appearance,
@@ -313,8 +318,15 @@ impl MainWindow {
         }));
     }
 
-    fn save(&self) {
-        settings::save(&self.options);
+    fn save(&self) -> std::io::Result<()> {
+        self.settings_path.as_deref().map_or(Ok(()), |p| settings::save(p, &self.options))
+    }
+
+    /// For a window that is going away: there is no footer left to say it in.
+    fn save_at_exit(&self) {
+        if let Err(e) = self.save() {
+            eprintln!("cannot save the settings: {e}");
+        }
     }
 
     /// The extra-arguments box shows the chosen encoder's own.
@@ -594,7 +606,11 @@ impl MainWindow {
         self.qaac_box.update(cx, |t, cx| t.set_text(&qaac, window, cx));
         self.check_script(cx);
         self.check_model_file(cx);
-        self.save();
+        match self.save() {
+            Ok(()) if self.message.starts_with("Cannot save the settings") => self.message.clear(),
+            Ok(()) => {}
+            Err(e) => self.message = format!("Cannot save the settings: {e}"),
+        }
         self.profile = Some(name);
         self.profile_row = None;
     }
@@ -934,7 +950,7 @@ impl MainWindow {
 }
 
 pub fn run(hidden: bool) {
-    let options = settings::load();
+    let loaded = settings::load();
     let tools = Tools::find();
     let slot: Slot = Arc::default();
     let after = slot.clone();
@@ -971,7 +987,7 @@ pub fn run(hidden: bool) {
                     }
                 }
                 let view =
-                    cx.new(|cx| MainWindow::new(options, tools, slot.clone(), engine_slot.clone(), preview_slot.clone(), window, cx));
+                    cx.new(|cx| MainWindow::new(loaded, tools, slot.clone(), engine_slot.clone(), preview_slot.clone(), window, cx));
                 view.update(cx, |t, cx| {
                     t.auto_check(cx);
                     // for the gear's dot and the settings page
@@ -984,7 +1000,7 @@ pub fn run(hidden: bool) {
                 let saved = view.clone();
                 window.on_window_should_close(cx, move |_, cx| {
                     saved.update(cx, |t, cx| {
-                        t.save();
+                        t.save_at_exit();
                         t.cancel();
                         t.cancel_reads();
                         t.filters.closing = true;
@@ -998,7 +1014,7 @@ pub fn run(hidden: bool) {
                 let (quit_view, quit_slot) = (view.clone(), slot);
                 cx.on_app_quit(move |cx| {
                     if !cx.windows().is_empty() {
-                        quit_view.read(cx).save();
+                        quit_view.read(cx).save_at_exit();
                         // cancelled first, so both stop at once
                         quit_view.read(cx).filters.cancel();
                         quit_view.read(cx).cancel_reads();

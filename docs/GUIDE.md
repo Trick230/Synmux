@@ -655,10 +655,22 @@ To be fully offline, clear **Update automatically** and do not click **Update** 
 The options are saved when the window closes, as a `key=value` text file. Unknown keys and invalid
 values fall back to the defaults.
 
+The file is `settings.txt` beside `synmux.exe`, with the profiles' `profiles.txt` next to it, so
+copying the folder takes both along. To move to a new version, replace the exe in the same folder, or
+copy both files to the new one.
+
+When there is no `settings.txt` beside the exe, one is made there, and the files in
+`%APPDATA%\Synmux` (else `$XDG_CONFIG_HOME/synmux` or `~/.config/synmux`) are copied with it; those
+stay as they were. That older place is used instead when the files cannot be copied beside the exe
+(a folder that cannot be written) and when the exe runs from the temporary folder, as from inside a
+zip. Once `settings.txt` is beside the exe, that place is used even if the folder cannot be written,
+and changes are then not saved. A settings file that cannot be read is left as it is, with a
+message, and nothing is saved over it.
+
 | Variable | Effect |
 | --- | --- |
 | `SYNMUX_TOOLS` | Folder with the tools; wins over every other place |
-| `SYNMUX_SETTINGS` | Settings file to use, instead of `%APPDATA%\Synmux\settings.txt` |
+| `SYNMUX_SETTINGS` | Settings file to use, instead of the one above; nothing is copied |
 | `SYNMUX_SCHEME` | `light` or `dark`; otherwise the system's theme |
 | `SYNMUX_TOOLCHAIN` | Build only: the toolchain folder used by `build.ps1` |
 | `HTTPS_PROXY` | Read by `curl.exe` and pip, for the filter engine's and the tool updates' downloads behind a proxy |
