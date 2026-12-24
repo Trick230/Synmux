@@ -394,8 +394,10 @@ malicious file.
 - The model takes 3 colour channels and gives 3, and enlarges by a whole factor (1 keeps the size). A model
   made for one fixed square size runs in overlapping tiles. The file is at most 1 GB and keeps all its
   data in itself.
-- When a picture does not fit the graphics card's memory, Synmux cuts it into overlapping squares, which is
-  usually slower.
+- When a picture does not fit the graphics card's memory, Synmux cuts it into overlapping pieces, as
+  large as fit (at most 1024, 768, 512 or 256 pixels a side). Small ones are slower.
+- A picture that is exactly the one before it is not enlarged again, which helps with screen recordings and
+  a variable frame rate. After lossy compression held drawings are rarely exactly equal.
 - With a model, **Resize** comes after it and only shrinks its picture to the chosen height, which may be
   above the source's. Without **Resize** the picture is the model's size.
 - H.264 on a graphics card takes at most 4096 pixels on a side, HEVC and AV1 on a card 8192: a bigger

@@ -161,7 +161,7 @@ pub(super) fn check_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path) ->
 }
 
 /// The tile for a model on a `size` picture: its `own` when it has one, else the first that fits of the whole picture,
-/// squares of 512 and of 256, else the last one tried. `run` tries one and gives the exit code (4: does not fit) and the
+/// pieces of at most 1024, 768, 512 and 256, else the last one tried. `run` tries one and gives the exit code (4: does not fit) and the
 /// last line.
 fn fitting_tile(own: u32, size: (u32, u32), mut run: impl FnMut(u32) -> R<(Option<i32>, Option<String>)>) -> R<u32> {
     if own != 0 {
@@ -169,8 +169,8 @@ fn fitting_tile(own: u32, size: (u32, u32), mut run: impl FnMut(u32) -> R<(Optio
     }
     let (w, h) = (size.0.div_ceil(64) * 64, size.1.div_ceil(64) * 64);
     let mut last = 0;
-    for tile in [0, 512, 256] {
-        // squares that are no smaller than the picture save nothing
+    for tile in [0, 1024, 768, 512, 256] {
+        // pieces that are no smaller than the picture save nothing
         if tile != 0 && tile >= w && tile >= h {
             continue;
         }
@@ -232,7 +232,7 @@ impl<'a> Runner<'a> {
                     let size = filter::plan(v, fps, f, crop, e.gpu, Some(&m), None, &mut Vec::new())?.input;
                     let tile = fit_model(e, &self.tmp, self.ctl, path, &m, size, kept)?;
                     if tile != m.tile {
-                        self.notes.push(format!("AI model: cut into squares of {tile} to fit the graphics card's memory"));
+                        self.notes.push(format!("AI model: cut into pieces of at most {tile} pixels a side to fit the graphics card's memory"));
                         m.tile = tile;
                     }
                     Some(m)
@@ -299,14 +299,14 @@ mod tests {
     fn smaller_tiles_are_tried_only_while_the_picture_does_not_fit() {
         let hd = (1920, 1080);
         assert_eq!(tried(0, hd, &[0]), (vec![0], Ok(0)));
-        assert_eq!(tried(0, hd, &[4, 0]), (vec![0, 512], Ok(512)));
-        assert_eq!(tried(0, hd, &[4, 4, 0]), (vec![0, 512, 256], Ok(256)));
+        assert_eq!(tried(0, hd, &[4, 0]), (vec![0, 1024], Ok(1024)));
+        assert_eq!(tried(0, hd, &[4, 4, 4, 0]), (vec![0, 1024, 768, 512], Ok(512)));
         // nothing fits: the smallest, and the encode says what is wrong
-        assert_eq!(tried(0, hd, &[4, 4, 4]), (vec![0, 512, 256], Ok(256)));
-        assert_eq!(tried(0, hd, &[4, 2]), (vec![0, 512], Err("why".into())));
+        assert_eq!(tried(0, hd, &[4; 5]), (vec![0, 1024, 768, 512, 256], Ok(256)));
+        assert_eq!(tried(0, hd, &[4, 2]), (vec![0, 1024], Err("why".into())));
         assert_eq!(tried(0, hd, &[1]), (vec![0], Err("Filters: crashed with exit code 1".into())));
         // one side over the tile is enough; neither: skipped
-        assert_eq!(tried(0, (1920, 320), &[4, 0]), (vec![0, 512], Ok(512)));
+        assert_eq!(tried(0, (1920, 320), &[4, 0]), (vec![0, 1024], Ok(1024)));
         assert_eq!(tried(0, (500, 480), &[4, 0]), (vec![0, 256], Ok(256)));
         assert_eq!(tried(0, (256, 200), &[4]), (vec![0], Ok(0)));
         // a model with its own tile

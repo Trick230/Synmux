@@ -37,7 +37,7 @@ pub struct Model {
     /// How many times it enlarges.
     pub factor: u32,
     pub half: bool,
-    /// The side of the squares the picture is cut into, 0 for the whole picture.
+    /// The most pixels a side of the pieces the picture is cut into may have, 0 for the whole picture.
     pub tile: u32,
     /// The file that was checked: `len:time`.
     pub stamp: String,

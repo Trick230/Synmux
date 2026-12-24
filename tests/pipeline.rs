@@ -3591,17 +3591,17 @@ fn ai_fit_tries_a_picture_and_tiles_match_the_whole() {
         "small" => eprintln!("SKIP ai_fit memory query: no card with 1 GB of its own"),
         said => assert_eq!(said, "True", "{}", String::from_utf8_lossy(&o.stderr)),
     }
-    let video = filter_clip(&c, "testsrc2=size=640x576:rate=24:duration=0.25", &[]);
+    let video = filter_clip(&c, "testsrc2=size=1280x704:rate=24:duration=0.25", &[]);
     let src = c.dir.join("src.y4m");
     ff(&c.t, &[&"-i", &video, &"-f", &"yuv4mpegpipe", &src]);
     let model = model_file(&c, "x2.onnx", &enlarging(2, 2, 3));
     let check = format!("check={}", model.display());
-    for tile in [0, 512, 256] {
-        let (code, out, err) = filter_py(&c, &src, &[check.clone(), "fit=640x576".into(), format!("model_run=2:1:{tile}")]);
+    for tile in [0, 1024, 768, 512, 256] {
+        let (code, out, err) = filter_py(&c, &src, &[check.clone(), "fit=1280x704".into(), format!("model_run=2:1:{tile}")]);
         assert_eq!((code, out.len()), (0, 0), "{tile}: {err}");
     }
     let none = format!("check={}", c.dir.join("none.onnx").display());
-    let (code, _, err) = filter_py(&c, &src, &[none, "fit=640x576".into(), "model_run=2:1:0".into()]);
+    let (code, _, err) = filter_py(&c, &src, &[none, "fit=1280x704".into(), "model_run=2:1:0".into()]);
     assert_eq!((code, err.lines().last().unwrap()), (2, "Filters: AI model: The model file is missing"), "{err}");
     let of = |tile: u32| {
         let (code, out, err) = filter_py(&c, &src, &[format!("model={}", model.display()), format!("model_run=2:1:{tile}")]);
@@ -3609,7 +3609,7 @@ fn ai_fit_tries_a_picture_and_tiles_match_the_whole() {
         out
     };
     let whole = of(0);
-    for tile in [512, 256] {
+    for tile in [1024, 768, 512, 256] {
         let tiled = of(tile);
         let (tiled, whole) = (y4m(&tiled), y4m(&whole));
         assert_eq!((&tiled.0, tiled.1.len()), (&whole.0, whole.1.len()));
@@ -3619,8 +3619,38 @@ fn ai_fit_tries_a_picture_and_tiles_match_the_whole() {
     // a model that fits takes the whole picture
     let d = c.dir.join("out");
     let (_, said) = done(run(&c, &job(&c, &video), &filter_opts(&d, Filters { model: Some(model), ..Default::default() }), &[]));
-    assert!(!said.contains("cut into squares"), "{said}");
+    assert!(!said.contains("cut into"), "{said}");
     no_temp(&d);
+}
+
+#[test]
+fn ai_repeated_pictures_are_those_of_the_first() {
+    let Some(c) = ai_ctx("ai_repeats") else { return };
+    let of = |model: &PathBuf, run: &str, name: &str, filter: &str| {
+        let src = c.dir.join(name);
+        ff(&c.t, &[&"-f", &"lavfi", &"-i", &filter, &"-pix_fmt", &"yuv420p", &"-f", &"yuv4mpegpipe", &src]);
+        let (code, out, err) = filter_py(&c, &src, &[format!("model={}", model.display()), format!("model_run={run}")]);
+        assert_eq!(code, 0, "{err}");
+        out
+    };
+    // new noise each time it runs: only a picture that was not made again is the same
+    let noise = [pb_node("RandomUniformLike", &["x"], "r", &[]), pb_node("Add", &["x", "r"], "y", &[])];
+    let noisy = model_file(&c, "noise.onnx", &onnx(&noise, &[], (3, [0, 0]), (3, [0, 0])));
+    let same = of(&noisy, "1:0:0", "still.y4m", "color=gray:size=128x128:rate=24:duration=0.5");
+    let same = y4m(&same).1;
+    assert_eq!(same.len(), 12);
+    for (n, picture) in same.iter().enumerate() {
+        assert!(*picture == same[n / 9 * 9], "picture {n} was made again");
+    }
+    assert!(same[0] != same[9], "picture 9 is too far from the first");
+    // each picture held for 12, more than are given the first one's output
+    let model = model_file(&c, "x2.onnx", &enlarging(2, 2, 3));
+    let (once, held) = (of(&model, "2:1:0", "once.y4m", "testsrc2=size=128x128:rate=2:duration=3"), of(&model, "2:1:0", "held.y4m", "testsrc2=size=128x128:rate=2:duration=3,fps=24"));
+    let (once, held) = (y4m(&once), y4m(&held));
+    assert_eq!((once.1.len(), held.1.len()), (6, 72));
+    for (n, picture) in held.1.iter().enumerate() {
+        assert!(*picture == once.1[n / 12], "picture {n}");
+    }
 }
 
 #[test]
