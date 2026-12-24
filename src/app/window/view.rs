@@ -542,11 +542,7 @@ impl MainWindow {
             );
         }
         let text = |t: &'static str| div().min_w(px(0.)).text_color(c.dim).child(t);
-        // the licence can be read before the click that accepts it
-        let install = |row: Div| {
-            row.child(Btn::new("tensorrt-licence", "NVIDIA licence").on_click(act(this, |_, _, cx| cx.open_url(tensorrt::LICENCE_URL))))
-                .child(Btn::new("tensorrt-install", "Install").enabled(free).on_click(click(Op::TensorRt)))
-        };
+        let install = |row: Div| row.child(Btn::new("tensorrt-install", "Install").enabled(free).on_click(click(Op::TensorRt)));
         let remove = |row: Div| row.child(Btn::new("tensorrt-remove", "Remove").enabled(free).on_click(click(Op::TensorRtRemove)));
         let row = match state {
             tensorrt::State::Absent => install(row.child(text(

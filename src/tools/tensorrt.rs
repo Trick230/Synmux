@@ -15,7 +15,6 @@ use crate::tools::engine::{
 use crate::tools::{self, Tools};
 
 pub const VERSION: &str = "11.5.0.63";
-pub const LICENCE_URL: &str = "https://docs.nvidia.com/deeplearning/tensorrt/latest/reference/sla.html";
 
 struct Wheel {
     file: &'static str,
