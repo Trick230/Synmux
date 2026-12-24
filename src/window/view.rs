@@ -6,7 +6,7 @@ use gpui::{
     PathBuilder, PathStyle, Render, Rgba, Role, SharedString, StrokeOptions, TextRun, Window,
 };
 use synmux::engine;
-use synmux::updates::{Kind as Updates, Status, Tool};
+use synmux::updates::{cpu, Cpu, Kind as Updates, Status, Tool, NO_SVT};
 use synmux::model::{
     Aa, AudioCodec, AudioPick, Container, Content, Crop, Deband, Deint, Denoise, Field, Job, Kind, Kernel, Mode, Options, RateMode, State, Strength, Track, VideoCodec,
     Volume, CROP_MAX, HEIGHTS,
@@ -486,11 +486,12 @@ impl MainWindow {
                 .child(Btn::new("engine-cancel", "Cancel").on_click(act(this, |t, _, _| t.filters.cancel())));
         }
         let row = match &f.installed {
+            _ if cpu() != Cpu::Avx2 => row.child(div().flex_none().text_color(c.dim).child("Needs a processor with AVX2")),
             None => row
                 .child(div().flex_none().text_color(c.dim).child("VapourSynth is not installed (440 MB download, 1 GB on disk)"))
                 .child(Btn::new("engine-install", "Install").enabled(free).on_click(click(Op::Install))),
             Some(e) => {
-                let gpu = if e.gpu { " (GPU)" } else { "" };
+                let gpu = if e.gpu { " (GPU)" } else if e.vulkan { " (Vulkan)" } else { "" };
                 let said = status_text(&e.status, e.asked, engine::now());
                 let stale = engine::now().saturating_sub(e.asked) > 86_400;
                 row.child(div().flex_none().child(format!("VapourSynth R{}{gpu}", e.version)))
@@ -585,6 +586,7 @@ impl MainWindow {
                     let why = match tool {
                         // useless without Apple's DLLs, which cannot be fetched
                         Tool::Qaac => Some("Add it by hand: it needs Apple's DLLs"),
+                        Tool::SvtAv1 if cpu() != Cpu::Avx2 => Some("Needs a processor with AVX2"),
                         // they cannot be tested, nor used, without their brand of graphics
                         Tool::Vceencc if !found([VideoCodec::AmfAv1, VideoCodec::AmfHevc, VideoCodec::AmfH264]) => Some("Needs an AMD graphics card"),
                         Tool::Qsvencc if !found([VideoCodec::QsvAv1, VideoCodec::QsvHevc, VideoCodec::QsvH264]) => Some("Needs Intel graphics"),
@@ -781,6 +783,9 @@ impl MainWindow {
                         })
                     }),
             );
+            if o.video == VideoCodec::SvtAv1 && cpu() != Cpu::Avx2 {
+                panel = panel.child(div().text_color(c.warn).child(NO_SVT));
+            }
             let audios: Vec<SharedString> = AudioCodec::ALL.iter().map(|a| SharedString::from(a.label())).collect();
             let (codec, rate) = (o.audio, o.rate(o.audio));
             let choices = codec.choices(rate);

@@ -204,6 +204,7 @@ struct Fake {
     tar_fails: Cell<Option<&'static str>>,
     gpu: Cell<bool>,
     nvenc: Cell<bool>,
+    cpu: Cell<Cpu>,
     /// whether ffmpeg encodes with AMD and with Intel graphics
     amd: Cell<bool>,
     intel: Cell<bool>,
@@ -230,6 +231,7 @@ impl Fake {
             tar_fails: Cell::new(None),
             gpu: Cell::new(true),
             nvenc: Cell::new(true),
+            cpu: Cell::new(Cpu::Avx2),
             amd: Cell::new(false),
             intel: Cell::new(false),
             signed: Cell::new(true),
@@ -497,6 +499,10 @@ impl Steps for Fake {
 
     fn nvenc(&self) -> bool {
         self.nvenc.get()
+    }
+
+    fn cpu(&self) -> Cpu {
+        self.cpu.get()
     }
 }
 
@@ -1227,6 +1233,44 @@ fn one_x265_build_is_chosen_among_its_siblings() {
         f.set(tool, vec![Release { also, ..release(v) }]);
         assert_eq!(t.one(&f, tool), updated(tool, v), "{sibling}");
     }
+}
+
+#[test]
+fn each_processor_gets_its_x265_build() {
+    let tool = Tool::X265;
+    let builds = [(Cpu::Avx2, "avx2-clang22.1.8"), (Cpu::Avx, "avx-clang22.1.8"), (Cpu::Any, "x86-64-gcc16.2.0")];
+    for (cpu, build) in builds {
+        for sibling in ["avx-msvc19.51", "avx-icc2025", "sandybridge-gcc16.2.0", "x86-64-v3-gcc16.2.0"] {
+            let t = Folder::new("builds");
+            let f = Fake::new();
+            f.cpu.set(cpu);
+            let v = newer(tool);
+            let name = Some(format!("x265-{v}-abc-.Mod-by-Patman.-x64-{build}.7z"));
+            let also = Some(format!("x265-{v}-abc-.Mod-by-Patman.-x64-{sibling}.7z"));
+            f.set(tool, vec![Release { name, also, ..release(v) }]);
+            assert_eq!(t.one(&f, tool), updated(tool, v), "{build} {sibling}");
+        }
+    }
+}
+
+#[test]
+fn without_avx2_svt_av1_is_neither_asked_for_nor_fetched() {
+    let tool = Tool::SvtAv1;
+    let t = Folder::new("no-avx2");
+    let f = Fake::new();
+    // an update was known before the folder came to this processor
+    t.one(&f, tool);
+    t.set_state(tool, "latest", newer(tool));
+    f.calls.borrow_mut().clear();
+    f.cpu.set(Cpu::Avx);
+    assert_eq!(t.one(&f, tool), Outcome::UpToDate);
+    assert!(f.calls.borrow().is_empty(), "{:?}", f.calls.borrow());
+    assert_eq!((t.state(tool, "latest"), t.state(tool, "latest_sha256")), (String::new(), String::new()));
+    let mut t = Folder::new("no-avx2-none");
+    t.remove(tool);
+    assert_eq!(t.one(&f, tool), Outcome::NotInstalled);
+    assert!(f.calls.borrow().is_empty(), "{:?}", f.calls.borrow());
+    assert_eq!(t.one(&f, Tool::X264), updated(Tool::X264, newer(Tool::X264)));
 }
 
 #[test]

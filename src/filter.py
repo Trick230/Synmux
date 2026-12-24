@@ -118,6 +118,7 @@ def graph(src, opt):
     from vapoursynth import core
     core.max_cache_size = 1024  # MB
     gpu = opt("gpu") == "1"
+    vulkan = set() if gpu else set(filter(None, opt("vulkan", "").split(",")))
     blank = core.std.BlankClip(width=src.w, height=src.h, format=src.fmt, length=LENGTH, fpsnum=src.num, fpsden=src.den, keep=True)
     clip = blank.std.ModifyFrame(blank, src.frame)
     guess = 1 if src.h > 576 else 6
@@ -153,7 +154,7 @@ def graph(src, opt):
     clip = clip.resize.Point(format=vs.YUV420P16)
 
     par = fraction(opt("par") or src.aspect)
-    space = {"vs": vs, "core": core, "clip": clip, "gpu": gpu, "full_height": src.h, "par": par}
+    space = {"vs": vs, "core": core, "clip": clip, "gpu": gpu, "vulkan": vulkan, "full_height": src.h, "par": par}
     if opt("script"):
         step = "script"
         clip, aspect = script(opt("script"), opt("script_name") or opt("script"), space)
@@ -176,11 +177,21 @@ def chain(opt):
         if way == "dfttest":
             text = f"""from vsdenoise import DFTTest
 clip = DFTTest(backend=DFTTest.Backend.cuFFT if gpu else DFTTest.Backend.CPU).denoise(clip, {amount})"""
-        else:
-            name = "nl_means" if way == "nlmeans" else "bm3d"
-            text = f"""from vsdenoise import {name}
+        elif way == "nlmeans":
+            text = f"""from vsdenoise import nl_means
 clip = clip.resize.Point(format=vs.YUV420PS)
-clip = {name}(clip, {amount}, tr=1, backend={name}.Backend.CUDA if gpu else {name}.Backend.CPU)
+clip = nl_means(clip, {amount}, tr=1, backend=nl_means.Backend.CUDA if gpu else nl_means.Backend.CPU)
+clip = clip.resize.Point(format=vs.YUV420P16)"""
+        else:
+            # Vulkan takes no subsampled YUV: plane by plane, and back from the card for what follows
+            text = f"""from vsdenoise import bm3d
+from vstools import join, split
+clip = clip.resize.Point(format=vs.YUV420PS)
+if "bm3d" in vulkan:
+    planes = [core.std.GPUDownload(bm3d(p, {amount}, tr=1, backend=bm3d.Backend.VULKAN)) for p in split(clip)]
+    clip = join(planes).std.CopyFrameProps(clip)
+else:
+    clip = bm3d(clip, {amount}, tr=1, backend=bm3d.Backend.CUDA if gpu else bm3d.Backend.CPU)
 clip = clip.resize.Point(format=vs.YUV420P16)"""
         pieces.append(("denoise", text))
 
@@ -189,7 +200,7 @@ clip = clip.resize.Point(format=vs.YUV420P16)"""
 clip = fine_dehalo(clip, brightstr={int(opt("dehalo")) / 100})"""))
 
     if opt("aa"):
-        way = "EEDI3(backend=EEDI3.Backend.VULKAN if gpu else EEDI3.Backend.CPU)" if opt("aa") == "eedi3" else "NNEDI3(gpu=gpu)"
+        way = "EEDI3(backend=EEDI3.Backend.VULKAN if gpu else EEDI3.Backend.CPU)" if opt("aa") == "eedi3" else 'NNEDI3(gpu=gpu or "nnedi3" in vulkan)'
         pieces.append(("anti-aliasing", f"""from vsaa import EEDI3, NNEDI3
 from vsmasktools import Prewitt
 from vstools import get_y, join
@@ -232,7 +243,8 @@ clip = Grainer.GAUSS(clip, {int(opt("grain")) / 10})"""))
 
 def write(path, opt):
     """The rows as a script of the user's own."""
-    text = """# Synmux sets: vs, core, clip (YUV420P16, after deinterlace and crop), gpu (True with a usable GPU),
+    text = """# Synmux sets: vs, core, clip (YUV420P16, after deinterlace and crop), gpu (True with a usable NVIDIA GPU),
+# vulkan (without one, the filters that are faster with Vulkan: "bm3d", "nnedi3"),
 # full_height (the height before the crop), par (pixel aspect, a Fraction), __file__ (this script).
 # The result is output 0.
 """
@@ -329,7 +341,18 @@ def main():
     planned = opt("source")  # WxH, what the sizes were worked out from
     if planned and planned != f"{src.w}x{src.h}":
         raise RuntimeError(f"the decoder gives {src.w}x{src.h} instead of {planned}")
-    clip, aspect, colors = graph(src, opt)
+    clip = None
+    # the rows with Vulkan: a card that fails at the first picture gives way to the processor
+    if opt("vulkan") and not opt("script") and src.end != src.first:
+        try:
+            clip, aspect, colors = graph(src, opt)
+            ratio = clip.fps / src.num * src.den
+            clip.get_frame(-(-src.first * ratio.numerator // ratio.denominator))
+        except Exception as e:
+            print(f"Filters: Vulkan failed, using the processor: {' '.join(str(e).split())}", file=ERR, flush=True)
+            clip, opt = None, lambda key, default=None, o=opt: default if key == "vulkan" else o(key, default)
+    if clip is None:
+        clip, aspect, colors = graph(src, opt)
     want = opt("expect")  # WxH@num:den, what the encoder is told; with a script, par=n:d too
     got = f"{clip.width}x{clip.height}@{clip.fps.numerator}:{clip.fps.denominator}"
     if opt("script"):

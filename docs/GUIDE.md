@@ -383,7 +383,8 @@ The script finds these names ready:
 | --- | --- |
 | `clip` | The video: YUV 4:2:0 at 16 bits, after deinterlace and crop |
 | `vs`, `core` | VapourSynth |
-| `gpu` | True with a usable GPU |
+| `gpu` | True with a usable NVIDIA GPU (CUDA) |
+| `vulkan` | Without one, the filters that are faster with Vulkan: a set of `"bm3d"` and `"nnedi3"`, or empty |
 | `full_height` | The height before the crop |
 | `par` | The pixel aspect, a `Fraction`; assign it if the script changes the shape of the pixels |
 | `__file__` | The script's own path. Its folder is the current folder, so it can import modules beside it |
@@ -458,6 +459,8 @@ the system. Only the video filters that need VapourSynth use it; see [Video filt
 **Requirements**
 
 - Windows x64.
+- A processor with AVX2: its plugins need it. Without it the engine's row says so, with no **Install**,
+  and nothing installs or updates it by itself.
 - The Microsoft Visual C++ x64 runtime; the install stops with a message when it is missing.
 - FFmpeg in the tools folder: the self-test uses it.
 - About 440 MB downloaded and 1 GB on disk, with 3 GB free on the drive of the engine folder.
@@ -474,6 +477,13 @@ Nothing is downloaded until **Install** is clicked. Then:
 - Every download is checked against its published SHA-256 before it is used.
 - The engine is built in a new folder and must pass a self-test. Only then does it become the
   engine in use. Only that one is kept: the old one is removed at a later check.
+
+**Vulkan**
+
+Without a usable NVIDIA GPU, the install also times BM3D and NNEDI3 with Vulkan against the processor. Those
+at least 1.2 times as fast, with about the same picture, run with Vulkan, and the engine's row then says
+**(Vulkan)**. If Vulkan fails at the first picture, the rows' filters run on the processor instead;
+a script of your own does not.
 
 **Updates**
 
@@ -526,11 +536,20 @@ Covered: FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC, VCEEncC, QSVEncC, qaac
 and BestSource for `.avs` scripts.
 
 Sources: FFmpeg from [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) releases, x264 and x265
-from Patman86's clang builds, SVT-AV1 from 5fish, NVEncC, VCEEncC and QSVEncC from rigaya, qaac from nu774, and
+from Patman86's builds, SVT-AV1 from 5fish, NVEncC, VCEEncC and QSVEncC from rigaya, qaac from nu774, and
 AviSynth+ and BestSource from their projects, all on GitHub.
 MKVToolNix comes from [mkvtoolnix.download](https://mkvtoolnix.download), and opusenc from
 [RareWares](https://www.rarewares.org/opus.php) (the x64 build). Its version is that of its libopus,
 so a new build of opus-tools alone is not an update.
+
+**Processor**
+
+- x265 is fetched for the processor: the AVX2 clang build (with BMI2 and FMA), else the AVX clang build,
+  else the plain x64 gcc build.
+- SVT-AV1 needs AVX2. Without it nothing is fetched, its line says so when it is missing, and the Output
+  page warns when it is chosen.
+- A tools folder moved to an older processor keeps its x265 with AVX2, which does not run there: delete
+  its folder in the tools folder and install it again.
 
 **Checks**
 

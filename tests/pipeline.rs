@@ -2302,6 +2302,47 @@ fn a_written_script_gives_what_the_rows_give() {
     assert!(by_rows == by_script, "the written script differs from the rows");
 }
 
+#[test]
+fn vulkan_gives_about_the_processors_picture_and_gives_way_to_it() {
+    let Some(c) = filter_ctx("filter_vulkan") else { return };
+    let packages = Engine::find(&c.t).unwrap().dir.join("py").join("Lib").join("site-packages");
+    let plugin = std::fs::read_dir(packages).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("vapoursynth_bm3dvk2-"));
+    if !plugin || !Path::new(r"C:\Windows\System32\vulkan-1.dll").is_file() {
+        eprintln!("SKIP filter_vulkan: no Vulkan, or an engine without its BM3D");
+        return;
+    }
+    let src = y4m_clip(&c);
+    let cpu: Vec<String> = ["denoise=bm3d", "denoise_strength=20", "aa=nnedi3", "aa_strength=60"].map(String::from).to_vec();
+    let mut vulkan = cpu.clone();
+    vulkan.push("vulkan=bm3d,nnedi3".into());
+    let (code, by_cpu, err) = filter_py(&c, &src, &cpu);
+    assert_eq!(code, 0, "{err}");
+    let (code, by_vulkan, err) = filter_py(&c, &src, &vulkan);
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("Vulkan failed"), "{err}");
+    let (a, b) = (y4m(&by_cpu).1, y4m(&by_vulkan).1);
+    assert_eq!((a.len(), b.len()), (30, 30));
+    for (x, y) in a.iter().zip(&b) {
+        let sum: u64 = x.iter().zip(y.iter()).map(|(p, q)| u64::from(p.abs_diff(*q))).sum();
+        assert!(sum < 2 * x.len() as u64, "mean difference {}", sum as f64 / x.len() as f64);
+    }
+    // a machine whose loader finds no Vulkan driver
+    let e = Engine::find(&c.t).unwrap();
+    let none = c.dir.join("none.json");
+    let o = synmux::engine::engine_command(&e.dir, &e.python)
+        .arg(root().join("src").join("filter.py"))
+        .args(&vulkan)
+        .env("VK_DRIVER_FILES", &none)
+        .env("VK_ICD_FILENAMES", &none)
+        .stdin(std::fs::File::open(&src).unwrap())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    assert!(err.contains("Vulkan failed"), "{err}");
+    assert!(o.stdout == by_cpu, "the processor's picture was expected");
+}
+
 // ------------------------------------------------------------------ jobs with a script
 
 /// Filters with a script written for this test, its text read as Start does.

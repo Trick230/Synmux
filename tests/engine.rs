@@ -20,7 +20,7 @@ const PIP: &[u8] = b"fake pip";
 const ZIP: &[u8] = b"fake python";
 
 const NAMES: &[&str] = &[
-    "vapoursynth", "vsjetpack", "scipy", "vapoursynth-bestsource", "vapoursynth-bm3d", "vapoursynth-znedi3", "vapoursynth-nnedi3vk",
+    "vapoursynth", "vsjetpack", "scipy", "vapoursynth-bestsource", "vapoursynth-bm3d", "vapoursynth-bm3dvk2", "vapoursynth-znedi3", "vapoursynth-nnedi3vk",
     "vapoursynth-eedi3vk2", "dfttest2", "vapoursynth-descale", "vapoursynth-resize2", "vapoursynth-edgemasks", "vapoursynth-hysteresis",
     "vapoursynth-sangnom", "vapoursynth-awarp", "vapoursynth-fmtconv", "vapoursynth-mvutensils", "vapoursynth-vivtc",
     "vapoursynth-dmetrics", "vapoursynth-bwdif", "vapoursynth-deblock", "vapoursynth-zsmooth", "vs-placebo", "vsnoise", "platformdirs",
@@ -44,6 +44,8 @@ struct Fake {
     hold_tmp: Cell<bool>,
     held: RefCell<Option<std::fs::File>>,
     gpu_ok: Cell<bool>,
+    /// what the Vulkan test finds; None: it fails
+    vulkan: Cell<Option<&'static str>>,
     starts: Cell<bool>,
     offline: Cell<bool>,
     bad_zip: Cell<bool>,
@@ -63,6 +65,7 @@ impl Fake {
             hold_tmp: Cell::new(false),
             held: RefCell::new(None),
             gpu_ok: Cell::new(true),
+            vulkan: Cell::new(Some("")),
             starts: Cell::new(true),
             offline: Cell::new(false),
             bad_zip: Cell::new(false),
@@ -207,6 +210,13 @@ impl Steps for Fake {
                         *self.held.borrow_mut() = Some(o.write(true).create(true).share_mode(0).open(temp.join("held")).unwrap());
                     }
                     return if self.gpu_ok.get() { done(0, "SYNMUX-RESULT ok") } else { Err(Error::Failed("timeout".into())) };
+                }
+                if has("vulkan") {
+                    self.log("vulkan");
+                    return match self.vulkan.get() {
+                        Some(v) => done(0, &format!("SYNMUX-RESULT ok vulkan={v}")),
+                        None => Err(Error::Failed("timeout".into())),
+                    };
                 }
                 self.log("selftest");
                 let out = PathBuf::from(args.last().unwrap());
@@ -411,6 +421,26 @@ fn the_gpu_test_never_fails_the_install() {
     f.gpu_ok.set(false);
     assert_eq!(up(&f, &t, Kind::Install), installed());
     assert!(!Engine::find(&t).unwrap().gpu);
+}
+
+#[test]
+fn without_the_gpu_what_vulkan_does_faster_is_kept() {
+    for (found, want) in [(Some("nnedi3,bm3d"), "nnedi3,bm3d"), (Some("bm3d"), "bm3d"), (Some(""), ""), (None, "")] {
+        let (t, _) = tools("vulkan");
+        let f = Fake::new();
+        f.gpu_ok.set(false);
+        f.vulkan.set(found);
+        assert_eq!(up(&f, &t, Kind::Install), installed(), "{found:?}");
+        assert_eq!(Engine::find(&t).unwrap().vulkan, want, "{found:?}");
+        assert!(f.calls.borrow().iter().any(|c| c == "vulkan"));
+    }
+    // not asked with a usable GPU
+    let (t, _) = tools("vulkan-gpu");
+    let f = Fake::new();
+    f.vulkan.set(Some("bm3d"));
+    assert_eq!(up(&f, &t, Kind::Install), installed());
+    assert_eq!(Engine::find(&t).unwrap().vulkan, "");
+    assert!(!f.calls.borrow().iter().any(|c| c == "vulkan"));
 }
 
 #[test]

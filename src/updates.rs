@@ -4,7 +4,7 @@
 // Windows only.
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -40,6 +40,34 @@ const NOT_AVAILABLE: &str = "Tool updates are not available on this system";
 const NO_DEMUXER: &str = "The FFmpeg in use cannot open AviSynth scripts: update it first";
 const NO_AVISYNTH: &str = "AviSynth+ is needed to test BestSource: install it first";
 const ACCENTS: &str = "AviSynth scripts need Synmux's tools in a folder without accents";
+pub const NO_SVT: &str = "SVT-AV1 needs a processor with AVX2. Choose x265 instead.";
+
+/// What this processor can run: the x265 build to fetch, and whether SVT-AV1 and the filter engine can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cpu {
+    /// AVX2 with BMI2 and FMA.
+    Avx2,
+    Avx,
+    Any,
+}
+
+pub fn cpu() -> Cpu {
+    static CPU: OnceLock<Cpu> = OnceLock::new();
+    *CPU.get_or_init(|| {
+        // for captures of the window on an older processor
+        #[cfg(feature = "drive")]
+        match std::env::var("SYNMUX_CPU").as_deref() {
+            Ok("any") => return Cpu::Any,
+            Ok("avx") => return Cpu::Avx,
+            _ => {}
+        }
+        #[cfg(target_arch = "x86_64")]
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("bmi2") && is_x86_feature_detected!("fma")) {
+            return if is_x86_feature_detected!("avx") { Cpu::Avx } else { Cpu::Any };
+        }
+        Cpu::Avx2
+    })
+}
 
 /// What the app asks of an ffmpeg.
 const FILTERS: &[&str] = &[
@@ -621,7 +649,7 @@ fn digits(s: &str) -> bool {
 }
 
 /// The version part of an asset's name, if it is the one wanted; "" where the tag tells the version.
-fn asset(tool: Tool, name: &str) -> Option<&str> {
+fn asset(tool: Tool, cpu: Cpu, name: &str) -> Option<&str> {
     let between = |start: &str, end: &str| name.strip_prefix(start)?.strip_suffix(end);
     let dotted = |v: &&str| number(v).is_some();
     match tool {
@@ -630,7 +658,14 @@ fn asset(tool: Tool, name: &str) -> Option<&str> {
             (digits(n) && !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(n)
         }
         Tool::X264 => between("x264-", ".7z").filter(|m| m.contains("-x64-clang")).map(|_| ""),
-        Tool::X265 => between("x265-", ".7z").filter(|m| m.contains("-x64-avx2-clang")).map(|_| ""),
+        Tool::X265 => {
+            let build = match cpu {
+                Cpu::Avx2 => "-x64-avx2-clang",
+                Cpu::Avx => "-x64-avx-clang",
+                Cpu::Any => "-x64-x86-64-gcc",
+            };
+            between("x265-", ".7z").filter(|m| m.contains(build)).map(|_| "")
+        }
         Tool::SvtAv1 => [
             "Windows_x86-64_x86-64-v3.tar.xz",
             "Windows_x86-64_x86-64-v3+znver2.tar.xz",
@@ -653,7 +688,7 @@ fn asset(tool: Tool, name: &str) -> Option<&str> {
 }
 
 /// The greatest version among a repository's releases that can be used.
-fn github(tool: Tool, json: &str, now: u64) -> Result<Option<Candidate>, String> {
+fn github(tool: Tool, cpu: Cpu, json: &str, now: u64) -> Result<Option<Candidate>, String> {
     let v: Value = serde_json::from_str(json).map_err(|e| format!("Unexpected answer from GitHub: {e}"))?;
     let list = v.as_array().ok_or("Unexpected answer from GitHub")?;
     let repo = tool.spec().repo;
@@ -665,7 +700,7 @@ fn github(tool: Tool, json: &str, now: u64) -> Result<Option<Candidate>, String>
         let tag = r["tag_name"].as_str().filter(|t| plain(t))?;
         let wanted = r["assets"].as_array()?.iter().filter_map(|a| {
             let name = a["name"].as_str()?;
-            Some((a, name, asset(tool, name)?))
+            Some((a, name, asset(tool, cpu, name)?))
         });
         let mut wanted: Vec<_> = wanted.collect();
         // a build without ffms2 is preferred to one with it
@@ -692,7 +727,7 @@ fn github(tool: Tool, json: &str, now: u64) -> Result<Option<Candidate>, String>
         })
     };
     // the names may have changed: that must show
-    let named = |a: &Value| a["name"].as_str().is_some_and(|n| asset(tool, n).is_some());
+    let named = |a: &Value| a["name"].as_str().is_some_and(|n| asset(tool, cpu, n).is_some());
     if !list.iter().any(|r| r["assets"].as_array().is_some_and(|a| a.iter().any(named))) {
         return Err("No usable release found on GitHub".into());
     }
@@ -932,7 +967,7 @@ impl Op<'_> {
         }
         if tool != Tool::Mkvtoolnix {
             let url = format!("https://api.github.com/repos/{}/releases?per_page={}", spec.repo, spec.per_page);
-            return Ok(github(tool, &self.read(&url)?, now())?);
+            return Ok(github(tool, self.steps.cpu(), &self.read(&url)?, now())?);
         }
         let versions = mkv_versions(&self.read(MKV_URL)?);
         if versions.is_empty() {
@@ -1289,6 +1324,18 @@ impl Op<'_> {
         }
         if check && !due(&s, tool, &used, now()) {
             return Ok(if used == Use::Nothing { Outcome::NotInstalled } else { Outcome::UpToDate });
+        }
+        // there is no SVT-AV1 build for this processor: nothing is asked or fetched
+        if tool == Tool::SvtAv1 && self.steps.cpu() != Cpu::Avx2 {
+            if used == Use::Nothing {
+                return Ok(Outcome::NotInstalled);
+            }
+            s.checked = now();
+            s.asked = s.checked;
+            s.latest.clear();
+            s.latest_sha256.clear();
+            self.save(&dir, &s)?;
+            return Ok(Outcome::UpToDate);
         }
         // useless without Apple's DLLs, which cannot be fetched
         // and the libraries for scripts, VCEEncC and QSVEncC only by their own click
