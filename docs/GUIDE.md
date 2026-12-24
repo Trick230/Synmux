@@ -428,7 +428,8 @@ The script finds these names ready:
 | `clip` | The video: YUV 4:2:0 at 16 bits, after deinterlace, deblock, crop and rotate |
 | `vs`, `core` | VapourSynth |
 | `gpu` | True with a usable NVIDIA GPU (CUDA) |
-| `vulkan` | Without one, the filters that are faster with Vulkan: a set of `"bm3d"` and `"nnedi3"`, or empty |
+| `vulkan` | The filters that are faster with Vulkan than with CUDA, or than on the processor without an NVIDIA GPU: a set of `"bm3d"` and `"nnedi3"`, or empty |
+| `cpu` | The filters that are faster on the processor than with CUDA: a set of `"dfttest"`, or empty |
 | `full_height` | The height before the crop, once rotated |
 | `par` | The pixel aspect, a `Fraction`; assign it if the script changes the shape of the pixels |
 | `__file__` | The script's own path. Its folder is the current folder, so it can import modules beside it |
@@ -540,8 +541,10 @@ Nothing is downloaded until **Install** is clicked. Then:
 
 Without a usable NVIDIA GPU, the install also times BM3D and NNEDI3 with Vulkan against the processor. Those
 at least 1.2 times as fast, with about the same picture, run with Vulkan, and the engine's row then says
-**(Vulkan)**. If Vulkan fails at the first picture, the rows' filters run on the processor instead;
-a script of your own does not.
+**(Vulkan)**. With one, it times BM3D with Vulkan and DFTTest on the processor against CUDA, by the same rule,
+and the row still says **(GPU)**. If Vulkan fails at the first picture, BM3D runs with CUDA instead; without an
+NVIDIA GPU, the rows' filters run on the processor. A script of your own does not fall back. An engine installed before
+this test existed gets it at the next update check.
 
 **Updates**
 

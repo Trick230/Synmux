@@ -151,9 +151,7 @@ impl Kept {
         };
         let mut from = BufReader::new(decp.child.stdout.take()?);
         let mut args = script.args.clone();
-        if !script.engine.gpu && !script.engine.vulkan.is_empty() {
-            args.push(format!("vulkan={}", script.engine.vulkan));
-        }
+        args.extend(script.engine.faster_args());
         let mut head = Vec::new();
         let _ = from.read_until(b'\n', &mut head);
         let mut picture = vec![0; FRAME.len() + if head.is_empty() { 0 } else { picture_size(&head)? }];

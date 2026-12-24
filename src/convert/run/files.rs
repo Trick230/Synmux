@@ -261,10 +261,7 @@ impl<'a> Runner<'a> {
         self.check()?;
         self.begin_hold("Analysing");
         let mut cmd = engine::engine_command(&e.dir, &e.python);
-        cmd.arg(self.tmp.join(SCRIPT)).args(&key.3);
-        if !e.gpu && !e.vulkan.is_empty() {
-            cmd.arg(format!("vulkan={}", e.vulkan));
-        }
+        cmd.arg(self.tmp.join(SCRIPT)).args(&key.3).args(e.faster_args());
         cmd.arg(format!("script={}", self.tmp.join(OWN_SCRIPT).display())).arg(format!("script_name={}", path.display()));
         let (code, out, said) = run_task(self.ctl, cmd, &self.tmp.join("probe.txt"), PROBE_LIMIT)?;
         match (code, filter::parse_answer(&out), said) {

@@ -398,7 +398,8 @@ def graph(src, opt):
     from vapoursynth import core
     core.max_cache_size = 1024  # MB
     gpu = opt("gpu") == "1"
-    vulkan = set() if gpu else set(filter(None, opt("vulkan", "").split(",")))
+    vulkan = set(filter(None, opt("vulkan", "").split(",")))
+    cpu = set(filter(None, opt("cpu", "").split(",")))
     blank = core.std.BlankClip(width=src.w, height=src.h, format=src.fmt, length=LENGTH, fpsnum=src.num, fpsden=src.den, keep=True)
     clip = blank.std.ModifyFrame(blank, src.frame)
     guess = 1 if src.h > 576 else 6
@@ -456,8 +457,8 @@ def graph(src, opt):
     if quarter:
         shape = ":".join(reversed(shape.split(":")))
     par = fraction(shape)
-    space = {"vs": vs, "core": core, "clip": clip, "gpu": gpu, "vulkan": vulkan, "full_height": src.w if quarter else src.h, "par": par,
-             "ai_model": ai_model, "matrix": color["Matrix"]}
+    space = {"vs": vs, "core": core, "clip": clip, "gpu": gpu, "vulkan": vulkan, "cpu": cpu,
+             "full_height": src.w if quarter else src.h, "par": par, "ai_model": ai_model, "matrix": color["Matrix"]}
     if opt("script"):
         step = "script"
         clip, aspect = script(opt("script"), opt("script_name") or opt("script"), space)
@@ -484,7 +485,7 @@ def chain(opt):
         way, amount = opt("denoise"), int(opt("denoise_strength")) / 10
         if way == "dfttest":
             text = f"""from vsdenoise import DFTTest
-clip = DFTTest(backend=DFTTest.Backend.cuFFT if gpu else DFTTest.Backend.CPU).denoise(clip, {amount})"""
+clip = DFTTest(backend=DFTTest.Backend.cuFFT if gpu and "dfttest" not in cpu else DFTTest.Backend.CPU).denoise(clip, {amount})"""
         elif way == "nlmeans":
             text = f"""from vsdenoise import nl_means
 clip = clip.resize.Point(format=vs.YUV420PS)
@@ -561,7 +562,8 @@ clip = Grainer.GAUSS(clip, {int(opt("grain")) / 10})"""))
 def write(path, opt):
     """The rows as a script of the user's own."""
     text = """# Synmux sets: vs, core, clip (YUV420P16, after deinterlace, deblock, crop and rotate), gpu (True with a usable NVIDIA GPU),
-# vulkan (without one, the filters that are faster with Vulkan: "bm3d", "nnedi3"),
+# vulkan (the filters that are faster with Vulkan than with CUDA, or than on the processor without an NVIDIA GPU: "bm3d", "nnedi3"),
+# cpu (the filters that are faster on the processor than with CUDA: "dfttest"),
 # full_height (the height before the crop, once rotated), par (pixel aspect, a Fraction), __file__ (this script),
 # ai_model(clip, path, factor, half, tile, matrix) (runs an ONNX model), matrix (the video's).
 # The result is output 0.
@@ -671,8 +673,10 @@ def checked(src, opt, offset=0):
     if planned and planned != f"{src.w}x{src.h}":
         raise RuntimeError(f"the decoder gives {src.w}x{src.h} instead of {planned}")
     clip = None
-    # the rows with Vulkan: a card that fails at the first picture gives way to the processor
-    if opt("vulkan") and not opt("script") and src.end != src.first:
+    # the rows with Vulkan: a card that fails at the first picture gives way to CUDA or the processor
+    vulkan = opt("vulkan", "").split(",")
+    used = any(opt(row) == name and name in vulkan for row, name in (("denoise", "bm3d"), ("aa", "nnedi3")))
+    if used and not opt("script") and src.end != src.first:
         try:
             clip, aspect, colors = graph(src, opt)
             ratio = clip.fps / src.num * src.den
@@ -680,7 +684,8 @@ def checked(src, opt, offset=0):
         except Exception as e:
             if step == "AI model" or "ortapi->" in str(e):
                 raise  # the model's own failure
-            print(f"Filters: Vulkan failed, using the processor: {' '.join(str(e).split())}", file=ERR, flush=True)
+            way = "CUDA" if opt("gpu") == "1" else "the processor"
+            print(f"Filters: Vulkan failed, using {way}: {' '.join(str(e).split())}", file=ERR, flush=True)
             clip, opt = None, lambda key, default=None, o=opt: default if key == "vulkan" else o(key, default)
     if clip is None:
         clip, aspect, colors = graph(src, opt)
