@@ -65,7 +65,7 @@ pub fn parse_answer(text: &str) -> Option<Answer> {
 }
 
 /// Inverse telecine only undoes a 29.97 fps source's pulldown.
-fn telecined(fps: (u32, u32)) -> bool {
+pub(crate) fn telecined(fps: (u32, u32)) -> bool {
     (29.9..=30.1).contains(&(fps.0 as f64 / fps.1 as f64))
 }
 

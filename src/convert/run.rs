@@ -14,7 +14,7 @@ use crate::convert::chunk;
 use crate::convert::encode::{self, EncodedVideo, MuxInput, MuxTrack, Program, Source};
 use crate::tools::engine::{self, Engine};
 use crate::filters::filter;
-use crate::media::model::{AudioCodec, AudioPick, Color, Container, Content, Crop, Filters, Job, Kind, Media, Mode, Options, RateMode, Rotate, State, Track, VideoCodec, VideoInfo, VideoOptions, Volume};
+use crate::media::model::{AudioCodec, AudioPick, Color, Container, Content, Crop, Deint, Filters, Job, Kind, Media, Mode, Options, RateMode, Rotate, State, Track, VideoCodec, VideoInfo, VideoOptions, Volume};
 use crate::filters::preview::{Before, Picture, Request, Shown};
 use crate::media::probe::{self, MkAttachment};
 use crate::convert::quality;
@@ -24,6 +24,7 @@ use crate::tools::{self, Tools};
 use crate::tools::updates::{self, NO_SVT};
 
 mod cards;
+mod dynamic;
 mod files;
 mod kept;
 mod prepared;
@@ -32,6 +33,7 @@ mod process;
 mod search;
 
 pub(crate) use cards::encoder_trial;
+pub(crate) use dynamic::{count_rpus, count_scenes};
 pub use cards::{encoder_works, hardware_encoders, nvenc_encoders};
 pub use files::{model_stamp, move_noreplace, place, read_script};
 use files::{check_model, make_tmp, remove_tmp, script_gone, OWN_SCRIPT, PROBE_LIMIT, SCRIPT};
@@ -808,15 +810,8 @@ impl<'a> Runner<'a> {
             }
             for &i in &kept {
                 if act[i] == Act::Video {
-                    match media.tracks[i].video.as_ref().and_then(|v| v.dovi_profile) {
-                        Some(5) => return Err(Fail::msg(DOVI_5)),
-                        Some(_) => {
-                            let n = "Dolby Vision layer dropped".to_string();
-                            if !self.notes.contains(&n) {
-                                self.notes.push(n);
-                            }
-                        }
-                        None => {}
+                    if media.tracks[i].video.as_ref().and_then(|v| v.dovi_profile) == Some(5) {
+                        return Err(Fail::msg(DOVI_5));
                     }
                 }
             }
@@ -853,8 +848,8 @@ impl<'a> Runner<'a> {
         let n_video = kept.iter().filter(|&&i| act[i] == Act::Video).count();
         let n_audio = kept.iter().filter(|&&i| act[i] == Act::Audio).count();
         let copied: Vec<usize> = kept.iter().copied().filter(|&i| act[i] == Act::Copy).collect();
-        // how each video track is done: (scanned for chunks, why its quality cannot be measured)
-        let mut ways: Vec<(bool, Option<&str>)> = Vec::new();
+        // how each video track is done: (scanned for chunks, why its quality cannot be measured, its HDR data)
+        let mut ways: Vec<(bool, Option<&str>, (dynamic::Keep, Vec<String>))> = Vec::new();
         // in the order the encodes will run
         let mut w: Vec<f32> = Vec::new();
         for &i in &kept {
@@ -864,6 +859,17 @@ impl<'a> Runner<'a> {
                     let v = t.video.clone().unwrap_or_default();
                     let dur = if t.duration > 0.0 { t.duration } else { media.duration };
                     let whole = chunk::needs_whole_file(o.video, &vo.extra);
+                    let data = dynamic::choose(&dynamic::Case {
+                        codec: o.video,
+                        ten_bit: vo.ten_bit,
+                        source_codec: &t.codec,
+                        video: &v,
+                        script: self.host.is_some() || o.filters.script.is_some(),
+                        extra: &vo.extra,
+                        rate_changes: o.filters.deint == Deint::Ivtc && v.fps.is_some_and(filter::telecined),
+                        dovi_tool: tl.dovi_tool.exists(),
+                        hdr10plus_tool: tl.hdr10plus_tool.exists(),
+                    });
                     // a deinterlacer looks at the pictures before the first one, which a chunk does not have
                     // every worker would load a script again
                     let scan = engine.is_none()
@@ -872,6 +878,8 @@ impl<'a> Runner<'a> {
                         && !v.interlaced
                         && !filter::decoded(&v, &o.filters).bwdif
                         && !chunk::one_piece(o.video, &vo.extra)
+                        // SVT-AV1 takes the HDR data for one encode of the whole file
+                        && !(o.video == VideoCodec::SvtAv1 && data.0.any())
                         && dur > chunk::WORTH
                         && chunk::workers(v.width, v.height, chunk::free_ram()) > 1;
                     let skip = quality::skip_reason(o.video, &encode::effective_color(&v), dur, &vo.extra)
@@ -901,8 +909,18 @@ impl<'a> Runner<'a> {
                         }
                         left -= part;
                     }
+                    if data.0.any() {
+                        // reading the HDR data, the encode and, for HEVC, putting the data in
+                        let part = left * 0.03;
+                        w.push(part);
+                        left -= part;
+                        if dynamic::hevc(o.video) {
+                            w.push(left - part);
+                            left = part;
+                        }
+                    }
                     w.push(left);
-                    ways.push((scan, skip));
+                    ways.push((scan, skip, data));
                 }
                 Act::Audio => {
                     if o.volume == Volume::Normalize {
@@ -933,6 +951,7 @@ impl<'a> Runner<'a> {
         let mut an = 0;
         let mut tag_files: Vec<(usize, String)> = Vec::new(); // (track idx, file)
         let mut banner: Option<(PathBuf, String)> = None; // what the encoder says about itself
+        let mut dovi: Vec<(u8, u8)> = Vec::new(); // the profile and compatibility written
         for &i in &kept {
             let t = media.tracks[i].clone();
             let src = self.track_src(&t);
@@ -947,7 +966,7 @@ impl<'a> Runner<'a> {
                         self.notes.push(FPS_ASSUMED.into());
                     }
                     let name = format!("v{vn}.{}", encode::video_ext(o.video));
-                    let (scan, skip) = ways[vn];
+                    let (scan, skip, (planned, dropped)) = ways[vn].clone();
                     vn += 1;
                     let dur = if t.duration > 0.0 { t.duration } else { media.duration };
                     let seen = filter::decoded(&v, &o.filters);
@@ -1057,6 +1076,20 @@ impl<'a> Runner<'a> {
                             Err(why) => self.notes.push(format!("Auto quality not used ({why}): {scale} {}{at_most}", vo.quality)),
                         }
                     }
+                    for n in dropped {
+                        self.note(n);
+                    }
+                    let mut keep = planned;
+                    let mut pictures = 0;
+                    if planned.any() {
+                        self.begin("Reading HDR data");
+                        // the borders Dolby Vision describes are cut, scaled or turned away
+                        let zero = plan.as_ref().is_some_and(|p| p.kept != [0; 4])
+                            || (out.width, out.height) != (v.width, v.height)
+                            || o.filters.rotate != Rotate::Off
+                            || v.rotated;
+                        pictures = self.read_dynamic(&src, t.index, dur, &mut keep, zero, vn - 1)?;
+                    }
                     self.begin("Video");
                     let mut p = Prog::default();
                     let mut chunked = false;
@@ -1089,9 +1122,39 @@ impl<'a> Runner<'a> {
                         if let Some(c) = cap {
                             limits.extend(scenes::cap_args(c, vo.quality));
                         }
-                        let enc = encode::encoder_args(o.video, self.program, &vo, o.content, &color, out_fps, &limits, &name);
-                        self.seen.args = vec![enc.clone()];
-                        p = self.pipeline((&tl.ffmpeg, dec), script.as_ref(), (&exe, enc), &name, dur)?;
+                        let before = self.notes.len();
+                        p = loop {
+                            let data = keep.encoder_args(o.video, vn - 1);
+                            let mut all = limits.clone();
+                            all.extend(data.iter().cloned());
+                            let enc = encode::encoder_args(o.video, self.program, &vo, o.content, &color, out_fps, &all, &name);
+                            self.seen.args = vec![enc.clone()];
+                            match self.pipeline((&tl.ffmpeg, dec.clone()), script.as_ref(), (&exe, enc), &name, dur) {
+                                // an AV1 encoder given the HDR data may be what refuses it: once more without
+                                Err(Fail::Msg(_)) if !data.is_empty() => {
+                                    self.check()?;
+                                    self.notes.truncate(before);
+                                    for (there, what) in [(keep.dv.is_some(), "Dolby Vision"), (keep.plus, "HDR10+")] {
+                                        if there {
+                                            self.note(format!("{what} dropped: the encoder refused it"));
+                                        }
+                                    }
+                                    keep = Default::default();
+                                    let _ = std::fs::remove_file(self.tmp.join(&name));
+                                    self.stages.restart();
+                                }
+                                r => break r?,
+                            }
+                        };
+                    }
+                    if planned.any() {
+                        if dynamic::hevc(o.video) {
+                            self.begin("Writing HDR data");
+                        }
+                        self.write_dynamic(o.video, vn - 1, &name, &mut keep, pictures, &p)?;
+                        if let Some(compat) = keep.dv {
+                            dovi.push((if dynamic::hevc(o.video) { 8 } else { 10 }, compat));
+                        }
                     }
                     if !mp4 && encode::tagged(o.video) {
                         if banner.as_ref().is_none_or(|(e, _)| *e != exe) {
@@ -1262,6 +1325,7 @@ impl<'a> Runner<'a> {
         if !result.exists() {
             return Err(Fail::msg("The result is missing"));
         }
+        self.check_dovi(&result, &dovi);
         let placed = place(&result, &out_final).map_err(|e| Fail::msg(format!("Cannot write {}: {e}", out_final.display())))?;
         Ok(Outcome { output: placed, note: self.notes.join("; ") })
     }

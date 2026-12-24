@@ -19,6 +19,9 @@ pub struct Tools {
     pub qsvencc: PathBuf,
     pub qaac: PathBuf,
     pub opusenc: PathBuf,
+    /// for Dolby Vision and HDR10+; they may not exist
+    pub dovi_tool: PathBuf,
+    pub hdr10plus_tool: PathBuf,
     /// AviSynth.dll and BestSource.dll, for script sources; they may not exist
     pub avisynth: PathBuf,
     pub bestsource: PathBuf,
@@ -56,6 +59,8 @@ impl Tools {
             qsvencc: one("qsvencc", "Video/QSVEncC", "QSVEncC64"),
             qaac: one("qaac", "Audio/qaac", "qaac64"),
             opusenc: one("opus", "Audio/opus", "opusenc"),
+            dovi_tool: exe(dir, "dovi_tool", "dovi_tool"),
+            hdr10plus_tool: exe(dir, "hdr10plus_tool", "hdr10plus_tool"),
             avisynth: dir.join("avisynth").join("AviSynth.dll"),
             bestsource: dir.join("bestsource").join("BestSource.dll"),
             root: dir.to_path_buf(),
@@ -125,6 +130,8 @@ impl Tools {
             qsvencc: a(&self.qsvencc),
             qaac: a(&self.qaac),
             opusenc: a(&self.opusenc),
+            dovi_tool: a(&self.dovi_tool),
+            hdr10plus_tool: a(&self.hdr10plus_tool),
             avisynth: a(&self.avisynth),
             bestsource: a(&self.bestsource),
             root: a(&self.root),

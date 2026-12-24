@@ -156,6 +156,25 @@ and a backslash is plain, so Windows paths work.
 HDR10 mastering and light-level data are passed on to x265, SVT-AV1 and the HEVC and AV1 hardware
 encoders.
 
+### HDR10+ and Dolby Vision
+
+Re-encoding an HEVC source to 10-bit HEVC or AV1 keeps its HDR10+ and Dolby Vision data. It needs
+hdr10plus_tool and dovi_tool, installed from Settings. The data is read before the encode. x265 and
+the HEVC hardware encoders get it put into the finished video; SVT-AV1 and NVENC AV1 get it as they
+encode, and SVT-AV1 then encodes the file in one piece.
+
+- Dolby Vision profile 7 becomes 8.1. Profiles 8.1 and 8.4 stay, and are 10.1 and 10.4 in AV1. The
+  output must still be PQ for 8.1 and HLG for 8.4. Profile 5 is refused.
+- After a crop, a resize, borders or a turn, Dolby Vision no longer describes black borders.
+- Turning profile 7 into 8.1 and keeping the data with AMD or Intel HEVC encoders are not tested on
+  real files or hardware yet.
+
+The data is dropped, and a note says why, when the output is not 10-bit HEVC or AV1, the source is not
+HEVC, a script is used, the extra arguments change the size, crop or colours or give this data
+themselves, the output is AV1 from an AMD or Intel encoder, the frame rate changes, a tool is missing,
+or the data does not match the pictures. A failure while reading or writing it keeps the encode.
+Previews, comparisons and Auto quality samples never carry it.
+
 ### Hardware encoders
 
 NVENC runs through NVEncC. AMD (AMF) and Intel (Quick Sync) run through FFmpeg, or through VCEEncC
@@ -300,7 +319,9 @@ A finished job can carry a note about what was changed or left out.
 | Source damaged or incomplete | The source could not be read in full; check the result |
 | Frame rate converted: ... | Variable frame rate made constant; frames repeated and dropped |
 | Frame rate unknown, 25 fps assumed | The source does not say its rate |
-| Dolby Vision layer dropped | The video was re-encoded without it. Profile 5 is refused instead |
+| Dolby Vision kept (profile ...), HDR10+ kept | The output carries the source's data |
+| HDR10+ kept (the source lacks it on some pictures; hdr10plus_tool filled them in) | Those pictures carry data the tool made up from their neighbours |
+| Dolby Vision dropped: ..., HDR10+ dropped: ... | The video was re-encoded without it, for the reason given |
 
 ## Keyboard
 
@@ -352,7 +373,7 @@ ask for an engine choice, **Start** does not run.
   that leaves less than 64 pixels in width or height is not used.
 - **Rotate** works on the cropped picture. 90 right and 90 left swap width and height, so **Resize**
   limits the height of the rotated picture. A video with a rotation flag is made upright first, and the
-  turn is added to that. Dolby Vision's layer is dropped, as in every re-encode.
+  turn is added to that.
 - **Inverse telecine** works on sources at 29.97 fps (29.9 to 30.1 accepted): 29.97 becomes 23.976
   and 30 becomes 24. Other rates are skipped, with a note.
 - **Strength:** deblock, denoise, dehalo, anti-aliasing, sharpen, deband and grain each offer Light, Medium, Strong, or
@@ -608,8 +629,8 @@ see [Tool updates](#tool-updates).
 
 **Tools** in Settings (the gear), on Windows only, keeps the command-line tools current. It has
 **Update automatically** (on by default, setting `auto_update=1`) and **Update all**, which updates
-every tool now and installs the missing ones (except VCEEncC, QSVEncC, AviSynth+ and
-BestSource). Beside them a
+every tool now and installs the missing ones (except VCEEncC, QSVEncC, dovi_tool,
+hdr10plus_tool, AviSynth+ and BestSource). Beside them a
 summary says whether everything is up to date, how many updates are available or skipped, or how
 many tools were not checked yet. After an update, its result takes the place of the summary.
 A dot shows on the gear when an update is available, in the warning colour when x265 is for another
@@ -620,12 +641,13 @@ since the last check, after the first day), a version **available**, a version *
 processor** (see below), or **Not checked yet**. A line has **Update** only when there is something to
 do, or **Install** when the tool is missing.
 
-Covered: FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC, VCEEncC, QSVEncC, qaac, opusenc, and AviSynth+
-and BestSource for `.avs` scripts.
+Covered: FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC, VCEEncC, QSVEncC, qaac, opusenc, dovi_tool,
+hdr10plus_tool, and AviSynth+ and BestSource for `.avs` scripts.
 
 Sources: FFmpeg from [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) releases, x264 and x265
-from Patman86's builds, SVT-AV1 from 5fish, NVEncC, VCEEncC and QSVEncC from rigaya, qaac from nu774, and
-AviSynth+ and BestSource from their projects, all on GitHub.
+from Patman86's builds, SVT-AV1 from 5fish, NVEncC, VCEEncC and QSVEncC from rigaya, qaac from nu774,
+dovi_tool and hdr10plus_tool from quietvoid,
+and AviSynth+ and BestSource from their projects, all on GitHub.
 MKVToolNix comes from [mkvtoolnix.download](https://mkvtoolnix.download), and opusenc from
 [RareWares](https://www.rarewares.org/opus.php) (the x64 build). Its version is that of its libopus,
 so a new build of opus-tools alone is not an update.
@@ -658,7 +680,7 @@ so a new build of opus-tools alone is not an update.
 **Installing**
 
 - Each download's SHA-256 is checked against the published one. MKVToolNix's signature is checked too.
-- SVT-AV1 and AviSynth+ need Microsoft's Visual C++ files, so they bring them in their own folder: the
+- SVT-AV1, AviSynth+, dovi_tool and hdr10plus_tool need Microsoft's Visual C++ files, so they bring them in their own folder: the
   same ones the filter engine uses, signed by Microsoft. An older install gets them on a PC without the
   Visual C++ runtime. If they cannot be fetched and Windows has that runtime, the tool is installed without them.
 - **opusenc has no published hash**, so its download is not verified against one. What is checked
@@ -694,6 +716,7 @@ so a new build of opus-tools alone is not an update.
   says what is needed. Only their own **Install** adds them. After that they are updated like the rest.
 - AviSynth+ and BestSource are optional: only their own **Install** adds them, AviSynth+ first. After that
   they are updated like the rest.
+- dovi_tool and hdr10plus_tool are optional in the same way: only their own **Install** adds them.
 - An `opusenc.exe` you put in the `opus` folder by hand is used like any other file of your own.
 - Install and updates need 3 GB free on the drive of the tools folder.
 

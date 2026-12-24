@@ -18,7 +18,7 @@ static N: AtomicU32 = AtomicU32::new(0);
 
 const DAY: u64 = 86_400;
 /// Tool, repository, folder of the user's own file, its programs.
-const TOOLS: [(Tool, &str, &str, &[&str]); 12] = [
+const TOOLS: [(Tool, &str, &str, &[&str]); 14] = [
     (Tool::Ffmpeg, "FFmpeg-Builds/FFmpeg-Builds", "ffmpeg", &["ffmpeg.exe"]),
     (Tool::Mkvtoolnix, "", "mkvtoolnix", &["mkvmerge.exe", "mkvextract.exe"]),
     (Tool::X264, "Patman86/x264-Mod-by-Patman", "x264", &["x264.exe"]),
@@ -29,10 +29,12 @@ const TOOLS: [(Tool, &str, &str, &[&str]); 12] = [
     (Tool::Qsvencc, "rigaya/QSVEnc", "qsvencc", &["QSVEncC64.exe"]),
     (Tool::Qaac, "nu774/qaac", "qaac", &["qaac64.exe"]),
     (Tool::Opus, "", "opus", &["opusenc.exe"]),
+    (Tool::DoviTool, "quietvoid/dovi_tool", "dovi_tool", &["dovi_tool.exe"]),
+    (Tool::Hdr10plusTool, "quietvoid/hdr10plus_tool", "hdr10plus_tool", &["hdr10plus_tool.exe"]),
     (Tool::Avisynth, "AviSynth/AviSynthPlus", "avisynth", &["AviSynth.dll"]),
     (Tool::Bestsource, "vapoursynth/bestsource", "bestsource", &["BestSource.dll"]),
 ];
-/// The programs: the user has no file of their own for the two DLLs after them.
+/// The programs: the user has no file of their own for the HDR tools and the two DLLs after them.
 const PROGRAMS: usize = 10;
 
 /// Whether the user has a file of their own: not for the DLLs, nor for VCEEncC and QSVEncC.
@@ -41,11 +43,11 @@ fn owned(tool: Tool) -> bool {
 }
 
 fn original(tool: Tool) -> &'static str {
-    ["100", "102.0", "0.165.100", "4.3+1", "2.3.1", "9.35", "9.25", "8.40", "3.07", "1.5.2+0", "3.7.5", "22"][tool as usize]
+    ["100", "102.0", "0.165.100", "4.3+1", "2.3.1", "9.35", "9.25", "8.40", "3.07", "1.5.2+0", "2.3.5", "1.7.2", "3.7.5", "22"][tool as usize]
 }
 
 fn newer(tool: Tool) -> &'static str {
-    ["101", "104.0", "0.165.101", "4.3+2", "2.3.2", "9.44", "9.26", "8.41", "3.08", "1.6.1+11", "3.7.6", "23"][tool as usize]
+    ["101", "104.0", "0.165.101", "4.3+2", "2.3.2", "9.44", "9.26", "8.41", "3.08", "1.6.1+11", "2.3.6", "1.7.3", "3.7.6", "23"][tool as usize]
 }
 
 const VCRT: &[u8] = b"fake vcrt";
@@ -143,6 +145,8 @@ impl Release {
             Tool::Opus => format!("opus-tools-0.2-52-gabc(using libopus {})-x64.zip", libopus(v)),
             Tool::Mkvtoolnix => format!("mkvtoolnix-64-bit-{v}.7z"),
             Tool::Avisynth => format!("AviSynthPlus_{v}_20261025-filesonly.7z"),
+            Tool::DoviTool => format!("dovi_tool-{v}-x86_64-pc-windows-msvc.zip"),
+            Tool::Hdr10plusTool => format!("hdr10plus_tool-{v}-x86_64-pc-windows-msvc.zip"),
             Tool::Bestsource => format!("BestSource-R{v}-win64-msvc.zip"),
         })
     }
@@ -192,7 +196,7 @@ enum At {
 }
 
 struct Fake {
-    releases: RefCell<[Vec<Release>; 12]>,
+    releases: RefCell<[Vec<Release>; 14]>,
     /// ffmpeg versions that cannot open an .avs
     no_demuxer: RefCell<Vec<String>>,
     offline: RefCell<Vec<Tool>>,
@@ -465,6 +469,8 @@ impl Steps for Fake {
             "VCEEncC64" if has("--version") => Some(format!("VCEEnc (x64) {content} (r1) by rigaya")),
             "QSVEncC64" if has("--version") => Some(format!("QSVEncC (x64) {content} (r1) by rigaya")),
             "qaac64" if has("-h") => Some(format!("qaac {content}")),
+            "dovi_tool" if has("--version") => Some(format!("dovi_tool {content}")),
+            "hdr10plus_tool" if has("--version") => Some(format!("hdr10plus_tool {content}")),
             "opusenc" if has("--version") => Some(format!("opusenc opus-tools 0.2-52-gabc (using libopus {})", libopus(&content))),
             _ => None,
         };
@@ -496,6 +502,17 @@ impl Steps for Fake {
                 }
                 std::fs::write(cwd.join(after("-o")), "mkv").unwrap();
                 done(if works { 0 } else { 2 }, "")
+            }
+            // the self-test's data: one entry per picture
+            "dovi_tool" | "hdr10plus_tool" => {
+                let out = after("-o");
+                let data: Vec<u8> = match out.as_str() {
+                    "back.rpu" => [0, 0, 0, 1, 25].repeat(24),
+                    "back.json" => format!(r#"{{"SceneInfo":[{}]}}"#, vec!["{}"; 24].join(",")).into_bytes(),
+                    _ => b"data".to_vec(),
+                };
+                std::fs::write(cwd.join(out), if works { data } else { Vec::new() }).unwrap();
+                done(0, "")
             }
             "mkvextract" => {
                 std::fs::write(cwd.join("track.bin"), "x").unwrap();
@@ -738,8 +755,8 @@ impl Folder {
     fn used(&self, tool: Tool) -> String {
         let t = overlay(self.tools.clone());
         let exe = [
-            &t.ffmpeg, &t.mkvmerge, &t.x264, &t.x265, &t.svtav1, &t.nvencc, &t.vceencc, &t.qsvencc, &t.qaac, &t.opusenc, &t.avisynth,
-            &t.bestsource,
+            &t.ffmpeg, &t.mkvmerge, &t.x264, &t.x265, &t.svtav1, &t.nvencc, &t.vceencc, &t.qsvencc, &t.qaac, &t.opusenc, &t.dovi_tool,
+            &t.hdr10plus_tool, &t.avisynth, &t.bestsource,
         ][tool as usize];
         std::fs::read_to_string(exe).unwrap()
     }
@@ -1957,7 +1974,34 @@ fn the_libraries_are_installed_only_by_their_own_click() {
         assert_eq!(names, wanted);
     }
     let r = t.up(&f, Kind::All).unwrap();
-    assert!(r.tools[PROGRAMS..].iter().all(|x| x.1 == Outcome::UpToDate), "{r:?}");
+    assert!(r.tools[Tool::Avisynth as usize..].iter().all(|x| x.1 == Outcome::UpToDate), "{r:?}");
+    t.untouched();
+}
+
+#[test]
+fn the_hdr_tools_are_installed_by_their_own_click_and_then_updated() {
+    let t = Folder::new("hdr-tools");
+    let f = Fake::new();
+    f.has_vcrt.set(false);
+    for tool in [Tool::DoviTool, Tool::Hdr10plusTool] {
+        assert_eq!(t.check(&f, tool), Outcome::NotInstalled);
+        // other assets of the same release are not taken
+        let v = original(tool);
+        for (i, also) in [format!("libdovi-{v}-x86_64-pc-windows-msvc.zip"), format!("{}-{v}-aarch64-pc-windows-msvc.zip", TOOLS[tool as usize].2)].into_iter().enumerate() {
+            let t = Folder::new(&format!("hdr-asset-{}-{i}", tool as usize));
+            f.set(tool, vec![Release { also: Some(also.clone()), ..release(v) }]);
+            assert_eq!(t.one(&f, tool), updated(tool, v), "{also}");
+        }
+        f.set(tool, vec![release(v)]);
+        assert_eq!(t.one(&f, tool), updated(tool, v));
+        assert_eq!(t.used(tool), v);
+        assert_eq!(dlls_in(&t, tool), DLLS.len());
+        f.set(tool, vec![release(newer(tool))]);
+        t.tomorrow(tool);
+        t.installed_ago(tool, 8);
+        let r = t.up(&f, Kind::All).unwrap();
+        assert_eq!(r.tools[tool as usize].1, updated(tool, newer(tool)), "{r:?}");
+    }
     t.untouched();
 }
 
@@ -2532,7 +2576,7 @@ fn real_update() {
     assert!(real.is_dir(), "runtime/tools not found");
     let dir = new_folder("upd-real");
     let subs = [
-        "ffmpeg", "mkvtoolnix", "x264", "x265", "svtav1", "nvencc", "vceencc", "qsvencc", "qaac", "opus", "mkvtools", "Video", "Audio",
+        "ffmpeg", "mkvtoolnix", "x264", "x265", "svtav1", "nvencc", "vceencc", "qsvencc", "qaac", "opus", "dovi_tool", "hdr10plus_tool", "mkvtools", "Video", "Audio",
     ];
     let mut own = Vec::new();
     for sub in subs.into_iter().filter(|s| real.join(s).is_dir()) {

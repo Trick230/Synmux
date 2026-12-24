@@ -15,10 +15,10 @@
 
 <sub>The window with two synthetic test clips: the first is selected, the video goes to AV1 with NVENC and Auto quality, the audio to Opus.</sub>
 
-Synmux is a small desktop app, written in Rust with GPUI, for people who want to convert one file or a whole batch without writing command lines. It does not encode anything itself: it runs FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC, VCEEncC, QSVEncC, qaac and the Opus tools, and checks the result.
+Synmux is a small desktop app, written in Rust with GPUI, for people who want to convert one file or a whole batch without writing command lines. It does not encode anything itself: it runs FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC, VCEEncC, QSVEncC, qaac, the Opus tools, dovi_tool and hdr10plus_tool, and checks the result.
 
 > [!IMPORTANT]
-> Synmux does not include the encoders or muxers. Settings (the gear) installs FFmpeg, MKVToolNix, x264, x265, SVT-AV1, opusenc and qaac, and for NVIDIA, AMD or Intel graphics NVEncC, VCEEncC or QSVEncC; qaac also needs [Apple's files for AAC](#apples-files-for-aac). Only FFmpeg, mkvmerge and mkvextract are required.
+> Synmux does not include the encoders or muxers. Settings (the gear) installs FFmpeg, MKVToolNix, x264, x265, SVT-AV1, opusenc, qaac, dovi_tool and hdr10plus_tool, and for NVIDIA, AMD or Intel graphics NVEncC, VCEEncC or QSVEncC; qaac also needs [Apple's files for AAC](#apples-files-for-aac). Only FFmpeg, mkvmerge and mkvextract are required.
 
 ## Highlights
 
@@ -28,7 +28,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 - **Safe output.** Never overwrites: a taken name becomes `name (2).mkv`. Work happens in a temporary folder that is always removed.
 - **Checked results.** The output is verified after muxing (tracks present, frame count), so a damaged source is not reported as done.
 - **Hardware encoding.** H.264, HEVC and AV1 on NVIDIA, AMD and Intel graphics. They are listed only when your PC has them; the AMD and Intel ones are not tested on real hardware yet.
-- **HDR10 kept.** Mastering and light-level metadata go to x265, SVT-AV1 and the HEVC and AV1 hardware encoders. Dolby Vision profile 5 is refused, since re-encoding it gives wrong colours.
+- **HDR kept.** HDR10 mastering and light-level metadata go to x265, SVT-AV1 and the HEVC and AV1 hardware encoders. HDR10+ and Dolby Vision of an HEVC source are kept in 10-bit HEVC or AV1, or dropped with a note saying why. Dolby Vision profile 5 is refused, since re-encoding it gives wrong colours.
 - **Video filters.** Deinterlace, deblock, crop, rotate, denoise, dehalo, anti-aliasing, resize, sharpen, deband and grain, through the optional engine and off by default. Or a VapourSynth script of your own in their place.
 - **Scripts as sources.** Convert `.vpy` and `.avs` scripts like any video, with VapourSynth from the filter engine and optional AviSynth+.
 - **Tools kept current.** Updates FFmpeg, MKVToolNix and the encoders from their sources, each new version tested before use; your own files are never changed.
@@ -74,6 +74,8 @@ tools/
 ├── qsvencc/QSVEncC64.exe        optional, for Intel graphics
 ├── qaac/qaac64.exe, QTfiles64/  QTfiles64 holds Apple's files
 ├── opus/opusenc.exe
+├── dovi_tool/dovi_tool.exe      optional, to keep Dolby Vision
+├── hdr10plus_tool/hdr10plus_tool.exe  optional, to keep HDR10+
 ├── avisynth/AviSynth.dll        optional, for .avs scripts
 ├── bestsource/BestSource.dll    optional, so that .avs scripts can open videos
 ├── scripts/                 made by the app while it reads a .avs script

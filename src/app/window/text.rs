@@ -110,6 +110,10 @@ pub fn summary(m: &Media) -> String {
             }
             if i.dovi_profile.is_some() {
                 v.push("Dolby Vision".into());
+            }
+            if i.hdr10plus {
+                v.push("HDR10+".into());
+            } else if i.dovi_profile.is_some() {
             } else if i.color.transfer == Some(16) {
                 v.push("HDR10".into());
             } else if i.color.transfer == Some(18) {
