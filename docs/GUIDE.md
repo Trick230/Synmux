@@ -312,6 +312,7 @@ A finished job can carry a note about what was changed or left out.
 The **Filters** tab of Convert mode works with any video encoder but Copy. **Add filter** adds a row
 for a filter, with its choices; the × at the end of the row takes it out. The tab shows how many are in
 use. None is by default: interlaced video is left as it is unless you add Deinterlace.
+The source list says "Interlaced" after the size of such a video.
 Left interlaced, x264 marks its video as interlaced, unless it is turned, its height is not divisible by 4 or a
 filter that needs the engine is on. The other encoders keep the lines but never the mark, so a player may not
 deinterlace it by itself. Add Deinterlace before you resize interlaced video or use other filters that change the picture.

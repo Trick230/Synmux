@@ -102,6 +102,9 @@ pub fn summary(m: &Media) -> String {
             if i.width > 0 {
                 v.push(format!("{}x{}", i.width, i.height));
             }
+            if i.interlaced {
+                v.push("Interlaced".into());
+            }
             if let Some(f) = i.fps.map(rate).filter(|f| !f.is_empty()) {
                 v.push(f);
             }
@@ -319,8 +322,10 @@ mod tests {
             track(Kind::Subtitle, "ass", "eng"),
             ext,
         ];
-        let m = Media { path: PathBuf::from("a.mkv"), matroska: true, duration: 1441.2, start: 0., tracks, attachments: 0, chapters: 0 };
+        let mut m = Media { path: PathBuf::from("a.mkv"), matroska: true, duration: 1441.2, start: 0., tracks, attachments: 0, chapters: 0 };
         assert_eq!(summary(&m), "HEVC 1920x1080 23.976 HDR10\u{2003}2 audio\u{2003}1 subtitle\u{2003}24:01");
+        m.tracks[0].video.as_mut().unwrap().interlaced = true;
+        assert!(summary(&m).starts_with("HEVC 1920x1080 Interlaced 23.976 HDR10\u{2003}"));
     }
 
     #[test]
