@@ -18,7 +18,7 @@
 Synmux is a small desktop app, written in Rust with GPUI, for people who want to convert one file or a whole batch without writing command lines. It does not encode anything itself: it runs FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC, VCEEncC, QSVEncC, qaac and the Opus tools, and checks the result.
 
 > [!IMPORTANT]
-> Synmux does not include the encoders or muxers. Settings (the gear) installs FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC and opusenc, and on AMD or Intel graphics VCEEncC or QSVEncC; qaac you add by hand (see [Tools layout](#tools-layout)). Only FFmpeg, mkvmerge and mkvextract are required.
+> Synmux does not include the encoders or muxers. Settings (the gear) installs FFmpeg, MKVToolNix, x264, x265, SVT-AV1 and opusenc, and for NVIDIA, AMD or Intel graphics NVEncC, VCEEncC or QSVEncC; qaac you add by hand (see [Tools layout](#tools-layout)). Only FFmpeg, mkvmerge and mkvextract are required.
 
 ## Highlights
 
@@ -66,7 +66,7 @@ tools/
 ├── x264/x264.exe
 ├── x265/x265.exe
 ├── svtav1/SvtAv1EncApp.exe
-├── nvencc/NVEncC64.exe
+├── nvencc/NVEncC64.exe          optional, for NVIDIA graphics
 ├── vceencc/VCEEncC64.exe        optional, for AMD graphics
 ├── qsvencc/QSVEncC64.exe        optional, for Intel graphics
 ├── qaac/qaac64.exe
@@ -158,8 +158,7 @@ The settings are kept in `%APPDATA%\Synmux\settings.txt`, and the named profiles
 - [MKVToolNix](https://mkvtoolnix.download) for mkvmerge and mkvextract
 - [x264](https://www.videolan.org/developers/x264.html) and [x265](https://www.x265.org) for H.264 and HEVC
 - [SVT-AV1](https://gitlab.com/AOMediaCodec/SVT-AV1) for AV1
-- [NVEncC](https://github.com/rigaya/NVEnc) for NVENC
-- [VCEEncC](https://github.com/rigaya/VCEEnc) and [QSVEncC](https://github.com/rigaya/QSVEnc) for AMD and Intel graphics
+- [NVEncC](https://github.com/rigaya/NVEnc), [VCEEncC](https://github.com/rigaya/VCEEnc) and [QSVEncC](https://github.com/rigaya/QSVEnc) for NVIDIA, AMD and Intel graphics
 - [qaac](https://github.com/nu774/qaac) for AAC
 - [VapourSynth](https://www.vapoursynth.com), [AviSynth+](https://github.com/AviSynth/AviSynthPlus) and [BestSource](https://github.com/vapoursynth/bestsource) for scripts
 - [Opus tools](https://opus-codec.org) for Opus, with the Windows builds of [RareWares](https://www.rarewares.org/opus.php)
