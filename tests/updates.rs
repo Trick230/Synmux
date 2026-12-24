@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use synmux::tools::engine::{sha256_hex, Done, Error, Real, Steps};
+use synmux::tools::engine::{sha256_hex, vcrt_in, Done, Error, Real, Steps};
 use synmux::media::probe;
 use synmux::convert::run::Control;
 use synmux::tools::Tools;
@@ -47,6 +47,13 @@ fn original(tool: Tool) -> &'static str {
 fn newer(tool: Tool) -> &'static str {
     ["101", "104.0", "0.165.101", "4.3+2", "2.3.2", "9.44", "9.26", "8.41", "3.08", "1.6.1+11", "3.7.6", "23"][tool as usize]
 }
+
+const VCRT: &[u8] = b"fake vcrt";
+const VCRT_FILE: &str = "msvc_runtime-14.51.36231-cp314-cp314-win_amd64.whl";
+const DLLS: [&str; 8] = [
+    "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "msvcp140_atomic_wait.dll", "msvcp140_codecvt_ids.dll",
+    "vcruntime140.dll", "vcruntime140_1.dll", "vcruntime140_threads.dll",
+];
 
 /// An opusenc version "1.6.1+11" as its file name and --version write it.
 fn libopus(version: &str) -> String {
@@ -177,6 +184,7 @@ impl Release {
 enum At {
     List,
     Download,
+    Runtime,
     Unpack,
     Version,
     Test,
@@ -215,6 +223,13 @@ struct Fake {
     amd: Cell<bool>,
     intel: Cell<bool>,
     signed: Cell<bool>,
+    /// Windows has the Visual C++ runtime
+    has_vcrt: Cell<bool>,
+    /// PyPI cannot be reached
+    no_pypi: Cell<bool>,
+    bad_vcrt: Cell<bool>,
+    /// a DLL whose signature is refused
+    unsigned: Cell<Option<&'static str>>,
     cancel: Cell<Option<At>>,
     calls: RefCell<Vec<String>>,
 }
@@ -245,6 +260,10 @@ impl Fake {
             amd: Cell::new(false),
             intel: Cell::new(false),
             signed: Cell::new(true),
+            has_vcrt: Cell::new(true),
+            no_pypi: Cell::new(false),
+            bad_vcrt: Cell::new(false),
+            unsigned: Cell::new(None),
             cancel: Cell::new(None),
             calls: RefCell::default(),
         }
@@ -303,6 +322,16 @@ impl Fake {
                 format!("<tr><td><a href=\"./{}\">x</a></td>\n<td><time datetime=\"{}\"></td></tr>", r.name(tool), iso(r.asset_age))
             };
             std::fs::write(to, text).unwrap();
+            return done(0, "");
+        }
+        if url.ends_with(VCRT_FILE) {
+            assert!(url.starts_with("https://files.pythonhosted.org/"), "{url}");
+            self.cancel_at(At::Runtime, ctl)?;
+            self.log("get-vcrt");
+            if self.no_pypi.get() {
+                return done(6, "");
+            }
+            std::fs::write(to, if self.bad_vcrt.get() { b"other".as_slice() } else { VCRT }).unwrap();
             return done(0, "");
         }
         self.cancel_at(At::Download, ctl)?;
@@ -372,6 +401,17 @@ impl Steps for Fake {
         if name == "tar" {
             if args == ["--version"] {
                 return done(0, self.tar_fails.get().unwrap());
+            }
+            if cwd.ends_with("vcrt") {
+                self.log("tar-vcrt");
+                assert_eq!(args[..2], ["-xf".to_string(), format!("..\\{VCRT_FILE}")]);
+                assert!(cwd.join(&args[1]).is_file() && args.len() == 2 + DLLS.len(), "{args:?}");
+                for (member, dll) in args[2..].iter().zip(DLLS) {
+                    assert_eq!(member, &format!("msvc_runtime-14.51.36231.data/data/Scripts/{dll}"));
+                    std::fs::create_dir_all(cwd.join(member).parent().unwrap()).unwrap();
+                    std::fs::write(cwd.join(member), "vcrt").unwrap();
+                }
+                return done(0, "");
             }
             self.cancel_at(At::Unpack, ctl)?;
             self.log("tar");
@@ -480,6 +520,9 @@ impl Steps for Fake {
                     return Err(Error::Failed("ffmpeg took longer than 5 min".into()));
                 }
                 assert!(cwd.join(after("-i")).is_file());
+                if cwd.join("AviSynth.dll").is_file() && DLLS.iter().all(|d| cwd.join(d).is_file()) {
+                    self.log("runtime beside");
+                }
                 let frames: String = (0..24).map(|i| format!("0, {i}, {i}, 1, 100, abc{i}\n")).collect();
                 std::fs::write(cwd.join("frames.md5"), format!("#dimensions 0: 320x240\n{frames}")).unwrap();
                 if self.cancel.get() == Some(At::AfterTest) && cwd.ends_with("new") {
@@ -539,6 +582,19 @@ impl Steps for Fake {
 
     fn signed(&self, _: &Path) -> bool {
         self.signed.get()
+    }
+
+    fn vcrt_sha256(&self) -> String {
+        sha256_hex(VCRT)
+    }
+
+    fn microsoft(&self, file: &Path) -> bool {
+        assert!(file.is_file(), "{file:?}");
+        self.unsigned.get().is_none_or(|d| !file.ends_with(d))
+    }
+
+    fn has_vcrt(&self) -> bool {
+        self.has_vcrt.get()
     }
 
     fn nvenc(&self) -> bool {
@@ -1653,7 +1709,7 @@ fn moved_to_avx(name: &str) -> (Folder, Fake) {
     let t = Folder::new(name);
     let f = Fake::new();
     t.up(&f, Kind::Check).unwrap();
-    assert!(!check_due_for(&t.tools, Cpu::Avx2));
+    assert!(!check_due_for(&t.tools, Cpu::Avx2, true));
     f.cpu.set(Cpu::Avx);
     f.set(Tool::X265, vec![x265_release(newer(Tool::X265), "avx-clang22.1.8")]);
     f.calls.borrow_mut().clear();
@@ -1681,10 +1737,10 @@ fn an_x265_that_cannot_run_is_fetched_again_at_once() {
     let tool = Tool::X265;
     let (t, f) = moved_to_avx("misfit");
     assert_eq!(t.item(&f, tool).status, Status::Misfit);
-    assert!(check_due_for(&t.tools, Cpu::Avx));
+    assert!(check_due_for(&t.tools, Cpu::Avx, true));
     // what failed on the other processor does not put it off
     t.set_state(tool, "retry_after", &(unix_now() + 20 * DAY).to_string());
-    assert!(check_due_for(&t.tools, Cpu::Avx));
+    assert!(check_due_for(&t.tools, Cpu::Avx, true));
     // the same version, on the same day
     assert_eq!(t.check(&f, tool), updated(tool, newer(tool)));
     assert_eq!((f.count("download"), x265_build(&t), t.state(tool, "cpu")), (1, "avx".into(), "avx".into()));
@@ -1710,13 +1766,13 @@ fn a_failed_download_of_a_misfit_waits_a_day() {
     assert!(failed(t.check(&f, tool)).contains("sha256"));
     assert_eq!(t.check(&f, tool), Outcome::UpToDate);
     assert_eq!(f.count("download"), 1);
-    assert!(!check_due_for(&t.tools, Cpu::Avx));
+    assert!(!check_due_for(&t.tools, Cpu::Avx, true));
     t.tomorrow(tool);
     f.tampered.set(false);
     // offline does not use up the day
     f.offline.borrow_mut().push(tool);
     failed(t.check(&f, tool));
-    assert!(check_due_for(&t.tools, Cpu::Avx));
+    assert!(check_due_for(&t.tools, Cpu::Avx, true));
     f.offline.borrow_mut().clear();
     assert_eq!(t.check(&f, tool), updated(tool, newer(tool)));
 }
@@ -1734,7 +1790,7 @@ fn a_bad_build_for_this_processor_is_skipped() {
     assert_eq!(t.item(&f, tool).status, Status::Misfit);
     // asked on this processor: the day and the wait after a failure count
     t.tomorrow(tool);
-    assert!(!check_due_for(&t.tools, Cpu::Avx));
+    assert!(!check_due_for(&t.tools, Cpu::Avx, true));
     t.set_state(tool, "retry_after", "0");
     assert_eq!(t.check(&f, tool), Outcome::Skipped);
     assert_eq!(f.count("download"), 1);
@@ -1749,12 +1805,12 @@ fn offline_or_cancelled_keeps_the_old_x265_and_tries_again() {
     f.offline.borrow_mut().push(tool);
     failed(t.check(&f, tool));
     assert_eq!((t.state(tool, "current"), t.state(tool, "cpu"), t.state(tool, "retry_after")), (old.clone(), "avx2".into(), "0".into()));
-    assert!(check_due_for(&t.tools, Cpu::Avx));
+    assert!(check_due_for(&t.tools, Cpu::Avx, true));
     f.offline.borrow_mut().clear();
     f.cancel.set(Some(At::Download));
     assert_eq!(t.up(&f, Kind::Check), Err(Error::Cancelled));
     assert_eq!((t.state(tool, "current"), t.state(tool, "cpu")), (old, "avx2".into()));
-    assert!(check_due_for(&t.tools, Cpu::Avx));
+    assert!(check_due_for(&t.tools, Cpu::Avx, true));
     f.cancel.set(None);
     assert_eq!(t.check(&f, tool), updated(tool, newer(tool)));
 }
@@ -1786,11 +1842,11 @@ fn an_x265_without_a_recorded_build_is_fetched_again_only_without_avx2() {
     let tool = Tool::X265;
     let (t, f) = moved_to_avx("misfit-unrecorded");
     forget_x265_build(&t);
-    assert!(!check_due_for(&t.tools, Cpu::Avx2));
+    assert!(!check_due_for(&t.tools, Cpu::Avx2, true));
     f.cpu.set(Cpu::Avx2);
     assert_eq!(t.item(&f, tool).status, Status::Current);
     f.cpu.set(Cpu::Avx);
-    assert!(check_due_for(&t.tools, Cpu::Avx));
+    assert!(check_due_for(&t.tools, Cpu::Avx, true));
     assert_eq!(t.check(&f, tool), updated(tool, newer(tool)));
     assert_eq!(x265_build(&t), "avx");
     t.tomorrow(tool);
@@ -1806,7 +1862,7 @@ fn the_users_own_x265_is_no_misfit() {
     f.set(tool, Vec::new());
     t.up(&f, Kind::Check).unwrap();
     f.cpu.set(Cpu::Avx);
-    assert!(!check_due_for(&t.tools, Cpu::Avx));
+    assert!(!check_due_for(&t.tools, Cpu::Avx, true));
     assert_ne!(t.item(&f, tool).status, Status::Misfit);
     assert!(!needs_newer(&overlay(t.tools.clone()).x265, Cpu::Any));
     assert_eq!(f.count("download"), f.count("tar"));
@@ -1891,8 +1947,14 @@ fn the_libraries_are_installed_only_by_their_own_click() {
         assert_eq!(t.used(tool), newer(tool));
         let bin = overlay(t.tools.clone());
         let dll = if tool == Tool::Avisynth { bin.avisynth } else { bin.bestsource };
-        let names: Vec<_> = std::fs::read_dir(dll.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(names, [dll.file_name().unwrap()]);
+        let mut names: Vec<_> = std::fs::read_dir(dll.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        let mut wanted = vec![dll.file_name().unwrap().to_owned()];
+        if tool == Tool::Avisynth {
+            wanted.extend(DLLS.map(Into::into));
+        }
+        wanted.sort();
+        assert_eq!(names, wanted);
     }
     let r = t.up(&f, Kind::All).unwrap();
     assert!(r.tools[PROGRAMS..].iter().all(|x| x.1 == Outcome::UpToDate), "{r:?}");
@@ -2005,6 +2067,214 @@ fn a_new_ffmpeg_must_open_avisynth_scripts_the_one_in_use_need_not() {
     t.untouched();
 }
 
+/// The two tools that bring Microsoft's DLLs.
+const RUNTIME: [Tool; 2] = [Tool::SvtAv1, Tool::Avisynth];
+
+fn bin(t: &Folder, tool: Tool) -> PathBuf {
+    t.tool_dir(tool).join(t.state(tool, "current")).join("bin")
+}
+
+fn dlls_in(t: &Folder, tool: Tool) -> usize {
+    DLLS.iter().filter(|d| bin(t, tool).join(d).is_file()).count()
+}
+
+/// Installs from before the DLLs came with them, on a Windows that has no runtime.
+fn older(name: &str) -> (Folder, Fake) {
+    let t = Folder::new(name);
+    let f = Fake::new();
+    for tool in RUNTIME {
+        assert_eq!(t.one(&f, tool), updated(tool, newer(tool)));
+        for dll in DLLS {
+            std::fs::remove_file(bin(&t, tool).join(dll)).unwrap();
+        }
+    }
+    // the rest is looked at too, so only the DLLs are left to do
+    t.up(&f, Kind::Check).unwrap();
+    f.has_vcrt.set(false);
+    f.calls.borrow_mut().clear();
+    (t, f)
+}
+
+#[test]
+fn svt_av1_and_avisynth_bring_the_dlls_and_no_other_tool_does() {
+    let t = Folder::new("vcrt-new");
+    let f = Fake::new();
+    t.one(&f, Tool::X264);
+    t.one(&f, Tool::Ffmpeg);
+    assert_eq!((f.count("get-vcrt"), dlls_in(&t, Tool::X264), dlls_in(&t, Tool::Ffmpeg)), (0, 0, 0));
+    for tool in RUNTIME {
+        assert_eq!(t.one(&f, tool), updated(tool, newer(tool)));
+        assert_eq!(dlls_in(&t, tool), 8);
+    }
+    // the system has its own: nothing goes beside AviSynth
+    assert_eq!((f.count("get-vcrt"), f.count("runtime beside")), (2, 0));
+    assert!(!t.dir.join("filters").exists());
+    t.untouched();
+
+    let t = Folder::new("vcrt-none");
+    let f = Fake::new();
+    f.has_vcrt.set(false);
+    assert_eq!(t.one(&f, Tool::Avisynth), updated(Tool::Avisynth, newer(Tool::Avisynth)));
+    assert_eq!(dlls_in(&t, Tool::Avisynth), 8);
+    assert!(f.count("runtime beside") > 0);
+}
+
+#[test]
+fn the_wheel_the_engine_keeps_is_used_without_a_download() {
+    let t = Folder::new("vcrt-kept");
+    let f = Fake::new();
+    let kept = t.dir.join("filters").join(VCRT_FILE);
+    std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    std::fs::write(&kept, VCRT).unwrap();
+    t.one(&f, Tool::SvtAv1);
+    assert_eq!((f.count("get-vcrt"), dlls_in(&t, Tool::SvtAv1)), (0, 8));
+    assert_eq!(std::fs::read(&kept).unwrap(), VCRT);
+    // a damaged one is left as it is
+    std::fs::write(&kept, "cut").unwrap();
+    t.one(&f, Tool::Avisynth);
+    assert_eq!((f.count("get-vcrt"), dlls_in(&t, Tool::Avisynth)), (1, 8));
+    assert_eq!(std::fs::read(&kept).unwrap(), b"cut");
+}
+
+#[test]
+fn without_the_dlls_a_new_install_needs_windows_own() {
+    for case in 0..3 {
+        for has_vcrt in [false, true] {
+            let t = Folder::new("vcrt-fail");
+            let f = Fake::new();
+            f.has_vcrt.set(has_vcrt);
+            match case {
+                0 => f.no_pypi.set(true),
+                1 => f.bad_vcrt.set(true),
+                _ => f.unsigned.set(Some("vcruntime140.dll")),
+            }
+            for tool in RUNTIME {
+                if has_vcrt {
+                    assert_eq!(t.one(&f, tool), updated(tool, newer(tool)), "{case}");
+                    let next = if tool == Tool::SvtAv1 { "4.3+3" } else { "3.7.7" };
+                    f.set(tool, vec![release(next)]);
+                    assert_eq!(t.one(&f, tool), updated(tool, next), "{case}");
+                    assert_eq!(dlls_in(&t, tool), 0);
+                    continue;
+                }
+                let why = failed(t.one(&f, tool));
+                assert!(why.contains(["HTTPS_PROXY", "sha256", "not signed by Microsoft"][case]), "{why}");
+                assert!(t.folders(tool).is_empty() && f.count("download") == 0);
+                assert_eq!((t.state(tool, "retry_after"), t.state(tool, "skip")), ("0".into(), String::new()));
+            }
+            t.untouched();
+        }
+    }
+    // the version in use stays
+    let t = Folder::new("vcrt-stays");
+    let f = Fake::new();
+    t.one(&f, Tool::SvtAv1);
+    let old = t.folders(Tool::SvtAv1);
+    f.has_vcrt.set(false);
+    f.bad_vcrt.set(true);
+    f.set(Tool::SvtAv1, vec![release("4.3+3")]);
+    assert!(failed(t.one(&f, Tool::SvtAv1)).contains("sha256"));
+    assert_eq!((t.folders(Tool::SvtAv1), t.used(Tool::SvtAv1)), (old, newer(Tool::SvtAv1).into()));
+}
+
+#[test]
+fn an_older_install_gets_the_dlls_once() {
+    let (t, f) = older("vcrt-old");
+    // checked today: the daily check waits
+    assert!(!check_due_for(&t.tools, Cpu::Avx2, false));
+    assert_eq!(t.check(&f, Tool::SvtAv1), Outcome::UpToDate);
+    assert_eq!(f.count("get-vcrt"), 0);
+    t.tomorrow(Tool::SvtAv1);
+    assert!(check_due_for(&t.tools, Cpu::Avx2, false));
+    let folders = t.folders(Tool::SvtAv1);
+    assert_eq!(t.check(&f, Tool::SvtAv1), Outcome::UpToDate);
+    assert_eq!((dlls_in(&t, Tool::SvtAv1), f.count("get-vcrt")), (8, 1));
+    assert_eq!(t.folders(Tool::SvtAv1), folders);
+    // a click, without waiting a day; a DLL already there stays
+    std::fs::write(bin(&t, Tool::Avisynth).join(DLLS[0]), "mine").unwrap();
+    assert_eq!(t.one(&f, Tool::Avisynth), Outcome::UpToDate);
+    assert_eq!((dlls_in(&t, Tool::Avisynth), f.count("get-vcrt")), (8, 2));
+    assert_eq!(std::fs::read(bin(&t, Tool::Avisynth).join(DLLS[0])).unwrap(), b"mine");
+    assert_eq!(t.folders(Tool::Avisynth).len(), 1);
+    for tool in RUNTIME {
+        t.tomorrow(tool);
+        t.one(&f, tool);
+    }
+    assert_eq!(f.count("get-vcrt"), 2);
+    t.untouched();
+}
+
+#[test]
+fn an_older_install_is_left_alone_with_windows_runtime_or_without_avx2() {
+    let (t, f) = older("vcrt-left");
+    f.has_vcrt.set(true);
+    for tool in RUNTIME {
+        t.tomorrow(tool);
+        t.one(&f, tool);
+        assert_eq!(dlls_in(&t, tool), 0);
+    }
+    f.has_vcrt.set(false);
+    f.cpu.set(Cpu::Avx);
+    t.tomorrow(Tool::SvtAv1);
+    t.one(&f, Tool::SvtAv1);
+    assert_eq!((f.count("get-vcrt"), dlls_in(&t, Tool::SvtAv1)), (0, 0));
+}
+
+#[test]
+fn offline_the_dlls_wait_a_day_and_nothing_changes() {
+    let (t, f) = older("vcrt-offline");
+    f.no_pypi.set(true);
+    let tool = Tool::SvtAv1;
+    t.tomorrow(tool);
+    let folders = t.folders(tool);
+    assert!(failed(t.check(&f, tool)).contains("HTTPS_PROXY"));
+    assert_ne!(t.state(tool, "checked"), "0");
+    assert!(!check_due_for(&t.tools, Cpu::Avx2, false));
+    assert_eq!(t.check(&f, tool), Outcome::UpToDate);
+    assert_eq!(f.count("get-vcrt"), 1);
+    assert_eq!((t.folders(tool), dlls_in(&t, tool), t.used(tool)), (folders, 0, newer(tool).into()));
+}
+
+#[test]
+fn a_cancel_at_the_dlls_leaves_nothing() {
+    let t = Folder::new("vcrt-cancel");
+    let f = Fake::new();
+    f.cancel.set(Some(At::Runtime));
+    for tool in RUNTIME {
+        assert_eq!(t.up(&f, Kind::One(tool)), Err(Error::Cancelled));
+        assert!(t.folders(tool).is_empty() && t.state(tool, "skip").is_empty());
+    }
+    let (t, f) = older("vcrt-cancel-old");
+    f.cancel.set(Some(At::Runtime));
+    let tool = Tool::SvtAv1;
+    t.tomorrow(tool);
+    let folders = t.folders(tool);
+    assert_eq!(t.up(&f, Kind::One(tool)), Err(Error::Cancelled));
+    assert_eq!((t.folders(tool), dlls_in(&t, tool), t.state(tool, "checked")), (folders, 0, "0".into()));
+}
+
+#[test]
+fn the_users_own_svt_av1_gets_no_dlls() {
+    let t = Folder::new("vcrt-own");
+    let f = Fake::new();
+    f.has_vcrt.set(false);
+    f.set(Tool::SvtAv1, Vec::new());
+    assert!(failed(t.one(&f, Tool::SvtAv1)).contains("No usable release"));
+    assert_eq!(f.count("get-vcrt"), 0);
+    assert!(DLLS.iter().all(|d| !t.tool_dir(Tool::SvtAv1).join(d).exists()));
+    t.untouched();
+}
+
+#[test]
+fn windows_runtime_is_the_three_dlls() {
+    let dir = new_folder("upd-system");
+    for dll in ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"] {
+        assert!(!vcrt_in(&dir));
+        std::fs::write(dir.join(dll), "x").unwrap();
+    }
+    assert!(vcrt_in(&dir));
+}
+
 #[test]
 fn bestsource_is_not_downloaded_without_avisynth() {
     let t = Folder::new("alone");
@@ -2012,6 +2282,16 @@ fn bestsource_is_not_downloaded_without_avisynth() {
     assert!(failed(t.one(&f, Tool::Bestsource)).contains("install it first"));
     assert_eq!(f.count("download"), 0);
     assert!(t.state(Tool::Bestsource, "skip").is_empty());
+}
+
+#[test]
+fn bestsource_is_not_blamed_for_an_avisynth_without_the_dlls() {
+    let (t, f) = older("vcrt-blame");
+    assert!(failed(t.one(&f, Tool::Bestsource)).contains("update it first"));
+    assert_eq!(f.count("download"), 0);
+    assert!(t.state(Tool::Bestsource, "skip").is_empty());
+    t.one(&f, Tool::Avisynth);
+    assert_eq!(t.one(&f, Tool::Bestsource), updated(Tool::Bestsource, newer(Tool::Bestsource)));
 }
 
 #[test]
@@ -2160,6 +2440,10 @@ impl Steps for Local {
                 return done(0, "");
             }
         }
+        // the Visual C++ files are fetched for real
+        if url.starts_with("https://files.pythonhosted.org/") {
+            return Real.run(cmd, name, timeout, ctl);
+        }
         panic!("unexpected URL {url}");
     }
 }
@@ -2203,7 +2487,7 @@ fn real_install_of_the_libraries() {
     for dll in [&used.avisynth, &used.bestsource] {
         assert!(dll.starts_with(&dir) && dll.parent().unwrap().ends_with("bin"), "{dll:?}");
         let names: Vec<_> = std::fs::read_dir(dll.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(names, [dll.file_name().unwrap()]);
+        assert_eq!(names.len(), if *dll == used.avisynth { 1 + DLLS.len() } else { 1 });
     }
     let made = synmux::tools::command(&used.ffmpeg)
         .current_dir(&dir)

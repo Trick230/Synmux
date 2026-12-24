@@ -12,7 +12,8 @@ use serde_json::Value;
 use crate::convert::encode::{self, Program};
 use crate::tools::engine::{
     busy, curl, delete_dir, free_space, hex64, hold, is_id, new_dir, now, real_dir, reparse, save_state, sha256_hex,
-    system_dir, tail, value, write_synced, Done, Error, Real, Steps, DAY, FREE_NEEDED, MIN, PASSED,
+    system_dir, tail, unpack_vcrt, value, write_synced, Done, Error, Real, Steps, DAY, FREE_NEEDED, MIN, PASSED, VCRT_DLLS,
+    VCRT_FILE, VCRT_URL,
 };
 use crate::media::model::{Color, Content, RateMode, VideoCodec};
 use crate::media::probe;
@@ -33,6 +34,7 @@ const ORIGINAL: &str = "original";
 const AGE: u64 = 3 * DAY;
 const LIST_MAX: u64 = 20_000_000;
 const MKV_MAX: u64 = 100_000_000;
+const VCRT_MAX: u64 = 8_000_000;
 const MKV_URL: &str = "https://mkvtoolnix.download/windows/releases/";
 const RAREWARES: &str = "https://www.rarewares.org/";
 const DOWNLOAD_TIME: Duration = Duration::from_secs(30 * 60);
@@ -42,6 +44,7 @@ const NO_GPU: &str = "NVEncC cannot be tested without an NVIDIA GPU";
 const NOT_AVAILABLE: &str = "Tool updates are not available on this system";
 const NO_DEMUXER: &str = "The FFmpeg in use cannot open AviSynth scripts: update it first";
 const NO_AVISYNTH: &str = "AviSynth+ is needed to test BestSource: install it first";
+const OLD_AVISYNTH: &str = "AviSynth+ has no Visual C++ files, which it needs to test BestSource: update it first";
 const ACCENTS: &str = "AviSynth scripts need Synmux's tools in a folder without accents";
 pub const NO_SVT: &str = "SVT-AV1 needs a processor with AVX2. Choose x265 instead.";
 pub const NEWER_X265: &str = "x265 is for a newer processor: update it in Settings";
@@ -311,6 +314,29 @@ fn due(s: &State, tool: Tool, used: &Use, cannot_run: bool, cpu: Cpu, now: u64) 
         && installed.is_none_or(|t| now >= t + tool.spec().gap * DAY || t > ahead)
 }
 
+/// An installed update without the DLLs it needs, on a PC that has none of its own.
+fn lacks_vcrt(dir: &Path, tool: Tool, used: &Use, cpu: Cpu, has_vcrt: bool) -> bool {
+    let Use::Update(id) = used else { return false };
+    !has_vcrt
+        && tool.needs_vcrt()
+        // SVT-AV1 cannot run without AVX2 either way
+        && (tool != Tool::SvtAv1 || cpu == Cpu::Avx2)
+        && VCRT_DLLS.iter().any(|d| !dir.join(id).join("bin").join(d).is_file())
+}
+
+/// Moves the unpacked DLLs into `bin`, each on disk first, so it is whole or absent; a file already there stays.
+fn add_dlls(from: &Path, bin: &Path) -> std::io::Result<()> {
+    for dll in VCRT_DLLS {
+        let to = bin.join(dll);
+        if !to.exists() {
+            let from = from.join(dll);
+            std::fs::OpenOptions::new().write(true).open(&from)?.sync_all()?;
+            rename_held(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
 /// Points each tool at its current update and keeps that folder from being removed.
 #[doc(hidden)]
 pub fn overlay(mut tools: Tools) -> Tools {
@@ -337,11 +363,11 @@ pub fn overlay(mut tools: Tools) -> Tools {
 
 /// Whether the daily check has something to do: a tool to look up, or old versions to remove.
 pub fn check_due(tools: &Tools) -> bool {
-    check_due_for(tools, cpu())
+    check_due_for(tools, cpu(), Real.has_vcrt())
 }
 
 #[doc(hidden)]
-pub fn check_due_for(tools: &Tools, cpu: Cpu) -> bool {
+pub fn check_due_for(tools: &Tools, cpu: Cpu, has_vcrt: bool) -> bool {
     if !cfg!(windows) {
         return false;
     }
@@ -352,7 +378,9 @@ pub fn check_due_for(tools: &Tools, cpu: Cpu) -> bool {
         read_state(&dir).is_ok_and(|s| {
             let used = choose(&dir, tool, &s, &stamp(tool, &own));
             let cannot_run = misfit(&dir, tool, &used, cpu) == Some(Misfit::CannotRun);
-            due(&s, tool, &used, cannot_run, cpu, now()) || !leftovers(&dir, tool, &s).is_empty()
+            due(&s, tool, &used, cannot_run, cpu, now())
+                || (lacks_vcrt(&dir, tool, &used, cpu, has_vcrt) && now().abs_diff(s.checked) > DAY)
+                || !leftovers(&dir, tool, &s).is_empty()
         })
     })
 }
@@ -675,6 +703,19 @@ impl Op<'_> {
         let cpu = self.steps.cpu();
         let misfit = misfit(&dir, tool, &used, cpu);
         let cannot_run = misfit == Some(Misfit::CannotRun);
+        if let Use::Update(id) = &used {
+            if lacks_vcrt(&dir, tool, &used, cpu, self.steps.has_vcrt()) && (!check || now().abs_diff(s.checked) > DAY) {
+                stage("Downloading", 0.0);
+                if let Err(e) = self.complete(tool, &dir, id) {
+                    // not tried again at each start
+                    if e != Error::Cancelled {
+                        s.checked = now();
+                        self.save(&dir, &s)?;
+                    }
+                    return Err(e);
+                }
+            }
+        }
         if check && !due(&s, tool, &used, cannot_run, cpu, now()) {
             return Ok(if used == Use::Nothing { Outcome::NotInstalled } else { Outcome::UpToDate });
         }
@@ -778,6 +819,32 @@ impl Op<'_> {
         }
     }
 
+    /// Microsoft's DLLs, unpacked and checked in `tmp`: from the wheel the engine keeps, else a new download.
+    fn vcrt(&self, tmp: &Path) -> Result<PathBuf, Error> {
+        let kept = self.root.join("filters").join(VCRT_FILE);
+        let wheel = match std::fs::read(&kept).is_ok_and(|b| sha256_hex(&b) == self.steps.vcrt_sha256()) {
+            true => kept,
+            false => {
+                let to = tmp.join(VCRT_FILE);
+                self.fetch(VCRT_URL, tmp, &to, VCRT_MAX, DOWNLOAD_TIME)?;
+                to
+            }
+        };
+        unpack_vcrt(self.steps, &wheel, tmp, &|c, work| {
+            self.ok(c, work, "Unpacking the Visual C++ files", UNPACK_TIME).map(drop)
+        })
+    }
+
+    /// Adds the DLLs to an install from before Synmux brought them.
+    fn complete(&self, tool: Tool, dir: &Path, id: &str) -> Result<(), Error> {
+        if !real_dir(dir) {
+            return Err(Error::Failed(format!("{} is a link: {} cannot be installed there", dir.display(), tool.name())));
+        }
+        let new = new_dir(dir, MARKER, "tool")?;
+        let from = self.vcrt(&new.0.join("tmp"))?;
+        add_dlls(&from, &dir.join(id).join("bin")).map_err(|e| cannot("add the Visual C++ files", e))
+    }
+
     /// Downloads, unpacks and tests `c` in a new folder, then makes it the current one.
     #[allow(clippy::too_many_arguments)]
     fn install(
@@ -815,6 +882,14 @@ impl Op<'_> {
         if tool == Tool::Bestsource && !in_use.avisynth.is_file() {
             return Err(Why::Pc(NO_AVISYNTH.into()));
         }
+        // an AviSynth+ of ours from before it brought the DLLs would not load, which is not the fault of BestSource
+        if tool == Tool::Bestsource
+            && in_use.avisynth != self.originals.avisynth
+            && !self.steps.has_vcrt()
+            && script::runtime_beside(&in_use.avisynth, false).is_empty()
+        {
+            return Err(Why::Pc(OLD_AVISYNTH.into()));
+        }
         if tool == Tool::Bestsource && script::plain(&self.root).is_none() {
             return Err(Why::Pc(ACCENTS.into()));
         }
@@ -835,6 +910,14 @@ impl Op<'_> {
         }
 
         stage("Downloading", 0.1);
+        // before the big download; a PC with its own runtime does without them
+        let vcrt = match tool.needs_vcrt().then(|| self.vcrt(&tmp)) {
+            None => None,
+            Some(Ok(from)) => Some(from),
+            Some(Err(Error::Cancelled)) => return Err(Why::Cancelled),
+            Some(Err(_)) if self.steps.has_vcrt() => None,
+            Some(Err(e)) => return Err(e.into()),
+        };
         let archive = tmp.join("archive");
         self.fetch(&c.url, &tmp, &archive, c.max, DOWNLOAD_TIME)?;
         let data = std::fs::read(&archive).map_err(|e| {
@@ -878,6 +961,9 @@ impl Op<'_> {
         let regular = |p: &PathBuf| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && !reparse(&m));
         if !no_links(&bin) || !tool.files(&new_tools).iter().all(regular) {
             return Err(Why::Bad("the archive does not hold the programs expected".into()));
+        }
+        if let Some(from) = &vcrt {
+            add_dlls(from, &bin).map_err(|e| cannot("add the Visual C++ files", e))?;
         }
         if tool == Tool::Qaac {
             share_apple_files(&in_use.qaac, dir)

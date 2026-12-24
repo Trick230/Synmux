@@ -98,6 +98,15 @@ pub(crate) fn shared(ffmpeg: &Path) -> bool {
     })
 }
 
+/// The Visual C++ DLLs beside the AviSynth.dll in use, to go with it on a PC without its own: all or none.
+pub(crate) fn runtime_beside(avisynth: &Path, system_has: bool) -> Vec<PathBuf> {
+    let files = engine::VCRT_DLLS.map(|d| avisynth.with_file_name(d));
+    if system_has || !files.iter().all(|f| f.is_file()) {
+        return Vec::new();
+    }
+    files.to_vec()
+}
+
 fn ours(name: &str) -> bool {
     name.split_once('-')
         .is_some_and(|(pid, r)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && r.len() == 16 && r.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -196,9 +205,11 @@ impl Folder {
             _held: tools.held.clone(),
         };
         // without an AviSynth.dll of ours, System32's would load
-        for (from, to) in [(&tools.ffmpeg, &f.ffmpeg), (&tools.avisynth, &f.dir.join("AviSynth.dll"))] {
-            if std::fs::hard_link(from, to).is_err() {
-                std::fs::copy(from, to).map_err(prepare)?;
+        let vcrt = runtime_beside(&tools.avisynth, engine::vcrt_in(&engine::system_dir()));
+        let vcrt = vcrt.iter().zip(engine::VCRT_DLLS).map(|(from, name)| (from, f.dir.join(name)));
+        for (from, to) in [(&tools.ffmpeg, f.ffmpeg.clone()), (&tools.avisynth, f.dir.join("AviSynth.dll"))].into_iter().chain(vcrt) {
+            if std::fs::hard_link(from, &to).is_err() {
+                std::fs::copy(from, &to).map_err(prepare)?;
             }
         }
         let mut s = plugin.map_or_else(String::new, |p| format!("LoadPlugin(\"{p}\")\n"));
@@ -369,6 +380,20 @@ mod tests {
         let avs = "[in#0 @ 1] Script error: There is no function named 'Nope'.\n(D:/a/b.avs, line 2)\n(C:\\h\\source.avs, line 1)\n[in#0 @ 2] Error opening input: Unknown error\n";
         assert_eq!(error_of(avs, Path::new("C:\\h\\source.avs")).unwrap(), "Script error: There is no function named 'Nope'. (D:/a/b.avs, line 2)");
         assert_eq!(error_of("x.mkv: No such file or directory\n", Path::new("C:\\h\\source.avs")), None);
+    }
+
+    #[test]
+    fn the_runtime_goes_with_avisynth_only_whole_and_only_without_windows_own() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("build").join("test").join(format!("vcrt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let avisynth = dir.join("AviSynth.dll");
+        for name in engine::VCRT_DLLS {
+            assert!(runtime_beside(&avisynth, false).is_empty());
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        assert_eq!(runtime_beside(&avisynth, false), engine::VCRT_DLLS.map(|d| dir.join(d)));
+        assert!(runtime_beside(&avisynth, true).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
