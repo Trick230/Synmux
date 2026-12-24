@@ -240,6 +240,21 @@ impl MainWindow {
         }
     }
 
+    /// At start, after `auto_check`, whatever "Update automatically" says: removes the old versions still left, off
+    /// the UI thread. A check that is running does it itself.
+    pub(super) fn clean_old(&self, cx: &mut Context<Self>) {
+        if (cfg!(feature = "drive") && std::env::var_os("SYNMUX_HIDDEN").is_some()) || self.filters.live.is_some() {
+            return;
+        }
+        let tools = self.tools.clone();
+        cx.background_executor()
+            .spawn(async move {
+                updates::clean(&tools);
+                engine::clean(&tools);
+            })
+            .detach();
+    }
+
     fn auto_check_tools(&mut self, cx: &mut Context<Self>) {
         if !self.filters.closing && self.options.auto_update && updates::check_due(&self.tools) {
             self.start_filters(Op::Tools(Kind::Check), cx);
@@ -375,6 +390,7 @@ impl MainWindow {
         let (tools, kept, at, result) = (self.tools.clone(), self.kept.clone(), progress.clone(), end.clone());
         std::thread::spawn(move || {
             let _done = Done(finished);
+            let tools = tools; // let go of before the end is told
             if clicked {
                 kept.end();
             }
@@ -430,6 +446,12 @@ impl MainWindow {
             }
             self.missing = self.tools.missing();
             self.blocked = !self.tools.missing_required().is_empty();
+            // the window held the versions a clicked update replaced: they can go only now
+            drop(before);
+            if op != Op::Tools(Kind::Check) {
+                let tools = self.tools.clone();
+                cx.background_executor().spawn(async move { updates::clean(&tools) }).detach();
+            }
             self.read_tools(cx);
         } else {
             let ran = ran.and_then(|r| match r {

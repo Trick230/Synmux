@@ -990,6 +990,7 @@ pub fn run(hidden: bool) {
                     cx.new(|cx| MainWindow::new(loaded, tools, slot.clone(), engine_slot.clone(), preview_slot.clone(), window, cx));
                 view.update(cx, |t, cx| {
                     t.auto_check(cx);
+                    t.clean_old(cx);
                     // for the gear's dot and the settings page
                     if cfg!(windows) {
                         t.read_tools(cx);
