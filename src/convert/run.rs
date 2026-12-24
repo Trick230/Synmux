@@ -719,6 +719,14 @@ impl<'a> Runner<'a> {
                 if !exe.exists() {
                     return Err(Fail::msg(format!("{} not found", exe.file_name().unwrap_or_default().to_string_lossy())));
                 }
+                if codec == AudioCodec::Aac {
+                    // a cancel is seen by the check after it
+                    let needs = updates::needs_files(&engine::Real, exe, &self.tmp, self.ctl).unwrap_or(false);
+                    self.check()?;
+                    if needs {
+                        return Err(Fail::msg("qaac needs Apple's files: see Settings"));
+                    }
+                }
             }
             for &i in &kept {
                 if act[i] == Act::Audio && encode::layout_for(encode::out_channels(media.tracks[i].channels, o.stereo)).is_none() {

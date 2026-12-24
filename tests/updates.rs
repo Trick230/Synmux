@@ -196,6 +196,12 @@ struct Fake {
     wrong_version: Cell<bool>,
     /// versions whose encoding, muxing or filters do not work
     bad: RefCell<Vec<String>>,
+    /// qaac versions whose --check asks for Apple's files whatever is there, hangs or crashes
+    lacks: RefCell<Vec<String>>,
+    hangs: RefCell<Vec<String>>,
+    crashes: RefCell<Vec<String>>,
+    /// written while something downloads
+    drop_in: RefCell<Option<PathBuf>>,
     /// SVT-AV1 versions that report an error and exit 0
     svt_error: RefCell<Vec<String>>,
     /// the new version's test takes too long
@@ -226,6 +232,10 @@ impl Fake {
             link: Cell::new(false),
             wrong_version: Cell::new(false),
             bad: RefCell::default(),
+            lacks: RefCell::default(),
+            hangs: RefCell::default(),
+            crashes: RefCell::default(),
+            drop_in: RefCell::default(),
             svt_error: RefCell::default(),
             slow: Cell::new(false),
             tar_fails: Cell::new(None),
@@ -309,11 +319,23 @@ impl Fake {
                     return done(0, "");
                 }
                 std::fs::write(to, if self.tampered.get() { b"other".to_vec() } else { r.archive(tool) }).unwrap();
+                if let Some(path) = self.drop_in.borrow().as_ref() {
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(path, "user").unwrap();
+                }
                 return done(0, "");
             }
         }
         panic!("unexpected URL {url}");
     }
+}
+
+/// Whether the fake qaac finds Apple's DLLs: in the first folder of its PATH, or beside it.
+fn apple_files(cmd: &Command) -> bool {
+    let path = cmd.get_envs().find(|(n, _)| n.eq_ignore_ascii_case("PATH")).and_then(|(_, v)| v);
+    let first = path.and_then(|v| std::env::split_paths(v).next());
+    let beside = Path::new(cmd.get_program()).with_file_name("QTfiles64");
+    first.into_iter().chain([beside]).any(|d| d.join("CoreAudioToolbox.dll").is_file())
 }
 
 fn done(code: i32, stdout: &str) -> Result<Done, Error> {
@@ -380,6 +402,19 @@ impl Steps for Fake {
             return done(0, "");
         }
         let content = content(&cmd);
+        if name == "qaac64" && has("--check") {
+            if self.hangs.borrow().contains(&content) {
+                return Err(Error::Failed("qaac took longer than 10 s and was stopped".into()));
+            }
+            if self.crashes.borrow().contains(&content) {
+                return done(-1073741819, "");
+            }
+            if self.lacks.borrow().contains(&content) || !apple_files(&cmd) {
+                let stderr = "ERROR: CoreAudioToolbox.dll: not found\n".into();
+                return Ok(Done { code: Some(2), stdout: String::new(), stderr });
+            }
+            return done(0, &format!("qaac {content}, CoreAudioToolbox 7.10.9.0"));
+        }
         let version = match name.as_str() {
             "ffmpeg" if has("-version") => Some(format!("ffmpeg version N-{content}-gabc Copyright")),
             "mkvmerge" if has("--version") => Some(format!("mkvmerge v{content} ('x') 64-bit")),
@@ -389,7 +424,7 @@ impl Steps for Fake {
             "NVEncC64" if has("--version") => Some(format!("NVEncC (x64) {content} (r1) by rigaya")),
             "VCEEncC64" if has("--version") => Some(format!("VCEEnc (x64) {content} (r1) by rigaya")),
             "QSVEncC64" if has("--version") => Some(format!("QSVEncC (x64) {content} (r1) by rigaya")),
-            "qaac64" if has("--check") => Some(format!("qaac {content}, CoreAudioToolbox 7.10.9.0")),
+            "qaac64" if has("-h") => Some(format!("qaac {content}")),
             "opusenc" if has("--version") => Some(format!("opusenc opus-tools 0.2-52-gabc (using libopus {})", libopus(&content))),
             _ => None,
         };
@@ -401,7 +436,8 @@ impl Steps for Fake {
             if content.starts_with('!') {
                 return done(1, "");
             }
-            return done(0, &line);
+            // qaac's help ends with an error
+            return done(i32::from(name == "qaac64"), &line);
         }
         let works = !self.bad.borrow().contains(&content);
         match name.as_str() {
@@ -474,11 +510,15 @@ impl Steps for Fake {
 
     fn run_input(&self, cmd: Command, input: &Path, _: &str, _: Duration, _: &Control) -> Result<Done, Error> {
         let (name, args) = args_of(&cmd);
+        let no_files = name == "qaac64" && !apple_files(&cmd);
+        if name == "qaac64" {
+            self.log("encode qaac");
+        }
         assert!(input.is_file(), "{input:?}");
         let flag = if name == "SvtAv1EncApp" { "-b" } else { "-o" };
         let out = args.iter().position(|a| a == flag).map_or_else(|| args.last().unwrap(), |i| &args[i + 1]);
         std::fs::write(cmd.get_current_dir().unwrap().join(out), "out").unwrap();
-        let mut result = done(if self.bad.borrow().contains(&content(&cmd)) { 1 } else { 0 }, "");
+        let mut result = done(if no_files || self.bad.borrow().contains(&content(&cmd)) { 1 } else { 0 }, "");
         if name == "SvtAv1EncApp" {
             assert!(args.windows(2).any(|a| a == ["--preset", "6"]), "{args:?}");
             if self.svt_error.borrow().contains(&content(&cmd)) {
@@ -547,9 +587,29 @@ impl Folder {
         }
         let apple = f.dir.join("qaac/QTfiles64");
         std::fs::create_dir_all(&apple).unwrap();
-        std::fs::write(apple.join("Apple.dll"), "apple").unwrap();
+        std::fs::write(apple.join("CoreAudioToolbox.dll"), "apple").unwrap();
         f.tools = Tools::at(&f.dir);
         f
+    }
+
+    fn no_apple_files(&self) {
+        std::fs::remove_dir_all(self.dir.join("qaac/QTfiles64")).unwrap();
+    }
+
+    /// The user's qaac and Apple's files in the older layout's folder; returns where the files are.
+    fn qaac_in_audio(&mut self) -> PathBuf {
+        let audio = self.dir.join("Audio/qaac");
+        std::fs::create_dir_all(&audio).unwrap();
+        for name in ["qaac64.exe", "QTfiles64"] {
+            std::fs::rename(self.dir.join("qaac").join(name), audio.join(name)).unwrap();
+        }
+        for (path, _) in &mut self.own {
+            if *path == self.dir.join("qaac").join("qaac64.exe") {
+                *path = audio.join("qaac64.exe");
+            }
+        }
+        self.tools = Tools::at(&self.dir);
+        audio.join("QTfiles64")
     }
 
     /// The user puts a file there.
@@ -681,9 +741,11 @@ fn everything_updates_and_is_then_up_to_date() {
         assert_eq!(item.version.trim_start_matches("N-"), newer(tool));
         assert!(item.status == Status::Current && item.asked > 0, "{item:?}");
     }
-    let apple = overlay(t.tools.clone()).qaac.with_file_name("QTfiles64").join("Apple.dll");
-    assert!(apple.starts_with(t.tool_dir(Tool::Qaac)) && apple.parent().unwrap().parent().unwrap().ends_with("bin"), "{apple:?}");
-    assert_eq!(std::fs::read(apple).unwrap(), b"apple");
+    let qaac = overlay(t.tools.clone()).qaac;
+    assert!(qaac.starts_with(t.tool_dir(Tool::Qaac)) && !qaac.with_file_name("QTfiles64").exists(), "{qaac:?}");
+    let apple = synmux::tools::apple_dir(&qaac);
+    assert_eq!(apple, t.tool_dir(Tool::Qaac).join("QTfiles64"));
+    assert_eq!(std::fs::read(apple.join("CoreAudioToolbox.dll")).unwrap(), b"apple");
     // the archive's own "passed" is not the one read
     assert_eq!(t.item(&f, Tool::Nvencc).version, newer(Tool::Nvencc));
     assert!(!check_due(&t.tools));
@@ -880,7 +942,7 @@ fn an_own_build_whose_version_cannot_be_read_waits_for_a_click() {
 }
 
 #[test]
-fn missing_tools_are_installed_by_a_click_but_not_qaac() {
+fn missing_tools_are_installed_by_a_click() {
     let mut t = Folder::new("missing");
     let f = Fake::new();
     t.remove(Tool::X264);
@@ -888,11 +950,200 @@ fn missing_tools_are_installed_by_a_click_but_not_qaac() {
     let r = t.up(&f, Kind::Check).unwrap();
     assert_eq!((&r.tools[2].1, &r.tools[8].1), (&Outcome::NotInstalled, &Outcome::NotInstalled));
     assert!(!check_due(&t.tools) && !t.item(&f, Tool::X264).present);
-    assert_eq!(t.one(&f, Tool::Qaac), Outcome::NotInstalled);
+    assert_eq!(t.one(&f, Tool::Qaac), updated(Tool::Qaac, "3.08"));
     assert_eq!(t.one(&f, Tool::X264), updated(Tool::X264, "0.165.101"));
     assert!(t.item(&f, Tool::X264).present);
     assert_eq!(t.used(Tool::X264), "0.165.101");
     t.untouched();
+}
+
+#[test]
+fn qaac_is_installed_and_updated_without_apples_files() {
+    let mut t = Folder::new("qaac-first");
+    let f = Fake::new();
+    let tool = Tool::Qaac;
+    t.remove(tool);
+    t.no_apple_files();
+    assert_eq!(t.check(&f, tool), Outcome::NotInstalled);
+    assert_eq!(t.one(&f, tool), updated(tool, "3.08"));
+    assert_eq!((t.state(tool, "skip"), f.count("encode qaac")), (String::new(), 0));
+    let shared = t.tool_dir(tool).join("QTfiles64");
+    assert!(std::fs::read_dir(&shared).unwrap().next().is_none());
+    let item = t.item(&f, tool);
+    assert!(item.present && item.needs_files && item.version == "3.08", "{item:?}");
+    t.auto_update(&f, tool, "3.09");
+    assert_eq!(f.count("encode qaac"), 0);
+    std::fs::write(shared.join("CoreAudioToolbox.dll"), "apple").unwrap();
+    assert!(!t.item(&f, tool).needs_files);
+    // tested again once it can convert
+    f.set(tool, vec![release("3.10")]);
+    assert_eq!(t.one(&f, tool), updated(tool, "3.10"));
+    assert!(f.count("encode qaac") > 0);
+    t.untouched();
+}
+
+#[test]
+fn a_new_qaac_that_would_break_a_working_one_is_refused() {
+    let t = Folder::new("qaac-breaks");
+    let f = Fake::new();
+    let tool = Tool::Qaac;
+    f.lacks.borrow_mut().push("3.08".into());
+    f.bad.borrow_mut().push("3.08".into());
+    let why = failed(t.one(&f, tool));
+    assert!(why.contains("self-test"), "{why}");
+    assert!(t.folders(tool).is_empty() && !t.state(tool, "skip").is_empty());
+    assert_eq!(t.used(tool), "3.07");
+    t.untouched();
+}
+
+#[test]
+fn a_qaac_check_that_times_out_or_crashes_is_not_taken_for_missing_files() {
+    let t = Folder::new("qaac-hangs");
+    let f = Fake::new();
+    let tool = Tool::Qaac;
+    t.no_apple_files();
+    f.hangs.borrow_mut().push("3.07".into());
+    let why = failed(t.one(&f, tool));
+    assert!(why.contains("with the current one too"), "{why}");
+    assert!(t.folders(tool).is_empty());
+
+    let mut t = Folder::new("qaac-crashes");
+    t.remove(tool);
+    t.no_apple_files();
+    f.crashes.borrow_mut().push("3.08".into());
+    let why = failed(t.one(&f, tool));
+    assert!(why.contains("self-test"), "{why}");
+    assert!(t.folders(tool).is_empty());
+}
+
+#[test]
+fn apples_files_move_to_the_shared_folder_with_an_update() {
+    let mut t = Folder::new("qaac-audio");
+    let f = Fake::new();
+    let tool = Tool::Qaac;
+    let old = t.qaac_in_audio();
+    assert_eq!(t.one(&f, tool), updated(tool, "3.08"));
+    let shared = t.tool_dir(tool).join("QTfiles64");
+    assert_eq!(std::fs::read(shared.join("CoreAudioToolbox.dll")).unwrap(), b"apple");
+    assert_eq!(std::fs::read(old.join("CoreAudioToolbox.dll")).unwrap(), b"apple");
+    assert!(!t.tool_dir(tool).join(t.state(tool, "current")).join("bin").join("QTfiles64").exists());
+    t.untouched();
+}
+
+#[test]
+fn files_added_to_the_shared_folder_during_an_update_stay() {
+    let mut t = Folder::new("qaac-meanwhile");
+    let f = Fake::new();
+    let tool = Tool::Qaac;
+    t.qaac_in_audio();
+    let shared = t.tool_dir(tool).join("QTfiles64");
+    *f.drop_in.borrow_mut() = Some(shared.join("CoreAudioToolbox.dll"));
+    assert_eq!(t.one(&f, tool), updated(tool, "3.08"));
+    assert_eq!(std::fs::read(shared.join("CoreAudioToolbox.dll")).unwrap(), b"user");
+    assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 1);
+    t.untouched();
+}
+
+#[test]
+fn a_failed_copy_of_apples_files_deletes_nothing() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut t = Folder::new("qaac-locked");
+    let f = Fake::new();
+    let tool = Tool::Qaac;
+    let old = t.qaac_in_audio();
+    std::fs::write(old.join("Second.dll"), "second").unwrap();
+    let locked = std::fs::OpenOptions::new().read(true).share_mode(0).open(old.join("Second.dll")).unwrap();
+    let why = failed(t.one(&f, tool));
+    assert!(why.contains("Cannot copy QTfiles64"), "{why}");
+    drop(locked);
+    assert!(t.folders(tool).is_empty());
+    assert!(std::fs::read_dir(t.tool_dir(tool)).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with("QTfiles64")));
+    assert_eq!(std::fs::read(old.join("CoreAudioToolbox.dll")).unwrap(), b"apple");
+    assert_eq!(std::fs::read(old.join("Second.dll")).unwrap(), b"second");
+    t.untouched();
+}
+
+#[test]
+fn a_version_with_its_own_apple_files_is_migrated_at_start_and_kept_while_it_holds_more() {
+    let mut t = Folder::new("qaac-bin");
+    let f = Fake::new();
+    let tool = Tool::Qaac;
+    t.remove(tool);
+    t.no_apple_files();
+    t.up(&f, Kind::Check).unwrap();
+    t.one(&f, Tool::Opus);
+    t.one(&f, tool);
+    // as an older Synmux left it
+    let shared = t.tool_dir(tool).join("QTfiles64");
+    std::fs::remove_dir(&shared).unwrap();
+    let old = t.tool_dir(tool).join(t.state(tool, "current")).join("bin").join("QTfiles64");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(old.join("CoreAudioToolbox.dll"), "apple").unwrap();
+    assert!(!t.item(&f, tool).needs_files);
+    clean(&t.tools);
+    assert_eq!(std::fs::read(shared.join("CoreAudioToolbox.dll")).unwrap(), b"apple");
+    assert!(old.join("CoreAudioToolbox.dll").is_file());
+    assert!(!t.item(&f, tool).needs_files);
+
+    std::fs::write(old.join("Other.dll"), "other").unwrap();
+    f.set(tool, vec![release("3.09")]);
+    assert_eq!(t.one(&f, tool), updated(tool, "3.09"));
+    clean(&t.tools);
+    assert_eq!(t.folders(tool).len(), 2);
+    assert!(old.join("Other.dll").is_file() && !check_due(&t.tools));
+    // a folder of the user's in there counts too
+    std::fs::create_dir(old.join("mine")).unwrap();
+    std::fs::write(shared.join("Other.dll"), "other").unwrap();
+    assert!(!check_due(&t.tools));
+    std::fs::remove_dir(old.join("mine")).unwrap();
+    assert!(check_due(&t.tools));
+    clean(&t.tools);
+    assert_eq!(t.folders(tool), [t.state(tool, "current")]);
+    t.untouched();
+}
+
+#[test]
+fn stray_files_in_the_shared_folder_stay_and_do_not_stop_the_move() {
+    let mut t = Folder::new("qaac-stray");
+    let f = Fake::new();
+    let tool = Tool::Qaac;
+    let old = t.qaac_in_audio();
+    std::fs::write(old.join("desktop.ini"), "theirs").unwrap();
+    let shared = t.tool_dir(tool).join("QTfiles64");
+    std::fs::create_dir_all(shared.join("mine")).unwrap();
+    std::fs::write(shared.join("desktop.ini"), "mine").unwrap();
+    assert_eq!(t.one(&f, tool), updated(tool, "3.08"));
+    assert_eq!(std::fs::read(shared.join("CoreAudioToolbox.dll")).unwrap(), b"apple");
+    assert_eq!(std::fs::read(shared.join("desktop.ini")).unwrap(), b"mine");
+    assert!(shared.join("mine").is_dir());
+    t.untouched();
+}
+
+#[test]
+fn a_copy_of_apples_files_cut_short_is_done_again() {
+    let mut t = Folder::new("qaac-cut");
+    let f = Fake::new();
+    let tool = Tool::Qaac;
+    t.qaac_in_audio();
+    let aside = t.tool_dir(tool).join("QTfiles64.new");
+    std::fs::create_dir_all(&aside).unwrap();
+    std::fs::write(aside.join("Half.dll"), "half").unwrap();
+    assert_eq!(t.one(&f, tool), updated(tool, "3.08"));
+    let shared = t.tool_dir(tool).join("QTfiles64");
+    assert_eq!(std::fs::read(shared.join("CoreAudioToolbox.dll")).unwrap(), b"apple");
+    assert!(!shared.join("Half.dll").exists() && !aside.exists());
+    t.untouched();
+}
+
+#[test]
+fn only_qaac_gets_apples_folder_in_its_path() {
+    let path = |exe: &str| {
+        let command = synmux::tools::command(Path::new(exe));
+        command.get_envs().find(|(n, _)| n.eq_ignore_ascii_case("PATH")).and_then(|(_, v)| v.map(OsStr::to_os_string))
+    };
+    let qaac = path(r"C:\tools\qaac\qaac64.exe").unwrap();
+    assert_eq!(std::env::split_paths(&qaac).next().unwrap(), Path::new(r"C:\tools\qaac\QTfiles64"));
+    assert!(path(r"C:\tools\x264\x264.exe").is_none() && path(r"C:\tools\qaac\refalac64.exe").is_none());
 }
 
 #[test]
@@ -1848,7 +2099,7 @@ fn real_update_of_x265_and_qaac() {
     }
     let qaac = overlay(tools.clone()).qaac;
     assert!(qaac.starts_with(dir.join("qaac")) && qaac.parent().unwrap().ends_with("bin"));
-    assert!(qaac.with_file_name("QTfiles64").join("CoreAudioToolbox.dll").is_file());
+    assert!(synmux::tools::apple_dir(&qaac).join("CoreAudioToolbox.dll").is_file());
     for item in list(&tools, &Control::new()) {
         println!("{item:?}");
     }

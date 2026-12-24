@@ -158,7 +158,8 @@ const SPECS: [Spec; 12] = [
         repo: "nu774/qaac",
         per_page: 20,
         tar: &["--strip-components", "2", "*/x64/*"],
-        probe: "--check",
+        // prints the version without Apple's DLLs too; its exit code is 1
+        probe: "-h",
         prefix: "qaac ",
         gap: 7,
     },

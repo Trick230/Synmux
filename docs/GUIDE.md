@@ -571,7 +571,7 @@ see [Tool updates](#tool-updates).
 
 **Tools** in Settings (the gear), on Windows only, keeps the command-line tools current. It has
 **Update automatically** (on by default, setting `auto_update=1`) and **Update all**, which updates
-every tool now and installs the missing ones (except qaac, VCEEncC, QSVEncC, AviSynth+ and
+every tool now and installs the missing ones (except VCEEncC, QSVEncC, AviSynth+ and
 BestSource). Beside them a
 summary says whether everything is up to date, how many updates are available or skipped, or how
 many tools were not checked yet. After an update, its result takes the place of the summary.
@@ -617,14 +617,15 @@ so a new build of opus-tools alone is not an update.
   without links, reports the libopus version of the page and passes the self-test. The 3 days and your
   antivirus are the other protections.
 - The archive is unpacked into a new folder inside the tool's folder, and must pass a self-test with the
-  app's own arguments. Then it is used.
+  app's own arguments. Then it is used. qaac without Apple's files skips the conversion test.
 - If the self-test fails, the version in use stays. The automatic check waits 7 days and does not
   try that version again.
 - **Update all** leaves a skipped version out too. The tool's own **Update** tries it again.
 - When a tool cannot be found at its source, Settings says so instead of the summary.
 - Only the version in use is kept. The old copy is removed right after an update you clicked, and
   after an automatic one at the end of a run or the next start. A copy still in use is removed later.
-  While your own file is in use, updates already installed stay.
+  While your own file is in use, updates already installed stay. An old qaac also stays while its
+  `QTfiles64` holds files that the shared folder lacks.
 
 **Your files**
 
@@ -636,8 +637,9 @@ so a new build of opus-tools alone is not an update.
 
 **Missing tools**
 
-- A missing tool shows **Install**, except qaac. qaac needs Apple's DLLs: add it by hand, with the
-  `QTfiles64` folder beside `qaac64.exe`. An update of qaac brings that folder along.
+- A missing tool shows **Install**. qaac also needs Apple's DLLs, which Synmux does not bring: its line
+  says **Needs Apple's files**, and **Open folder** opens `tools/qaac/QTfiles64`, where they go (see
+  [README](../README.md#apples-files-for-aac)).
 - VCEEncC and QSVEncC show **Install** only with the graphics they are for; without them, their line
   says what is needed. Only their own **Install** adds them. After that they are updated like the rest.
 - AviSynth+ and BestSource are optional: only their own **Install** adds them, AviSynth+ first. After that

@@ -6,6 +6,7 @@ use gpui::{
     PathBuilder, PathStyle, Render, Rgba, Role, SharedString, StrokeOptions, TextRun, Window,
 };
 use synmux::convert::run;
+use synmux::tools::apple_dir;
 use synmux::tools::engine;
 use synmux::tools::updates::{cpu, Cpu, Kind as Updates, Status, Tool, NO_SVT};
 use synmux::media::model::{
@@ -589,8 +590,6 @@ impl MainWindow {
                     let row = row.child(cell(110., "Not installed".into()).text_color(c.dim));
                     let found = |codecs: [VideoCodec; 3]| codecs.iter().any(|c| self.hardware.contains(c));
                     let why = match tool {
-                        // useless without Apple's DLLs, which cannot be fetched
-                        Tool::Qaac => Some("Add it by hand: it needs Apple's DLLs"),
                         Tool::SvtAv1 if cpu() != Cpu::Avx2 => Some("Needs a processor with AVX2"),
                         // they cannot be tested, nor used, without their brand of graphics
                         Tool::Vceencc if !found([VideoCodec::AmfAv1, VideoCodec::AmfHevc, VideoCodec::AmfH264]) => Some("Needs an AMD graphics card"),
@@ -604,9 +603,22 @@ impl MainWindow {
                 }
                 let version = if item.version.is_empty() { "Unknown version".to_string() } else { item.version.clone() };
                 let color = if matches!(item.status, Status::Newer(_)) { c.accent } else { c.dim };
+                let (status, color) = match item.needs_files {
+                    true => ("Needs Apple's files".to_string(), c.warn),
+                    false => (status_text(&item.status, item.asked, now), color),
+                };
                 row.child(cell(110., version))
-                    .child(cell(210., status_text(&item.status, item.asked, now)).text_color(color))
+                    .child(cell(210., status).text_color(color))
                     .when(item.status != Status::Current, |d| d.child(button("update", "Update", update)))
+                    .when(item.needs_files, |d| {
+                        d.child(Btn::new("qaac-folder", "Open folder").on_click(act(this, |t, _, _| {
+                            // qaac looks beside its exe before the PATH
+                            let beside = t.tools.qaac.with_file_name("QTfiles64");
+                            let dir = if beside.is_dir() { beside } else { apple_dir(&t.tools.qaac) };
+                            let _ = std::fs::create_dir_all(&dir);
+                            open_dir(&dir);
+                        })))
+                    })
             })
             .collect()
     }
