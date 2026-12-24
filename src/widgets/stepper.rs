@@ -11,7 +11,8 @@ use crate::theme;
 type OnChange = Rc<dyn Fn(i32, &mut Window, &mut App)>;
 
 /// A number box (64x32) with a small arrow above and below: the arrows, the up/down keys and the
-/// left/right keys step it.
+/// left/right keys step it. Digits type a number, in force as soon as it is within the limits; Enter ends the
+/// typing, Escape takes it back.
 #[derive(IntoElement)]
 pub struct Stepper {
     id: SharedString,
@@ -39,13 +40,48 @@ impl Stepper {
     }
 }
 
+/// A number being typed.
+struct Typed {
+    text: String,
+    before: i32,
+    made: Option<i32>, // the number it gave; None: not drawn since the last key
+}
+
+/// The text after one more key; None: the key is not for typing.
+fn typed(text: &str, key: &str, max: i32) -> Option<String> {
+    let mut text = text.to_string();
+    match key {
+        "backspace" => {
+            text.pop();
+        }
+        "delete" => text.clear(),
+        _ if key.len() == 1 && key.as_bytes()[0].is_ascii_digit() => text.push_str(key),
+        _ => return None,
+    }
+    // no leading zeros, nothing over the maximum
+    Some(match text.parse::<i64>() {
+        Ok(n) => n.min(max as i64).to_string(),
+        Err(_) => text,
+    })
+}
+
 impl RenderOnce for Stepper {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = theme::colors(cx);
         let Stepper { id, label, value, min, max, enabled, on_change } = self;
         let eid = ElementId::from(id.clone());
         let focus = window.use_keyed_state(eid.clone(), cx, |_, cx| cx.focus_handle().tab_stop(true)).read(cx).clone();
-        let ring = enabled && focus.is_focused(window) && super::keyboard(cx);
+        let focused = enabled && focus.is_focused(window);
+        let typing = window.use_keyed_state(ElementId::from(SharedString::from(format!("{id}-typed"))), cx, |_, _| None::<Typed>);
+        if typing.read(cx).is_some() {
+            // typing ends with the focus, and when something else changes the number
+            typing.update(cx, |t, _| {
+                t.take_if(|t| !focused || *t.made.get_or_insert(value) != value);
+            });
+        }
+        let text = typing.read(cx).as_ref().map(|t| t.text.clone());
+        let caret = text.is_some();
+        let shown = text.unwrap_or_else(|| value.to_string());
         if !enabled && focus.is_focused(window) {
             window.defer(cx, |window, cx| window.focus_next(cx));
         }
@@ -54,7 +90,7 @@ impl RenderOnce for Stepper {
                 f(v.clamp(min, max), window, cx);
             }
         };
-        let key_set = set.clone();
+        let (key_set, key_typing) = (set.clone(), typing.clone());
 
         let arrow = |k: usize| {
             let up = k == 0;
@@ -87,7 +123,7 @@ impl RenderOnce for Stepper {
             )
             .w(px(8.))
             .h(px(5.));
-            let (set, focus) = (set.clone(), focus.clone());
+            let (set, focus, typing) = (set.clone(), focus.clone(), typing.clone());
             div()
                 .id(ElementId::from(group.clone()))
                 .group(group.clone())
@@ -108,6 +144,7 @@ impl RenderOnce for Stepper {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| set_keyboard(false, cx))
                         .on_click(move |_, window, cx| {
                             window.focus(&focus, cx);
+                            typing.update(cx, |t, _| *t = None);
                             set(if up { value + 1 } else { value - 1 }, window, cx);
                         })
                 })
@@ -130,11 +167,43 @@ impl RenderOnce for Stepper {
             .aria_numeric_value_step(1.)
             .when(enabled, |d| {
                 d.track_focus(&focus).on_key_down(move |e: &KeyDownEvent, window, cx| {
-                    set_keyboard(true, cx);
-                    match e.keystroke.key.as_str() {
-                        "up" | "right" => key_set(value + 1, window, cx),
-                        "down" | "left" => key_set(value - 1, window, cx),
-                        _ => return,
+                    let (key, m) = (e.keystroke.key.as_str(), e.keystroke.modifiers);
+                    let end = |cx: &mut App| {
+                        key_typing.update(cx, |t, cx| {
+                            cx.notify();
+                            t.take()
+                        })
+                    };
+                    match key {
+                        "up" | "right" | "down" | "left" => {
+                            set_keyboard(true, cx);
+                            end(cx);
+                            key_set(if matches!(key, "up" | "right") { value + 1 } else { value - 1 }, window, cx);
+                        }
+                        "enter" => {
+                            end(cx);
+                        }
+                        "escape" => {
+                            let Some(t) = end(cx) else { return };
+                            key_set(t.before, window, cx);
+                        }
+                        _ if m.control || m.alt || m.platform => return,
+                        _ => {
+                            // the first digit replaces the number, Backspace shortens it
+                            let old = key_typing.read(cx).as_ref().map(|t| (t.text.clone(), t.before));
+                            let (old, before) = old.unwrap_or_else(|| (if key == "backspace" { value.to_string() } else { String::new() }, value));
+                            // on some layouts a digit is another key's character
+                            let key = e.keystroke.key_char.as_deref().filter(|k| k.len() == 1 && k.as_bytes()[0].is_ascii_digit()).unwrap_or(key);
+                            let Some(text) = typed(&old, key, max) else { return };
+                            let number = text.parse::<i32>().ok().filter(|n| *n >= min);
+                            key_typing.update(cx, |t, cx| {
+                                *t = Some(Typed { text, before, made: None });
+                                cx.notify();
+                            });
+                            if let Some(n) = number {
+                                key_set(n, window, cx);
+                            }
+                        }
                     }
                     cx.stop_propagation();
                 })
@@ -148,7 +217,8 @@ impl RenderOnce for Stepper {
                     .flex()
                     .items_center()
                     .text_color(if enabled { c.text } else { c.disabled })
-                    .child(value.to_string()),
+                    .child(shown)
+                    .when(caret, |d| d.child(div().w(px(1.)).h(px(16.)).bg(c.text))),
             )
             .child(arrow(0))
             .child(arrow(1))
@@ -157,8 +227,26 @@ impl RenderOnce for Stepper {
                     .absolute()
                     .inset_0()
                     .rounded(px(theme::RADIUS))
-                    .border(px(if ring { 2. } else { 1. }))
-                    .border_color(if ring { c.accent } else { c.edit_line }),
+                    .border(px(if focused { 2. } else { 1. }))
+                    .border_color(if focused { c.accent } else { c.edit_line }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::typed;
+
+    #[test]
+    fn digits_make_a_number_within_the_maximum() {
+        let t = |text, key| typed(text, key, 2000);
+        assert_eq!(t("", "2").as_deref(), Some("2"));
+        assert_eq!(t("2", "4").as_deref(), Some("24"));
+        assert_eq!(t("0", "8").as_deref(), Some("8"));
+        assert_eq!(t("300", "0").as_deref(), Some("2000"));
+        assert_eq!(t("24", "backspace").as_deref(), Some("2"));
+        assert_eq!(t("2", "backspace").as_deref(), Some(""));
+        assert_eq!(t("", "backspace").as_deref(), Some(""));
+        assert_eq!((t("2", "a"), t("2", "tab"), t("2", "-")), (None, None, None));
     }
 }

@@ -8,12 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, relative, rgb, size, App, Bounds, ContentMask, Context, Corners, Entity, FocusHandle, IntoElement,
+    canvas, div, fill, point, prelude::*, px, relative, rgb, rgba, size, App, Bounds, ContentMask, Context, Corners, Entity, FocusHandle, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, DispatchPhase, Pixels, Point, Render, RenderImage, SharedString,
     Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use synmux::filter;
-use synmux::model::{Deint, Filters, Kind, Mode, Rotate, VideoCodec};
+use synmux::model::{Crop, Deint, Filters, Kind, Mode, Rotate, VideoCodec, CROP_MAX};
 use synmux::preview::{self, Error, Picture, Request, Shown};
 use synmux::run::{self, Control};
 use synmux::tools::Tools;
@@ -31,6 +31,7 @@ enum View {
     Split,
     Before,
     After,
+    Crop, // the source with the crop's edges on it, to move them
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -100,6 +101,35 @@ fn time(seconds: f64) -> String {
     format!("{}:{:02}:{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
 }
 
+const SIDES: [&str; 4] = ["Left", "Top", "Right", "Bottom"];
+/// How near to an edge a click takes it.
+const NEAR: f32 = 8.;
+
+/// The rotation that undoes this one.
+fn undo(turn: Rotate) -> Rotate {
+    match turn {
+        Rotate::Right => Rotate::Left,
+        Rotate::Left => Rotate::Right,
+        same => same,
+    }
+}
+
+/// `sides` with one of them set to an even number that leaves a picture.
+fn set_side(mut sides: [u32; 4], side: usize, value: i64, source: (u32, u32)) -> [u32; 4] {
+    let len = if side % 2 == 0 { source.0 } else { source.1 };
+    let most = len.saturating_sub(sides[(side + 2) % 4]).saturating_sub(64).min(CROP_MAX);
+    sides[side] = value.clamp(0, most as i64) as u32 & !1;
+    sides
+}
+
+/// Where the four edges lie on the canvas: x, y, x, y.
+fn edges(canvas: Rect, sides: [u32; 4], source: (u32, u32)) -> [f32; 4] {
+    let (x, y) = (canvas.w / source.0.max(1) as f32, canvas.h / source.1.max(1) as f32);
+    let [l, t, r, b] = sides.map(|n| n as f32);
+    let (l, t) = ((l * x).min(canvas.w), (t * y).min(canvas.h));
+    [canvas.x + l, canvas.y + t, canvas.x + (canvas.w - r * x).max(l), canvas.y + (canvas.h - b * y).max(t)]
+}
+
 /// What the pictures should show. A new engine version is a new picture too.
 #[derive(Clone, PartialEq)]
 struct Wanted {
@@ -130,6 +160,7 @@ enum Drag {
     Pan { from: Point<Pixels>, pan: (f32, f32) },
     Divider,
     Rail,
+    Edge { side: usize, from: Point<Pixels>, value: u32 },
 }
 
 /// What the picture before the filters depends on.
@@ -176,6 +207,7 @@ pub struct PreviewWindow {
     zoom: Zoom,
     pan: (f32, f32),
     split: f32, // of the area's width
+    side: usize, // the crop edge that the arrows move
     drag: Option<Drag>,
     area: Rc<Cell<Bounds<Pixels>>>,
     rail: Rc<Cell<Bounds<Pixels>>>,
@@ -225,6 +257,7 @@ impl PreviewWindow {
             zoom: Zoom::Fit,
             pan: (0., 0.),
             split: 0.5,
+            side: 0,
             drag: None,
             area: Rc::default(),
             rail: Rc::default(),
@@ -427,7 +460,7 @@ impl PreviewWindow {
     }
 
     fn swap(&mut self, cx: &mut Context<Self>) {
-        self.view = if self.view == View::Before { View::After } else { View::Before };
+        self.view = if matches!(self.view, View::Before | View::Crop) { View::After } else { View::Before };
         cx.notify();
     }
 
@@ -435,7 +468,79 @@ impl PreviewWindow {
         let i = self.info.as_ref()?;
         let a = self.area.get().size;
         // the canvas has the source's aspect; a resize only changes how sharp the after picture is
-        Some(place((a.width.as_f32(), a.height.as_f32()), scale, i.source, i.dar_before, i.kept, i.after, self.zoom, self.pan))
+        let (kept, after) = if self.view == View::Crop { ([0; 4], i.source) } else { (i.kept, i.after) };
+        Some(place((a.width.as_f32(), a.height.as_f32()), scale, i.source, i.dar_before, kept, after, self.zoom, self.pan))
+    }
+
+    /// The crop in force, as the sides of the picture on screen; None: it cannot be changed here now.
+    fn crop_sides(&self, cx: &App) -> Option<[u32; 4]> {
+        let wanted = self.wanted.as_ref().filter(|w| w.engine.is_some() && w.request.filters.script.is_none())?;
+        // the picture on screen has to be the wanted source, turned as it is wanted
+        let (shown, asked) = (self.before_of.as_ref()?, &wanted.request);
+        if (&shown.path, shown.index, shown.filters.rotate) != (&asked.path, asked.index, asked.filters.rotate) {
+            return None;
+        }
+        let source = self.info.as_ref()?.source;
+        let f = &self.main.read(cx).options.filters;
+        let sides = match f.crop {
+            Crop::Off => [0; 4],
+            // still being looked for; without a duration it never is
+            Crop::Auto if self.crop.is_none() && asked.duration > 0. => return None,
+            Crop::Auto => self.crop.flatten().unwrap_or_default(),
+            Crop::Custom => f.crop_px,
+        };
+        let sides = filter::turned_sides(sides, wanted.request.filters.rotate);
+        // as in a conversion, a detection that leaves next to nothing is not followed
+        let nothing = source.0 < sides[0] + sides[2] + 64 || source.1 < sides[1] + sides[3] + 64;
+        Some(if f.crop == Crop::Auto && nothing { [0; 4] } else { sides })
+    }
+
+    /// Moves one edge; the crop becomes a custom one.
+    fn move_edge(&mut self, side: usize, value: i64, cx: &mut Context<Self>) {
+        let (Some(sides), Some(source)) = (self.crop_sides(cx), self.info.as_ref().map(|i| i.source)) else { return };
+        let new = set_side(sides, side, value, source);
+        if new == sides {
+            return;
+        }
+        self.main.update(cx, |m, cx| {
+            let f = &mut m.options.filters;
+            (f.crop, f.crop_px) = (Crop::Custom, filter::turned_sides(new, undo(f.rotate)));
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// An arrow key in the crop view: along the edge's direction it moves it, across it takes the edge on that side.
+    fn arrow(&mut self, key: &str, far: bool, cx: &mut Context<Self>) {
+        let side = SIDES.iter().position(|s| s.eq_ignore_ascii_case(match key {
+            "up" => "top",
+            "down" => "bottom",
+            k => k,
+        }));
+        let (Some(to), Some(sides)) = (side, self.crop_sides(cx)) else { return };
+        if to % 2 != self.side % 2 {
+            self.side = to;
+            cx.notify();
+            return;
+        }
+        // away from its own border the edge cuts more
+        let by = if far { 20 } else { 2 };
+        self.move_edge(self.side, sides[self.side] as i64 + if to == self.side { -by } else { by }, cx);
+    }
+
+    /// The crop edge under the mouse.
+    fn edge_at(&self, p: Point<Pixels>, scale: f32, cx: &App) -> Option<(usize, u32)> {
+        let sides = self.crop_sides(cx).filter(|_| self.view == View::Crop)?;
+        let at = edges(self.place(scale)?.canvas, sides, self.info.as_ref()?.source);
+        let p = p - self.area.get().origin;
+        let (x, y) = (p.x.as_f32(), p.y.as_f32());
+        let away = |i: usize| {
+            let (along, across) = if i % 2 == 0 { (x, y) } else { (y, x) };
+            let (from, to) = if i % 2 == 0 { (at[1], at[3]) } else { (at[0], at[2]) };
+            if across < from - NEAR || across > to + NEAR { f32::MAX } else { (along - at[i]).abs() }
+        };
+        let side = (0..4).min_by(|a, b| away(*a).total_cmp(&away(*b)))?;
+        (away(side) <= NEAR).then_some((side, sides[side]))
     }
 
     fn seek_rail(&mut self, x: Pixels, window: &mut Window, cx: &mut Context<Self>) {
@@ -452,6 +557,16 @@ impl PreviewWindow {
                 self.split = ((p.x - b.origin.x) / b.size.width.max(px(1.))).clamp(0., 1.);
             }
             Some(Drag::Rail) => self.seek_rail(p.x, window, cx),
+            Some(Drag::Edge { side, from, value }) => {
+                let (Some(place), Some(i)) = (self.place(window.scale_factor()), self.info.as_ref()) else { return };
+                let moved = if side % 2 == 0 {
+                    (p.x - from.x).as_f32() * i.source.0 as f32 / place.canvas.w.max(1.)
+                } else {
+                    (p.y - from.y).as_f32() * i.source.1 as f32 / place.canvas.h.max(1.)
+                };
+                let moved = if side < 2 { moved } else { -moved };
+                self.move_edge(side, value as i64 + moved.round() as i64, cx);
+            }
             None => return,
         }
         cx.notify();
@@ -466,12 +581,24 @@ impl PreviewWindow {
     }
 
     /// The status line, and whether it is a warning.
-    fn status(&self) -> (String, bool) {
+    fn status(&self, cx: &App) -> (String, bool) {
         if self.paused {
             return ("Paused while converting".into(), false);
         }
         if self.wanted.is_none() {
             return ("Select a video that is re-encoded".into(), false);
+        }
+        // the edges move at once: the picture behind them is not waited for
+        if let (View::Crop, None, Some(sides), Some(i)) = (self.view, &self.error, self.crop_sides(cx), &self.info) {
+            if sides == [0; 4] {
+                return ("The arrow keys or the mouse move the edges".into(), false);
+            }
+            let mut s = String::new();
+            for (name, n) in SIDES.iter().zip(sides) {
+                s.push_str(&format!("{name} {n}{GAP}"));
+            }
+            let (w, h) = (i.source.0.saturating_sub(sides[0] + sides[2]), i.source.1.saturating_sub(sides[1] + sides[3]));
+            return (format!("{s}{w}x{h}"), false);
         }
         if self.since.is_some_and(|s| s.elapsed() > Duration::from_millis(300)) {
             return ("Working...".into(), false);
@@ -509,11 +636,46 @@ impl PreviewWindow {
                     let left = Bounds::new(b.origin, size(cut, b.size.height));
                     let right = Bounds::new(b.origin + point(cut, px(0.)), size(b.size.width - cut, b.size.height));
                     let before = (view != View::After).then(|| (t.before.clone(), at(p.canvas), if view == View::Split { left } else { b }));
-                    let after = (view != View::Before).then(|| (t.after.clone(), at(p.after), if view == View::Split { right } else { b }));
+                    let after = matches!(view, View::Split | View::After).then(|| (t.after.clone(), at(p.after), if view == View::Split { right } else { b }));
                     for (picture, rect, clip) in [before, after].into_iter().flatten() {
                         let Some(picture) = picture else { continue };
                         window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
                             let _ = window.paint_image(rect, rect, Corners::default(), picture, 0, false);
+                        });
+                    }
+                    let source = t.info.as_ref().map(|i| i.source);
+                    if let (View::Crop, Some(sides), Some(source)) = (view, t.crop_sides(cx), source) {
+                        let picked = t.side;
+                        let k = p.canvas;
+                        let [l, t, r, bottom] = edges(k, sides, source);
+                        window.with_content_mask(Some(ContentMask { bounds: b }), |window| {
+                            // what goes is dark
+                            for (x, y, w, h) in [
+                                (k.x, k.y, l - k.x, k.h),
+                                (r, k.y, k.x + k.w - r, k.h),
+                                (l, k.y, r - l, t - k.y),
+                                (l, bottom, r - l, k.y + k.h - bottom),
+                            ] {
+                                window.paint_quad(fill(at(Rect { x, y, w, h }), rgba(0x000000a0)));
+                            }
+                            // the lines lie on the side that goes, but always inside the area; the picked one is last
+                            let (aw, ah) = (b.size.width.as_f32(), b.size.height.as_f32());
+                            for side in (0..4).filter(|s| *s != picked).chain([picked]) {
+                                let inside = |v: f32, len: f32| if (0. ..=len).contains(&v) { v.clamp(4., (len - 4.).max(4.)) } else { v };
+                                let line = match side {
+                                    0 => Rect { x: inside(l, aw) - 4., y: t, w: 4., h: bottom - t },
+                                    1 => Rect { x: l, y: inside(t, ah) - 4., w: r - l, h: 4. },
+                                    2 => Rect { x: inside(r, aw), y: t, w: 4., h: bottom - t },
+                                    _ => Rect { x: l, y: inside(bottom, ah), w: r - l, h: 4. },
+                                };
+                                let core = if side % 2 == 0 {
+                                    Rect { x: line.x + 1., w: 2., ..line }
+                                } else {
+                                    Rect { y: line.y + 1., h: 2., ..line }
+                                };
+                                window.paint_quad(fill(at(line), gpui::black()));
+                                window.paint_quad(fill(at(core), if side == picked { rgb(0xffffff) } else { rgb(0x808080) }));
+                            }
                         });
                     }
                 }
@@ -553,6 +715,12 @@ impl PreviewWindow {
                 MouseButton::Left,
                 cx.listener(|t, e: &MouseDownEvent, window, cx| {
                     widgets::set_keyboard(false, cx);
+                    if let Some((side, value)) = t.edge_at(e.position, window.scale_factor(), cx) {
+                        t.side = side;
+                        t.drag = Some(Drag::Edge { side, from: e.position, value });
+                        cx.notify();
+                        return;
+                    }
                     let pan = t.place(window.scale_factor()).map_or((0., 0.), |p| p.pan);
                     t.drag = Some(Drag::Pan { from: e.position, pan });
                     cx.notify();
@@ -639,7 +807,7 @@ impl Render for PreviewWindow {
         };
         let view = |id, text, v: View, f| button(id, text, f).solid(self.view == v);
         let zoom = |id, text, z: Zoom, f| button(id, text, f).solid(self.zoom == z);
-        let (status, warn) = self.status();
+        let (status, warn) = self.status(cx);
         let choices = row()
             .child(view("view-split", "Split", View::Split, |t, _, cx| {
                 t.view = View::Split;
@@ -653,6 +821,13 @@ impl Render for PreviewWindow {
                 t.view = View::After;
                 cx.notify();
             }))
+            .child(
+                view("view-crop", "Crop", View::Crop, |t, _, cx| {
+                    t.view = View::Crop;
+                    cx.notify();
+                })
+                .enabled(self.crop_sides(cx).is_some()),
+            )
             .child(div().w(px(8.)))
             .child(zoom("zoom-fit", "Fit", Zoom::Fit, |t, _, cx| {
                 (t.zoom, t.pan) = (Zoom::Fit, (0., 0.));
@@ -712,6 +887,9 @@ impl Render for PreviewWindow {
             .capture_key_down(cx.listener(|t, e: &KeyDownEvent, window, cx| {
                 let one = if e.keystroke.modifiers.shift { t.second() } else { 1 };
                 match e.keystroke.key.as_str() {
+                    k @ ("left" | "right" | "up" | "down") if t.view == View::Crop => {
+                        t.arrow(k, e.keystroke.modifiers.shift, cx)
+                    }
                     "left" => t.step(-one, window, cx),
                     "right" => t.step(one, window, cx),
                     "space" if !widgets::keyboard(cx) => t.swap(cx),
@@ -866,6 +1044,25 @@ mod tests {
         for (pan, at, kept) in [((9999., 9999.), (0., 0.), (440., 210.)), ((-9999., -9999.), (-880., -420.), (-440., -210.))] {
             let p = place((400., 300.), 1.5, (1920, 1080), None, [0; 4], (1920, 1080), Zoom::One, pan);
             assert_eq!(((p.canvas.x, p.canvas.y), p.pan), (at, kept));
+        }
+    }
+
+    #[test]
+    fn a_crop_edge_stays_even_and_leaves_a_picture() {
+        let source = (1440, 1080);
+        assert_eq!(set_side([22, 0, 0, 0], 0, 24, source), [24, 0, 0, 0]);
+        assert_eq!(set_side([22, 0, 0, 0], 0, 25, source), [24, 0, 0, 0]);
+        assert_eq!(set_side([22, 0, 0, 0], 0, -2, source), [0; 4]);
+        assert_eq!(set_side([22, 0, 0, 0], 2, 9999, source), [22, 0, 1354, 0]);
+        assert_eq!(set_side([0; 4], 1, 9999, (4096, 4096)), [0, 2000, 0, 0]);
+        assert_eq!(set_side([2000, 0, 2000, 0], 0, 1998, source)[0], 0);
+        assert_eq!(edges(rect(10., 20., 720., 540.), [20, 40, 60, 80], source), [20., 40., 700., 520.]);
+    }
+
+    #[test]
+    fn a_moved_edge_survives_the_rotation() {
+        for turn in Rotate::ALL {
+            assert_eq!(filter::turned_sides(filter::turned_sides([2, 4, 6, 8], turn), undo(turn)), [2, 4, 6, 8]);
         }
     }
 
