@@ -586,7 +586,6 @@ impl MainWindow {
                 let row = row().flex_wrap().min_h(px(theme::HEIGHT)).child(cell(90., item.name.to_string()));
                 if !item.present {
                     let row = row.child(cell(110., "Not installed".into()).text_color(c.dim));
-                    let row = row.child(cell(210., String::new()));
                     let found = |codecs: [VideoCodec; 3]| codecs.iter().any(|c| self.hardware.contains(c));
                     let why = match tool {
                         // useless without Apple's DLLs, which cannot be fetched
@@ -599,7 +598,7 @@ impl MainWindow {
                     };
                     return match why {
                         Some(why) => row.child(div().flex_1().min_w(px(0.)).text_color(c.dim).child(why)),
-                        None => row.child(button("update", "Install", update)),
+                        None => row.child(cell(210., String::new())).child(button("update", "Install", update)),
                     };
                 }
                 let version = if item.version.is_empty() { "Unknown version".to_string() } else { item.version.clone() };
