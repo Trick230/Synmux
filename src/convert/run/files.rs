@@ -120,6 +120,11 @@ pub(super) fn remove_tmp(p: &Path) {
 /// The last model check, and the file and engine it was for.
 static CHECKED: Mutex<Option<((PathBuf, PathBuf), filter::Model)>> = Mutex::new(None);
 
+/// A model file, its stamp, the engine and the size of the picture it is given.
+type FitFor = (PathBuf, String, PathBuf, (u32, u32));
+/// The tile the last fit chose, and what it was for.
+static FITTED: Mutex<Option<(FitFor, u32)>> = Mutex::new(None);
+
 /// What tells a model file from another one under the same name: its length and time. An error when it is not there.
 pub fn model_stamp(path: &Path) -> Result<String, String> {
     let gone = || format!("The model is gone: {}", path.file_name().unwrap_or_default().to_string_lossy());
@@ -155,15 +160,82 @@ pub(super) fn check_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path) ->
     }
 }
 
+/// The tile for a model on a `size` picture: its `own` when it has one, else the first that fits of the whole picture,
+/// squares of 512 and of 256, else the last one tried. `run` tries one and gives the exit code (4: does not fit) and the
+/// last line.
+fn fitting_tile(own: u32, size: (u32, u32), mut run: impl FnMut(u32) -> R<(Option<i32>, Option<String>)>) -> R<u32> {
+    if own != 0 {
+        return Ok(own);
+    }
+    let (w, h) = (size.0.div_ceil(64) * 64, size.1.div_ceil(64) * 64);
+    let mut last = 0;
+    for tile in [0, 512, 256] {
+        // squares that are no smaller than the picture save nothing
+        if tile != 0 && tile >= w && tile >= h {
+            continue;
+        }
+        last = tile;
+        match run(tile)? {
+            (Some(0), _) => return Ok(tile),
+            (Some(4), _) => {}
+            (Some(2), Some(line)) => return Err(Fail::Msg(line)),
+            (code, _) => return Err(Fail::msg(format!("Filters: crashed with exit code {}", code.unwrap_or(-1)))),
+        }
+    }
+    // a real lack of memory is for the encode to say
+    Ok(last)
+}
+
+/// The tile `find` chooses, kept for the same model, engine and size.
+fn fitted(key: FitFor, find: impl FnOnce() -> R<u32>) -> R<u32> {
+    if let Some((_, tile)) = lock(&FITTED).as_ref().filter(|f| f.0 == key) {
+        return Ok(*tile);
+    }
+    let tile = find()?;
+    *lock(&FITTED) = Some((key, tile));
+    Ok(tile)
+}
+
+/// Tries the checked model in filter.py, which must be in `tmp`, on a picture of `size`: the tile to run it with.
+/// `kept`: the preview's process, ended before a try: the model it holds takes from the card's memory.
+fn fit_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path, m: &filter::Model, size: (u32, u32), kept: Option<&Kept>) -> R<u32> {
+    fitted((path.to_path_buf(), m.stamp.clone(), e.dir.clone(), size), || {
+        if let Some(k) = kept.filter(|_| m.tile == 0) {
+            k.end();
+        }
+        fitting_tile(m.tile, size, |tile| {
+            if ctl.cancelled() {
+                return Err(Fail::Cancelled);
+            }
+            let mut cmd = engine::engine_command(&e.dir, &e.python);
+            cmd.arg(tmp.join(SCRIPT)).arg(format!("check={}", path.display()));
+            cmd.arg(format!("fit={}x{}", size.0, size.1)).arg(format!("model_run={}:{}:{tile}", m.factor, u8::from(m.half)));
+            match run_task(ctl, cmd, &tmp.join("fit.txt"), PROBE_LIMIT) {
+                // slow is not an error
+                Err(Fail::Msg(m)) if m.contains("took longer than") => Ok((Some(0), None)),
+                done => done.map(|(code, _, said)| (code, said)),
+            }
+        })
+    })
+}
+
 impl<'a> Runner<'a> {
     /// What the filters make of a track. With a script, filter.py is asked first, without any picture.
-    pub(super) fn plan(&mut self, e: &Engine, v: &VideoInfo, fps: (u32, u32), f: &Filters, crop: Option<[u32; 4]>, ten_bit: bool) -> R<filter::Plan> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn plan(&mut self, e: &Engine, v: &VideoInfo, fps: (u32, u32), f: &Filters, crop: Option<[u32; 4]>, ten_bit: bool, kept: Option<&Kept>) -> R<filter::Plan> {
         let Some(path) = &f.script else {
             let model = match &f.model {
                 Some(path) => {
                     self.check()?;
                     self.begin_hold("Analysing");
-                    Some(check_model(e, &self.tmp, self.ctl, path)?)
+                    let mut m = check_model(e, &self.tmp, self.ctl, path)?;
+                    let size = filter::plan(v, fps, f, crop, e.gpu, Some(&m), None, &mut Vec::new())?.input;
+                    let tile = fit_model(e, &self.tmp, self.ctl, path, &m, size, kept)?;
+                    if tile != m.tile {
+                        self.notes.push(format!("AI model: cut into squares of {tile} to fit the graphics card's memory"));
+                        m.tile = tile;
+                    }
+                    Some(m)
                 }
                 None => None,
             };
@@ -204,5 +276,65 @@ impl<'a> Runner<'a> {
             (Some(2), _, Some(line)) => Err(Fail::Msg(line)),
             _ => Err(Fail::msg(format!("Filters: crashed with exit code {}", code.unwrap_or(-1)))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tiles tried and what came of them, when each try ends with the next of `codes`.
+    fn tried(own: u32, size: (u32, u32), codes: &[i32]) -> (Vec<u32>, Result<u32, String>) {
+        let mut tiles = Vec::new();
+        let chosen = fitting_tile(own, size, |tile| {
+            let code = codes[tiles.len()];
+            tiles.push(tile);
+            Ok((Some(code), Some("why".into())))
+        });
+        let chosen = chosen.map_err(|e| match e {
+            Fail::Msg(m) => m,
+            Fail::Cancelled => "cancelled".into(),
+        });
+        (tiles, chosen)
+    }
+
+    #[test]
+    fn smaller_tiles_are_tried_only_while_the_picture_does_not_fit() {
+        let hd = (1920, 1080);
+        assert_eq!(tried(0, hd, &[0]), (vec![0], Ok(0)));
+        assert_eq!(tried(0, hd, &[4, 0]), (vec![0, 512], Ok(512)));
+        assert_eq!(tried(0, hd, &[4, 4, 0]), (vec![0, 512, 256], Ok(256)));
+        // nothing fits: the smallest, and the encode says what is wrong
+        assert_eq!(tried(0, hd, &[4, 4, 4]), (vec![0, 512, 256], Ok(256)));
+        assert_eq!(tried(0, hd, &[4, 2]), (vec![0, 512], Err("why".into())));
+        assert_eq!(tried(0, hd, &[1]), (vec![0], Err("Filters: crashed with exit code 1".into())));
+        // one side over the tile is enough; neither: skipped
+        assert_eq!(tried(0, (1920, 320), &[4, 0]), (vec![0, 512], Ok(512)));
+        assert_eq!(tried(0, (500, 480), &[4, 0]), (vec![0, 256], Ok(256)));
+        assert_eq!(tried(0, (256, 200), &[4]), (vec![0], Ok(0)));
+        // a model with its own tile
+        assert_eq!(tried(64, hd, &[]), (vec![], Ok(64)));
+    }
+
+    #[test]
+    fn a_cancel_stops_the_tries() {
+        let mut runs = 0;
+        let chosen = fitting_tile(0, (1920, 1080), |_| {
+            runs += 1;
+            Err(Fail::Cancelled)
+        });
+        assert!(matches!(chosen, Err(Fail::Cancelled)) && runs == 1);
+    }
+
+    #[test]
+    fn a_fit_is_kept_for_its_size_only() {
+        let key = |w| (PathBuf::from("m.onnx"), "1:1".to_string(), PathBuf::from("engine"), (w, 1080));
+        let asked = |w, tile| fitted(key(w), || Ok(tile)).ok();
+        assert_eq!(asked(1920, 512), Some(512));
+        assert_eq!(asked(1920, 0), Some(512));
+        assert_eq!(asked(1280, 0), Some(0));
+        // a failure is not kept
+        assert!(fitted(key(640), || Err(Fail::Cancelled)).is_err());
+        assert_eq!(asked(640, 256), Some(256));
     }
 }

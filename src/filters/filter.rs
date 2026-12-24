@@ -15,6 +15,8 @@ pub struct Plan {
     pub kept: [u32; 4],
     /// An AI model makes the picture bigger.
     pub enlarged: bool,
+    /// What an AI model is given: the source after the crop and the turn.
+    pub input: (u32, u32),
 }
 
 /// What a script makes of the decoder's pictures, as filter.py's probe says it.
@@ -298,7 +300,7 @@ pub fn plan(
         arg("expect", format!("{width}x{height}@{}:{}{aspect}", out_fps.0, out_fps.1));
     }
     let kept = if cropped { turned_sides([left, top, right, bottom], f.rotate) } else { [0; 4] };
-    Ok(Plan { info, fps: out_fps, args, decoded: decoded(v, f), kept, enlarged })
+    Ok(Plan { info, fps: out_fps, args, decoded: decoded(v, f), kept, enlarged, input: (cw, ch) })
 }
 
 /// The last x, y, w, h that cropdetect wrote.
@@ -410,6 +412,13 @@ mod tests {
         assert!(p.args.contains(&"size=1280x540".into()), "{:?}", p.args);
         f.height = 2160;
         assert_eq!(size(&run(&f)), (1440, 864));
+        // the model's input: after the crop and the turn, before the resize
+        assert_eq!(run(&f).input, (720, 432));
+        let turned = Filters { rotate: Rotate::Right, ..f.clone() };
+        assert_eq!(run(&turned).input, (432, 720));
+        let tiled = Model { tile: 512, ..m.clone() };
+        let p = plan(&v, FILM, &f, None, false, Some(&tiled), None, &mut Vec::new()).unwrap();
+        assert!(p.args.contains(&"model_run=2:1:512".into()), "{:?}", p.args);
         assert_eq!(row_args(&f, Some(&m)), ["model=D:\\m.onnx", "model_run=2:1:0", "height=2160"]);
         // a script replaces the model
         f.script = Some("D:\\s.vpy".into());

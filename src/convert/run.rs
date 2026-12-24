@@ -850,7 +850,7 @@ impl<'a> Runner<'a> {
                                     self.notes.push("Automatic crop skipped: the length is unknown".into());
                                 }
                             }
-                            Some(self.plan(e, &v, fps, &o.filters, crop, vo.ten_bit)?)
+                            Some(self.plan(e, &v, fps, &o.filters, crop, vo.ten_bit, None)?)
                         }
                         None => None,
                     };

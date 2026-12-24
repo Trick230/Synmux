@@ -37,7 +37,7 @@ impl<'a> Runner<'a> {
                 }
                 found = crop.flatten();
             }
-            Ok((Some(r.plan(e, v, fps, &req.filters, found, req.ten_bit)?), crop))
+            Ok((Some(r.plan(e, v, fps, &req.filters, found, req.ten_bit, Some(kept))?), crop))
         };
         let ratio_of = |p: &filter::Plan| filter::reduced(p.fps.0 as u64 * fps.1 as u64, p.fps.1 as u64 * fps.0 as u64);
         // only a script's rate waits for the crop to be found
