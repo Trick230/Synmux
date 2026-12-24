@@ -1,7 +1,7 @@
 // The video filters: what comes out of them, what filter.py is asked for and what the crop detection says.
 // Pure logic: no process is started here.
 use crate::encode;
-use crate::model::{Aa, Crop, Deband, Deint, Denoise, Field, Filters, Kernel, VideoInfo};
+use crate::model::{Aa, Crop, Deband, Deint, Denoise, Field, Filters, Kernel, Rotate, VideoInfo};
 
 pub struct Plan {
     /// What comes out of the filters.
@@ -11,7 +11,7 @@ pub struct Plan {
     pub args: Vec<String>,
     /// What ffmpeg is told about the source.
     pub decoded: VideoInfo,
-    /// Left, top, right, bottom taken off by the crop, in source pixels.
+    /// Left, top, right, bottom taken off by the crop, in pixels of the turned source.
     pub kept: [u32; 4],
 }
 
@@ -42,7 +42,26 @@ fn telecined(fps: (u32, u32)) -> bool {
     (29.9..=30.1).contains(&(fps.0 as f64 / fps.1 as f64))
 }
 
-/// The source as ffmpeg is told about it: its own deinterlacer runs when `interlaced` is set.
+/// The source as it is after the turn.
+pub fn turned(v: &VideoInfo, turn: Rotate) -> VideoInfo {
+    let (width, height, dar) = if turn.quarter() { (v.height, v.width, v.dar.map(|(n, d)| (d, n))) } else { (v.width, v.height, v.dar) };
+    VideoInfo { width, height, dar, turn, ..v.clone() }
+}
+
+/// What is taken off each side, after the turn.
+fn turned_sides([left, top, right, bottom]: [u32; 4], turn: Rotate) -> [u32; 4] {
+    match turn {
+        Rotate::Off => [left, top, right, bottom],
+        Rotate::Right => [bottom, left, top, right],
+        Rotate::Half => [right, bottom, left, top],
+        Rotate::Left => [top, right, bottom, left],
+        Rotate::FlipH => [right, top, left, bottom],
+        Rotate::FlipV => [left, bottom, right, top],
+    }
+}
+
+/// The source as ffmpeg is told about it: its own deinterlacer runs when `interlaced` is set, and it turns the
+/// pictures when the engine is not there to do it.
 pub fn decoded(v: &VideoInfo, fps: (u32, u32), f: &Filters) -> VideoInfo {
     let interlaced = match f.deint {
         Deint::Auto => v.interlaced,
@@ -50,7 +69,8 @@ pub fn decoded(v: &VideoInfo, fps: (u32, u32), f: &Filters) -> VideoInfo {
         Deint::Bwdif => true,
         Deint::Off | Deint::Qtgmc | Deint::Ivtc => false,
     };
-    VideoInfo { interlaced, ..v.clone() }
+    let turn = if f.needs_engine() { Rotate::Off } else { f.rotate };
+    VideoInfo { interlaced, ..turned(v, turn) }
 }
 
 fn gcd(a: u64, b: u64) -> u64 {
@@ -82,6 +102,7 @@ fn rows(f: &Filters, resize: Option<(&str, String)>, arg: &mut dyn FnMut(&str, S
         Denoise::Dfttest => Some("dfttest"),
         Denoise::Nlmeans => Some("nlmeans"),
         Denoise::Bm3d => Some("bm3d"),
+        Denoise::Degrain => Some("degrain"),
     };
     if let Some(way) = denoise {
         arg("denoise", way.into());
@@ -102,8 +123,11 @@ fn rows(f: &Filters, resize: Option<(&str, String)>, arg: &mut dyn FnMut(&str, S
             Kernel::Sharp => arg("kernel", "sharp".into()),
         }
     }
+    if f.sharpen {
+        arg("sharpen", f.sharpen_strength.to_string());
+    }
     if f.deband != Deband::Off {
-        arg("deband", if f.deband == Deband::Placebo { "placebo" } else { "f3k" }.into());
+        arg("deband", "f3k".into());
         arg("deband_strength", f.deband_strength.to_string());
     }
     if f.grain {
@@ -156,20 +180,26 @@ pub fn plan(
     if cropped && f.crop == Crop::Auto {
         notes.push(format!("Cropped to {cw}x{ch}"));
     }
-    let size = (!script && f.height > 0 && h > f.height).then(|| {
-        let s = f.height as f64 / h as f64;
-        let aspect = v.dar.map_or(1.0, |(n, d)| (n as f64 * h as f64) / (d as f64 * w as f64));
+    // from here on everything is about the turned picture
+    let t = turned(v, f.rotate);
+    let (tw, th) = (t.width & !1, t.height & !1);
+    if f.rotate.quarter() {
+        (cw, ch) = (ch, cw);
+    }
+    let size = (!script && f.height > 0 && th > f.height).then(|| {
+        let s = f.height as f64 / th as f64;
+        let aspect = t.dar.map_or(1.0, |(n, d)| (n as f64 * th as f64) / (d as f64 * tw as f64));
         (nearest_even(cw as f64 * aspect * s), nearest_even(ch as f64 * s))
     });
     let (width, height) = answer.map(|a| a.size).or(size).unwrap_or((cw, ch));
     let out_fps = answer.map_or(out_fps, |a| a.fps);
-    let par = v.dar.map_or((1, 1), |(n, d)| reduced(n as u64 * h as u64, d as u64 * w as u64));
+    let par = t.dar.map_or((1, 1), |(n, d)| reduced(n as u64 * th as u64, d as u64 * tw as u64));
     let dar = match answer {
-        Some(a) if (a.size, a.par) == ((w, h), par) => v.dar,
+        Some(a) if (a.size, a.par) == ((tw, th), par) => t.dar,
         Some(a) => (a.par.0 != a.par.1).then(|| reduced(a.par.0 as u64 * width as u64, a.par.1 as u64 * height as u64)),
-        None => match v.dar {
+        None => match t.dar {
             _ if size.is_some() => None,
-            Some((n, d)) if cropped => Some(reduced(n as u64 * cw as u64 * h as u64, d as u64 * ch as u64 * w as u64)),
+            Some((n, d)) if cropped => Some(reduced(n as u64 * cw as u64 * th as u64, d as u64 * ch as u64 * tw as u64)),
             dar => dar,
         },
     };
@@ -197,11 +227,27 @@ pub fn plan(
             Field::Bottom => arg("field", "bff".into()),
         }
     }
+    if f.deblock {
+        arg("deblock", f.deblock_strength.to_string());
+    }
     if cropped {
         arg("crop", format!("{left},{top},{right},{bottom}"));
     }
+    let turn = match f.rotate {
+        Rotate::Off => None,
+        Rotate::Right => Some("right"),
+        Rotate::Half => Some("180"),
+        Rotate::Left => Some("left"),
+        Rotate::FlipH => Some("fliph"),
+        Rotate::FlipV => Some("flipv"),
+    };
+    if let Some(turn) = turn {
+        arg("rotate", turn.into());
+    }
     if script {
-        arg("par", format!("{}:{}", par.0, par.1));
+        // filter.py turns it with the picture
+        let (n, d) = if f.rotate.quarter() { (par.1, par.0) } else { par };
+        arg("par", format!("{n}:{d}"));
     } else {
         rows(f, size.map(|(w, h)| ("size", format!("{w}x{h}"))), &mut arg);
     }
@@ -210,7 +256,7 @@ pub fn plan(
         let aspect = answer.map_or_else(String::new, |a| format!(" par={}:{}", a.par.0, a.par.1));
         arg("expect", format!("{width}x{height}@{}:{}{aspect}", out_fps.0, out_fps.1));
     }
-    let kept = if cropped { [left, top, right, bottom] } else { [0; 4] };
+    let kept = if cropped { turned_sides([left, top, right, bottom], f.rotate) } else { [0; 4] };
     Ok(Plan { info, fps: out_fps, args, decoded: decoded(v, fps, f), kept })
 }
 
@@ -358,6 +404,36 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_swaps_the_size_and_the_pixel_aspect() {
+        let right = |f: Filters| Filters { rotate: Rotate::Right, ..f };
+        let p = planned(&video(1920, 1080, None), FILM, &right(crop([2, 4, 6, 8])));
+        assert_eq!((size(&p), p.kept), ((1068, 1912), [8, 2, 4, 6]));
+        assert_eq!(p.args, ["crop=2,4,6,8", "rotate=right", "source=1920x1080", "expect=1068x1912@24000:1001"]);
+        let p = planned(&video(1920, 1080, None), FILM, &right(Filters { height: 720, ..Default::default() }));
+        assert_eq!(size(&p), (406, 720));
+        let v = video(720, 576, Some((16, 9)));
+        let p = planned(&v, FILM, &right(crop([0; 4])));
+        assert_eq!((size(&p), p.info.dar), ((576, 720), Some((9, 16))));
+        let p = planned(&v, FILM, &right(Filters { height: 480, ..Default::default() }));
+        assert_eq!((size(&p), p.info.dar), ((270, 480), None));
+        let p = planned(&v, FILM, &Filters { rotate: Rotate::FlipH, ..crop([2, 0, 0, 0]) });
+        assert_eq!((size(&p), p.kept), ((718, 576), [0, 0, 2, 0]));
+        let script = right(Filters { script: Some("a.vpy".into()), ..Default::default() });
+        assert_eq!(planned(&v, FILM, &script).args, ["rotate=right", "par=64:45"]);
+    }
+
+    #[test]
+    fn ffmpeg_turns_only_without_the_engine() {
+        let v = video(720, 576, Some((16, 9)));
+        let mut f = Filters { rotate: Rotate::Left, ..Default::default() };
+        let d = decoded(&v, FILM, &f);
+        assert_eq!((d.width, d.height, d.dar, d.turn), (576, 720, Some((9, 16)), Rotate::Left));
+        f.grain = true;
+        assert_eq!(decoded(&v, FILM, &f), v);
+        assert_eq!(planned(&v, FILM, &f).decoded, v);
+    }
+
+    #[test]
     fn the_script_gets_every_filter() {
         let mut v = video(1920, 1080, None);
         v.color = Color { matrix: Some(1), transfer: Some(2), primaries: Some(1), ..Default::default() };
@@ -365,6 +441,8 @@ mod tests {
             crop: Crop::Auto,
             deint: Deint::Qtgmc,
             field: Field::Top,
+            deblock: true,
+            deblock_strength: 32,
             denoise: Denoise::Nlmeans,
             denoise_strength: 20,
             dehalo: true,
@@ -373,6 +451,8 @@ mod tests {
             aa_strength: 35,
             height: 720,
             kernel: Kernel::Soft,
+            sharpen: true,
+            sharpen_strength: 10,
             deband: Deband::F3k,
             deband_strength: 32,
             grain: true,
@@ -380,8 +460,8 @@ mod tests {
             ..Default::default()
         };
         let p = plan(&v, NTSC, &f, Some([0, 140, 0, 140]), true, None, &mut Vec::new()).unwrap();
-        let expected = "gpu=1 matrix=1 primaries=1 deint=qtgmc field=tff crop=0,140,0,140 denoise=nlmeans denoise_strength=20 \
-                        dehalo=50 aa=eedi3 aa_strength=35 size=1280x534 kernel=soft deband=f3k deband_strength=32 grain=5 \
+        let expected = "gpu=1 matrix=1 primaries=1 deint=qtgmc field=tff deblock=32 crop=0,140,0,140 denoise=nlmeans \
+                        denoise_strength=20 dehalo=50 aa=eedi3 aa_strength=35 size=1280x534 kernel=soft sharpen=10 deband=f3k deband_strength=32 grain=5 \
                         source=1920x1080 expect=1280x534@30000:1001";
         assert_eq!(p.args.join(" "), expected);
     }

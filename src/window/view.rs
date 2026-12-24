@@ -8,7 +8,7 @@ use gpui::{
 use synmux::engine;
 use synmux::updates::{cpu, Cpu, Kind as Updates, Status, Tool, NO_SVT};
 use synmux::model::{
-    Aa, AudioCodec, AudioPick, Container, Content, Crop, Deband, Deint, Denoise, Field, Job, Kind, Kernel, Mode, Options, RateMode, State, Strength, Track, VideoCodec,
+    Aa, AudioCodec, AudioPick, Container, Content, Crop, Deband, Deint, Denoise, Field, Job, Kind, Kernel, Mode, Options, RateMode, Rotate, State, Strength, Track, VideoCodec,
     Volume, CROP_MAX, FLAC_BITS, HEIGHTS,
 };
 
@@ -966,15 +966,18 @@ impl MainWindow {
         let script = f.script.clone();
         let saving = self.filters.script_saving;
 
-        // what is not in use and can be taken; a script leaves only the first two
+        // what is not in use and can be taken; a script leaves only the first four
         let rows_free = script.is_none();
         let add: Vec<&'static str> = [
             ("Crop", engine),
+            ("Rotate", true),
             ("Deinterlace", true),
+            ("Deblock", engine),
             ("Denoise", engine && rows_free),
             ("Dehalo", engine && rows_free),
             ("Anti-aliasing", engine && rows_free),
             ("Resize", engine && rows_free),
+            ("Sharpen", engine && rows_free),
             ("Deband", engine && rows_free),
             ("Grain", engine && rows_free),
             ("Script", rows_free && !saving),
@@ -992,7 +995,12 @@ impl MainWindow {
                         let f = &mut t.options.filters;
                         match add[i] {
                             "Crop" => f.crop = Crop::Auto,
+                            "Rotate" => f.rotate = Rotate::Right,
                             "Deinterlace" => f.deint = if engine { Deint::Qtgmc } else { Deint::Bwdif },
+                            "Deblock" => {
+                                f.deblock = true;
+                                f.deblock_strength = Strength::DEBLOCK.profiles[1];
+                            }
                             "Denoise" => {
                                 f.denoise = Denoise::Dfttest;
                                 f.denoise_strength = Denoise::Dfttest.strength().profiles[1];
@@ -1006,6 +1014,10 @@ impl MainWindow {
                                 f.aa_strength = Strength::AA.profiles[1];
                             }
                             "Resize" => f.height = 1080,
+                            "Sharpen" => {
+                                f.sharpen = true;
+                                f.sharpen_strength = Strength::SHARPEN.profiles[1];
+                            }
                             "Deband" => {
                                 f.deband = Deband::F3k;
                                 f.deband_strength = Deband::F3k.strength().profiles[1];
@@ -1048,6 +1060,13 @@ impl MainWindow {
             panel = panel.child(remove(crop, "filter-remove-crop", "Remove Crop", |t: &mut MainWindow| t.options.filters.crop = Crop::Off));
         }
 
+        if used.contains(&"Rotate") {
+            let items: Vec<(Rotate, SharedString)> = Rotate::ALL[1..].iter().map(|v| (*v, v.label().into())).collect();
+            let n = items.len();
+            let rotate = row("Rotate").child(pick(choice("rotate", "Rotate", items, f.rotate, this, |f, v| f.rotate = v), n));
+            panel = panel.child(remove(rotate, "filter-remove-rotate", "Remove Rotate", |t: &mut MainWindow| t.options.filters.rotate = Rotate::Off));
+        }
+
         if used.contains(&"Deinterlace") {
             // without Automatic: that is what removing the row gives
             let items = allowed(&Deint::ALL[1..], f.deint, engine, Deint::needs_engine, |v| v.label().into());
@@ -1058,6 +1077,12 @@ impl MainWindow {
                 deint = deint.child(choice("field", "Field order", items, f.field, this, |f, v| f.field = v).width(150.).enabled(free && engine));
             }
             panel = panel.child(remove(deint, "filter-remove-deint", "Remove Deinterlace", |t: &mut MainWindow| t.options.filters.deint = Deint::Auto));
+        }
+
+        if used.contains(&"Deblock") {
+            let ids = ("deblock-profile", "deblock-strength");
+            let deblock = strength(row("Deblock"), ids, Strength::DEBLOCK, f.deblock_strength, free && engine, this, |f, v| f.deblock_strength = v);
+            panel = panel.child(remove(deblock, "filter-remove-deblock", "Remove Deblock", |t: &mut MainWindow| t.options.filters.deblock = false));
         }
 
         if used.contains(&"Denoise") {
@@ -1104,18 +1129,15 @@ impl MainWindow {
             panel = panel.child(remove(resize, "filter-remove-resize", "Remove Resize", |t: &mut MainWindow| t.options.filters.height = 0));
         }
 
+        if used.contains(&"Sharpen") {
+            let ids = ("sharpen-profile", "sharpen-strength");
+            let sharpen = strength(row("Sharpen"), ids, Strength::SHARPEN, f.sharpen_strength, free && engine, this, |f, v| f.sharpen_strength = v);
+            panel = panel.child(remove(sharpen, "filter-remove-sharpen", "Remove Sharpen", |t: &mut MainWindow| t.options.filters.sharpen = false));
+        }
+
         if used.contains(&"Deband") {
-            let items = allowed(&Deband::ALL[1..], f.deband, engine, |_| true, |v| v.label().into());
-            let n = items.len();
-            let deband = row("Deband").child(pick(
-                choice("deband", "Deband", items, f.deband, this, |f, v| {
-                    f.deband = v;
-                    f.deband_strength = v.strength().profiles[1];
-                }),
-                n,
-            ));
             let ids = ("deband-profile", "deband-strength");
-            let deband = strength(deband, ids, f.deband.strength(), f.deband_strength, free && engine, this, |f, v| f.deband_strength = v);
+            let deband = strength(row("Deband"), ids, f.deband.strength(), f.deband_strength, free && engine, this, |f, v| f.deband_strength = v);
             panel = panel.child(remove(deband, "filter-remove-deband", "Remove Deband", |t: &mut MainWindow| t.options.filters.deband = Deband::Off));
         }
 

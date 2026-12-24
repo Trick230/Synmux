@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use crate::chunk;
-use crate::model::{AudioCodec, Color, Content, Kind, Mastering, RateMode, Track, VideoCodec, VideoInfo, VideoOptions, Volume};
+use crate::model::{AudioCodec, Color, Content, Kind, Mastering, RateMode, Rotate, Track, VideoCodec, VideoInfo, VideoOptions, Volume};
 use crate::quality;
 
 fn os(s: &str) -> OsString {
@@ -60,6 +60,14 @@ fn filters(v: &VideoInfo) -> Vec<String> {
     }
     if v.width % 2 == 1 || v.height % 2 == 1 {
         vf.push("crop=trunc(iw/2)*2:trunc(ih/2)*2".into());
+    }
+    match v.turn {
+        Rotate::Off => {}
+        Rotate::Right => vf.push("transpose=clock".into()),
+        Rotate::Half => vf.extend(["hflip".into(), "vflip".into()]),
+        Rotate::Left => vf.push("transpose=cclock".into()),
+        Rotate::FlipH => vf.push("hflip".into()),
+        Rotate::FlipV => vf.push("vflip".into()),
     }
     if v.color.rgb {
         vf.push("scale=out_color_matrix=bt709:out_range=tv".into());
@@ -1032,6 +1040,23 @@ mod tests {
         assert!(s.contains("-vf scale=out_color_matrix=bt709:out_range=tv -pix_fmt yuv420p "));
         let v = VideoInfo { width: 640, height: 480, ..Default::default() };
         assert!(!strs(&decoder_args(Path::new("a.mkv"), 0, &v, false, (25, 1))).contains(&"-vf".to_string()));
+    }
+
+    #[test]
+    fn a_turn_comes_after_the_even_crop() {
+        let mut v = VideoInfo { width: 1919, height: 1080, interlaced: true, color: Color { full_range: true, ..Default::default() }, ..Default::default() };
+        for (turn, expected) in [
+            (Rotate::Right, "transpose=clock"),
+            (Rotate::Half, "hflip,vflip"),
+            (Rotate::Left, "transpose=cclock"),
+            (Rotate::FlipH, "hflip"),
+            (Rotate::FlipV, "vflip"),
+        ] {
+            v.turn = turn;
+            let s = strs(&decoder_args(Path::new("a.mkv"), 0, &v, false, (25, 1))).join(" ");
+            let chain = format!("-vf bwdif=mode=send_frame:deint=all,crop=trunc(iw/2)*2:trunc(ih/2)*2,{expected},scale=out_range=tv ");
+            assert!(s.contains(&chain), "{s}");
+        }
     }
 
     #[test]

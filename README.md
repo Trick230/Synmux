@@ -29,7 +29,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 - **Checked results.** The output is verified after muxing (tracks present, frame count), so a damaged source is not reported as done.
 - **Hardware encoding.** H.264, HEVC and AV1 on NVIDIA, AMD and Intel graphics. They are listed only when your PC has them; the AMD and Intel ones are not tested on real hardware yet.
 - **HDR10 kept.** Mastering and light-level metadata go to x265, SVT-AV1 and the HEVC and AV1 hardware encoders. Dolby Vision profile 5 is refused, since re-encoding it gives wrong colours.
-- **Video filters.** Deinterlace, crop, denoise, dehalo, anti-aliasing, resize, deband and grain, through the optional engine and off by default. Or a VapourSynth script of your own in their place.
+- **Video filters.** Deinterlace, deblock, crop, rotate, denoise, dehalo, anti-aliasing, resize, sharpen, deband and grain, through the optional engine and off by default. Or a VapourSynth script of your own in their place.
 - **Scripts as sources.** Convert `.vpy` and `.avs` scripts like any video, with VapourSynth from the filter engine and optional AviSynth+.
 - **Tools kept current.** Updates FFmpeg, MKVToolNix and the encoders from their sources, each new version tested before use; your own files are never changed.
 
@@ -100,7 +100,7 @@ Start the app with `build/app/synmux.exe`, add sources, choose the options, and 
 
 Each source can pick its tracks, chapters and attachments. External audio and subtitle files whose names match the source are attached automatically, with the language taken from the file name.
 
-The **Filters** tab works with any video encoder but Copy: **Add filter** adds the ones you want. None is on by default; interlaced video is deinterlaced automatically. They run in a fixed order, through the optional filter engine: **Install** sets up Python 3.14, VapourSynth and filter plugins in `<tools folder>/filters`, separate from the rest of the system (about 440 MB downloaded, 1 GB on disk). It needs Windows x64, the Microsoft Visual C++ x64 runtime and FFmpeg. **Script (.vpy)...** runs your own script in place of the filters from denoise on: a script is a program, so only use ones you trust. **Preview...** shows one picture before and after the filters. Details: [Video filters](docs/GUIDE.md#video-filters), [Preview](docs/GUIDE.md#preview) and [Filter engine](docs/GUIDE.md#filter-engine).
+The **Filters** tab works with any video encoder but Copy: **Add filter** adds the ones you want. None is on by default; interlaced video is deinterlaced automatically. They run in a fixed order, through the optional filter engine (rotate alone does not need it): **Install** sets up Python 3.14, VapourSynth and filter plugins in `<tools folder>/filters`, separate from the rest of the system (about 440 MB downloaded, 1 GB on disk). It needs Windows x64, the Microsoft Visual C++ x64 runtime and FFmpeg. **Script (.vpy)...** runs your own script in place of the filters from denoise on: a script is a program, so only use ones you trust. **Preview...** shows one picture before and after the filters. Details: [Video filters](docs/GUIDE.md#video-filters), [Preview](docs/GUIDE.md#preview) and [Filter engine](docs/GUIDE.md#filter-engine).
 
 The settings are kept in `%APPDATA%\Synmux\settings.txt`, and the named profiles in `profiles.txt` beside it. Everything else, with exact limits, file names and environment variables: **[docs/GUIDE.md](docs/GUIDE.md)**.
 

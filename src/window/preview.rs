@@ -13,7 +13,7 @@ use gpui::{
     Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use synmux::filter;
-use synmux::model::{Deint, Kind, Mode, VideoCodec};
+use synmux::model::{Deint, Filters, Kind, Mode, Rotate, VideoCodec};
 use synmux::preview::{self, Error, Picture, Request, Shown};
 use synmux::run::{self, Control};
 use synmux::tools::Tools;
@@ -134,7 +134,7 @@ enum Drag {
 
 /// What the picture before the filters depends on.
 fn before_key(r: &Request) -> Request {
-    Request { filters: Default::default(), duration: 0., crop: None, before: false, ..r.clone() }
+    Request { filters: Filters { rotate: r.filters.rotate, ..Default::default() }, duration: 0., crop: None, before: false, ..r.clone() }
 }
 
 fn image(p: Picture) -> Option<Arc<RenderImage>> {
@@ -390,13 +390,14 @@ impl PreviewWindow {
             Ok(shown) => {
                 let v = &request.video;
                 let fps = v.fps.unwrap_or((25, 1));
+                let turned = filter::turned(v, request.filters.rotate);
                 self.info = Some(Info {
-                    source: (v.width & !1, v.height & !1),
+                    source: (turned.width & !1, turned.height & !1),
                     after: (shown.after.width, shown.after.height),
                     kept: shown.kept,
                     dar_before: shown.dar_before,
                     notes: shown.notes,
-                    unfiltered: !request.filters.needs_engine() && !filter::decoded(v, fps, &request.filters).interlaced,
+                    unfiltered: request.filters.rotate == Rotate::Off && !request.filters.needs_engine() && !filter::decoded(v, fps, &request.filters).interlaced,
                 });
                 if self.deint == Some(request.filters.deint) {
                     self.crop = shown.crop;

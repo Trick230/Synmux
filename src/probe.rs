@@ -766,6 +766,7 @@ fn vpy_track(j: &serde_json::Value) -> Option<(Track, f64)> {
         interlaced: matches!(prop("_FieldBased"), Some(1 | 2)),
         color,
         dovi_profile: None,
+        turn: Default::default(),
     };
     let duration = j["frames"].as_u64()? as f64 * fps.1 as f64 / fps.0 as f64;
     let s = FfStream { kind: Some(Kind::Video), codec: "script".into(), video: Some(video), ..Default::default() };
