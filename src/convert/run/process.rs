@@ -260,6 +260,8 @@ const NO_SOUND: &str = "No sound could be read from an audio track; leave that t
 pub(super) const NO_AMF: &str = "No AMD graphics card or driver that can encode was found";
 pub(super) const NO_QSV: &str = "No Intel graphics chip or driver that can encode was found";
 pub(super) const BAD_CPU: &str = "does not run on this processor. Delete its folder in tools and install it again.";
+/// The same for an x265 that Settings offers to replace.
+pub(super) const UPDATE_CPU: &str = "does not run on this processor. Update it in Settings.";
 
 pub(super) struct Proc {
     pub(super) name: String,
@@ -280,6 +282,8 @@ pub(super) struct Proc {
     pub(super) unwanted: bool,
     /// When VCEEncC or QSVEncC was first seen to have said its closing error.
     pub(super) closing: Option<Instant>,
+    /// An x265 that Settings offers to replace on this processor.
+    pub(super) offers_update: bool,
     #[cfg(windows)]
     pub(super) scope: Option<winjob::Job>,
 }
@@ -459,7 +463,7 @@ impl Proc {
     /// program at all.
     pub(super) fn no_device(&self) -> Option<String> {
         if let Some(m) = bad_cpu(&self.name, self.code()) {
-            return Some(m);
+            return Some(if self.offers_update { format!("x265 {UPDATE_CPU}") } else { m });
         }
         const AMF: &[&str] = &["DLL amfrt64.dll failed to open", "hardware device context (AMF)", "Failed to load amfrt64.dll.", "Failed to initialize VCE factory"];
         const QSV: &[&str] = &["Error creating a MFX session", "Failed to init session", "failed to initialize session"];

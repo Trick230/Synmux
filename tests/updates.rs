@@ -436,6 +436,10 @@ impl Steps for Fake {
             if content.starts_with('!') {
                 return done(1, "");
             }
+            // built for instructions this processor does not have
+            if content.starts_with('?') {
+                return done(-1073741795, "");
+            }
             // qaac's help ends with an error
             return done(i32::from(name == "qaac64"), &line);
         }
@@ -1637,6 +1641,215 @@ fn without_avx2_svt_av1_is_neither_asked_for_nor_fetched() {
     assert_eq!(t.one(&f, tool), Outcome::NotInstalled);
     assert!(f.calls.borrow().is_empty(), "{:?}", f.calls.borrow());
     assert_eq!(t.one(&f, Tool::X264), updated(Tool::X264, newer(Tool::X264)));
+}
+
+fn x265_release(version: &str, build: &str) -> Release {
+    let name = Some(format!("x265-{version}-abc-.Mod-by-Patman.-x64-{build}.7z"));
+    Release { name, ..release(version) }
+}
+
+/// Everything checked today with x265's update built for AVX2, then the folder moves to an AVX processor.
+fn moved_to_avx(name: &str) -> (Folder, Fake) {
+    let t = Folder::new(name);
+    let f = Fake::new();
+    t.up(&f, Kind::Check).unwrap();
+    assert!(!check_due_for(&t.tools, Cpu::Avx2));
+    f.cpu.set(Cpu::Avx);
+    f.set(Tool::X265, vec![x265_release(newer(Tool::X265), "avx-clang22.1.8")]);
+    f.calls.borrow_mut().clear();
+    (t, f)
+}
+
+fn x265_passed(t: &Folder) -> PathBuf {
+    t.tool_dir(Tool::X265).join(t.state(Tool::X265, "current")).join("passed")
+}
+
+fn x265_build(t: &Folder) -> String {
+    let text = std::fs::read_to_string(x265_passed(t)).unwrap();
+    text.lines().find_map(|l| l.strip_prefix("build=")).unwrap_or_default().to_string()
+}
+
+/// As installed by a Synmux that did not record the build.
+fn forget_x265_build(t: &Folder) {
+    let text = std::fs::read_to_string(x265_passed(t)).unwrap();
+    let kept: String = text.lines().filter(|l| !l.starts_with("build=")).map(|l| format!("{l}\n")).collect();
+    std::fs::write(x265_passed(t), kept).unwrap();
+}
+
+#[test]
+fn an_x265_that_cannot_run_is_fetched_again_at_once() {
+    let tool = Tool::X265;
+    let (t, f) = moved_to_avx("misfit");
+    assert_eq!(t.item(&f, tool).status, Status::Misfit);
+    assert!(check_due_for(&t.tools, Cpu::Avx));
+    // what failed on the other processor does not put it off
+    t.set_state(tool, "retry_after", &(unix_now() + 20 * DAY).to_string());
+    assert!(check_due_for(&t.tools, Cpu::Avx));
+    // the same version, on the same day
+    assert_eq!(t.check(&f, tool), updated(tool, newer(tool)));
+    assert_eq!((f.count("download"), x265_build(&t), t.state(tool, "cpu")), (1, "avx".into(), "avx".into()));
+    assert_eq!(t.item(&f, tool).status, Status::Current);
+    assert_eq!(t.check(&f, tool), Outcome::UpToDate);
+    assert_eq!(f.count("download"), 1);
+    // other tools record no build
+    let x264 = t.tool_dir(Tool::X264).join(t.state(Tool::X264, "current")).join("passed");
+    assert!(!std::fs::read_to_string(x264).unwrap().contains("build="));
+    t.untouched();
+
+    // a lower version too
+    let (t, f) = moved_to_avx("misfit-lower");
+    f.set(tool, vec![x265_release("4.3+0", "avx-clang22.1.8")]);
+    assert_eq!(t.check(&f, tool), updated(tool, "4.3+0"));
+}
+
+#[test]
+fn a_failed_download_of_a_misfit_waits_a_day() {
+    let tool = Tool::X265;
+    let (t, f) = moved_to_avx("misfit-hash");
+    f.tampered.set(true);
+    assert!(failed(t.check(&f, tool)).contains("sha256"));
+    assert_eq!(t.check(&f, tool), Outcome::UpToDate);
+    assert_eq!(f.count("download"), 1);
+    assert!(!check_due_for(&t.tools, Cpu::Avx));
+    t.tomorrow(tool);
+    f.tampered.set(false);
+    // offline does not use up the day
+    f.offline.borrow_mut().push(tool);
+    failed(t.check(&f, tool));
+    assert!(check_due_for(&t.tools, Cpu::Avx));
+    f.offline.borrow_mut().clear();
+    assert_eq!(t.check(&f, tool), updated(tool, newer(tool)));
+}
+
+#[test]
+fn a_bad_build_for_this_processor_is_skipped() {
+    let tool = Tool::X265;
+    let (t, f) = moved_to_avx("misfit-bad");
+    let old = t.state(tool, "current");
+    f.bad.borrow_mut().push(newer(tool).into());
+    let why = failed(t.check(&f, tool));
+    assert!(why.starts_with("The new x265 failed"), "{why}");
+    assert!(!t.state(tool, "skip").is_empty());
+    assert_eq!((t.folders(tool), t.state(tool, "current")), (vec![old.clone()], old));
+    assert_eq!(t.item(&f, tool).status, Status::Misfit);
+    // asked on this processor: the day and the wait after a failure count
+    t.tomorrow(tool);
+    assert!(!check_due_for(&t.tools, Cpu::Avx));
+    t.set_state(tool, "retry_after", "0");
+    assert_eq!(t.check(&f, tool), Outcome::Skipped);
+    assert_eq!(f.count("download"), 1);
+    t.untouched();
+}
+
+#[test]
+fn offline_or_cancelled_keeps_the_old_x265_and_tries_again() {
+    let tool = Tool::X265;
+    let (t, f) = moved_to_avx("misfit-offline");
+    let old = t.state(tool, "current");
+    f.offline.borrow_mut().push(tool);
+    failed(t.check(&f, tool));
+    assert_eq!((t.state(tool, "current"), t.state(tool, "cpu"), t.state(tool, "retry_after")), (old.clone(), "avx2".into(), "0".into()));
+    assert!(check_due_for(&t.tools, Cpu::Avx));
+    f.offline.borrow_mut().clear();
+    f.cancel.set(Some(At::Download));
+    assert_eq!(t.up(&f, Kind::Check), Err(Error::Cancelled));
+    assert_eq!((t.state(tool, "current"), t.state(tool, "cpu")), (old, "avx2".into()));
+    assert!(check_due_for(&t.tools, Cpu::Avx));
+    f.cancel.set(None);
+    assert_eq!(t.check(&f, tool), updated(tool, newer(tool)));
+}
+
+#[test]
+fn a_slower_x265_waits_for_the_usual_check() {
+    let tool = Tool::X265;
+    let (t, f) = moved_to_avx("misfit-back");
+    assert_eq!(t.check(&f, tool), updated(tool, newer(tool)));
+    f.cpu.set(Cpu::Avx2);
+    f.set(tool, vec![x265_release(newer(tool), "avx2-clang22.1.8")]);
+    assert_eq!(t.item(&f, tool).status, Status::Current);
+    assert_eq!(t.check(&f, tool), Outcome::UpToDate);
+    assert_eq!(f.count("download"), 1);
+    // never a lower version
+    f.set(tool, vec![x265_release("4.3+0", "avx2-clang22.1.8")]);
+    t.installed_ago(tool, 8);
+    t.tomorrow(tool);
+    assert_eq!(t.check(&f, tool), Outcome::UpToDate);
+    f.set(tool, vec![x265_release(newer(tool), "avx2-clang22.1.8")]);
+    t.tomorrow(tool);
+    assert_eq!(t.check(&f, tool), updated(tool, newer(tool)));
+    assert_eq!((f.count("download"), x265_build(&t)), (2, "avx2".into()));
+    t.untouched();
+}
+
+#[test]
+fn an_x265_without_a_recorded_build_is_fetched_again_only_without_avx2() {
+    let tool = Tool::X265;
+    let (t, f) = moved_to_avx("misfit-unrecorded");
+    forget_x265_build(&t);
+    assert!(!check_due_for(&t.tools, Cpu::Avx2));
+    f.cpu.set(Cpu::Avx2);
+    assert_eq!(t.item(&f, tool).status, Status::Current);
+    f.cpu.set(Cpu::Avx);
+    assert!(check_due_for(&t.tools, Cpu::Avx));
+    assert_eq!(t.check(&f, tool), updated(tool, newer(tool)));
+    assert_eq!(x265_build(&t), "avx");
+    t.tomorrow(tool);
+    assert_eq!(t.check(&f, tool), Outcome::UpToDate);
+    assert_eq!(f.count("download"), 1);
+}
+
+#[test]
+fn the_users_own_x265_is_no_misfit() {
+    let tool = Tool::X265;
+    let t = Folder::new("misfit-own");
+    let f = Fake::new();
+    f.set(tool, Vec::new());
+    t.up(&f, Kind::Check).unwrap();
+    f.cpu.set(Cpu::Avx);
+    assert!(!check_due_for(&t.tools, Cpu::Avx));
+    assert_ne!(t.item(&f, tool).status, Status::Misfit);
+    assert!(!needs_newer(&overlay(t.tools.clone()).x265, Cpu::Any));
+    assert_eq!(f.count("download"), f.count("tar"));
+    assert!(t.folders(tool).is_empty());
+    t.untouched();
+}
+
+#[test]
+fn an_own_x265_that_cannot_run_does_not_take_over() {
+    let tool = Tool::X265;
+    let (mut t, f) = moved_to_avx("misfit-own-bad");
+    f.cpu.set(Cpu::Avx2);
+    t.put(tool, "?built for another processor");
+    t.tomorrow(tool);
+    assert_eq!(t.check(&f, tool), Outcome::UpToDate);
+    assert_eq!(t.used(tool), newer(tool));
+    assert_ne!(t.state(tool, "current"), "original");
+    t.untouched();
+}
+
+#[test]
+fn a_time_kept_to_two_seconds_is_the_same_file() {
+    let tool = Tool::X265;
+    let (t, _) = moved_to_avx("stamp");
+    let own = t.tool_dir(tool).join("x265.exe");
+    let file = std::fs::File::options().write(true).open(&own).unwrap();
+    let written = file.metadata().unwrap().modified().unwrap();
+    file.set_modified(written + Duration::from_secs(2)).unwrap();
+    assert_eq!(t.used(tool), newer(tool));
+    file.set_modified(written + Duration::from_secs(3)).unwrap();
+    assert_eq!(t.used(tool), original(tool));
+}
+
+#[test]
+fn a_conversion_is_stopped_before_an_x265_built_for_a_newer_processor() {
+    let (t, _) = moved_to_avx("misfit-stop");
+    let exe = overlay(t.tools.clone()).x265;
+    assert!(needs_newer(&exe, Cpu::Avx) && needs_newer(&exe, Cpu::Any) && !needs_newer(&exe, Cpu::Avx2));
+    // without a record the program itself tells, and Settings offers another
+    assert!(!offers_update(&exe, Cpu::Avx));
+    forget_x265_build(&t);
+    assert!(!needs_newer(&exe, Cpu::Any));
+    assert!(offers_update(&exe, Cpu::Avx) && !offers_update(&exe, Cpu::Avx2));
 }
 
 #[test]

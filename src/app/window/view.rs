@@ -537,8 +537,8 @@ impl MainWindow {
         }
         // the summary stands where there is nothing else to say
         let said = match &f.tools_note {
-            Some((note, warn)) if note != "Up to date" => Some((note.clone(), if *warn { c.warn } else { c.dim })),
-            _ => self.versions().map(|(text, new)| (text, if new { c.accent } else { c.dim })),
+            Some((note, warn)) if note != "Up to date" && (*warn || !self.misfit()) => Some((note.clone(), if *warn { c.warn } else { c.dim })),
+            _ => self.versions().map(|(text, new)| (text, if self.misfit() { c.warn } else if new { c.accent } else { c.dim })),
         };
         row.child(
             CheckBox::new("auto-update", "Update automatically", self.options.auto_update)
@@ -602,7 +602,11 @@ impl MainWindow {
                     };
                 }
                 let version = if item.version.is_empty() { "Unknown version".to_string() } else { item.version.clone() };
-                let color = if matches!(item.status, Status::Newer(_)) { c.accent } else { c.dim };
+                let color = match item.status {
+                    Status::Newer(_) => c.accent,
+                    Status::Misfit => c.warn,
+                    _ => c.dim,
+                };
                 let (status, color) = match item.needs_files {
                     true => ("Needs Apple's files".to_string(), c.warn),
                     false => (status_text(&item.status, item.asked, now), color),
@@ -628,6 +632,11 @@ impl MainWindow {
         let items = self.tool_items.as_deref()?;
         let tools = items.iter().filter(|i| i.present).map(|i| (&i.status, i.asked));
         summary(tools.chain(self.filters.installed.as_ref().map(|e| (&e.status, e.asked))), engine::now())
+    }
+
+    /// Whether a tool cannot run on this processor.
+    fn misfit(&self) -> bool {
+        self.tool_items.iter().flatten().any(|i| i.present && i.status == Status::Misfit)
     }
 
     /// The selected source's tracks.
@@ -1351,7 +1360,7 @@ impl Render for MainWindow {
                         IconButton::new("open-settings", "Settings")
                             // a dot on it: an update is available
                             .glyph(div().relative().child(gear(if new { c.text } else { c.dim })).when(new, |d| {
-                                d.child(div().absolute().top(px(-3.)).right(px(-3.)).size(px(7.)).rounded_full().bg(c.accent))
+                                d.child(div().absolute().top(px(-3.)).right(px(-3.)).size(px(7.)).rounded_full().bg(if self.misfit() { c.warn } else { c.accent }))
                             }))
                             .on_click(act(&this, |t, w, cx| t.show_settings(true, w, cx))),
                     )

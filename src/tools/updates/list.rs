@@ -10,6 +10,30 @@ pub enum Cpu {
     Any,
 }
 
+impl Cpu {
+    /// Higher runs more.
+    pub(super) fn rank(self) -> u8 {
+        match self {
+            Cpu::Any => 0,
+            Cpu::Avx => 1,
+            Cpu::Avx2 => 2,
+        }
+    }
+
+    /// As written in x265's `passed` and state.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Cpu::Any => "any",
+            Cpu::Avx => "avx",
+            Cpu::Avx2 => "avx2",
+        }
+    }
+
+    pub(super) fn named(name: &str) -> Option<Cpu> {
+        [Cpu::Any, Cpu::Avx, Cpu::Avx2].into_iter().find(|c| c.name() == name)
+    }
+}
+
 pub fn cpu() -> Cpu {
     static CPU: OnceLock<Cpu> = OnceLock::new();
     *CPU.get_or_init(|| {

@@ -203,6 +203,7 @@ pub(super) fn status_text(status: &Status, asked: u64, now: u64) -> String {
         Status::Newer(v) => format!("{v} available"),
         Status::Skipped(v) if v.is_empty() => "Newer version skipped".to_string(),
         Status::Skipped(v) => format!("{v} skipped"),
+        Status::Misfit => "For another processor".to_string(),
     }
 }
 
@@ -213,8 +214,11 @@ pub(super) fn summary<'a>(all: impl IntoIterator<Item = (&'a Status, u64)>, now:
     let newer = all.iter().filter(|s| matches!(s, Status::Newer(_))).count();
     let skipped = all.iter().filter(|s| matches!(s, Status::Skipped(_))).count();
     let unknown = all.iter().filter(|s| matches!(s, Status::Unknown)).count();
+    // only x265 can be
+    let misfit = all.iter().any(|s| matches!(s, Status::Misfit));
     let text = match newer {
         _ if all.is_empty() => return None,
+        _ if misfit => "x265 is for another processor".to_string(),
         1 => "1 update available".to_string(),
         2.. => format!("{newer} updates available"),
         0 if unknown == all.len() => "Not checked yet".to_string(),
@@ -222,15 +226,15 @@ pub(super) fn summary<'a>(all: impl IntoIterator<Item = (&'a Status, u64)>, now:
         0 if skipped > 0 => format!("Up to date, {skipped} skipped{age}"),
         0 => format!("Everything is up to date{age}"),
     };
-    Some((text, newer > 0))
+    Some((text, newer > 0 || misfit))
 }
 
 impl MainWindow {
     /// At start and when a run ends: looks for updates when due, for the engine and then for the tools. Never the
     /// first install.
     pub(super) fn auto_check(&mut self, cx: &mut Context<Self>) {
-        // scripted UI runs (drive builds) never update the live install
-        if cfg!(feature = "drive") && std::env::var_os("SYNMUX_HIDDEN").is_some() {
+        // scripted UI runs (drive builds) never update the live install, nor do captures as another processor
+        if cfg!(feature = "drive") && (std::env::var_os("SYNMUX_HIDDEN").is_some() || std::env::var_os("SYNMUX_CPU").is_some()) {
             return;
         }
         if !self.filters.closing && self.options.auto_update && self.filters.installed.is_some() && engine::check_due(&self.tools) {
@@ -523,6 +527,9 @@ mod tests {
         assert_eq!(text(&[&unknown, &skipped]), Some(("1 not checked yet".into(), false)));
         assert_eq!(text(&[&current, &skipped]), Some(("Up to date, 1 skipped".into(), false)));
         assert_eq!(text(&[&current]), Some(("Everything is up to date".into(), false)));
+        let misfit = Status::Misfit;
+        assert_eq!(status_text(&misfit, 0, 0), "For another processor");
+        assert_eq!(text(&[&newer, &misfit]), Some(("x265 is for another processor".into(), true)));
         let old = summary([(&current, 200_000), (&current, 90_000)], 200_000).unwrap().0;
         assert_eq!(old, "Everything is up to date, checked 1 day ago");
     }

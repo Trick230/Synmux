@@ -44,6 +44,9 @@ const NO_DEMUXER: &str = "The FFmpeg in use cannot open AviSynth scripts: update
 const NO_AVISYNTH: &str = "AviSynth+ is needed to test BestSource: install it first";
 const ACCENTS: &str = "AviSynth scripts need Synmux's tools in a folder without accents";
 pub const NO_SVT: &str = "SVT-AV1 needs a processor with AVX2. Choose x265 instead.";
+pub const NEWER_X265: &str = "x265 is for a newer processor: update it in Settings";
+/// STATUS_ILLEGAL_INSTRUCTION
+const BAD_INSTRUCTION: i32 = 0xC000_001D_u32 as i32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -96,6 +99,8 @@ pub enum Status {
     Newer(String),
     /// The newest version is one that failed its self-test.
     Skipped(String),
+    /// x265 built for a processor this one is not: it cannot run here.
+    Misfit,
 }
 
 // ---------- what is installed ----------
@@ -131,6 +136,12 @@ fn stamp(tool: Tool, originals: &Tools) -> String {
     format!("{}:{time}", m.len())
 }
 
+/// Whether two stamps are of the same file: exFAT and zip keep times to 2 s only.
+fn same_stamp(a: &str, b: &str) -> bool {
+    let parts = |s: &str| s.split_once(':').and_then(|(len, time)| Some((len.to_string(), time.parse::<u128>().ok()?)));
+    a == b || matches!((parts(a), parts(b)), (Some(a), Some(b)) if a.0 == b.0 && a.1.abs_diff(b.1) <= 2_000_000_000)
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 struct State {
     /// an id, "original" or ""
@@ -147,6 +158,8 @@ struct State {
     latest_sha256: String,
     /// When `latest_sha256` last changed.
     seen: u64,
+    /// x265 only: the processor of the last answered check.
+    cpu: String,
 }
 
 impl State {
@@ -166,12 +179,13 @@ impl State {
             latest: s("latest"),
             latest_sha256: s("latest_sha256"),
             seen: n("seen"),
+            cpu: s("cpu"),
         }
     }
 
     fn text(&self) -> String {
         format!(
-            "current={}\nchecked={}\nretry_after={}\nskip={}\ncurrent_sha256={}\noriginal_stamp={}\noriginal_version={}\nasked={}\nlatest={}\nlatest_sha256={}\nseen={}\n",
+            "current={}\nchecked={}\nretry_after={}\nskip={}\ncurrent_sha256={}\noriginal_stamp={}\noriginal_version={}\nasked={}\nlatest={}\nlatest_sha256={}\nseen={}\ncpu={}\n",
             self.current,
             self.checked,
             self.retry_after,
@@ -182,7 +196,8 @@ impl State {
             self.asked,
             self.latest,
             self.latest_sha256,
-            self.seen
+            self.seen,
+            self.cpu
         )
     }
 }
@@ -223,7 +238,7 @@ enum Use {
 /// What is used: the current update, unless the user's own file changed since it was last looked at; else that
 /// file; else the newest update there is.
 fn choose(dir: &Path, tool: Tool, s: &State, stamp: &str) -> Use {
-    if has(dir, tool, &s.current) && (stamp.is_empty() || stamp == s.original_stamp) {
+    if has(dir, tool, &s.current) && (stamp.is_empty() || same_stamp(stamp, &s.original_stamp)) {
         return Use::Update(s.current.clone());
     }
     if !stamp.is_empty() {
@@ -239,9 +254,53 @@ fn choose(dir: &Path, tool: Tool, s: &State, stamp: &str) -> Use {
     newest.map_or(Use::Nothing, Use::Update)
 }
 
-fn due(s: &State, tool: Tool, used: &Use, now: u64) -> bool {
+/// An x265 update built for another processor than this one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Misfit {
+    CannotRun,
+    Slower,
+}
+
+fn misfit(dir: &Path, tool: Tool, used: &Use, cpu: Cpu) -> Option<Misfit> {
+    let Use::Update(id) = used else { return None };
+    if tool != Tool::X265 {
+        return None;
+    }
+    match Cpu::named(&passed(dir, id, "build")) {
+        Some(build) if build.rank() > cpu.rank() => Some(Misfit::CannotRun),
+        Some(build) if build.rank() < cpu.rank() => Some(Misfit::Slower),
+        Some(_) => None,
+        // installed by an older Synmux: only AVX2 is sure to run what it fetched
+        None => (cpu != Cpu::Avx2).then_some(Misfit::CannotRun),
+    }
+}
+
+/// The folder of the update `exe` is in, when Synmux installed it.
+fn install_of(exe: &Path) -> Option<&Path> {
+    exe.parent()?.parent().filter(|d| d.join(MARKER).is_file())
+}
+
+/// Whether `exe` is an update with no build recorded, which Settings offers to replace on `cpu`.
+#[doc(hidden)]
+pub fn offers_update(exe: &Path, cpu: Cpu) -> bool {
+    let build = |d: &Path| value(&std::fs::read_to_string(d.join(PASSED)).unwrap_or_default(), "build").and_then(Cpu::named);
+    cpu != Cpu::Avx2 && install_of(exe).is_some_and(|d| build(d).is_none())
+}
+
+/// Whether the x265 at `exe` is an update built for more than `cpu` has.
+#[doc(hidden)]
+pub fn needs_newer(exe: &Path, cpu: Cpu) -> bool {
+    let text = install_of(exe).and_then(|d| std::fs::read_to_string(d.join(PASSED)).ok()).unwrap_or_default();
+    value(&text, "build").and_then(Cpu::named).is_some_and(|build| build.rank() > cpu.rank())
+}
+
+fn due(s: &State, tool: Tool, used: &Use, cannot_run: bool, cpu: Cpu, now: u64) -> bool {
+    // the folder came to this processor since the last answer: at once
+    if cannot_run && s.cpu != cpu.name() {
+        return true;
+    }
     let installed = match used {
-        Use::Update(id) => from_id(id),
+        Use::Update(id) if !cannot_run => from_id(id),
         _ => None,
     };
     // a time further ahead than any gap is from a clock that was wrong
@@ -278,6 +337,11 @@ pub fn overlay(mut tools: Tools) -> Tools {
 
 /// Whether the daily check has something to do: a tool to look up, or old versions to remove.
 pub fn check_due(tools: &Tools) -> bool {
+    check_due_for(tools, cpu())
+}
+
+#[doc(hidden)]
+pub fn check_due_for(tools: &Tools, cpu: Cpu) -> bool {
     if !cfg!(windows) {
         return false;
     }
@@ -286,7 +350,9 @@ pub fn check_due(tools: &Tools) -> bool {
     Tool::ALL.into_iter().any(|tool| {
         let dir = tool_dir(&root, tool);
         read_state(&dir).is_ok_and(|s| {
-            due(&s, tool, &choose(&dir, tool, &s, &stamp(tool, &own)), now()) || !leftovers(&dir, tool, &s).is_empty()
+            let used = choose(&dir, tool, &s, &stamp(tool, &own));
+            let cannot_run = misfit(&dir, tool, &used, cpu) == Some(Misfit::CannotRun);
+            due(&s, tool, &used, cannot_run, cpu, now()) || !leftovers(&dir, tool, &s).is_empty()
         })
     })
 }
@@ -318,9 +384,12 @@ pub fn clean(tools: &Tools) {
     }
 }
 
-fn status(tool: Tool, s: &State, used: &Use, version: &str) -> (Status, u64) {
+fn status(tool: Tool, s: &State, used: &Use, version: &str, cannot_run: bool) -> (Status, u64) {
     if *used == Use::Nothing {
         return (Status::Unknown, 0);
+    }
+    if cannot_run {
+        return (Status::Misfit, s.asked);
     }
     if s.asked > 0 {
         let status = match (number(version), number(&s.latest)) {
@@ -469,18 +538,24 @@ impl Op<'_> {
 
     /// The version `exe` prints.
     fn probe(&self, tool: Tool, exe: &Path) -> Result<Option<String>, Error> {
+        Ok(self.probe_code(tool, exe)?.0)
+    }
+
+    /// The same with the exit code.
+    fn probe_code(&self, tool: Tool, exe: &Path) -> Result<(Option<String>, Option<i32>), Error> {
         let mut c = tools::command(exe);
         c.arg(tool.spec().probe);
         match self.run(c, &self.tmp()?, tool.name(), MIN) {
             Ok(d) => {
                 let text = format!("{}\n{}", d.stdout, d.stderr);
-                Ok(match tool {
+                let version = match tool {
                     Tool::Opus => text.split_once("(using libopus ").and_then(|(_, r)| libopus(r.split_once(')')?.0)),
                     _ => version_in(&text, tool.spec().prefix),
-                })
+                };
+                Ok((version, d.code))
             }
             Err(Error::Cancelled) => Err(Error::Cancelled),
-            Err(_) => Ok(None),
+            Err(_) => Ok((None, None)),
         }
     }
 
@@ -554,13 +629,16 @@ impl Op<'_> {
             s.retry_after = now() + tool.spec().gap * DAY;
         }
         let stamp = stamp(tool, &self.originals);
-        if stamp != s.original_stamp {
-            s.original_version = match stamp.is_empty() {
-                true => String::new(),
-                false => self.probe(tool, &tool.exe(&self.originals))?.unwrap_or_default(),
+        if !same_stamp(&stamp, &s.original_stamp) {
+            let (version, code) = match stamp.is_empty() {
+                true => (None, None),
+                false => self.probe_code(tool, &tool.exe(&self.originals))?,
             };
+            s.original_version = version.unwrap_or_default();
+            // an x265 this processor cannot run does not take over
+            let cannot_run = tool == Tool::X265 && code == Some(BAD_INSTRUCTION);
             // the user put another file there: it takes over, unless it is older than the update
-            if !stamp.is_empty() && has(dir, tool, &s.current) {
+            if !stamp.is_empty() && !cannot_run && has(dir, tool, &s.current) {
                 let update = number(&passed(dir, &s.current, "version"));
                 if number(&s.original_version).is_none_or(|own| update.is_none_or(|u| own >= u)) {
                     s.current = ORIGINAL.into();
@@ -578,7 +656,7 @@ impl Op<'_> {
     fn version(&self, tool: Tool, dir: &Path, s: &State, used: &Use) -> Result<String, Error> {
         Ok(match used {
             Use::Update(id) => passed(dir, id, "version"),
-            Use::Original if !s.original_version.is_empty() && s.original_stamp == stamp(tool, &self.originals) => {
+            Use::Original if !s.original_version.is_empty() && same_stamp(&s.original_stamp, &stamp(tool, &self.originals)) => {
                 s.original_version.clone()
             }
             Use::Original => self.probe(tool, &tool.exe(&self.originals))?.unwrap_or_default(),
@@ -594,8 +672,15 @@ impl Op<'_> {
         for p in leftovers(&dir, tool, &s) {
             delete_dir(&p);
         }
-        if check && !due(&s, tool, &used, now()) {
+        let cpu = self.steps.cpu();
+        let misfit = misfit(&dir, tool, &used, cpu);
+        let cannot_run = misfit == Some(Misfit::CannotRun);
+        if check && !due(&s, tool, &used, cannot_run, cpu, now()) {
             return Ok(if used == Use::Nothing { Outcome::NotInstalled } else { Outcome::UpToDate });
+        }
+        // what the other processor's failures put off does not count here
+        if cannot_run && s.cpu != cpu.name() {
+            s.retry_after = 0;
         }
         // there is no SVT-AV1 build for this processor: nothing is asked or fetched
         if tool == Tool::SvtAv1 && self.steps.cpu() != Cpu::Avx2 {
@@ -629,18 +714,31 @@ impl Op<'_> {
             Ok(c) => c,
             Err(e) => {
                 if e != Error::Cancelled {
+                    // one that cannot run is asked for again at the next start
+                    if cannot_run {
+                        s.checked = checked;
+                    }
                     self.save(&dir, &s)?;
                 }
                 return Err(e);
             }
         };
         s.asked = now();
+        let asked_on = s.cpu.clone();
+        if tool == Tool::X265 {
+            s.cpu = cpu.name().into();
+        }
         let before = std::mem::take(&mut s.latest_sha256);
         (s.latest, s.latest_sha256) = found.as_ref().map(|c| (c.version.clone(), c.sha256.clone())).unwrap_or_default();
         if s.latest_sha256 != before || s.seen > now() {
             s.seen = now();
         }
-        let newer = found.filter(|c| installed.is_none_or(|i| c.number > i));
+        // one that cannot run is replaced by any version, a slower one by its own version too
+        let newer = found.filter(|c| match misfit {
+            Some(Misfit::CannotRun) => true,
+            Some(Misfit::Slower) => installed.is_none_or(|i| c.number >= i),
+            None => installed.is_none_or(|i| c.number > i),
+        });
         let skipped = newer.as_ref().is_some_and(|c| c.sha256 == s.skip && !matches!(kind, Kind::One(_)));
         let Some(c) = newer.filter(|_| !skipped) else {
             self.save(&dir, &s)?;
@@ -652,8 +750,8 @@ impl Op<'_> {
             return Ok(Outcome::UpToDate);
         }
         // after a cancel: still due, but what was found is known
-        let cancelled = State { checked, ..s.clone() };
-        match self.install(tool, &dir, &mut s, &used, &c, check, stage) {
+        let cancelled = State { checked, cpu: asked_on, ..s.clone() };
+        match self.install(tool, &dir, &mut s, &used, &c, cannot_run, check, stage) {
             Ok(()) => {
                 // after an automatic update a conversion may still use the old one: a later pass removes it
                 if !check {
@@ -689,6 +787,7 @@ impl Op<'_> {
         s: &mut State,
         used: &Use,
         c: &Candidate,
+        cannot_run: bool,
         check: bool,
         stage: &mut dyn FnMut(&str, f32),
     ) -> Result<(), Why> {
@@ -696,7 +795,8 @@ impl Op<'_> {
         if tool != Tool::Ffmpeg && !in_use.ffmpeg.is_file() {
             return Err(Why::Pc(format!("ffmpeg not found: it is needed to test {}", tool.name())));
         }
-        let exists = *used != Use::Nothing;
+        // one this processor cannot run says nothing about whose fault a failure is
+        let exists = *used != Use::Nothing && !cannot_run;
         if tool == Tool::Nvencc && exists {
             self.has_gpu(&in_use.nvencc)?;
         }
@@ -730,7 +830,7 @@ impl Op<'_> {
         // without Apple's files there is nothing to convert with, before the update or after it
         let bare = tool == Tool::Qaac && (!exists || needs_files(self.steps, &in_use.qaac, &tmp, self.ctl)?);
         // the automatic check downloads nothing on a PC where the test cannot pass
-        if check && !bare {
+        if check && !bare && !cannot_run {
             self.test(tool, &in_use, &tmp.join("current"))?;
         }
 
@@ -848,7 +948,11 @@ impl Op<'_> {
                 .and_then(|f| f.sync_all())
                 .map_err(|e| cannot("finish the update", e))?;
         }
-        write_synced(&folder.join(PASSED), &format!("version={}\nsha256={}\n", c.version, c.sha256))
+        let build = match tool {
+            Tool::X265 => format!("build={}\n", self.steps.cpu().name()),
+            _ => String::new(),
+        };
+        write_synced(&folder.join(PASSED), &format!("version={}\nsha256={}\n{build}", c.version, c.sha256))
             .map_err(|e| cannot("finish the update", e))?;
         self.check_cancel()?;
         let mut next = s.clone();
@@ -870,7 +974,8 @@ impl Op<'_> {
         let stamp = stamp(tool, &self.originals);
         let used = choose(&dir, tool, &s, &stamp);
         let in_use = self.version(tool, &dir, &s, &used).unwrap_or_default();
-        let (status, asked) = status(tool, &s, &used, &in_use);
+        let cannot_run = misfit(&dir, tool, &used, self.steps.cpu()) == Some(Misfit::CannotRun);
+        let (status, asked) = status(tool, &s, &used, &in_use, cannot_run);
         let needs_files = tool == Tool::Qaac && used != Use::Nothing && {
             let in_use = overlay(self.originals.clone());
             self.tmp().and_then(|tmp| needs_files(self.steps, &in_use.qaac, &tmp, self.ctl)).unwrap_or(false)
