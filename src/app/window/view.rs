@@ -493,7 +493,7 @@ impl MainWindow {
                 .child(Btn::new("engine-cancel", "Cancel").on_click(act(this, |t, _, _| t.filters.cancel())));
         }
         let row = match &f.installed {
-            _ if cpu() != Cpu::Avx2 => row.child(div().flex_none().text_color(c.dim).child("Needs a processor with AVX2")),
+            _ if !engine::runs_here() => row.child(div().flex_none().text_color(c.dim).child("Needs a processor with SSE4.2")),
             None => row
                 .child(div().flex_none().text_color(c.dim).child("VapourSynth is not installed (440 MB download, 1 GB on disk)"))
                 .child(Btn::new("engine-install", "Install").enabled(free).on_click(click(Op::Install))),

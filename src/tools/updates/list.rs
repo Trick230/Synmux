@@ -1,7 +1,7 @@
 // The tools: names, files, sources and what each processor can run.
 use super::*;
 
-/// What this processor can run: the x265 build to fetch, and whether SVT-AV1 and the filter engine can.
+/// What this processor can run: the x265 build to fetch, and whether SVT-AV1 can.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cpu {
     /// AVX2 with BMI2 and FMA.
