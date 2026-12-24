@@ -489,6 +489,7 @@ clip.set_output()
 | The script is gone: NAME | The chosen script is not there any more. Choose another or remove it |
 | The model is gone: NAME | The chosen model is not there any more. Choose another or remove it |
 | Update the filter engine in Settings | The engine was installed without the ONNX plugin |
+| The graphics card failed in the filters. The processor was used. | The filters failed on the card and were run again on the processor. The job goes on, only slower |
 | TensorRT could not be used with this model: REASON. DirectML was used. | See [AI model](#ai-model). The job goes on, only slower |
 | The enlarged picture is too big for this encoder. Add Resize or choose another encoder. | Over the graphics card encoder's limit |
 | No filters on: both are the same | No filter is on, so the before and after pictures are identical (preview status line) |
@@ -563,8 +564,12 @@ Without a usable NVIDIA GPU, the install also times BM3D and NNEDI3 with Vulkan 
 at least 1.2 times as fast, with about the same picture, run with Vulkan, and the engine's row then says
 **(Vulkan)**. With one, it times BM3D with Vulkan and DFTTest on the processor against CUDA, by the same rule,
 and the row still says **(GPU)**. If Vulkan fails at the first picture, BM3D runs with CUDA instead; without an
-NVIDIA GPU, the rows' filters run on the processor. A script of your own does not fall back. An engine installed before
-this test existed gets it at the next update check.
+NVIDIA GPU, the rows' filters run on the processor. An engine installed before this test existed gets it at the next
+update check.
+
+When the filters fail while they use the graphics card, at any picture, they start once more on the processor, with a
+note. A script of your own does so only when its text has the word `gpu` or `vulkan` outside comments: it then runs
+with `gpu` False and `vulkan` empty. An AI model alone has no processor fallback.
 
 **Updates**
 

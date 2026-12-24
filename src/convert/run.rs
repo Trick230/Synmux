@@ -88,6 +88,42 @@ struct Script<'a> {
     start: u64,
 }
 
+/// What filter.py is given: `args` and the engine's faster ways; on the processor, nothing that names the card.
+fn final_args(e: &Engine, args: &[String], processor: bool) -> Vec<String> {
+    args.iter().cloned().chain(e.faster_args()).filter(|a| !processor || !(a == "gpu=1" || a.starts_with("vulkan="))).collect()
+}
+
+/// Whether filter.py uses a graphics card with these arguments; `script_text`: the user's script, which does the filtering.
+fn on_card(args: &[String], script_text: Option<&[u8]>) -> bool {
+    let of = |key: &str| args.iter().find_map(|a| a.strip_prefix(key)?.strip_prefix('='));
+    let named = |key: &str, way: &str| of(key).is_some_and(|v| v.split(',').any(|w| w == way));
+    let (gpu, vulkan) = (of("gpu") == Some("1"), of("vulkan").is_some());
+    if let Some(text) = script_text {
+        let word = |w: &[u8]| w == b"gpu" || w == b"vulkan";
+        // comment lines do not count: a written script's header names both
+        let code = text.split(|c| *c == b'\n').filter(|l| !l.trim_ascii_start().starts_with(b"#"));
+        return (gpu || vulkan) && code.flat_map(|l| l.split(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))).any(word);
+    }
+    // as chain() in filter.py picks them; deinterlacing and the other rows stay on the processor
+    let denoise = match of("denoise") {
+        Some("dfttest") => gpu && !named("cpu", "dfttest"),
+        Some("nlmeans" | "degrain") => gpu,
+        Some("bm3d") => gpu || named("vulkan", "bm3d"),
+        _ => false,
+    };
+    let aa = match of("aa") {
+        Some("eedi3") => gpu,
+        Some("nnedi3") => gpu || named("vulkan", "nnedi3"),
+        _ => false,
+    };
+    denoise || aa
+}
+
+/// Whether a failed run gives up TensorRT: not when a row that can leave the card says it failed.
+fn drops_trt(trt: bool, to_processor: bool, why: &str) -> bool {
+    trt && !(to_processor && ["Filters: denoise: ", "Filters: anti-aliasing: "].iter().any(|row| why.starts_with(row)))
+}
+
 // ---------- stages and progress ----------
 
 struct Stages {
@@ -158,6 +194,8 @@ struct Runner<'a> {
     seen: Seen,
     /// The current video track's AI model as TensorRT runs it; None: DirectML does.
     trt: Option<Prepared>,
+    /// The filters failed on the graphics card: the rest of the job filters on the processor.
+    processor: bool,
 }
 
 #[derive(Default)]
@@ -326,25 +364,47 @@ impl<'a> Runner<'a> {
     }
 
     /// Decoder into encoder, through the filter script when there is one. Returns the decoder's final numbers,
-    /// with the script's picture count. When the script fails with TensorRT, all is run once more with DirectML.
+    /// with the script's picture count. When the script fails with TensorRT, all is run once more with DirectML;
+    /// when it fails on the graphics card, once more on the processor.
     fn pipeline(&mut self, dec: (&Path, Vec<OsString>), mid: Option<&Script>, enc: (&Path, Vec<OsString>), out: &str, dur: f64) -> R<Prog> {
-        if mid.is_none() || self.trt.is_none() {
+        let Some(m) = mid else {
             return self.pipeline_once(dec, mid, enc, out, dur, &mut false);
-        }
-        let mut script_failed = false;
-        let first = self.pipeline_once((dec.0, dec.1.clone()), mid, (enc.0, enc.1.clone()), out, dur, &mut script_failed);
-        match first {
-            Err(Fail::Msg(why)) if script_failed => {
-                self.check()?;
-                if let Some(p) = self.trt.take() {
-                    p.refuse(&why);
+        };
+        loop {
+            let mut script_failed = false;
+            match self.pipeline_once((dec.0, dec.1.clone()), mid, (enc.0, enc.1.clone()), out, dur, &mut script_failed) {
+                Err(Fail::Msg(why)) if script_failed => {
+                    self.check()?;
+                    let to_processor = !self.processor && self.script_on_card(m);
+                    if let Some(p) = self.trt.take_if(|_| drops_trt(true, to_processor, &why)) {
+                        p.refuse(&why);
+                        self.notes.push(prepared::note(&why));
+                    } else if to_processor {
+                        self.processor = true;
+                    } else {
+                        return Err(Fail::Msg(why));
+                    }
+                    let _ = std::fs::remove_file(self.tmp.join(out));
+                    self.stages.restart();
                 }
-                self.notes.push(prepared::note(&why));
-                let _ = std::fs::remove_file(self.tmp.join(out));
-                self.stages.restart();
-                self.pipeline_once(dec, mid, enc, out, dur, &mut false)
+                Ok(p) => {
+                    self.note_processor();
+                    return Ok(p);
+                }
+                r => return r,
             }
-            r => r,
+        }
+    }
+
+    fn script_on_card(&self, m: &Script) -> bool {
+        let text = m.args.iter().any(|a| a.starts_with("script=")).then(|| std::fs::read(self.tmp.join(OWN_SCRIPT)).unwrap_or_default());
+        on_card(&final_args(m.engine, &m.args, false), text.as_deref())
+    }
+
+    /// After a run of the filters that worked: says once that the processor did it.
+    fn note_processor(&mut self) {
+        if self.processor && !self.notes.iter().any(|n| n == prepared::CARD_NOTE) {
+            self.notes.push(prepared::CARD_NOTE.into());
         }
     }
 
@@ -363,7 +423,7 @@ impl<'a> Runner<'a> {
         let mut midp = match (mid, ends) {
             (Some(m), Some((input, output))) => {
                 let mut cmd = engine::engine_command(&m.engine.dir, &m.engine.python);
-                cmd.arg(self.tmp.join(SCRIPT)).args(&m.args).args(m.engine.faster_args());
+                cmd.arg(self.tmp.join(SCRIPT)).args(final_args(m.engine, &m.args, self.processor));
                 if let Some(p) = &self.trt {
                     p.apply(&mut cmd);
                 }
@@ -1439,7 +1499,7 @@ fn run_inner(tools: &Tools, job: &Job, o: &Options, taken: &[PathBuf], ctl: &Con
             return Err(if ctl.cancelled() { Fail::Cancelled } else { Fail::Msg(e) });
         }
     };
-    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: None };
+    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false };
     let res = match o.mode {
         Mode::Convert => r.convert(taken),
         Mode::Extract => r.extract(),
@@ -1472,6 +1532,35 @@ mod tests {
         assert_eq!(source_bound(1000, true, hd, sd), 0);
         assert_eq!(source_bound(1000, true, sd, sd), 1000, "resized back");
         assert_eq!(source_bound(1000, false, hd, sd), 1000);
+    }
+
+    #[test]
+    fn only_filters_that_use_a_card_are_run_again_on_the_processor() {
+        let uses = |args: &str, script: Option<&str>| on_card(&args.split_whitespace().map(String::from).collect::<Vec<_>>(), script.map(str::as_bytes));
+        for row in ["denoise=nlmeans", "denoise=degrain", "denoise=bm3d", "denoise=dfttest", "aa=eedi3", "aa=nnedi3"] {
+            assert!(uses(&format!("gpu=1 {row}"), None), "{row}");
+            assert!(!uses(row, None), "{row}");
+        }
+        assert!(!uses("gpu=1 cpu=dfttest denoise=dfttest", None));
+        assert!(uses("gpu=1 cpu=dfttest denoise=degrain", None));
+        assert!(uses("vulkan=bm3d,nnedi3 denoise=bm3d", None) && uses("vulkan=nnedi3 aa=nnedi3", None));
+        assert!(!uses("vulkan=nnedi3 denoise=bm3d", None) && !uses("vulkan=bm3d,nnedi3 aa=eedi3 denoise=nlmeans", None));
+        assert!(!uses("gpu=1 deint=qtgmc deblock=20 dehalo=50 sharpen=10 deband=1 grain=5 size=640x360", None));
+        assert!(!uses("gpu=1 model=m.onnx model_run=2:0:0", None));
+        assert!(uses("gpu=1", Some("if gpu:")) && uses("vulkan=bm3d", Some("x = vulkan")));
+        assert!(!uses("", Some("if gpu:")) && !uses("gpu=1", Some("gpus = my_gpu = 1\nclip.set_output()")));
+        assert!(!uses("gpu=1 vulkan=bm3d", Some("# gpu, vulkan\r\n  # if gpu:\r\nclip.set_output()")));
+        assert!(uses("gpu=1", Some("# Synmux sets: gpu\nif gpu:  # card")));
+    }
+
+    #[test]
+    fn a_card_rows_own_failure_leaves_tensorrt_in_place() {
+        for why in ["Filters: denoise: x", "Filters: anti-aliasing: x"] {
+            assert!(!drops_trt(true, true, why), "{why}");
+            assert!(drops_trt(true, false, why), "{why}");
+        }
+        assert!(drops_trt(true, true, "Filters: filters: x") && drops_trt(true, true, "Filters: AI model: x"));
+        assert!(!drops_trt(false, false, "Filters: AI model: x"));
     }
 
     #[test]

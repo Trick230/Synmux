@@ -56,8 +56,12 @@ pub(super) fn note(why: &str) -> String {
     format!("{NOTE}{}. DirectML was used.", why.strip_prefix("AI model: ").unwrap_or(why).trim_end_matches('.'))
 }
 
+/// The filters ran on the processor after the card failed in them.
+pub(super) const CARD_NOTE: &str = "The graphics card failed in the filters. The processor was used.";
+
+/// Whether a note is about how the filters ran, which the quality samples keep.
 pub(super) fn is_note(s: &str) -> bool {
-    s.starts_with(NOTE)
+    s.starts_with(NOTE) || s == CARD_NOTE
 }
 
 /// Why a model is not used: `Always` is kept beside the prepared models, `Now` until the app ends, `Once` (ffmpeg or

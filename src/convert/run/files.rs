@@ -254,24 +254,33 @@ impl<'a> Runner<'a> {
     }
 
     fn probe(&mut self, e: &Engine, text: Arc<[u8]>, path: &Path, args: Vec<String>) -> R<filter::Answer> {
-        let key = (text, path.to_path_buf(), e.dir.clone(), args);
-        if let Some(a) = lock(&PROBED).as_ref().filter(|p| p.0 == key).and_then(|p| filter::parse_answer(&p.1)) {
-            return Ok(a);
-        }
-        self.check()?;
-        self.begin_hold("Analysing");
-        let mut cmd = engine::engine_command(&e.dir, &e.python);
-        cmd.arg(self.tmp.join(SCRIPT)).args(&key.3).args(e.faster_args());
-        cmd.arg(format!("script={}", self.tmp.join(OWN_SCRIPT).display())).arg(format!("script_name={}", path.display()));
-        let (code, out, said) = run_task(self.ctl, cmd, &self.tmp.join("probe.txt"), PROBE_LIMIT)?;
-        match (code, filter::parse_answer(&out), said) {
-            (Some(0), Some(a), _) => {
-                *lock(&PROBED) = Some((key, out));
-                Ok(a)
+        loop {
+            let key = (text.clone(), path.to_path_buf(), e.dir.clone(), final_args(e, &args, self.processor));
+            if let Some(a) = lock(&PROBED).as_ref().filter(|p| p.0 == key).and_then(|p| filter::parse_answer(&p.1)) {
+                self.note_processor();
+                return Ok(a);
             }
-            (Some(0), None, _) => Err(Fail::msg("Filters: script: it ended without an answer")),
-            (Some(2), _, Some(line)) => Err(Fail::Msg(line)),
-            _ => Err(Fail::msg(format!("Filters: crashed with exit code {}", code.unwrap_or(-1)))),
+            self.check()?;
+            self.begin_hold("Analysing");
+            let mut cmd = engine::engine_command(&e.dir, &e.python);
+            cmd.arg(self.tmp.join(SCRIPT)).args(&key.3);
+            cmd.arg(format!("script={}", self.tmp.join(OWN_SCRIPT).display())).arg(format!("script_name={}", path.display()));
+            let (code, out, said) = run_task(self.ctl, cmd, &self.tmp.join("probe.txt"), PROBE_LIMIT)?;
+            if prepared::own_failure(code) && !self.processor && on_card(&key.3, Some(&text)) {
+                self.check()?;
+                self.processor = true;
+                continue;
+            }
+            return match (code, filter::parse_answer(&out), said) {
+                (Some(0), Some(a), _) => {
+                    *lock(&PROBED) = Some((key, out));
+                    self.note_processor();
+                    Ok(a)
+                }
+                (Some(0), None, _) => Err(Fail::msg("Filters: script: it ended without an answer")),
+                (Some(2), _, Some(line)) => Err(Fail::Msg(line)),
+                _ => Err(Fail::msg(format!("Filters: crashed with exit code {}", code.unwrap_or(-1)))),
+            };
         }
     }
 }
