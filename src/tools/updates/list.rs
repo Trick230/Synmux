@@ -242,6 +242,11 @@ impl Tool {
         matches!(self, Tool::Avisynth | Tool::Bestsource)
     }
 
+    /// Needs Microsoft's Visual C++ DLLs, which come with it.
+    pub(super) fn needs_vcrt(self) -> bool {
+        matches!(self, Tool::SvtAv1 | Tool::Avisynth)
+    }
+
     /// VCEEncC and QSVEncC: of use with one brand of graphics only.
     pub(super) fn is_rigaya(self) -> bool {
         matches!(self, Tool::Vceencc | Tool::Qsvencc)

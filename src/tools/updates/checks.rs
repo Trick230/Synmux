@@ -58,7 +58,9 @@ impl Op<'_> {
 
     /// Puts ffmpeg and AviSynth.dll side by side in `work`, which is what opens an .avs; `tools` with that ffmpeg.
     fn beside(&self, tools: &Tools, work: &Path) -> Result<Tools, Error> {
-        for (from, name) in [(&tools.ffmpeg, "ffmpeg.exe"), (&tools.avisynth, "AviSynth.dll")] {
+        let dlls = script::runtime_beside(&tools.avisynth, self.steps.has_vcrt());
+        let dlls = dlls.iter().zip(VCRT_DLLS);
+        for (from, name) in [(&tools.ffmpeg, "ffmpeg.exe"), (&tools.avisynth, "AviSynth.dll")].into_iter().chain(dlls) {
             let to = work.join(name);
             std::fs::hard_link(from, &to)
                 .or_else(|e| if to.exists() { Err(e) } else { std::fs::copy(from, &to).map(drop) })

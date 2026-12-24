@@ -51,12 +51,13 @@ const PY_MINOR: u32 = 14;
 const PIP_FILE: &str = "pip-26.3.1-py3-none-any.whl";
 const PIP_URL: &str = "https://files.pythonhosted.org/packages/81/58/267b69da183283de67d6f1567dca30b7725f556a5a96451a096e426097e4/pip-26.3.1-py3-none-any.whl";
 const PIP_SHA256: &str = "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb";
-/// Microsoft's Visual C++ DLLs, put inside the engine. Raise the version together with the app.
-const VCRT_FILE: &str = "msvc_runtime-14.51.36231-cp314-cp314-win_amd64.whl";
-const VCRT_URL: &str = "https://files.pythonhosted.org/packages/57/99/0571bb13baed5596b7b941254a51ed1bb70fa81e6f8d2bac25b104a84aa3/msvc_runtime-14.51.36231-cp314-cp314-win_amd64.whl";
+/// Microsoft's Visual C++ DLLs, put inside the engine and the tools that need them. Raise the version together
+/// with the app.
+pub(crate) const VCRT_FILE: &str = "msvc_runtime-14.51.36231-cp314-cp314-win_amd64.whl";
+pub(crate) const VCRT_URL: &str = "https://files.pythonhosted.org/packages/57/99/0571bb13baed5596b7b941254a51ed1bb70fa81e6f8d2bac25b104a84aa3/msvc_runtime-14.51.36231-cp314-cp314-win_amd64.whl";
 const VCRT_SHA256: &str = "55a017355394fa78f87dbab6967cf2131398671ca0a77f8c97dadfc6c6f3de38";
 const VCRT_DIR: &str = "msvc_runtime-14.51.36231.data/data/Scripts";
-const VCRT_DLLS: [&str; 8] = [
+pub(crate) const VCRT_DLLS: [&str; 8] = [
     "msvcp140.dll",
     "msvcp140_1.dll",
     "msvcp140_2.dll",
@@ -308,6 +309,11 @@ pub trait Steps {
 
     fn vcrt_sha256(&self) -> String {
         VCRT_SHA256.into()
+    }
+
+    /// Whether Windows itself has the Visual C++ DLLs the tools need.
+    fn has_vcrt(&self) -> bool {
+        vcrt_in(&system_dir())
     }
 
     /// Whether the file is validly signed, by Microsoft.
@@ -931,6 +937,39 @@ pub(crate) fn curl(dir: &Path, to: &Path, timeout: Duration) -> Command {
     c
 }
 
+/// Whether the system folder `system` holds the Visual C++ DLLs the tools need.
+#[doc(hidden)]
+pub fn vcrt_in(system: &Path) -> bool {
+    ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"].iter().all(|d| system.join(d).is_file())
+}
+
+/// Unpacks the DLLs of `wheel` in `tmp`, their hash and signatures checked; returns their folder. `run` runs tar in
+/// the folder given.
+pub(crate) fn unpack_vcrt(
+    steps: &dyn Steps,
+    wheel: &Path,
+    tmp: &Path,
+    run: &dyn Fn(Command, &Path) -> Result<(), Error>,
+) -> Result<PathBuf, Error> {
+    let failed = |e: std::io::Error| Error::Failed(format!("Cannot add the Visual C++ files: {e}"));
+    let data = std::fs::read(wheel).map_err(failed)?;
+    if sha256_hex(&data) != steps.vcrt_sha256() {
+        return Err(Error::Failed("Visual C++ files: the download does not match its sha256".into()));
+    }
+    let out = tmp.join("vcrt");
+    std::fs::create_dir_all(&out).map_err(failed)?;
+    std::fs::write(tmp.join(VCRT_FILE), data).map_err(failed)?;
+    let mut c = tools::command(&system_dir().join("tar.exe"));
+    c.current_dir(&out).arg("-xf").arg(format!("..\\{VCRT_FILE}"));
+    c.args(VCRT_DLLS.map(|d| format!("{VCRT_DIR}/{d}")));
+    run(c, &out)?;
+    let from = out.join(VCRT_DIR);
+    if let Some(d) = VCRT_DLLS.iter().find(|d| !steps.microsoft(&from.join(d))) {
+        return Err(Error::Failed(format!("Visual C++ files: {d} is not signed by Microsoft")));
+    }
+    Ok(from)
+}
+
 struct Op<'a> {
     steps: &'a dyn Steps,
     tools: Tools,
@@ -1005,17 +1044,10 @@ impl Op<'_> {
     /// The Visual C++ DLLs beside python.exe and vspipe.exe; a file already there stays.
     fn add_vcrt(&self, engine: &Path) -> Result<(), Error> {
         let failed = |e: std::io::Error| Error::Failed(format!("Cannot add the Visual C++ files: {e}"));
-        self.vcrt()?;
-        let out = self.tmp.join("vcrt");
-        std::fs::create_dir_all(&out).map_err(failed)?;
-        let mut c = tools::command(&system_dir().join("tar.exe"));
-        c.current_dir(&out).arg("-xf").arg(format!("..\\..\\..\\{VCRT_FILE}"));
-        c.args(VCRT_DLLS.map(|d| format!("{VCRT_DIR}/{d}")));
-        self.ok(c, "Unpacking the Visual C++ files", INSTALL_TIME)?;
-        let from = out.join(VCRT_DIR);
-        if let Some(d) = VCRT_DLLS.iter().find(|d| !self.steps.microsoft(&from.join(d))) {
-            return Err(Error::Failed(format!("Visual C++ files: {d} is not signed by Microsoft")));
-        }
+        let wheel = self.vcrt()?;
+        let from = unpack_vcrt(self.steps, &wheel, &self.tmp, &|c, _| {
+            self.ok(c, "Unpacking the Visual C++ files", INSTALL_TIME).map(drop)
+        })?;
         for to in [engine.join("py"), vspipe_exe(engine).with_file_name("")] {
             for d in VCRT_DLLS {
                 if !to.join(d).exists() {

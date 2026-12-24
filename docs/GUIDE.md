@@ -551,7 +551,8 @@ Nothing is downloaded until **Install** is clicked. Then:
 - pip and the packages come from PyPI. Packages are resolved with a dry run, and only those
   published at least 3 days earlier are used. They are installed with the SHA-256 hashes PyPI lists.
 - Microsoft's Visual C++ files come from PyPI too (`msvc-runtime`, a fixed version). They must match
-  their SHA-256 and be signed by Microsoft, and they stay inside the engine's folder.
+  their SHA-256 and be signed by Microsoft, and they stay inside the engine's folder. SVT-AV1 and
+  AviSynth+ get their own copy (see [Tool updates](#tool-updates)).
 - `vapoursynth-vszip` is held below version 25 until vsjetpack supports it.
 - Every download is checked against its published SHA-256 before it is used.
 - The engine is built in a new folder and must pass a self-test. Only then does it become the
@@ -657,6 +658,9 @@ so a new build of opus-tools alone is not an update.
 **Installing**
 
 - Each download's SHA-256 is checked against the published one. MKVToolNix's signature is checked too.
+- SVT-AV1 and AviSynth+ need Microsoft's Visual C++ files, so they bring them in their own folder: the
+  same ones the filter engine uses, signed by Microsoft. An older install gets them on a PC without the
+  Visual C++ runtime. If they cannot be fetched and Windows has that runtime, the tool is installed without them.
 - **opusenc has no published hash**, so its download is not verified against one. What is checked
   instead: it comes over HTTPS from www.rarewares.org with no redirect, is at most 30 MB, is a zip
   without links, reports the libopus version of the page and passes the self-test. The 3 days and your
@@ -696,7 +700,7 @@ so a new build of opus-tools alone is not an update.
 **Network**
 
 Downloads go to GitHub (its API and its release downloads), to mkvtoolnix.download and to
-www.rarewares.org, through the system's `curl.exe`. Behind a proxy set `HTTPS_PROXY`. No video or file name is sent.
+www.rarewares.org (and to PyPI for the Visual C++ files), through the system's `curl.exe`. Behind a proxy set `HTTPS_PROXY`. No video or file name is sent.
 
 To be fully offline, clear **Update automatically** and do not click **Update** or **Install**.
 
