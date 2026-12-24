@@ -232,7 +232,7 @@ Copy never touches the audio.
 AAC in VBR keeps a constant quality, so its bitrates are approximate, for stereo, and the
 real one depends on the sound and the channels. They stand for qaac's levels:
 
-| Shown | 128 | 144 | 160 | 192 | 224 | 256 (default) | 288 | 320 |
+| Shown | 128 | 144 | 160 | 192 (default) | 224 | 256 | 288 | 320 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | qaac `-V` | 63 | 73 | 82 | 91 | 100 | 109 | 118 | 127 |
 

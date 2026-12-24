@@ -708,7 +708,7 @@ impl Default for Options {
             bitrate: 160,
             opus_rate: RateMode::Vbr,
             aac_rate: RateMode::Vbr,
-            aac_level: 109,
+            aac_level: 91,
             flac_level: 8,
             flac_16: false,
             stereo: false,
@@ -849,7 +849,7 @@ mod tests {
         assert_eq!(o.audio_for(&t), aac(RateMode::Cbr, 96));
         // the shown bitrate is kept where the mode offers it
         assert_eq!(o.pick(AudioCodec::Aac, Some(RateMode::Abr), Some(96)), aac(RateMode::Abr, 96));
-        assert_eq!(o.pick(AudioCodec::Aac, Some(RateMode::Vbr), Some(96)), aac(RateMode::Vbr, 109));
+        assert_eq!(o.pick(AudioCodec::Aac, Some(RateMode::Vbr), Some(96)), aac(RateMode::Vbr, 91));
         assert_eq!(o.pick(AudioCodec::Aac, Some(RateMode::Cbr), Some(127)), aac(RateMode::Cbr, 320));
         assert_eq!(o.pick(AudioCodec::Aac, Some(RateMode::Vbr), Some(320)), aac(RateMode::Vbr, 127));
         assert_eq!(o.pick(AudioCodec::Aac, Some(RateMode::Cbr), Some(118)), aac(RateMode::Cbr, 192));
