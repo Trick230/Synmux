@@ -150,7 +150,7 @@ mod tests {
             ],
             false,
         );
-        let own = |codec, number| AudioPick { codec, rate: Some(RateMode::Cbr), number, bits16: false };
+        let own = |codec, number| AudioPick { codec, rate: Some(RateMode::Cbr), number, bits: 0 };
         from.media.tracks[1].audio = Some(own(AudioCodec::Opus, 128));
         from.media.tracks[2].audio = Some(own(AudioCodec::Aac, 192));
         let mut to = job(

@@ -220,7 +220,7 @@ an endless `--keyint`), are always encoded whole. So are the hardware encoders.
 ## Audio
 
 Opus uses opusenc, AAC uses qaac and FLAC uses FFmpeg. A track already in the chosen format is
-copied, unless Channels or Volume change its sound or a FLAC is deeper than the 16 bits asked for.
+copied, unless Channels or Volume change its sound or a FLAC has another bit depth than the one asked for.
 Copy never touches the audio.
 
 | Format | Rate modes | Default |
@@ -251,7 +251,7 @@ FLAC loses nothing at any compression; more of it takes longer and saves a littl
 
 | Option | Choices |
 | --- | --- |
-| Bit depth | Same as source (default) keeps 16 and 24-bit sound exactly; anything else, or sound that Channels or Volume change, becomes 24-bit. 16-bit makes all of it 16-bit, with dither where needed, for a much smaller file |
+| Bit depth | Same as source (default) keeps 16 and 24-bit sound exactly; anything else, or sound that Channels or Volume change, becomes 24-bit. 16-bit makes all of it 16-bit, with dither where needed, for a much smaller file. 24-bit makes all of it 24-bit, which adds nothing to 16-bit sound |
 | Compression | Fast, Normal (default) or Maximum: FFmpeg's levels 5, 8 and 10 |
 
 In Tracks, a track can have its own format, with its own options.

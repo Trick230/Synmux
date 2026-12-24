@@ -94,7 +94,7 @@ Start the app with `build/app/synmux.exe`, add sources, choose the options, and 
 | Auto quality | off | Encodes short samples and picks the number by VMAF. NVENC also gets an average bitrate cap (3900 kb/s at 1080p) |
 | Audio | Copy | Copy, Opus (opusenc), AAC (qaac), FLAC; a source already in the target codec is copied unless its channels, volume or bit depth change |
 | Bitrate | 160 kb/s (AAC: 192 kb/s) | Stereo rate, 96 to 320 kb/s, scaled by channel count, or an approximate one, 128 to 320 kb/s, for AAC in VBR; the rate mode (VBR, constrained VBR, ABR, CBR) depends on the encoder. Each track can have its own format, mode and bitrate |
-| FLAC | Same as source, Normal | Bit depth (same as source or 16-bit) and compression (Fast, Normal, Maximum); also per track |
+| FLAC | Same as source, Normal | Bit depth (same as source, 16-bit or 24-bit) and compression (Fast, Normal, Maximum); also per track |
 | Channels and volume | Original | Mix down to stereo; normalize the peak to -1 dB, or a gain from -6 to +12 dB |
 | Container | MKV | MKV or MP4 |
 
