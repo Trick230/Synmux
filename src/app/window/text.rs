@@ -1,5 +1,5 @@
 // The texts the list and the track boxes show, made from the model: no GUI code in here.
-use synmux::media::model::{Aa, AudioCodec, Container, Crop, Deband, Deint, Denoise, Filters, Kind, Media, Mode, Options, Rotate, State, Track, VideoCodec, Volume};
+use synmux::media::model::{Aa, AudioCodec, Container, Crop, Deband, Deint, Denoise, Filters, Job, Kind, Media, Mode, Options, Rotate, State, Track, VideoCodec, Volume};
 
 /// What stands between the parts of one line: a wide space, no sign.
 pub const GAP: &str = "\u{2003}";
@@ -145,16 +145,15 @@ pub fn percent(done: f32) -> String {
 pub fn status(state: &State) -> String {
     match state {
         State::Waiting => String::new(),
-        State::Running { stage, progress, fps, started } => {
+        State::Running { stage, progress, fps, left, .. } => {
             let mut s = format!("{stage} {}", percent(*progress));
             if *fps >= 1. {
                 s.push_str(&format!("{GAP}{:.0} fps", fps));
             }
-            let done = *progress as f64;
-            let elapsed = started.elapsed().as_secs_f64();
-            // too early for a useful guess
-            if done > 0.02 {
-                s.push_str(&format!("{GAP}{} left", clock((elapsed * (1. - done) / done).round() as u64)));
+            s.push_str(GAP);
+            match left {
+                Some(left) => s.push_str(&format!("{} left", clock(left.round() as u64))),
+                None => s.push_str("estimating time left"),
             }
             s
         }
@@ -169,6 +168,51 @@ pub fn status(state: &State) -> String {
         State::Failed { error } => format!("Failed: {}", error.lines().next().unwrap_or("").trim()),
         State::Cancelled => "Cancelled".into(),
     }
+}
+
+/// What a source weighs in the run's total time: its length times its picture's size; 0: not known, or
+/// no video is kept, which this measure says nothing about.
+pub fn cost(job: Option<&Job>) -> f64 {
+    let Some(m) = job.map(|j| &j.media) else { return 0. };
+    let video = m.tracks.iter().find(|t| t.keep && t.kind == Kind::Video).and_then(|t| t.video.as_ref());
+    m.duration * video.map_or(0., |v| v.width as f64 * v.height as f64)
+}
+
+/// Seconds until the whole run ends, from each of its sources' state and cost: the waiting ones are
+/// taken to go as fast as those done and the running one. None: no source waits, or too little is known.
+pub fn total_left(run: &[(&State, f64)]) -> Option<u64> {
+    let (mut seconds, mut known, mut waiting) = (0., 0., 0.);
+    let mut running = None;
+    for &(state, cost) in run {
+        if matches!(state, State::Failed { .. } | State::Cancelled) {
+            continue;
+        }
+        if cost <= 0. {
+            return None;
+        }
+        match state {
+            State::Waiting => waiting += cost,
+            State::Done { seconds: took, .. } => {
+                seconds += *took as f64;
+                known += cost;
+            }
+            State::Running { left, started, .. } => {
+                let elapsed = started.elapsed().as_secs_f64();
+                if let Some(left) = left {
+                    seconds += elapsed + *left as f64;
+                    known += cost;
+                }
+                running = Some((elapsed, *left, cost));
+            }
+            State::Failed { .. } | State::Cancelled => {}
+        }
+    }
+    if waiting <= 0. || known <= 0. || seconds <= 0. {
+        return None;
+    }
+    let rate = seconds / known;
+    let current = running.map_or(0., |(elapsed, left, cost)| left.map_or((cost * rate - elapsed).max(0.), f64::from));
+    Some((current + rate * waiting).round() as u64)
 }
 
 /// The filters in use, in the rows' order. A script takes the place of those from denoise on.
@@ -255,6 +299,7 @@ pub fn ready(files: usize, o: &Options, own_audio: bool) -> String {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::time::{Duration, Instant};
     use synmux::media::model::{Color, VideoInfo};
 
     fn track(kind: Kind, codec: &str, lang: &str) -> Track {
@@ -385,5 +430,31 @@ mod tests {
         assert_eq!(status(&State::Failed { error: "boom\nmore".into() }), "Failed: boom");
         let done = State::Done { output: PathBuf::new(), seconds: 310, note: "no chapters".into() };
         assert_eq!(status(&done), "Done\u{2003}5:10\u{2003}no chapters");
+        let running = |left| State::Running { stage: "Video".into(), progress: 0.5, fps: 24., left, started: Instant::now() };
+        assert_eq!(status(&running(Some(64.6))), "Video 50%\u{2003}24 fps\u{2003}1:05 left");
+        assert_eq!(status(&running(None)), "Video 50%\u{2003}24 fps\u{2003}estimating time left");
+    }
+
+    #[test]
+    fn the_total_time_left() {
+        let started = Instant::now() - Duration::from_secs(20);
+        let running = |left| State::Running { stage: "Video".into(), progress: 0.2, fps: 24., left, started };
+        let done = State::Done { output: PathBuf::new(), seconds: 50, note: String::new() };
+        let waiting = State::Waiting;
+        // 100 s for a cost of 10, then 10 s for each of cost
+        assert_eq!(total_left(&[(&running(Some(80.)), 10.), (&waiting, 5.), (&waiting, 20.)]), Some(330));
+        assert_eq!(total_left(&[(&done, 5.), (&running(None), 10.), (&waiting, 20.)]), Some(280));
+        assert_eq!(total_left(&[(&done, 5.), (&State::Cancelled, 0.), (&waiting, 20.)]), Some(200));
+        // no speed yet, a source still being read, nothing waiting
+        assert_eq!(total_left(&[(&running(None), 10.), (&waiting, 5.)]), None);
+        assert_eq!(total_left(&[(&done, 5.), (&waiting, cost(None))]), None);
+        assert_eq!(total_left(&[(&running(Some(80.)), 10.)]), None);
+        let mut v = track(Kind::Video, "hevc", "und");
+        v.video = Some(VideoInfo { width: 20, height: 10, ..VideoInfo::default() });
+        let media = Media { path: PathBuf::new(), matroska: true, duration: 3., start: 0., tracks: vec![v], attachments: 0, chapters: 0 };
+        let mut job = Job { media, keep_chapters: true, keep_attachments: true };
+        assert_eq!(cost(Some(&job)), 600.);
+        job.media.tracks[0].keep = false;
+        assert_eq!(cost(Some(&job)), 0.);
     }
 }

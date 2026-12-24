@@ -832,7 +832,8 @@ pub struct Job {
 #[derive(Clone, Debug)]
 pub enum State {
     Waiting,
-    Running { stage: String, progress: f32, fps: f32, started: Instant },
+    /// `left`: seconds until the job ends, None: not known yet.
+    Running { stage: String, progress: f32, fps: f32, left: Option<f32>, started: Instant },
     /// `note`: what could not be kept (empty: nothing to say).
     Done { output: PathBuf, seconds: u32, note: String },
     Failed { error: String },

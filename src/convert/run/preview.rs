@@ -106,7 +106,7 @@ impl<'a> Runner<'a> {
         let (tools, job, o, ctl, tmp) = (self.tools.clone(), self.job, self.o, self.ctl, self.tmp.clone());
         std::thread::scope(|s| {
             let other = s.spawn(move || {
-                let mut report = |_: String, _: f32, _: f32| {};
+                let mut report = |_: String, _: f32, _: Speed| {};
                 let mut r = Runner { tools, job, o, ctl, report: &mut report, tmp, notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false };
                 match make_before(&mut r) {
                     // without it the other one is no use
@@ -194,7 +194,7 @@ fn preview_inner(tools: &Tools, req: &Request, kept: &Kept, before: &(dyn Fn(Bef
     let media = Media { path: req.path.clone(), matroska: false, duration: req.duration, start: 0.0, tracks: Vec::new(), attachments: 0, chapters: 0 };
     let job = Job { media, keep_chapters: false, keep_attachments: false };
     let o = Options::default();
-    let mut report = |_: String, _: f32, _: f32| {};
+    let mut report = |_: String, _: f32, _: Speed| {};
     let mut r = Runner { tools, job: &job, o: &o, ctl, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false };
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.preview(req, kept, before)));
     remove_tmp(&tmp);

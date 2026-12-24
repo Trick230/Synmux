@@ -128,7 +128,7 @@ mod tests {
 
     #[test]
     fn a_running_source_is_not_run_again() {
-        let running = State::Running { stage: String::new(), progress: 0., fps: 0., started: Instant::now() };
+        let running = State::Running { stage: String::new(), progress: 0., fps: 0., left: None, started: Instant::now() };
         assert!(runnable(&[Some(&running)]).is_empty());
     }
 
