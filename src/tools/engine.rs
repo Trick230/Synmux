@@ -1,0 +1,1535 @@
+// The filter engine: an isolated Python + VapourSynth + plugins in <tools dir>/filters, installed and updated
+// here. Every install is a new folder; the one in use is swapped only after it passed its self-test. Windows only.
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+
+use crate::convert::run::{Control, Fail};
+use crate::tools::{self, Tools};
+use crate::tools::updates::Status;
+
+const REQUIREMENTS: &[&str] = &[
+    "vapoursynth>=82",
+    "vsjetpack>=3.0.0",
+    "scipy",
+    "vapoursynth-bestsource",
+    "vapoursynth-bm3d",
+    "vapoursynth-znedi3",
+    "vapoursynth-nnedi3vk",
+    "vapoursynth-bm3dvk2>=4.0",
+    "vapoursynth-eedi3vk2",
+    "dfttest2[cpu,cufft]",
+    "vapoursynth-descale",
+    "vapoursynth-resize2",
+    "vapoursynth-edgemasks",
+    "vapoursynth-hysteresis",
+    "vapoursynth-sangnom",
+    "vapoursynth-awarp",
+    "vapoursynth-fmtconv",
+    "vapoursynth-mvutensils",
+    "vapoursynth-vivtc",
+    "vapoursynth-dmetrics",
+    "vapoursynth-bwdif",
+    "vapoursynth-deblock",
+    "vapoursynth-zsmooth",
+    "vs-placebo",
+    "vsnoise",
+    "platformdirs",
+    "vapoursynth-vszipcu",
+    // 25 renamed Deband, which vsjetpack 3.0.0 still calls
+    "vapoursynth-vszip>=24,<25",
+];
+
+const PY_MINOR: u32 = 14;
+const PIP_FILE: &str = "pip-26.3.1-py3-none-any.whl";
+const PIP_URL: &str = "https://files.pythonhosted.org/packages/81/58/267b69da183283de67d6f1567dca30b7725f556a5a96451a096e426097e4/pip-26.3.1-py3-none-any.whl";
+const PIP_SHA256: &str = "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb";
+const PYPI: &str = "https://pypi.org/simple";
+const API: &str = "https://www.python.org/api/v2/downloads";
+/// Raise it when the self-test changes: a lock that failed the old one is tried again.
+const SELFTEST_REV: u32 = 2;
+const MARKER: &str = "synmux-engine.txt";
+pub(crate) const PASSED: &str = "passed";
+const RESULT: &str = "SYNMUX-RESULT ";
+pub(crate) const DAY: u64 = 24 * 3600;
+pub(crate) const FREE_NEEDED: u64 = 3 << 30;
+const PATH_MAX: usize = 100;
+const FRAMES: usize = 8;
+const WIDTH: usize = 320;
+const HEIGHT: usize = 240;
+
+pub(crate) const MIN: Duration = Duration::from_secs(60);
+const API_TIME: Duration = MIN;
+const RESOLVE_TIME: Duration = Duration::from_secs(5 * 60);
+const INSTALL_TIME: Duration = Duration::from_secs(30 * 60);
+const TEST_TIME: Duration = Duration::from_secs(2 * 60);
+
+/// Run by python (modes names, full, gpu, vulkan; ends with one result line) and by vspipe (mode vspipe).
+const SELFTEST: &str = r#"import sys
+
+VSPIPE = __name__ == "__vapoursynth__"
+CPU = "akarin awarp bm3d bs bwdif deblock descale dfttest2_cpu dmetrics edgemasks fmtc hysteresis mvu noise resize2 sangnom std vivtc vszip znedi3 zsmooth".split()
+GPU = "placebo nnedi3vk eedi3vk2 dfttest2_cuda vszipcu bm3dvk2".split()
+MODULES = "vsdenoise vsdeband vsdehalo vsaa vsdeinterlace vsscale vsmasktools vsexprtools vsrgtools vskernels vssource".split()
+step = "start"
+
+
+def source(path):
+    from vapoursynth import core
+    import vapoursynth as vs
+    clip = core.bs.VideoSource(path, cachemode=0)
+    return clip.resize.Bicubic(format=vs.YUV420P16)
+
+
+def chain(path):
+    global step
+    import vapoursynth as vs
+    from vapoursynth import core
+    step = "bestsource"
+    clip = source(path)
+    step = "denoise (bm3d)"
+    from vsdenoise import bm3d
+    clip = bm3d(clip.resize.Point(format=vs.YUV420PS), 0.7, tr=1, planes=0, backend=bm3d.Backend.CPU)
+    clip = clip.resize.Point(format=vs.YUV420P16)
+    step = "deband"
+    from vsdeband import f3k_deband
+    clip = f3k_deband(clip, thr=64)
+    step = "dehalo"
+    from vsdehalo import fine_dehalo
+    clip = fine_dehalo(clip)
+    step = "nnedi3 (znedi3)"
+    clip = core.znedi3.nnedi3(clip, field=1, dh=True).resize.Bicubic(clip.width, clip.height)
+    return clip.resize.Point(format=vs.YUV420P10, dither_type="error_diffusion")
+
+
+def vulkan():
+    """The filters that Vulkan runs at least 1.2 times as fast as the processor, with about the same picture."""
+    import time
+    import numpy as np
+    import vapoursynth as vs
+    from vapoursynth import core
+    from vsaa import NNEDI3
+    from vsdenoise import bm3d
+    from vstools import get_y, join, split
+
+    base = core.std.BlankClip(width=1280, height=720, format=vs.YUV420P16, length=24, keep=True)
+    textured = base.akarin.Expr(["X 9 / sin Y 7 / cos * 12000 * 32768 + X N 3 * + 64 / floor Y 48 / floor + 2 % 4000 * +",
+                                 "X 30 / sin 6000 * 32768 +", "Y 25 / cos 6000 * 32768 +"])
+    frames = [textured.get_frame(i) for i in range(textured.num_frames)]
+    clip = base.std.ModifyFrame(base, lambda n, f: frames[n]).std.SetFieldBased(0)
+
+    def denoise(gpu):
+        flt = clip.resize.Point(format=vs.YUV420PS)
+        if gpu:
+            done = join([core.std.GPUDownload(bm3d(p, 0.7, tr=1, backend=bm3d.Backend.VULKAN)) for p in split(flt)])
+            done = done.std.CopyFrameProps(flt)
+        else:
+            done = bm3d(flt, 0.7, tr=1, backend=bm3d.Backend.CPU)
+        return done.resize.Point(format=vs.YUV420P16)
+
+    def antialias(gpu):
+        luma = get_y(clip)
+        return core.std.Merge(luma, NNEDI3(gpu=gpu).antialias(luma), 0.5)
+
+    def timed(c):
+        c.get_frame(0)
+        start = time.perf_counter()
+        for _ in c[1:].frames(close=True):
+            pass
+        speed = (c.num_frames - 1) / max(time.perf_counter() - start, 1e-6)
+        f = c.get_frame(c.num_frames // 2)
+        return speed, [np.asarray(f[p]).astype(np.float32) for p in range(f.format.num_planes)]
+
+    good = []
+    for name, make in (("nnedi3", antialias), ("bm3d", denoise)):
+        try:
+            cpu_speed, cpu = timed(make(False))
+            speed, got = timed(make(True))
+            # 257: one step of 8 bits
+            if speed >= 1.2 * cpu_speed and all(np.abs(a - b).mean() < 257 for a, b in zip(cpu, got)):
+                good.append(name)
+        except Exception as e:
+            print(f"{name}: {type(e).__name__}: {e}", file=sys.stderr)
+    return good
+
+
+def run(mode, path, out):
+    global step
+    step = "import vapoursynth"
+    import vapoursynth as vs
+    from vapoursynth import core
+    if mode == "gpu":
+        step = "gpu (vszipcu)"
+        from vsdenoise import bm3d
+        clip = bm3d(source(path).resize.Point(format=vs.YUV420PS), 0.7, planes=0, backend=bm3d.Backend.CUDA)
+        for i in range(clip.num_frames):
+            clip.get_frame(i)
+        return "ok"
+    if mode == "vulkan":
+        step = "vulkan"
+        return "ok vulkan=" + ",".join(vulkan())
+    step = "VapourSynth version"
+    version = vs.__version__.release_major
+    if version < 82:
+        raise RuntimeError(f"R{version} is too old")
+    step = "plugins"
+    have = {p.namespace for p in core.plugins()}
+    missing = [n for n in CPU if n not in have]
+    if missing:
+        raise RuntimeError("missing plugin: " + ", ".join(missing))
+    import importlib
+    for name in MODULES:
+        step = "import " + name
+        importlib.import_module(name)
+    if mode == "full":
+        clip = chain(path)
+        step = "render"
+        with open(out, "wb") as f:
+            clip.output(f, y4m=True)
+    return f"ok version={version} gpu_missing={','.join(n for n in GPU if n not in have)}"
+
+
+if VSPIPE:
+    path = globals()["clip"]
+    chain(path.decode() if isinstance(path, bytes) else path).set_output()
+else:
+    mode, path, out = (sys.argv[1:] + ["", ""])[:3]
+    try:
+        line = run(mode, path, out)
+    except Exception as e:
+        line = f"fail {step}: {type(e).__name__}: {' '.join(str(e).split())}"
+    print("\nSYNMUX-RESULT " + line, flush=True)
+"#;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A click: installs, and ignores a lock marked to be skipped.
+    Install,
+    /// The daily check: does nothing when it is not due.
+    Check,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    UpToDate,
+    Installed { version: String },
+    /// The newest packages are the ones that failed the self-test.
+    Skipped,
+    /// Another window is working on the engine.
+    Busy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    Cancelled,
+    Failed(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Error::Cancelled => f.write_str("Cancelled"),
+            Error::Failed(m) => f.write_str(m),
+        }
+    }
+}
+
+impl Error {
+    /// With the address that failed and a hint.
+    pub(crate) fn download(self, url: &str) -> Error {
+        match self {
+            Error::Failed(m) => Error::Failed(format!("{m}\n{url}\nBehind a proxy, set HTTPS_PROXY.")),
+            e => e,
+        }
+    }
+}
+
+impl From<String> for Error {
+    fn from(s: String) -> Error {
+        Error::Failed(s)
+    }
+}
+
+/// What a finished child said.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct Done {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// How the children are run. Only tests give their own.
+#[doc(hidden)]
+pub trait Steps {
+    fn run(&self, cmd: Command, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error>;
+
+    fn pip_sha256(&self) -> String {
+        PIP_SHA256.into()
+    }
+
+    /// The same with a file as the child's stdin.
+    fn run_input(&self, cmd: Command, input: &Path, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
+        let file = File::open(input).map_err(|e| Error::Failed(format!("Cannot read {}: {e}", input.display())))?;
+        run_child(cmd, Stdio::from(file), name, timeout, ctl)
+    }
+
+    /// Whether the exe carries a valid Authenticode signature.
+    fn signed(&self, exe: &Path) -> bool {
+        crate::tools::updates::signed(exe)
+    }
+
+    fn nvenc(&self) -> bool {
+        nvidia_driver()
+    }
+
+    /// The processor's kind: which builds can run.
+    fn cpu(&self) -> crate::tools::updates::Cpu {
+        crate::tools::updates::cpu()
+    }
+}
+
+#[doc(hidden)]
+pub struct Real;
+
+/// Kills a child and waits about 5 s for it, not holding the Control lock in between (cancel() needs it).
+fn stop(child: &mut Child, name: &str, ctl: &Control) -> Result<(), Error> {
+    let _ = child.kill();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !matches!(ctl.try_wait(child), Ok(Some(_))) {
+        if Instant::now() >= until {
+            return Err(Error::Failed(format!("{name} could not be stopped")));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    Ok(())
+}
+
+impl Steps for Real {
+    fn run(&self, cmd: Command, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
+        run_child(cmd, Stdio::null(), name, timeout, ctl)
+    }
+}
+
+fn run_child(mut cmd: Command, stdin: Stdio, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
+    quiet_errors();
+    cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = ctl.spawn(cmd, name).map_err(|e| match e {
+        Fail::Cancelled => Error::Cancelled,
+        Fail::Msg(m) => Error::Failed(m),
+    })?;
+    let out = child.stdout.take().map(drain);
+    let err = child.stderr.take().map(drain);
+    let started = Instant::now();
+    let status = loop {
+        match ctl.try_wait(&mut child) {
+            Ok(Some(s)) => break s,
+            Ok(None) => {}
+            Err(e) => {
+                stop(&mut child, name, ctl)?;
+                return Err(Error::Failed(format!("Lost {name}: {e}")));
+            }
+        }
+        if ctl.cancelled() {
+            stop(&mut child, name, ctl)?;
+            return Err(Error::Cancelled);
+        }
+        if started.elapsed() >= timeout {
+            stop(&mut child, name, ctl)?;
+            return Err(Error::Failed(format!("{name} took longer than {} s and was stopped", timeout.as_secs())));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    if ctl.cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let text = |d: Option<Drain>| d.map(Drain::finish).unwrap_or_default();
+    Ok(Done { code: status.code(), stdout: text(out), stderr: text(err) })
+}
+
+/// The last 64 KB of a pipe, read on a thread so a child never blocks on it.
+struct Drain(Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>);
+
+fn drain(mut r: impl Read + Send + 'static) -> Drain {
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let k = kept.clone();
+    let t = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n @ 1..) = r.read(&mut buf) {
+            let mut v = k.lock().unwrap_or_else(|e| e.into_inner());
+            v.extend_from_slice(&buf[..n]);
+            let over = v.len().saturating_sub(64 * 1024);
+            v.drain(..over);
+        }
+    });
+    Drain(kept, t)
+}
+
+impl Drain {
+    fn finish(self) -> String {
+        // a grandchild may still hold the pipe: do not wait for it for ever
+        let until = Instant::now() + Duration::from_secs(2);
+        while !self.1.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let v = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&v).into_owned()
+    }
+}
+
+/// A command for a process of the engine in `dir` (its cwd): nothing of the user's Python or VapourSynth reaches it.
+pub fn engine_command(dir: &Path, exe: &Path) -> Command {
+    let mut c = tools::command(exe);
+    for (name, _) in std::env::vars_os() {
+        let n = name.to_string_lossy().to_ascii_uppercase();
+        if ["PYTHON", "PIP_", "VAPOURSYNTH"].iter().any(|p| n.starts_with(p)) || n == "VIRTUAL_ENV" {
+            c.env_remove(&name);
+        }
+    }
+    c.env("PYTHONNOUSERSITE", "1");
+    c.current_dir(dir);
+    if exe.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("python")) {
+        c.args(["-X", "utf8"]);
+    }
+    c
+}
+
+// ---------- what is installed ----------
+
+/// An installed engine. While it (or a clone) lives, its folder cannot be removed.
+#[derive(Clone, Debug)]
+pub struct Engine {
+    pub dir: PathBuf,
+    pub python: PathBuf,
+    pub vspipe: PathBuf,
+    /// The VapourSynth release, e.g. "82".
+    pub version: String,
+    pub gpu: bool,
+    /// The filters Vulkan runs faster than the processor, without CUDA: "nnedi3,bm3d", any subset, or "".
+    pub vulkan: String,
+    _marker: Arc<File>,
+}
+
+impl Engine {
+    pub fn find(tools: &Tools) -> Option<Engine> {
+        let root = root(tools);
+        let (state, _) = read_state(&root).ok()?;
+        Engine::open(&root, &state.current)
+    }
+
+    fn open(root: &Path, id: &str) -> Option<Engine> {
+        if !is_id(id) {
+            return None;
+        }
+        let dir = root.join(id);
+        if !real_dir(&dir) {
+            return None;
+        }
+        let marker = hold(&dir.join(MARKER)).ok()?;
+        let passed = std::fs::read_to_string(dir.join(PASSED)).ok()?;
+        let python = python_exe(&dir);
+        if !python.is_file() {
+            return None;
+        }
+        Some(Engine {
+            vspipe: vspipe_exe(&dir),
+            python,
+            version: value(&passed, "version")?.to_string(),
+            gpu: value(&passed, "gpu") == Some("1"),
+            vulkan: value(&passed, "vulkan").unwrap_or_default().to_string(),
+            dir,
+            _marker: Arc::new(marker),
+        })
+    }
+}
+
+fn root(tools: &Tools) -> PathBuf {
+    let d = tools.dir();
+    std::path::absolute(&d).unwrap_or(d).join("filters")
+}
+
+fn python_exe(dir: &Path) -> PathBuf {
+    dir.join("py").join("python.exe")
+}
+
+fn vspipe_exe(dir: &Path) -> PathBuf {
+    dir.join("py").join("Lib").join("site-packages").join("vapoursynth").join("vspipe.exe")
+}
+
+/// The id of an install, yyyymmdd-hhmmss (UTC).
+pub(crate) fn is_id(s: &str) -> bool {
+    s.len() == 15 && s.bytes().enumerate().all(|(i, b)| if i == 8 { b == b'-' } else { b.is_ascii_digit() })
+}
+
+pub(crate) fn id_of(t: u64) -> String {
+    // days to civil date (Howard Hinnant's algorithm)
+    let z = (t / DAY) as i64 + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let s = t % DAY;
+    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
+#[doc(hidden)]
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// A directory that is not a link or a junction.
+pub(crate) fn real_dir(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink() && !reparse(&m))
+}
+
+pub(crate) fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).map(str::trim)
+}
+
+// ---------- state.txt ----------
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct State {
+    current: String,
+    checked: u64,
+    skip: String,
+    retry_after: u64,
+    /// The newest engine the last completed check saw is skipped or was left.
+    skipped: bool,
+}
+
+impl State {
+    fn parse(text: &str) -> State {
+        let s = |k| value(text, k).unwrap_or_default().to_string();
+        let id = |k| Some(s(k)).filter(|v| is_id(v)).unwrap_or_default();
+        let n = |k| s(k).parse().unwrap_or(0);
+        let skip = s("skip");
+        // missing in an older state
+        let skipped = value(text, "skipped").map_or(!skip.is_empty(), |v| v == "1");
+        State { current: id("current"), checked: n("checked"), skip, retry_after: n("retry_after"), skipped }
+    }
+
+    fn text(&self) -> String {
+        format!(
+            "current={}\nchecked={}\nskip={}\nretry_after={}\nskipped={}\n",
+            self.current, self.checked, self.skip, self.retry_after, u8::from(self.skipped)
+        )
+    }
+}
+
+fn has_passed(root: &Path, id: &str) -> bool {
+    is_id(id) && real_dir(&root.join(id)) && root.join(id).join(PASSED).is_file()
+}
+
+/// The state, and whether `current` had to be found again from the folders (missing or damaged file).
+fn read_state(root: &Path) -> std::io::Result<(State, bool)> {
+    let text = match std::fs::read(root.join("state.txt")) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut s = State::parse(&text);
+    if has_passed(root, &s.current) {
+        return Ok((s, false));
+    }
+    s.current = newest_passed(root)?.unwrap_or_default();
+    let recovered = !s.current.is_empty();
+    Ok((s, recovered))
+}
+
+fn newest_passed(root: &Path) -> std::io::Result<Option<String>> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(entries.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| has_passed(root, n)).max())
+}
+
+pub(crate) fn write_synced(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut f = File::create(path)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()
+}
+
+fn write_state(root: &Path, s: &State) -> Result<(), Error> {
+    save_state(root, &s.text()).map_err(|e| Error::Failed(format!("Cannot save the engine state: {e}")))
+}
+
+/// Replaces state.txt in `root` with `text`, whole or not at all.
+pub(crate) fn save_state(root: &Path, text: &str) -> std::io::Result<()> {
+    let tmp = root.join("state.txt.tmp");
+    write_synced(&tmp, text).and_then(|()| {
+        // a reader may have the old file open for a moment
+        let mut tries = 0;
+        loop {
+            match std::fs::rename(&tmp, root.join("state.txt")) {
+                Err(_) if tries < 20 => std::thread::sleep(Duration::from_millis(50)),
+                r => break r,
+            }
+            tries += 1;
+        }
+    })
+}
+
+fn due(s: &State, now: u64) -> bool {
+    now.abs_diff(s.checked) > DAY && now >= s.retry_after
+}
+
+/// Whether an engine is installed and its daily check is due.
+pub fn check_due(tools: &Tools) -> bool {
+    let root = root(tools);
+    // its plugins need AVX2
+    crate::tools::updates::cpu() == crate::tools::updates::Cpu::Avx2
+        && Engine::find(tools).is_some()
+        && read_state(&root).is_ok_and(|(s, _)| due(&s, now()))
+}
+
+// ---------- deleting ----------
+
+/// Renames to <name>.del first, so a folder in use is left whole.
+pub(crate) fn delete_dir(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else { return false };
+    if name.ends_with(".del") {
+        return std::fs::remove_dir_all(path).is_ok();
+    }
+    let del = path.with_file_name(format!("{name}.del"));
+    std::fs::rename(path, &del).is_ok() && std::fs::remove_dir_all(&del).is_ok()
+}
+
+fn leftovers(root: &Path, s: &State, recovered: bool) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
+    let mut out: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let path = e.path();
+            if !real_dir(&path) {
+                return None;
+            }
+            if let Some(id) = name.strip_suffix(".del") {
+                return is_id(id).then_some(path);
+            }
+            let ours = is_id(&name) && path.join(MARKER).is_file() && name != s.current;
+            (ours && !(recovered && has_passed(root, &name))).then_some(path)
+        })
+        .collect();
+    // old .del folders first: they would block the rename
+    out.sort_by_key(|p| p.extension().is_none_or(|e| e != "del"));
+    out
+}
+
+/// The folder of an operation: removed on drop unless it became an engine.
+pub(crate) struct NewDir(pub(crate) PathBuf, pub(crate) bool);
+
+impl Drop for NewDir {
+    fn drop(&mut self) {
+        if self.1 {
+            return;
+        }
+        // children just killed let go of their files a moment later
+        for _ in 0..20 {
+            if delete_dir(&self.0) || !self.0.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+pub(crate) fn new_dir(root: &Path, marker: &str, noun: &str) -> Result<NewDir, Error> {
+    let failed = |e: std::io::Error| Error::Failed(format!("Cannot create the {noun} folder: {e}"));
+    let mut t = now();
+    loop {
+        let dir = root.join(id_of(t));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                // the marker is the first file: it is what allows a later clean up
+                write_synced(&dir.join(marker), "").map_err(failed)?;
+                let guard = NewDir(dir, false);
+                std::fs::create_dir(guard.0.join("tmp")).map_err(failed)?;
+                return Ok(guard);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => t += 1,
+            Err(e) => return Err(failed(e)),
+        }
+    }
+}
+
+/// The lock held for a whole operation; None when another one has it.
+pub(crate) fn busy(root: &Path) -> Result<Option<File>, Error> {
+    let failed = |e: std::io::Error| Error::Failed(format!("Cannot write in {}: {e}", root.display()));
+    std::fs::create_dir_all(root).map_err(failed)?;
+    let f = OpenOptions::new().create(true).write(true).truncate(false).open(root.join("busy")).map_err(failed)?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(failed(e)),
+    }
+}
+
+// ---------- what python.org and pip say ----------
+
+pub(crate) fn hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The 3.14.N releases of the API list as (N, release id), highest N first.
+fn python_releases(json: &str) -> Result<Vec<(u32, u64)>, String> {
+    let v: Value = serde_json::from_str(json).map_err(|e| format!("Unexpected answer from python.org: {e}"))?;
+    let list = v.as_array().ok_or("Unexpected answer from python.org")?;
+    let prefix = format!("Python 3.{PY_MINOR}.");
+    let mut out: Vec<(u32, u64)> = list
+        .iter()
+        .filter_map(|r| {
+            let n = r["name"].as_str()?.strip_prefix(&prefix)?.parse().ok()?;
+            let id = r["resource_uri"].as_str()?.trim_end_matches('/').rsplit('/').next()?.parse().ok()?;
+            Some((n, id))
+        })
+        .collect();
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(out)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Python {
+    version: String,
+    sha256: String,
+}
+
+impl Python {
+    fn url(&self) -> String {
+        format!("https://www.python.org/ftp/python/{0}/python-{0}-embed-amd64.zip", self.version)
+    }
+}
+
+/// The embeddable zip among the files of release 3.14.`n`.
+fn python_file(json: &str, n: u32) -> Option<Python> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let p = Python { version: format!("3.{PY_MINOR}.{n}"), sha256: String::new() };
+    let url = p.url();
+    let sha = v.as_array()?.iter().find(|f| f["url"].as_str() == Some(&url))?["sha256_sum"].as_str()?;
+    hex64(sha).then(|| Python { sha256: sha.to_ascii_lowercase(), ..p })
+}
+
+/// A package name as PyPI compares it.
+fn normal(name: &str) -> String {
+    let parts: Vec<&str> = name.split(['-', '_', '.']).filter(|p| !p.is_empty()).collect();
+    parts.join("-").to_ascii_lowercase()
+}
+
+/// lock.txt from pip's report, after checking every entry of it.
+fn lock_from_report(json: &str) -> Result<String, String> {
+    let v: Value = serde_json::from_str(json).map_err(|e| format!("Unreadable pip report: {e}"))?;
+    let list = v["install"].as_array().filter(|l| !l.is_empty()).ok_or("pip's report lists no packages")?;
+    let mut lines = Vec::new();
+    let mut names = Vec::new();
+    for item in list {
+        let name = item["metadata"]["name"].as_str().map(normal).unwrap_or_default();
+        let version = item["metadata"]["version"].as_str().unwrap_or_default();
+        let plain = |s: &str, extra: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c));
+        if !plain(&name, "-") || !plain(version, ".+!_-") {
+            return Err(format!("Bad package in pip's report: {name:?} {version:?}"));
+        }
+        let info = &item["download_info"];
+        let url = info["url"].as_str().unwrap_or_default();
+        let file = url.split(['#', '?']).next().unwrap_or_default();
+        if !url.starts_with("https://files.pythonhosted.org/") || !file.ends_with(".whl") {
+            return Err(format!("{name}: not a wheel from PyPI: {url}"));
+        }
+        if item["is_direct"].as_bool() != Some(false) {
+            return Err(format!("{name}: a direct reference is not accepted"));
+        }
+        let sha = info["archive_info"]["hashes"]["sha256"].as_str().filter(|s| hex64(s)).ok_or_else(|| format!("{name}: no sha256"))?;
+        lines.push(format!("{name}=={version} --hash=sha256:{}\n", sha.to_ascii_lowercase()));
+        names.push(name);
+    }
+    for wanted in REQUIREMENTS {
+        let wanted = normal(wanted.split(['[', '>', '=', '<']).next().unwrap_or_default());
+        if !names.contains(&wanted) {
+            return Err(format!("pip's report lacks {wanted}"));
+        }
+    }
+    lines.sort();
+    Ok(lines.concat())
+}
+
+fn digest(lock: &str, python: &str) -> String {
+    sha256_hex(format!("{lock}python={python}\nselftest={SELFTEST_REV}\n").as_bytes())
+}
+
+/// The last result line: Ok(rest) for "ok", Err(detail) for "fail"; None when the script did not get that far.
+fn result_line(stdout: &str) -> Option<Result<String, String>> {
+    let line = stdout.lines().rev().find_map(|l| l.strip_prefix(RESULT))?.trim();
+    if let Some(rest) = line.strip_prefix("ok") {
+        return Some(Ok(rest.trim().to_string()));
+    }
+    Some(Err(line.strip_prefix("fail ")?.to_string()))
+}
+
+/// Frame count and size of a 4:2:0 10-bit y4m.
+fn check_y4m(path: &Path) -> Result<(), String> {
+    let data = std::fs::read(path).map_err(|e| format!("no output: {e}"))?;
+    let head = data.iter().position(|&b| b == b'\n').ok_or("the output is empty")?;
+    let words = String::from_utf8_lossy(&data[..head]).into_owned();
+    let has = |w: String| words.split(' ').any(|x| x == w);
+    if !words.starts_with("YUV4MPEG2") || !has(format!("W{WIDTH}")) || !has(format!("H{HEIGHT}")) {
+        return Err(format!("wrong output: {words}"));
+    }
+    let frame = WIDTH * HEIGHT * 3;
+    let mut rest = &data[head + 1..];
+    let mut count = 0;
+    while let Some(r) = rest.strip_prefix(b"FRAME\n").filter(|r| r.len() >= frame) {
+        rest = &r[frame..];
+        count += 1;
+    }
+    if count != FRAMES || !rest.is_empty() {
+        return Err(format!("wrong output: {count} frames of {FRAMES}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn tail(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(12)..].join("\n")
+}
+
+fn missing_runtime(system: &Path) -> bool {
+    ["msvcp140.dll", "vcruntime140_1.dll"].iter().any(|d| !system.join(d).is_file())
+}
+
+// ---------- an operation ----------
+
+enum Verdict {
+    /// The self-test ran and reported it: this lock is not tried again.
+    Reported(String),
+    Other(Error),
+}
+
+impl From<Error> for Verdict {
+    fn from(e: Error) -> Verdict {
+        Verdict::Other(e)
+    }
+}
+
+/// curl saving to `to`, run in `dir`; the URL is the last argument, added by the caller.
+pub(crate) fn curl(dir: &Path, to: &Path, timeout: Duration) -> Command {
+    let mut c = tools::command(&system_dir().join("curl.exe"));
+    c.current_dir(dir);
+    c.args(["-q", "--fail", "--location", "--silent", "--show-error", "--proto", "=https", "--proto-redir", "=https"]);
+    c.args(["--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "60", "--max-time"]);
+    c.arg(timeout.as_secs().to_string()).arg("-o").arg(to);
+    c
+}
+
+struct Op<'a> {
+    steps: &'a dyn Steps,
+    tools: Tools,
+    root: PathBuf,
+    ctl: &'a Control,
+    progress: &'a mut dyn FnMut(String, f32),
+    /// the folder of this operation, and its tmp
+    dir: PathBuf,
+    tmp: PathBuf,
+}
+
+impl Op<'_> {
+    fn stage(&mut self, name: &str, fraction: f32) -> Result<(), Error> {
+        if self.ctl.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        (self.progress)(name.to_string(), fraction);
+        Ok(())
+    }
+
+    fn run(&self, mut cmd: Command, name: &str, timeout: Duration) -> Result<Done, Error> {
+        cmd.env("TEMP", &self.tmp).env("TMP", &self.tmp);
+        self.steps.run(cmd, name, timeout, self.ctl)
+    }
+
+    fn ok(&self, cmd: Command, name: &str, timeout: Duration) -> Result<Done, Error> {
+        let done = self.run(cmd, name, timeout)?;
+        if done.code != Some(0) {
+            return Err(Error::Failed(format!("{name} failed: {}", tail(&done.stderr))));
+        }
+        Ok(done)
+    }
+
+    fn download(&self, url: &str, to: &Path, timeout: Duration) -> Result<(), Error> {
+        let mut c = curl(&self.tmp, to, timeout);
+        c.arg(url);
+        self.ok(c, "Download", timeout).map(drop).map_err(|e| e.download(url))
+    }
+
+    fn read(&self, url: &str, name: &str) -> Result<String, Error> {
+        let to = self.tmp.join(name);
+        self.download(url, &to, API_TIME)?;
+        std::fs::read_to_string(&to).map_err(|e| Error::Failed(format!("Cannot read the answer of {url}: {e}")))
+    }
+
+    /// The pip wheel, its hash checked.
+    fn pip(&self) -> Result<PathBuf, Error> {
+        let path = self.root.join(PIP_FILE);
+        let sha = self.steps.pip_sha256();
+        let good = |p: &Path| std::fs::read(p).is_ok_and(|b| sha256_hex(&b) == sha);
+        if good(&path) {
+            return Ok(path);
+        }
+        let new = self.tmp.join(PIP_FILE);
+        self.download(PIP_URL, &new, INSTALL_TIME)?;
+        if !good(&new) {
+            return Err(Error::Failed("pip: the download does not match its sha256".into()));
+        }
+        std::fs::rename(&new, &path).map_err(|e| Error::Failed(format!("Cannot keep pip: {e}")))?;
+        Ok(path)
+    }
+
+    fn python_cmd(&self, engine: &Path) -> Command {
+        let mut c = engine_command(engine, &python_exe(engine));
+        c.current_dir(&self.dir).arg("-B");
+        c
+    }
+
+    fn pip_cmd(&self, engine: &Path) -> Result<Command, Error> {
+        let pip = self.pip()?;
+        let mut c = self.python_cmd(engine);
+        c.arg(pip.join("pip")).args(["--isolated", "--no-input", "--disable-pip-version-check", "--no-cache-dir", "install"]);
+        c.args(["--only-binary", ":all:", "--index-url", PYPI]);
+        c.env("PIP_CONFIG_FILE", "nul");
+        Ok(c)
+    }
+
+    fn starts(&self, engine: &Path) -> Result<bool, Error> {
+        let mut c = self.python_cmd(engine);
+        c.args(["-c", "pass"]);
+        let started = Instant::now();
+        match self.run(c, "Python", MIN) {
+            Ok(d) => Ok(d.code == Some(0)),
+            Err(Error::Cancelled) => Err(Error::Cancelled),
+            // too slow is not broken: a good engine must not be replaced for it
+            Err(e) if started.elapsed() >= MIN => Err(e),
+            Err(_) => Ok(false),
+        }
+    }
+
+    fn newest_python(&self, current: Option<&Python>) -> Result<Python, Error> {
+        let list = self.read(&format!("{API}/release/?is_published=true&pre_release=false&version=3"), "releases.json")?;
+        for (n, id) in python_releases(&list)?.into_iter().take(5) {
+            let files = self.read(&format!("{API}/release_file/?release={id}"), "files.json")?;
+            if let Some(p) = python_file(&files, n) {
+                return Ok(p);
+            }
+        }
+        current.cloned().ok_or_else(|| Error::Failed(format!("python.org lists no usable Python 3.{PY_MINOR}")))
+    }
+
+    /// Downloads and unpacks Python into the new folder.
+    fn unpack_python(&self, python: &Python) -> Result<(), Error> {
+        let failed = |e: std::io::Error| Error::Failed(format!("Cannot set up Python: {e}"));
+        let zip = self.tmp.join("py.zip");
+        self.download(&python.url(), &zip, INSTALL_TIME)?;
+        if sha256_hex(&std::fs::read(&zip).map_err(failed)?) != python.sha256 {
+            return Err(Error::Failed("Python: the download does not match its sha256".into()));
+        }
+        let py = self.dir.join("py");
+        std::fs::create_dir_all(&py).map_err(failed)?;
+        let mut c = tools::command(&system_dir().join("tar.exe"));
+        c.current_dir(&py).args(["-xf", "..\\tmp\\py.zip"]);
+        self.ok(c, "Unpacking Python", INSTALL_TIME)?;
+        let pth = format!("python3{PY_MINOR}.zip\r\n.\r\nLib/site-packages\r\nimport site\r\n");
+        std::fs::write(py.join(format!("python3{PY_MINOR}._pth")), pth).map_err(failed)
+    }
+
+    fn script(&self) -> Result<PathBuf, Error> {
+        let path = self.dir.join("selftest.vpy");
+        std::fs::write(&path, SELFTEST).map_err(|e| Error::Failed(format!("Cannot write the self-test: {e}")))?;
+        Ok(path)
+    }
+
+    fn resolve(&mut self, engine: &Path) -> Result<String, Error> {
+        self.stage("Resolving packages", 0.15)?;
+        let report = self.tmp.join("report.json");
+        let mut c = self.pip_cmd(engine)?;
+        c.args(["--dry-run", "--ignore-installed", "--uploaded-prior-to", "P3D", "--report"]).arg(&report).args(REQUIREMENTS);
+        self.ok(c, "Resolving packages", RESOLVE_TIME).map_err(|e| match e {
+            Error::Failed(m) => Error::Failed(format!("{m}\nBehind a proxy, set HTTPS_PROXY.")),
+            e => e,
+        })?;
+        let json = std::fs::read_to_string(&report).map_err(|e| Error::Failed(format!("No pip report: {e}")))?;
+        Ok(lock_from_report(&json)?)
+    }
+
+    /// Installs the lock into the new folder and tests it. Returns the version and the lines of `passed`.
+    fn install(&mut self, lock: &str) -> Result<(String, String), Verdict> {
+        let failed = |e: std::io::Error| Error::Failed(format!("Cannot write the engine: {e}"));
+        std::fs::write(self.dir.join("lock.txt"), lock).map_err(failed)?;
+        self.stage("Installing packages", 0.25)?;
+        let dir = self.dir.clone();
+        let mut c = self.pip_cmd(&dir)?;
+        c.args(["--require-hashes", "--no-deps", "--no-compile", "-r", "lock.txt"]);
+        self.ok(c, "Installing packages", INSTALL_TIME)?;
+        delete_pdb(&dir.join("py"));
+
+        self.stage("Testing the engine", 0.85)?;
+        let script = self.script()?;
+        let clip = self.tmp.join("clip.mkv");
+        let mut c = tools::command(&self.tools.ffmpeg);
+        c.current_dir(&self.tmp).args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i"]);
+        c.arg(format!("testsrc2=size={WIDTH}x{HEIGHT}:rate=24"));
+        c.args(["-frames:v", &FRAMES.to_string(), "-pix_fmt", "yuv420p", "-c:v", "ffv1"]).arg(&clip);
+        self.ok(c, "Making the test clip (ffmpeg)", TEST_TIME)?;
+
+        let out = self.tmp.join("python.y4m");
+        let mut c = self.python_cmd(&dir);
+        c.arg(&script).arg("full").arg(&clip).arg(&out);
+        let done = self.run(c, "Self-test", TEST_TIME)?;
+        let rest = match result_line(&done.stdout) {
+            Some(Err(why)) => return Err(Verdict::Reported(why)),
+            Some(Ok(rest)) if done.code == Some(0) => rest,
+            _ => return Err(Error::Failed(format!("The self-test crashed: {}", tail(&done.stderr))).into()),
+        };
+        check_y4m(&out).map_err(|e| Verdict::Reported(format!("render: {e}")))?;
+
+        let out = self.tmp.join("vspipe.y4m");
+        let mut c = engine_command(&dir, &vspipe_exe(&dir));
+        let mut arg = std::ffi::OsString::from("clip=");
+        arg.push(&clip);
+        c.args(["-c", "y4m", "-a"]).arg(arg).arg(&script).arg(&out);
+        let done = self.run(c, "vspipe", TEST_TIME)?;
+        match done.code {
+            Some(0) => check_y4m(&out).map_err(|e| Verdict::Reported(format!("vspipe: {e}")))?,
+            // its own error exit; anything else is a crash
+            Some(1) => return Err(Verdict::Reported(format!("vspipe: {}", tail(&done.stderr)))),
+            _ => return Err(Error::Failed(format!("vspipe crashed: {}", tail(&done.stderr))).into()),
+        }
+
+        self.stage("Testing the GPU", 0.95)?;
+        let mut c = self.python_cmd(&dir);
+        c.arg(&script).arg("gpu").arg(&clip);
+        let gpu = match self.run(c, "GPU test", TEST_TIME) {
+            Ok(d) => d.code == Some(0) && matches!(result_line(&d.stdout), Some(Ok(_))),
+            Err(Error::Cancelled) => return Err(Error::Cancelled.into()),
+            Err(_) => false,
+        };
+        let mut vulkan = String::new();
+        if !gpu {
+            let mut c = self.python_cmd(&dir);
+            c.arg(&script).arg("vulkan");
+            match self.run(c, "Vulkan test", TEST_TIME) {
+                Ok(d) if d.code == Some(0) => {
+                    if let Some(Ok(said)) = result_line(&d.stdout) {
+                        vulkan = value(&said, "vulkan").unwrap_or_default().to_string();
+                    }
+                }
+                Err(Error::Cancelled) => return Err(Error::Cancelled.into()),
+                _ => {}
+            }
+        }
+        let version = value(&rest.replace(' ', "\n"), "version").unwrap_or_default().to_string();
+        let gpu_missing = value(&rest.replace(' ', "\n"), "gpu_missing").unwrap_or_default().to_string();
+        let passed = format!("version={version}\ngpu={}\ngpu_missing={gpu_missing}\nvulkan={vulkan}\n", u8::from(gpu));
+        Ok((version, passed))
+    }
+
+    /// The namespace part of the self-test on an installed engine.
+    fn healthy(&self, engine: &Path) -> Result<bool, Error> {
+        let script = self.script()?;
+        let mut c = self.python_cmd(engine);
+        c.arg(script).arg("names");
+        // a timeout or a spawn failure says nothing about the engine
+        let d = self.run(c, "Checking the engine", TEST_TIME)?;
+        Ok(d.code == Some(0) && matches!(result_line(&d.stdout), Some(Ok(_))))
+    }
+
+    fn update(&mut self, kind: Kind) -> Result<Outcome, Error> {
+        let (mut state, recovered) = read_state(&self.root).map_err(|e| Error::Failed(format!("Cannot read the engine state: {e}")))?;
+        let current = Engine::open(&self.root, &state.current);
+        if kind == Kind::Check {
+            if current.is_none() {
+                return Err(Error::Failed("The filter engine is not installed".into()));
+            }
+            if !due(&state, now()) {
+                return Ok(Outcome::UpToDate);
+            }
+        }
+        for old in leftovers(&self.root, &state, recovered || current.is_none()) {
+            delete_dir(&old);
+        }
+
+        if !self.tools.ffmpeg.is_file() {
+            return Err(Error::Failed("ffmpeg not found: it is needed to test the engine".into()));
+        }
+        let tools_dir = self.tools.dir();
+        if tools_dir.to_string_lossy().chars().count() > PATH_MAX {
+            return Err(Error::Failed(format!("The tools folder path is longer than {PATH_MAX} characters: {}", tools_dir.display())));
+        }
+        if free_space(&self.root).is_some_and(|n| n < FREE_NEEDED) {
+            return Err(Error::Failed("The filter engine needs 3 GB of free disk space".into()));
+        }
+        if missing_runtime(&system_dir()) {
+            return Err(Error::Failed("The Microsoft Visual C++ x64 runtime is needed: install it and try again".into()));
+        }
+
+        let mut new = new_dir(&self.root, MARKER, "engine")?;
+        self.dir = new.0.clone();
+        self.tmp = new.0.join("tmp");
+
+        let installed = current.as_ref().and_then(|e| {
+            let m = std::fs::read_to_string(e.dir.join(MARKER)).ok()?;
+            Some(Python { version: value(&m, "python")?.to_string(), sha256: value(&m, "python_sha256")?.to_string() })
+        });
+        self.stage("Looking for Python", 0.02)?;
+        self.pip()?;
+        let python = self.newest_python(installed.as_ref())?;
+        let marker = format!("python={}\npython_sha256={}\n", python.version, python.sha256);
+        write_synced(&self.dir.join(MARKER), &marker).map_err(|e| Error::Failed(format!("Cannot write the engine: {e}")))?;
+
+        let broken = match &current {
+            Some(e) => !self.starts(&e.dir)?,
+            None => false,
+        };
+        let reuse = match &current {
+            Some(e) if !broken && installed.as_ref().is_some_and(|p| p.version == python.version) => Some(e.dir.clone()),
+            _ => None,
+        };
+        let resolver = match &reuse {
+            Some(d) => d.clone(),
+            None => {
+                self.stage("Downloading Python", 0.05)?;
+                self.unpack_python(&python)?;
+                self.dir.clone()
+            }
+        };
+        let lock = self.resolve(&resolver)?;
+        let digest = digest(&lock, &python.version);
+
+        if let (Some(e), Some(p)) = (&current, &installed) {
+            let same = p.version == python.version && std::fs::read_to_string(e.dir.join("lock.txt")).is_ok_and(|t| t == lock);
+            if same && !broken {
+                if self.healthy(&e.dir)? {
+                    state.checked = now();
+                    state.skipped = false;
+                    write_state(&self.root, &state)?;
+                    return Ok(Outcome::UpToDate);
+                }
+            }
+        }
+        if kind == Kind::Check && digest == state.skip {
+            state.checked = now();
+            state.skipped = true;
+            write_state(&self.root, &state)?;
+            return Ok(Outcome::Skipped);
+        }
+
+        let done = (|| {
+            if reuse.is_some() {
+                self.stage("Downloading Python", 0.2)?;
+                self.unpack_python(&python)?;
+            }
+            self.install(&lock)
+        })();
+        let (version, passed) = match done {
+            Ok(v) => v,
+            Err(Verdict::Other(Error::Cancelled)) => return Err(Error::Cancelled),
+            Err(e) => {
+                state.retry_after = now() + 7 * DAY;
+                state.skipped = true;
+                let why = match e {
+                    Verdict::Reported(why) => {
+                        state.skip = digest;
+                        format!("The new engine failed its self-test at {why}")
+                    }
+                    Verdict::Other(e) => e.to_string(),
+                };
+                write_state(&self.root, &state)?;
+                return Err(Error::Failed(why));
+            }
+        };
+
+        self.stage("Finishing", 0.99)?;
+        let failed = |e: std::io::Error| Error::Failed(format!("Cannot finish the engine: {e}"));
+        let before = state.clone();
+        let finished = (|| {
+            // a scanner may hold a new file for a moment
+            let mut tries = 0;
+            while let Err(e) = std::fs::remove_dir_all(&self.tmp) {
+                if tries == 20 {
+                    return Err(failed(e));
+                }
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            write_synced(&self.dir.join(PASSED), &passed).map_err(failed)?;
+            state.current = self.dir.file_name().and_then(OsStr::to_str).unwrap_or_default().to_string();
+            state.checked = now();
+            state.retry_after = 0;
+            state.skipped = false;
+            if state.skip == digest {
+                state.skip.clear();
+            }
+            write_state(&self.root, &state)
+        })();
+        if let Err(e) = finished {
+            // the first error is the one to report
+            let _ = write_state(&self.root, &State { retry_after: now() + 7 * DAY, skipped: true, ..before });
+            return Err(e);
+        }
+        new.1 = true;
+        (self.progress)("Done".to_string(), 1.0);
+        Ok(Outcome::Installed { version })
+    }
+}
+
+fn delete_pdb(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let p = e.path();
+        if real_dir(&p) {
+            delete_pdb(&p);
+        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("pdb")) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+const NOT_AVAILABLE: &str = "The filter engine is not available on this system";
+
+/// Installs or updates the engine. `progress` gets the stage and a fraction 0..1. A cancelled `control`
+/// stays cancelled: give each call a new one.
+pub fn update(tools: &Tools, kind: Kind, control: &Control, progress: &mut dyn FnMut(String, f32)) -> Result<Outcome, Error> {
+    update_with(&Real, tools, kind, control, progress)
+}
+
+#[doc(hidden)]
+pub fn update_with(
+    steps: &dyn Steps,
+    tools: &Tools,
+    kind: Kind,
+    control: &Control,
+    progress: &mut dyn FnMut(String, f32),
+) -> Result<Outcome, Error> {
+    if !cfg!(windows) {
+        return Err(Error::Failed(NOT_AVAILABLE.into()));
+    }
+    let root = root(tools);
+    let Some(_lock) = busy(&root)? else { return Ok(Outcome::Busy) };
+    let mut op = Op { steps, tools: tools.absolute(), root, ctl: control, progress, dir: PathBuf::new(), tmp: PathBuf::new() };
+    op.update(kind)
+}
+
+/// What the last completed check said, and when (0: never). Reads the state only.
+pub fn status(tools: &Tools) -> (Status, u64) {
+    match read_state(&root(tools)) {
+        Ok((s, false)) if s.checked > 0 => {
+            let status = if s.skipped { Status::Skipped(String::new()) } else { Status::Current };
+            (status, s.checked)
+        }
+        _ => (Status::Unknown, 0),
+    }
+}
+
+// ---------- Win32 ----------
+
+/// Lowercase hex.
+#[doc(hidden)]
+#[cfg(windows)]
+pub fn sha256_hex(data: &[u8]) -> String {
+    use windows_sys::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
+    let mut out = [0u8; 32];
+    // SAFETY: the pseudo handle of SHA-256, and buffers with their own lengths.
+    let status = unsafe {
+        BCryptHash(BCRYPT_SHA256_ALG_HANDLE, std::ptr::null(), 0, data.as_ptr(), data.len() as u32, out.as_mut_ptr(), 32)
+    };
+    // an empty string matches no hash
+    if status != 0 || data.len() > u32::MAX as usize {
+        return String::new();
+    }
+    out.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(not(windows))]
+pub fn sha256_hex(_: &[u8]) -> String {
+    String::new()
+}
+
+/// No error boxes from a child that lacks a DLL or crashes: children inherit the mode.
+#[cfg(windows)]
+fn quiet_errors() {
+    use windows_sys::Win32::System::Diagnostics::Debug::{GetErrorMode, SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX};
+    // SAFETY: plain calls on the process's error mode.
+    unsafe {
+        SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    }
+}
+
+#[cfg(not(windows))]
+fn quiet_errors() {}
+
+/// Whether the NVIDIA driver's encoder library is there.
+pub fn nvidia_driver() -> bool {
+    system_dir().join("nvEncodeAPI64.dll").is_file()
+}
+
+#[cfg(windows)]
+pub fn system_dir() -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    let mut buf = [0u16; 260];
+    // SAFETY: the buffer and its length.
+    let n = unsafe { windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    match buf.get(..n as usize) {
+        Some(s) if !s.is_empty() => std::ffi::OsString::from_wide(s).into(),
+        _ => PathBuf::from(r"C:\Windows\System32"),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn system_dir() -> PathBuf {
+    PathBuf::new()
+}
+
+#[cfg(windows)]
+pub(crate) fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0u64;
+    // SAFETY: a NUL terminated path and one out value; the others are optional.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn free_space(_: &Path) -> Option<u64> {
+    None
+}
+
+/// Opens a file so that it, and the folders above it, cannot be renamed or removed.
+#[cfg(windows)]
+pub(crate) fn hold(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    OpenOptions::new().read(true).share_mode(1).open(path) // FILE_SHARE_READ only
+}
+
+#[cfg(not(windows))]
+pub(crate) fn hold(path: &Path) -> std::io::Result<File> {
+    File::open(path)
+}
+
+#[cfg(windows)]
+pub(crate) fn reparse(m: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    m.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+}
+
+#[cfg(not(windows))]
+pub(crate) fn reparse(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("build").join("test").join(format!("engine-unit-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn folder(root: &Path, id: &str, files: &[&str]) {
+        std::fs::create_dir_all(root.join(id)).unwrap();
+        for f in files {
+            std::fs::write(root.join(id).join(f), "x").unwrap();
+        }
+    }
+
+    const A: &str = "20260101-000000";
+    const B: &str = "20260102-000000";
+    const C: &str = "20260103-000000";
+
+    #[test]
+    fn python_is_the_numerically_highest_with_the_exact_zip() {
+        let list = r#"[{"name":"Python 3.14.9","resource_uri":"https://x/release/9/"},{"name":"Python 3.14.10","resource_uri":"https://x/release/10/"},
+            {"name":"Python 3.13.12","resource_uri":"https://x/release/1/"},{"name":"Python 3.14.0rc1","resource_uri":"https://x/release/2/"}]"#;
+        assert_eq!(python_releases(list).unwrap(), [(10, 10), (9, 9)]);
+        let sha = "a".repeat(64);
+        let url = "https://www.python.org/ftp/python/3.14.10/python-3.14.10-embed-amd64.zip";
+        let file = |url: &str, sha: &str| format!(r#"[{{"url":"{url}","sha256_sum":"{sha}"}}]"#);
+        assert_eq!(python_file(&file(url, &sha), 10).unwrap().url(), url);
+        assert_eq!(python_file(&file(url, ""), 10), None);
+        assert_eq!(python_file(&file(&url.replace("www.python.org", "evil.test"), &sha), 10), None);
+        assert_eq!(python_file(&file(&format!("{url}?x"), &sha), 10), None);
+    }
+
+    fn report(change: impl Fn(&mut Vec<Value>)) -> Result<String, String> {
+        let mut items: Vec<Value> = REQUIREMENTS
+            .iter()
+            .rev()
+            .map(|r| {
+                // PyPI's own spelling may differ from ours
+                let name = r.split(['[', '>']).next().unwrap().replace('-', "_").to_uppercase();
+                serde_json::json!({"download_info": {"url": "https://files.pythonhosted.org/p/a-1-py3-none-any.whl",
+                    "archive_info": {"hashes": {"sha256": "b".repeat(64)}}}, "is_direct": false, "metadata": {"name": name, "version": "1.0"}})
+            })
+            .collect();
+        change(&mut items);
+        lock_from_report(&serde_json::json!({ "install": items }).to_string())
+    }
+
+    #[test]
+    fn lock_is_made_only_from_a_complete_and_clean_report() {
+        let lock = report(|_| {}).unwrap();
+        assert_eq!(lock.lines().count(), REQUIREMENTS.len());
+        assert!(lock.starts_with(&format!("dfttest2==1.0 --hash=sha256:{}\n", "b".repeat(64))), "{lock}");
+        assert!(report(|i| i.clear()).is_err());
+        assert!(report(|i| drop(i.pop())).unwrap_err().contains("lacks vapoursynth"));
+        let url = |u: &'static str| move |i: &mut Vec<Value>| i[0]["download_info"]["url"] = u.into();
+        assert!(report(url("https://files.pythonhosted.org/p/a-1.tar.gz")).is_err());
+        assert!(report(url("https://evil.test/a-1-py3-none-any.whl")).is_err());
+        assert!(report(url("http://files.pythonhosted.org/p/a-1-py3-none-any.whl")).is_err());
+        assert!(report(|i| i[0]["is_direct"] = true.into()).is_err());
+        assert!(report(|i| i[0]["download_info"]["archive_info"] = serde_json::json!({})).is_err());
+        assert!(report(|i| i[0]["download_info"]["archive_info"]["hashes"]["sha256"] = "abc".into()).is_err());
+        assert!(report(|i| i[0]["metadata"]["version"] = "1 --index-url x".into()).is_err());
+    }
+
+    #[test]
+    fn digest_depends_on_lock_python_and_revision() {
+        assert_eq!(digest("a\n", "3.14.1"), digest("a\n", "3.14.1"));
+        assert_ne!(digest("a\n", "3.14.1"), digest("b\n", "3.14.1"));
+        assert_ne!(digest("a\n", "3.14.1"), digest("a\n", "3.14.2"));
+        assert_eq!(digest("a\n", "3.14.1"), sha256_hex(format!("a\npython=3.14.1\nselftest={SELFTEST_REV}\n").as_bytes()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sha256_of_a_known_text() {
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn ids_and_state() {
+        assert_eq!(id_of(0), "19700101-000000");
+        assert_eq!(id_of(1_790_000_000), "20260921-141320");
+        for bad in ["", "..", "20260101-00000", "20260101_000000", "20260101-000000.del", "..\\..\\x-000000"] {
+            assert!(!is_id(bad), "{bad}");
+        }
+        let s = State { current: A.into(), checked: 7, skip: "d".into(), retry_after: 9, skipped: true };
+        assert_eq!(State::parse(&s.text()), s);
+        // an older state file also names the previous engine
+        assert_eq!(State::parse(&format!("previous={B}\n{}", s.text())), s);
+        assert_eq!(State::parse("current=../x\nprevious=C:\\y\nchecked=z"), State::default());
+        let root = dir("state");
+        write_state(&root, &s).unwrap();
+        folder(&root, A, &[MARKER, PASSED]);
+        assert_eq!(read_state(&root).unwrap(), (s, false));
+    }
+
+    #[test]
+    fn damaged_state_finds_the_newest_passed_and_unreadable_state_is_an_error() {
+        let root = dir("recover");
+        folder(&root, A, &[MARKER, PASSED]);
+        folder(&root, B, &[MARKER, PASSED]);
+        folder(&root, C, &[MARKER]);
+        for text in [None, Some("garbage"), Some("current=20990101-000000\n")] {
+            if let Some(t) = text {
+                std::fs::write(root.join("state.txt"), t).unwrap();
+            }
+            let (s, recovered) = read_state(&root).unwrap();
+            assert!(recovered && s.current == B, "{text:?} {s:?}");
+            // only the one that never passed may go
+            assert_eq!(leftovers(&root, &s, recovered), [root.join(C)]);
+        }
+        std::fs::remove_file(root.join("state.txt")).unwrap();
+        std::fs::create_dir(root.join("state.txt")).unwrap();
+        assert!(read_state(&root).is_err());
+    }
+
+    #[test]
+    fn leftovers_are_old_installs_and_del_folders_only() {
+        let root = dir("leftovers");
+        folder(&root, A, &[MARKER, PASSED]);
+        folder(&root, B, &[MARKER]);
+        folder(&root, C, &[MARKER]);
+        folder(&root, "20260104-000000", &[PASSED]); // no marker: not ours
+        folder(&root, "20260105-000000.del", &[]);
+        folder(&root, "mine.del", &[MARKER]);
+        folder(&root, "other", &[MARKER]);
+        let s = State { current: A.into(), ..State::default() };
+        assert_eq!(leftovers(&root, &s, false), [root.join("20260105-000000.del"), root.join(B), root.join(C)]);
+    }
+
+    #[test]
+    fn result_line_tells_a_report_from_a_crash() {
+        assert_eq!(result_line("noise\nSYNMUX-RESULT ok version=82\n"), Some(Ok("version=82".into())));
+        assert_eq!(result_line("SYNMUX-RESULT fail plugins: x\r\n"), Some(Err("plugins: x".into())));
+        assert_eq!(result_line("Traceback"), None);
+    }
+
+    #[test]
+    fn engine_processes_do_not_see_the_users_python() {
+        let names = ["PYTHONHOME_SYNMUX_T", "PIP_SYNMUX_T", "VAPOURSYNTH_SYNMUX_T", "VIRTUAL_ENV"];
+        for n in names {
+            std::env::set_var(n, "x");
+        }
+        let c = engine_command(Path::new("d"), Path::new("d/py/python.exe"));
+        for n in names {
+            assert!(c.get_envs().any(|(k, v)| k.eq_ignore_ascii_case(n) && v.is_none()), "{n}");
+        }
+        assert!(c.get_envs().any(|(k, v)| k == "PYTHONNOUSERSITE" && v == Some(OsStr::new("1"))));
+        assert_eq!(c.get_args().collect::<Vec<_>>(), ["-X", "utf8"]);
+        assert_eq!(engine_command(Path::new("d"), Path::new("d/vspipe.exe")).get_args().count(), 0);
+    }
+
+    #[test]
+    fn missing_vc_runtime_is_noticed() {
+        let d = dir("runtime");
+        assert!(missing_runtime(&d));
+        std::fs::write(d.join("msvcp140.dll"), "x").unwrap();
+        assert!(missing_runtime(&d));
+        std::fs::write(d.join("vcruntime140_1.dll"), "x").unwrap();
+        assert!(!missing_runtime(&d));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn children_have_a_deadline_no_stdin_no_error_boxes_and_can_be_cancelled() {
+        use windows_sys::Win32::System::Diagnostics::Debug::{GetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX};
+        let ping = || {
+            let mut c = tools::command(&system_dir().join("ping.exe"));
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        };
+        let started = Instant::now();
+        let e = Real.run(ping(), "ping", Duration::from_millis(300), &Control::new()).unwrap_err();
+        assert!(e.to_string().contains("took longer"), "{e}");
+        let ctl = Control::new();
+        let other = ctl.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            other.cancel();
+        });
+        assert_eq!(Real.run(ping(), "ping", MIN, &ctl).unwrap_err(), Error::Cancelled);
+        t.join().unwrap();
+        // would wait for input if stdin were inherited
+        let mut find = tools::command(&system_dir().join("findstr.exe"));
+        find.arg("x");
+        assert_eq!(Real.run(find, "findstr", Duration::from_secs(10), &Control::new()).unwrap().code, Some(1));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let want = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX;
+        // SAFETY: a plain query.
+        assert_eq!(unsafe { GetErrorMode() } & want, want);
+    }
+}

@@ -7,12 +7,12 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use synmux::engine::Engine;
-use synmux::model::*;
-use synmux::preview::{Before, Picture, Request};
-use synmux::probe;
-use synmux::run::{encoder_works, hardware_encoders, nvenc_encoders, place, preview, read_script, run_job, write_script, Control, Kept};
-use synmux::script::Host;
+use synmux::tools::engine::Engine;
+use synmux::media::model::*;
+use synmux::filters::preview::{Before, Picture, Request};
+use synmux::media::probe;
+use synmux::convert::run::{encoder_works, hardware_encoders, nvenc_encoders, place, preview, read_script, run_job, write_script, Control, Kept};
+use synmux::media::script::Host;
 use synmux::tools::Tools;
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -1058,8 +1058,8 @@ fn copy_mux_with_external_subtitle_and_language() {
     let src = make(&c, "Show 01.mkv", &Spec { subs: false, chapters: false, ..Default::default() });
     let srt = c.dir.join("Show 01.pt-BR.srt");
     std::fs::write(&srt, "1\n00:00:00,500 --> 00:00:01,500\nOl\u{e1}\n").unwrap();
-    assert!(synmux::files::matches(&src, &srt));
-    let lang = synmux::files::lang_of(&src, &srt);
+    assert!(synmux::media::files::matches(&src, &srt));
+    let lang = synmux::media::files::lang_of(&src, &srt);
     assert_eq!(lang, "pt-BR");
     let mut j = job(&c, &src);
     let t = probe::probe_external(&c.t, &srt, &lang).unwrap();
@@ -1077,7 +1077,7 @@ fn copy_mux_with_external_subtitle_and_language() {
     let wav = c.dir.join("Show 01.fre.mka");
     ff(&c.t, &[&"-f", &"lavfi", &"-i", &"sine=d=1", &"-c:a", &"flac", &wav]);
     let mut j2 = job(&c, &src);
-    j2.media.tracks.push(probe::probe_external(&c.t, &wav, &synmux::files::lang_of(&src, &wav)).unwrap());
+    j2.media.tracks.push(probe::probe_external(&c.t, &wav, &synmux::media::files::lang_of(&src, &wav)).unwrap());
     let d2 = c.dir.join("out2");
     let (out, _) = done(run(&c, &j2, &opts(VideoCodec::Copy, false, AudioCodec::Copy, Container::Mkv, &d2), &[]));
     let m = probe::probe(&c.t, &out).unwrap();
@@ -1718,7 +1718,7 @@ fn nvenc_throughput_over_the_pipe() {
     let mut rows = Vec::new();
     for round in 0..2 {
         // the decoder alone, to nowhere
-        let mut args = synmux::encode::decoder_args(&src, 0, &v, true, v.fps.unwrap());
+        let mut args = synmux::convert::encode::decoder_args(&src, 0, &v, true, v.fps.unwrap());
         let n = args.len();
         args.truncate(n - 5);
         args.extend(["-f", "null", "-"].iter().map(std::ffi::OsString::from));
@@ -2200,8 +2200,8 @@ fn a_preview_turns_both_pictures() {
 /// filter.py run by the engine's Python on a y4m file: exit code, standard output and standard error.
 fn filter_py(c: &Ctx, src: &Path, args: &[String]) -> (i32, Vec<u8>, String) {
     let e = Engine::find(&c.t).unwrap();
-    let o = synmux::engine::engine_command(&e.dir, &e.python)
-        .arg(root().join("src").join("filter.py"))
+    let o = synmux::tools::engine::engine_command(&e.dir, &e.python)
+        .arg(root().join("src").join("filters").join("filter.py"))
         .args(args)
         .stdin(std::fs::File::open(src).unwrap())
         .output()
@@ -2489,8 +2489,8 @@ fn vulkan_gives_about_the_processors_picture_and_gives_way_to_it() {
     // a machine whose loader finds no Vulkan driver
     let e = Engine::find(&c.t).unwrap();
     let none = c.dir.join("none.json");
-    let o = synmux::engine::engine_command(&e.dir, &e.python)
-        .arg(root().join("src").join("filter.py"))
+    let o = synmux::tools::engine::engine_command(&e.dir, &e.python)
+        .arg(root().join("src").join("filters").join("filter.py"))
         .args(&vulkan)
         .env("VK_DRIVER_FILES", &none)
         .env("VK_ICD_FILENAMES", &none)
@@ -2675,14 +2675,14 @@ struct Both {
     kept: [u32; 4],
 }
 
-fn with(c: &Ctx, r: &Request, kept: &Kept, ctl: &Control) -> Result<Both, synmux::preview::Error> {
+fn with(c: &Ctx, r: &Request, kept: &Kept, ctl: &Control) -> Result<Both, synmux::filters::preview::Error> {
     let early = Mutex::new(None);
     let shown = preview(&c.t, r, kept, &|b: Before| *early.lock().unwrap() = Some(b.picture), ctl)?;
     Ok(Both { before: early.into_inner().unwrap(), after: shown.after, kept: shown.kept })
 }
 
 /// Runs a preview and checks that its temporary folders went with it.
-fn previewed(c: &Ctx, r: &Request, ctl: &Control) -> Result<Both, synmux::preview::Error> {
+fn previewed(c: &Ctx, r: &Request, ctl: &Control) -> Result<Both, synmux::filters::preview::Error> {
     let shown = with(c, r, &Kept::default(), ctl);
     let left = temp_folders();
     assert!(left.is_empty(), "temp folder left behind: {left:?}");
@@ -2747,7 +2747,7 @@ fn a_preview_of_a_late_video_shows_the_same_twice() {
 fn a_preview_past_the_end_says_so() {
     let Some(c) = ctx("preview_end", &[]) else { return };
     let src = filter_clip(&c, PREVIEW_CLIP, &[]);
-    let none = synmux::preview::Error::Failed("No picture at this position".into());
+    let none = synmux::filters::preview::Error::Failed("No picture at this position".into());
     let mut r = request(&c, &src, Filters::default(), 48);
     assert_eq!(previewed(&c, &r, &Control::new()).err(), Some(none));
     // a length that promises more than the track holds
@@ -2755,7 +2755,7 @@ fn a_preview_past_the_end_says_so() {
     for frame in [50, 100] {
         r.frame = frame;
         let e = previewed(&c, &r, &Control::new()).err();
-        assert_eq!(e, Some(synmux::preview::Error::Failed("No picture at this position".into())), "{frame}");
+        assert_eq!(e, Some(synmux::filters::preview::Error::Failed("No picture at this position".into())), "{frame}");
     }
 }
 
@@ -2766,7 +2766,7 @@ fn a_filtered_preview_past_the_end_says_so() {
     let mut r = request(&c, &src, Filters { crop: Crop::Custom, crop_px: [2, 2, 2, 2], ..Filters::default() }, 100);
     r.duration = 10.0;
     let e = previewed(&c, &r, &Control::new()).err();
-    assert_eq!(e, Some(synmux::preview::Error::Failed("No picture at this position".into())));
+    assert_eq!(e, Some(synmux::filters::preview::Error::Failed("No picture at this position".into())));
 }
 
 #[test]
@@ -2776,7 +2776,7 @@ fn a_cancelled_preview_is_not_a_failure() {
     let ctl = Control::new();
     ctl.cancel();
     let e = previewed(&c, &request(&c, &src, Filters::default(), 10), &ctl).err();
-    assert_eq!(e, Some(synmux::preview::Error::Cancelled));
+    assert_eq!(e, Some(synmux::filters::preview::Error::Cancelled));
 }
 
 #[test]
@@ -2857,7 +2857,7 @@ fn the_kept_process_outlives_a_cancel_and_the_end_and_is_replaced_when_it_breaks
         let ctl = Control::new();
         let there = Request { frame, ..r.clone() };
         let e = preview(&c.t, &there, &kept, &|_| ctl.cancel(), &ctl).err();
-        assert_eq!(e, Some(synmux::preview::Error::Cancelled));
+        assert_eq!(e, Some(synmux::filters::preview::Error::Cancelled));
         assert!(right(&r), "the picture after a cancel is wrong");
     }
     assert_eq!(kept_folder(), first, "a cancel ended the process");
@@ -2868,7 +2868,7 @@ fn the_kept_process_outlives_a_cancel_and_the_end_and_is_replaced_when_it_breaks
     r.duration = 10.0;
     for before in [true, false] {
         let e = with(&c, &Request { frame: 100, before, ..r.clone() }, &kept, &Control::new()).err();
-        assert_eq!(e, Some(synmux::preview::Error::Failed("No picture at this position".into())));
+        assert_eq!(e, Some(synmux::filters::preview::Error::Failed("No picture at this position".into())));
         assert!(right(&r), "the picture after the end is wrong");
     }
     assert_eq!(kept_folder(), first, "the process did not stay");
@@ -2889,7 +2889,7 @@ fn the_picture_before_the_filters_does_not_need_them() {
     let early = Mutex::new(None);
     let f = Filters { crop: Crop::Custom, crop_px: [0, 80, 0, 80], ..Default::default() };
     let e = preview(&c.t, &request(&c, &src, f, 30), &Kept::default(), &|b: Before| *early.lock().unwrap() = Some(b.picture.bgra), &Control::new()).err();
-    assert_eq!(e, Some(synmux::preview::Error::Failed("The crop leaves no picture".into())));
+    assert_eq!(e, Some(synmux::filters::preview::Error::Failed("The crop leaves no picture".into())));
     assert!(early.into_inner().unwrap() == Some(want));
 }
 
@@ -3098,8 +3098,8 @@ fn scripts_are_added_by_name_not_with_their_folder() {
     let a = put(&c.dir, "a.vpy", "");
     let b = put(&c.dir, "b.avs", "");
     let v = put(&c.dir, "v.mkv", "");
-    assert_eq!(synmux::files::expand(std::slice::from_ref(&c.dir)).0, vec![v]);
-    assert_eq!(synmux::files::expand(&[a.clone(), b.clone()]).0, vec![a.clone(), b]);
+    assert_eq!(synmux::media::files::expand(std::slice::from_ref(&c.dir)).0, vec![v]);
+    assert_eq!(synmux::media::files::expand(&[a.clone(), b.clone()]).0, vec![a.clone(), b]);
     assert_eq!(probe::probe_external(&c.t, &a, "und").unwrap_err(), "Add a script as a source, not as a track");
 }
 
@@ -3119,7 +3119,7 @@ fn a_changed_script_and_a_copy_of_its_video_are_refused() {
     put(&c.dir, "one.vpy", "import vapoursynth as vs\nvs.core.bs.VideoSource(\"src.mkv\", cachemode=0)[:30].set_output()\n");
     let changed = "The script changed since it was added: add it again";
     assert_eq!(failed(run(c, &j, &lossless(&c.dir.join("out")), &[])), changed);
-    assert_eq!(previewed(c, &r, &Control::new()).err(), Some(synmux::preview::Error::Failed(changed.into())));
+    assert_eq!(previewed(c, &r, &Control::new()).err(), Some(synmux::filters::preview::Error::Failed(changed.into())));
     no_temp(&c.dir.join("out"));
     no_host(c);
 }

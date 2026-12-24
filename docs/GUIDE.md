@@ -318,7 +318,7 @@ filter that needs the engine is on. The other encoders keep the lines but never 
 deinterlace it by itself. Add Deinterlace before you resize interlaced video or use other filters that change the picture.
 
 The filters run in this order: deinterlace, deblock, crop, rotate, denoise, dehalo, anti-aliasing, resize,
-sharpen, deband, grain. FFmpeg decodes the source, the VapourSynth script (`src/filter.py`) filters the pictures at 16
+sharpen, deband, grain. FFmpeg decodes the source, the VapourSynth script (`src/filters/filter.py`) filters the pictures at 16
 bits, and the encoder gets the result.
 
 The choices that need VapourSynth are offered only when the [filter engine](#filter-engine) is
@@ -648,4 +648,4 @@ The pipeline tests generate their own clips with FFmpeg and need the tools in pl
 tool or GPU is missing is skipped.
 
 The `drive` cargo feature, off in normal builds, plays a script of input into the window for
-automated interface checks; `src/drive.rs` lists its steps.
+automated interface checks; `src/app/drive.rs` lists its steps.

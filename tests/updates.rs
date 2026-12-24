@@ -8,11 +8,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use synmux::engine::{sha256_hex, Done, Error, Real, Steps};
-use synmux::probe;
-use synmux::run::Control;
+use synmux::tools::engine::{sha256_hex, Done, Error, Real, Steps};
+use synmux::media::probe;
+use synmux::convert::run::Control;
 use synmux::tools::Tools;
-use synmux::updates::*;
+use synmux::tools::updates::*;
 
 static N: AtomicU32 = AtomicU32::new(0);
 
