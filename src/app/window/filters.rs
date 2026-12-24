@@ -8,6 +8,7 @@ use std::time::Duration;
 use gpui::{Context, Task};
 use synmux::tools::engine::{self, Engine, Error, Outcome};
 use synmux::convert::run::{self, Control};
+use synmux::tools::tensorrt;
 use synmux::tools::Tools;
 use synmux::tools::updates::{self, Kind, Report, Status};
 
@@ -21,12 +22,18 @@ pub enum Op {
     Check,
     /// An update of the tools; `Kind::Check` is the automatic one.
     Tools(Kind),
+    TensorRt,
+    TensorRtRemove,
 }
 
 impl Op {
     /// It works on the command-line tools, not on the engine.
     pub fn tools(self) -> bool {
         matches!(self, Op::Tools(_))
+    }
+
+    pub fn tensorrt(self) -> bool {
+        matches!(self, Op::TensorRt | Op::TensorRtRemove)
     }
 }
 
@@ -83,6 +90,10 @@ pub struct Filters {
     pub script_gone: bool,
     /// The same for the AI model's file.
     pub model_gone: bool,
+    /// What there is of TensorRT; None: not offered, or not looked at yet.
+    pub tensorrt: Option<tensorrt::State>,
+    /// Like `note`, for TensorRT.
+    pub tensorrt_note: Option<(String, bool)>,
 }
 
 impl Filters {
@@ -101,6 +112,8 @@ impl Filters {
             script_error: None,
             script_gone: false,
             model_gone: false,
+            tensorrt: None,
+            tensorrt_note: None,
         }
     }
 
@@ -133,8 +146,9 @@ fn note(op: Op, end: Option<&Result<Outcome, Error>>) -> Option<(String, bool)> 
     let (text, warn) = match end {
         Some(Err(Error::Cancelled)) => return None,
         Some(Ok(Outcome::Busy)) => ("Another Synmux window is updating", false),
+        Some(Ok(_)) if op == Op::TensorRtRemove => ("Removed", false),
         Some(Ok(Outcome::UpToDate | Outcome::Skipped)) => ("Up to date", false),
-        Some(Ok(Outcome::Installed { .. })) if op == Op::Install => ("Installed", false),
+        Some(Ok(Outcome::Installed { .. })) if matches!(op, Op::Install | Op::TensorRt) => ("Installed", false),
         Some(Ok(Outcome::Installed { .. })) => ("Updated", false),
         Some(Err(Error::Failed(m))) if !auto => return Some((m.lines().collect::<Vec<_>>().join(" "), true)),
         Some(Err(Error::Failed(m))) if m.starts_with("The new engine failed its self-test") => {
@@ -255,6 +269,7 @@ impl MainWindow {
             .spawn(async move {
                 updates::clean(&tools);
                 engine::clean(&tools);
+                tensorrt::clean(&tools);
             })
             .detach();
     }
@@ -277,6 +292,20 @@ impl MainWindow {
                     t.tool_items = Some(items);
                     cx.notify();
                 }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Looks what there is of TensorRT, off the UI thread: it runs the engine's Python.
+    pub(super) fn read_tensorrt(&mut self, cx: &mut Context<Self>) {
+        let tools = self.tools.clone();
+        cx.spawn(async move |this, cx| {
+            let state = cx.background_executor().spawn(async move { tensorrt::status(&tools) }).await;
+            this.update(cx, |t, cx| {
+                t.filters.tensorrt = state;
+                cx.notify();
             })
             .ok();
         })
@@ -402,6 +431,8 @@ impl MainWindow {
             let mut report = |stage, f: f32| *at.lock().unwrap() = (stage, (f * 100.) as u32);
             let r = match op {
                 Op::Tools(kind) => Ran::Tools(updates::update(&tools, kind, &control, &mut report)),
+                Op::TensorRt => Ran::Engine(tensorrt::install(&tools, &control, &mut report)),
+                Op::TensorRtRemove => Ran::Engine(tensorrt::remove(&tools)),
                 _ => Ran::Engine(engine::update(&tools, kind, &control, &mut report)),
             };
             let now = installed(&tools);
@@ -409,6 +440,8 @@ impl MainWindow {
         });
         if op.tools() {
             self.filters.tools_note = None;
+        } else if op.tensorrt() {
+            self.filters.tensorrt_note = None;
         } else {
             self.filters.note = None;
         }
@@ -462,13 +495,24 @@ impl MainWindow {
                 Ran::Engine(r) => Some(r),
                 _ => None,
             });
-            self.filters.note = note(op, ran);
+            if op.tensorrt() {
+                self.filters.tensorrt_note = note(op, ran);
+            } else {
+                self.filters.note = note(op, ran);
+            }
+            if self.settings {
+                self.read_tensorrt(cx);
+            }
         }
         if let Some((_, now)) = end {
             self.filters.installed = now;
         }
         // off the settings page a failure would go unseen
-        let said = if op.tools() { &self.filters.tools_note } else { &self.filters.note };
+        let said = match op {
+            _ if op.tools() => &self.filters.tools_note,
+            _ if op.tensorrt() => &self.filters.tensorrt_note,
+            _ => &self.filters.note,
+        };
         if let Some((text, true)) = said.as_ref().filter(|_| !self.settings) {
             self.message = text.clone();
         }

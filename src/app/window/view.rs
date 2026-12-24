@@ -8,6 +8,7 @@ use gpui::{
 use synmux::convert::run;
 use synmux::tools::apple_dir;
 use synmux::tools::engine;
+use synmux::tools::tensorrt;
 use synmux::tools::updates::{cpu, Cpu, Kind as Updates, Status, Tool, NO_SVT};
 use synmux::media::model::{
     Aa, AudioCodec, AudioPick, Container, Content, Crop, Deband, Deint, Denoise, Field, Job, Kind, Kernel, Mode, Options, RateMode, Rotate, State, Strength, Track, VideoCodec,
@@ -487,7 +488,7 @@ impl MainWindow {
         let f = &self.filters;
         let free = !self.running && f.op().is_none();
         let click = |op: Op| act(this, move |t, _, cx| t.start_filters(op, cx));
-        if f.op().is_some_and(|op| !op.tools()) {
+        if f.op().is_some_and(|op| !op.tools() && !op.tensorrt()) {
             return row
                 .child(div().flex_none().child(f.progress().unwrap_or_default()))
                 .child(Btn::new("engine-cancel", "Cancel").on_click(act(this, |t, _, _| t.filters.cancel())));
@@ -524,6 +525,43 @@ impl MainWindow {
                     .child(note),
             )
         })
+    }
+
+    /// TensorRT, under the filter engine where the graphics card can use it.
+    fn tensorrt_row(&self, c: Colors, this: &Me) -> Option<Div> {
+        let f = &self.filters;
+        let state = f.tensorrt.filter(|_| f.installed.is_some())?;
+        let free = !self.running && f.op().is_none();
+        let click = |op: Op| act(this, move |t, _, cx| t.start_filters(op, cx));
+        let row = div().flex().flex_row().flex_wrap().items_center().gap(px(8.)).min_h(px(theme::HEIGHT));
+        if f.op().is_some_and(Op::tensorrt) {
+            return Some(
+                row.child(div().flex_none().child(f.progress().unwrap_or_default())).when(!matches!(f.op(), Some(Op::TensorRtRemove)), |d| {
+                    d.child(Btn::new("tensorrt-cancel", "Cancel").on_click(act(this, |t, _, _| t.filters.cancel())))
+                }),
+            );
+        }
+        let text = |t: &'static str| div().min_w(px(0.)).text_color(c.dim).child(t);
+        // the licence can be read before the click that accepts it
+        let install = |row: Div| {
+            row.child(Btn::new("tensorrt-licence", "NVIDIA licence").on_click(act(this, |_, _, cx| cx.open_url(tensorrt::LICENCE_URL))))
+                .child(Btn::new("tensorrt-install", "Install").enabled(free).on_click(click(Op::TensorRt)))
+        };
+        let remove = |row: Div| row.child(Btn::new("tensorrt-remove", "Remove").enabled(free).on_click(click(Op::TensorRtRemove)));
+        let row = match state {
+            tensorrt::State::Absent => install(row.child(text(
+                "TensorRT is not installed (2 GB download, 600 to 900 MB on disk). Faster AI models on this NVIDIA card.",
+            ))),
+            tensorrt::State::Outdated => remove(install(row.child(text("TensorRT must be installed again (2 GB download, 600 to 900 MB on disk).")))),
+            tensorrt::State::OldDriver { installed } => row
+                .child(text("TensorRT can make AI models faster on this card. Update the NVIDIA driver first."))
+                .when(installed, remove),
+            tensorrt::State::Unusable => remove(row.child(text("TensorRT cannot be used on this PC now. If the card should support it, restart the PC."))),
+            tensorrt::State::Installed => remove(row.child(div().flex_none().child(format!("TensorRT {}", tensorrt::VERSION)))),
+        };
+        Some(row.when_some(f.tensorrt_note.clone(), |d, (note, warn)| {
+            d.child(div().min_w(px(0.)).text_color(if warn { c.warn } else { c.dim }).child(note))
+        }))
     }
 
     /// The command-line tools: the automatic updates (the engine's too), and what the last operation did.
@@ -962,7 +1000,7 @@ impl MainWindow {
             return panel.child(dim("Filters need a video encoder. With Copy the video stays as it is."));
         }
         let engine = self.filters.installed.is_some();
-        let engine_busy = self.filters.op().is_some_and(|op| !op.tools());
+        let engine_busy = self.filters.op().is_some_and(|op| !op.tools() && !op.tensorrt());
         let free = !self.running;
         let line = || div().flex().flex_row().items_center().gap(px(8.));
         let row = |t: &'static str| line().child(div().flex_none().w(px(FILTER_LEAD)).text_color(c.dim).child(t));
@@ -1327,7 +1365,7 @@ impl Render for MainWindow {
             let middle = ScrollView::new("settings-page")
                 .fill(16., 12.)
                 .child(Section::new("Tools").child(self.tools_row(row(), c, &this)).children(self.tool_rows(c, &this)))
-                .child(Section::new("Filter engine").child(self.filters_row(row(), c, &this)));
+                .child(Section::new("Filter engine").child(self.filters_row(row(), c, &this)).children(self.tensorrt_row(c, &this)));
             (top, middle)
         } else {
             // ---- top row

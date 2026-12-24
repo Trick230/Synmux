@@ -315,10 +315,29 @@ pub trait Steps {
         self.signed(file) && organization(file).as_deref() == Some("Microsoft Corporation")
     }
 
+    /// The same, by NVIDIA.
+    fn nvidia(&self, file: &Path) -> bool {
+        self.signed(file) && organization(file).as_deref() == Some("NVIDIA Corporation")
+    }
+
+    /// Like `run`, calling `tick` while it waits.
+    fn run_watched(&self, cmd: Command, name: &str, timeout: Duration, ctl: &Control, _tick: &mut dyn FnMut()) -> Result<Done, Error> {
+        self.run(cmd, name, timeout, ctl)
+    }
+
+    fn free_space(&self, dir: &Path) -> Option<u64> {
+        free_space(dir)
+    }
+
+    /// Size and sha256 of TensorRT's wheels.
+    fn tensorrt_pins(&self) -> [(u64, String); 3] {
+        crate::tools::tensorrt::pins()
+    }
+
     /// The same with a file as the child's stdin.
     fn run_input(&self, cmd: Command, input: &Path, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
         let file = File::open(input).map_err(|e| Error::Failed(format!("Cannot read {}: {e}", input.display())))?;
-        run_child(cmd, Stdio::from(file), name, timeout, ctl)
+        run_child(cmd, Stdio::from(file), name, timeout, ctl, &mut || {})
     }
 
     /// Whether the exe carries a valid Authenticode signature.
@@ -354,11 +373,15 @@ fn stop(child: &mut Child, name: &str, ctl: &Control) -> Result<(), Error> {
 
 impl Steps for Real {
     fn run(&self, cmd: Command, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
-        run_child(cmd, Stdio::null(), name, timeout, ctl)
+        run_child(cmd, Stdio::null(), name, timeout, ctl, &mut || {})
+    }
+
+    fn run_watched(&self, cmd: Command, name: &str, timeout: Duration, ctl: &Control, tick: &mut dyn FnMut()) -> Result<Done, Error> {
+        run_child(cmd, Stdio::null(), name, timeout, ctl, tick)
     }
 }
 
-fn run_child(mut cmd: Command, stdin: Stdio, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
+fn run_child(mut cmd: Command, stdin: Stdio, name: &str, timeout: Duration, ctl: &Control, tick: &mut dyn FnMut()) -> Result<Done, Error> {
     quiet_errors();
     cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = ctl.spawn(cmd, name).map_err(|e| match e {
@@ -385,6 +408,7 @@ fn run_child(mut cmd: Command, stdin: Stdio, name: &str, timeout: Duration, ctl:
             stop(&mut child, name, ctl)?;
             return Err(Error::Failed(format!("{name} took longer than {} s and was stopped", timeout.as_secs())));
         }
+        tick();
         std::thread::sleep(Duration::from_millis(30));
     };
     if ctl.cancelled() {
@@ -579,7 +603,7 @@ impl State {
     }
 }
 
-fn has_passed(root: &Path, id: &str) -> bool {
+pub(crate) fn has_passed(root: &Path, id: &str) -> bool {
     is_id(id) && real_dir(&root.join(id)) && root.join(id).join(PASSED).is_file()
 }
 
@@ -683,6 +707,11 @@ pub(crate) fn delete_dir(path: &Path) -> bool {
 }
 
 fn leftovers(root: &Path, s: &State, recovered: bool) -> Vec<PathBuf> {
+    folders(root, MARKER, &|name| name == s.current || (recovered && has_passed(root, name)))
+}
+
+/// The folders in `root` that hold `marker` and that `keep` does not name, and what is left of deleted ones.
+pub(crate) fn folders(root: &Path, marker: &str, keep: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
     let mut out: Vec<PathBuf> = entries
         .flatten()
@@ -695,8 +724,7 @@ fn leftovers(root: &Path, s: &State, recovered: bool) -> Vec<PathBuf> {
             if let Some(id) = name.strip_suffix(".del") {
                 return is_id(id).then_some(path);
             }
-            let ours = is_id(&name) && path.join(MARKER).is_file() && name != s.current;
-            (ours && !(recovered && has_passed(root, &name))).then_some(path)
+            (is_id(&name) && path.join(marker).is_file() && !keep(&name)).then_some(path)
         })
         .collect();
     // old .del folders first: they would block the rename
@@ -844,7 +872,7 @@ fn digest(lock: &str, python: &str) -> String {
 }
 
 /// The last result line: Ok(rest) for "ok", Err(detail) for "fail"; None when the script did not get that far.
-fn result_line(stdout: &str) -> Option<Result<String, String>> {
+pub(crate) fn result_line(stdout: &str) -> Option<Result<String, String>> {
     let line = stdout.lines().rev().find_map(|l| l.strip_prefix(RESULT))?.trim();
     if let Some(rest) = line.strip_prefix("ok") {
         return Some(Ok(rest.trim().to_string()));
