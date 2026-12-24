@@ -192,14 +192,16 @@ struct Snap {
     done: usize,   // of them done
     failed: usize, // of them failed
     overall: f32,
+    total: Option<u64>, // seconds until a live run ends
     own_codecs: Vec<AudioCodec>, // the formats other than Copy that kept audio tracks have of their own
 }
 
 impl MainWindow {
     fn snapshot(&self) -> Snap {
         let l = self.list.lock().unwrap();
-        let mut snap = Snap { rows: vec![], picked: None, runs: 0, done: 0, failed: 0, overall: 0., own_codecs: vec![] };
+        let mut snap = Snap { rows: vec![], picked: None, runs: 0, done: 0, failed: 0, overall: 0., total: None, own_codecs: vec![] };
         let mut sum = 0.;
+        let mut timed = vec![];
         for e in l.iter() {
             if let Some(j) = &e.job {
                 for c in j.media.tracks.iter().filter(|t| t.keep).filter_map(|t| t.audio).map(|a| a.codec) {
@@ -232,6 +234,10 @@ impl MainWindow {
             };
             if e.in_run {
                 snap.runs += 1;
+                // one that could not be read is not converted
+                if e.error.is_none() {
+                    timed.push((&e.state, text::cost(e.job.as_ref())));
+                }
                 match &e.state {
                     State::Done { .. } => {
                         snap.done += 1;
@@ -259,6 +265,9 @@ impl MainWindow {
         }
         if snap.runs > 0 {
             snap.overall = sum / snap.runs as f32;
+        }
+        if self.running {
+            snap.total = text::total_left(&timed);
         }
         snap
     }
@@ -1492,6 +1501,9 @@ impl Render for MainWindow {
             let mut s = format!("{} of {}", snap.done, snap.runs);
             if snap.failed > 0 {
                 s.push_str(&format!(", {} failed", snap.failed));
+            }
+            if let Some(total) = snap.total {
+                s.push_str(&format!("{}about {} left for all", text::GAP, text::clock(total)));
             }
             (s, false)
         } else if self.settings_off.is_some() || self.profiles_off.is_some() {

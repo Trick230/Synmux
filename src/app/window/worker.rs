@@ -23,7 +23,7 @@ pub fn work(list: &List, tools: &Tools, options: &Options, control: &Control) {
                     Some(job) => {
                         e.queued = false;
                         let started = Instant::now();
-                        e.state = State::Running { stage: "Starting".into(), progress: 0., fps: 0., started };
+                        e.state = State::Running { stage: "Starting".into(), progress: 0., fps: 0., left: None, started };
                         found = Some((e.id, job.clone(), started));
                         break;
                     }
@@ -40,9 +40,9 @@ pub fn work(list: &List, tools: &Tools, options: &Options, control: &Control) {
             std::thread::sleep(Duration::from_millis(100));
             continue;
         };
-        let state = run::run_job(tools, &job, options, &taken, control, &mut |stage: String, progress: f32, fps: f32| {
+        let state = run::run_job(tools, &job, options, &taken, control, &mut |stage: String, progress: f32, run::Speed { fps, left }| {
             if let Some(e) = list.lock().unwrap().iter_mut().find(|e| e.id == id) {
-                e.state = State::Running { stage, progress, fps, started };
+                e.state = State::Running { stage, progress, fps, left, started };
             }
         });
         if let State::Done { output, .. } = &state {

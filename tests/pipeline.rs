@@ -4677,3 +4677,35 @@ fn card_filter_without_its_plugin_runs_on_the_processor() {
     // only the hard links and folders made here; a junction or link would be removed, not followed
     std::fs::remove_dir_all(c.dir.join("tools")).unwrap();
 }
+
+#[test]
+fn the_time_left_is_close_to_the_real_one() {
+    let Some(c) = ctx("time_left", &["x264"]) else { return };
+    let src = make(&c, "src.mkv", &Spec { frames: 700, size: (1920, 1080), subs: false, chapters: false, ..Default::default() });
+    let j = job(&c, &src);
+    let mut o = opts(VideoCodec::X264, true, AudioCodec::Copy, Container::Mkv, &c.dir.join("out"));
+    o.vo_mut().preset = 8;
+    let start = std::time::Instant::now();
+    let mut seen: Vec<(f32, String, Option<f32>)> = Vec::new();
+    done(run_job(&c.t, &j, &o, &[], &Control::new(), &mut |stage, _, speed| seen.push((start.elapsed().as_secs_f32(), stage, speed.left))));
+    let end = start.elapsed().as_secs_f32();
+    let video = seen.iter().find(|s| s.1 == "Video").expect("no video stage").0;
+    if end - video < 12.0 {
+        eprintln!("SKIP time_left: the video stage took only {:.1} s, too short for an estimate", end - video);
+        return;
+    }
+    let middle = video + (end - video) / 2.0;
+    let mut shown = 0.0;
+    for (at, stage, left) in &seen {
+        if *at >= shown {
+            eprintln!("{at:5.1} s {stage}: said {left:?}, really {:.1}", end - at);
+            shown = at + 1.0;
+        }
+    }
+    let late: Vec<(f32, f32)> = seen.iter().filter(|s| s.0 >= middle && s.1 == "Video").filter_map(|s| Some((s.2?, end - s.0))).collect();
+    assert!(!late.is_empty(), "no estimate from the middle of the encode ({end:.1} s)");
+    let off: Vec<_> = late.iter().filter(|(said, real)| (said - real).abs() > (0.4 * real).max(3.0)).collect();
+    let worst = late.iter().map(|(said, real)| (said - real).abs()).fold(0.0, f32::max);
+    eprintln!("whole job {end:.1} s, {} estimates from the middle, {} off, worst by {worst:.1} s", late.len(), off.len());
+    assert!(off.is_empty(), "{off:?}");
+}

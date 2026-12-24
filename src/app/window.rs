@@ -908,12 +908,13 @@ impl MainWindow {
             e.queued.hash(&mut h);
             match &e.state {
                 State::Waiting => 0u8.hash(&mut h),
-                State::Running { stage, progress, fps, started } => {
+                State::Running { stage, progress, fps, left, started } => {
                     1u8.hash(&mut h);
                     stage.hash(&mut h);
                     ((progress * 1000.) as u32).hash(&mut h);
                     (*fps as u32).hash(&mut h);
-                    // the time left changes with the clock
+                    left.map(|l| l.round() as u64).hash(&mut h);
+                    // the total time left changes with the clock
                     started.elapsed().as_secs().hash(&mut h);
                 }
                 State::Done { .. } => 2u8.hash(&mut h),

@@ -27,6 +27,7 @@ mod cards;
 mod dynamic;
 mod files;
 mod kept;
+mod left;
 mod prepared;
 mod preview;
 mod process;
@@ -136,12 +137,19 @@ struct Stages {
     last: f32,
     /// A side step (a remux): shown, but it moves no progress.
     hold: bool,
+    /// The current stage's speed.
+    est: left::Left,
 }
 
 impl Stages {
     fn new(weights: Vec<f32>) -> Stages {
         let total = weights.iter().sum::<f32>().max(0.001);
-        Stages { weights, total, idx: -1, name: String::new(), last: 0.0, hold: false }
+        Stages { weights, total, idx: -1, name: String::new(), last: 0.0, hold: false, est: Default::default() }
+    }
+
+    fn left(&mut self, now: Instant, frac: f32, duration: f64) -> Option<f32> {
+        let stage = left::Stage { weights: &self.weights, idx: self.idx.max(0) as usize, video: self.name == "Video", hold: self.hold, duration };
+        self.est.left(now, frac.clamp(0.0, 1.0), &stage)
     }
 
     fn overall(&mut self, frac: f32) -> f32 {
@@ -157,7 +165,16 @@ impl Stages {
     /// The stage starts over: the bar goes back to where it began.
     fn restart(&mut self) {
         self.last = self.weights.iter().take(self.idx.max(0) as usize).sum::<f32>() / self.total;
+        self.est = Default::default();
     }
+}
+
+/// How fast a job goes.
+#[derive(Clone, Copy, Debug)]
+pub struct Speed {
+    pub fps: f32,
+    /// Seconds until the whole job ends; None: not known yet.
+    pub left: Option<f32>,
 }
 
 pub struct Outcome {
@@ -182,7 +199,7 @@ struct Runner<'a> {
     job: &'a Job,
     o: &'a Options,
     ctl: &'a Control,
-    report: &'a mut dyn FnMut(String, f32, f32),
+    report: &'a mut dyn FnMut(String, f32, Speed),
     tmp: PathBuf,
     notes: Vec<String>,
     stages: Stages,
@@ -241,20 +258,24 @@ impl<'a> Runner<'a> {
         self.stages.hold = true;
         self.stages.name = name.to_string();
         let v = self.stages.overall(0.0);
-        (self.report)(name.to_string(), v, 0.0);
+        (self.report)(name.to_string(), v, Speed { fps: 0.0, left: None });
     }
 
     fn begin(&mut self, name: &str) {
         self.stages.hold = false;
         self.stages.idx += 1;
         self.stages.name = name.to_string();
+        self.stages.est = Default::default();
         let v = self.stages.overall(0.0);
-        (self.report)(name.to_string(), v, 0.0);
+        let left = self.stages.left(Instant::now(), 0.0, self.job.media.duration);
+        (self.report)(name.to_string(), v, Speed { fps: 0.0, left });
     }
 
     fn tick(&mut self, frac: f32, fps: f32) {
-        let v = self.stages.overall(self.span.0 + self.span.1 * frac.clamp(0.0, 1.0));
-        (self.report)(self.stages.name.clone(), v, fps);
+        let frac = self.span.0 + self.span.1 * frac.clamp(0.0, 1.0);
+        let v = self.stages.overall(frac);
+        let left = self.stages.left(Instant::now(), frac, self.job.media.duration);
+        (self.report)(self.stages.name.clone(), v, Speed { fps, left });
     }
 
     fn check(&self) -> R<()> {
@@ -1518,14 +1539,14 @@ fn json_str(s: &str) -> String {
 }
 
 /// Runs one job to the end on the calling thread. `taken`: outputs of earlier jobs of the same run.
-/// `report(stage, overall 0..1, fps)` is called every ~60 ms while something runs.
+/// `report(stage, overall 0..1, speed)` is called every ~60 ms while something runs.
 pub fn run_job(
     tools: &Tools,
     job: &Job,
     o: &Options,
     taken: &[PathBuf],
     control: &Control,
-    report: &mut dyn FnMut(String, f32, f32),
+    report: &mut dyn FnMut(String, f32, Speed),
 ) -> State {
     let started = Instant::now();
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_inner(tools, job, o, taken, control, report)));
@@ -1537,7 +1558,7 @@ pub fn run_job(
     }
 }
 
-fn run_inner(tools: &Tools, job: &Job, o: &Options, taken: &[PathBuf], ctl: &Control, report: &mut dyn FnMut(String, f32, f32)) -> R<Outcome> {
+fn run_inner(tools: &Tools, job: &Job, o: &Options, taken: &[PathBuf], ctl: &Control, report: &mut dyn FnMut(String, f32, Speed)) -> R<Outcome> {
     if !job.media.path.is_file() {
         return Err(Fail::msg("Source file not found"));
     }

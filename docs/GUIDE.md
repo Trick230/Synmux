@@ -87,6 +87,9 @@ both on Copy, nothing is encoded and the job is a remux.
   or an error.
 - The muxed MKV is read back before it gets its name: every track must be there, and the video
   must have every frame that was sent to the encoder.
+- A running row shows its stage, how much of the job is done, the frame rate and the time left
+  ("estimating time left" until there is a speed to go by). With more files waiting, the footer adds
+  the time left for all of them; it is approximate, since a waiting file may be harder to encode.
 
 ## Profiles
 
