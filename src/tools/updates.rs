@@ -37,6 +37,7 @@ const MKV_URL: &str = "https://mkvtoolnix.download/windows/releases/";
 const RAREWARES: &str = "https://www.rarewares.org/";
 const DOWNLOAD_TIME: Duration = Duration::from_secs(30 * 60);
 const UNPACK_TIME: Duration = Duration::from_secs(10 * 60);
+const CHECK_TIME: Duration = Duration::from_secs(10);
 const NO_GPU: &str = "NVEncC cannot be tested without an NVIDIA GPU";
 const NOT_AVAILABLE: &str = "Tool updates are not available on this system";
 const NO_DEMUXER: &str = "The FFmpeg in use cannot open AviSynth scripts: update it first";
@@ -83,6 +84,8 @@ pub struct Item {
     pub status: Status,
     /// When the source last answered; 0: never.
     pub asked: u64,
+    /// qaac only: Apple's DLLs are not there for it.
+    pub needs_files: bool,
 }
 
 /// Whether the version in use is the newest, as far as the last check knows.
@@ -303,6 +306,8 @@ pub fn clean(tools: &Tools) {
         },
         false => None,
     };
+    // before the old versions go; a copy that fails leaves them, as `leftovers` keeps what is only there
+    let _ = share_apple_files(&overlay(originals(tools)).qaac, &tool_dir(&root, Tool::Qaac));
     for tool in Tool::ALL {
         let dir = tool_dir(&root, tool);
         if let Ok(s) = read_state(&dir) {
@@ -378,6 +383,20 @@ pub(crate) fn no_links(dir: &Path) -> bool {
     })
 }
 
+/// Whether the version's own QTfiles64 holds a file the shared one does not: it would be lost with the folder.
+fn has_own_files(dir: &Path, version: &Path) -> bool {
+    let entries = match std::fs::read_dir(version.join("bin").join("QTfiles64")) {
+        Ok(entries) => entries,
+        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+    };
+    entries.into_iter().any(|e| {
+        let Ok(e) = e else { return true };
+        let Ok(own) = e.metadata() else { return true };
+        let shared = std::fs::metadata(dir.join("QTfiles64").join(e.file_name()));
+        !(own.is_file() && shared.is_ok_and(|m| m.is_file() && m.len() == own.len()))
+    })
+}
+
 /// The folders to remove; none while the current one is not whole.
 fn leftovers(dir: &Path, tool: Tool, s: &State) -> Vec<PathBuf> {
     if !(real_dir(dir) && (has(dir, tool, &s.current) || (s.current == ORIGINAL && !s.original_stamp.is_empty()))) {
@@ -397,7 +416,8 @@ fn leftovers(dir: &Path, tool: Tool, s: &State) -> Vec<PathBuf> {
             }
             // with the user's own file in use, the whole updates stay: they are used again without it
             let kept = name == s.current || (s.current == ORIGINAL && has(dir, tool, &name));
-            (is_id(&name) && path.join(MARKER).is_file() && !kept).then_some(path)
+            let only_here = tool == Tool::Qaac && has_own_files(dir, &path);
+            (is_id(&name) && path.join(MARKER).is_file() && !kept && !only_here).then_some(path)
         })
         .collect();
     // old .del folders first: they would block the rename
@@ -589,9 +609,8 @@ impl Op<'_> {
             self.save(&dir, &s)?;
             return Ok(Outcome::UpToDate);
         }
-        // useless without Apple's DLLs, which cannot be fetched
-        // and the libraries for scripts, VCEEncC and QSVEncC only by their own click
-        if used == Use::Nothing && (tool == Tool::Qaac || ((tool.is_dll() || tool.is_rigaya()) && !matches!(kind, Kind::One(_)))) {
+        // the libraries for scripts, VCEEncC and QSVEncC only by their own click
+        if used == Use::Nothing && (tool.is_dll() || tool.is_rigaya()) && !matches!(kind, Kind::One(_)) {
             return Ok(Outcome::NotInstalled);
         }
         // nothing is asked of GitHub for a card that is not there
@@ -708,8 +727,10 @@ impl Op<'_> {
         }
         let mut new = new_dir(dir, MARKER, "tool")?;
         let (folder, tmp) = (new.0.clone(), new.0.join("tmp"));
+        // without Apple's files there is nothing to convert with, before the update or after it
+        let bare = tool == Tool::Qaac && (!exists || needs_files(self.steps, &in_use.qaac, &tmp, self.ctl)?);
         // the automatic check downloads nothing on a PC where the test cannot pass
-        if check {
+        if check && !bare {
             self.test(tool, &in_use, &tmp.join("current"))?;
         }
 
@@ -758,8 +779,10 @@ impl Op<'_> {
         if !no_links(&bin) || !tool.files(&new_tools).iter().all(regular) {
             return Err(Why::Bad("the archive does not hold the programs expected".into()));
         }
-        if tool == Tool::Qaac && exists {
-            copy_apple_dlls(&in_use.qaac, &bin).map_err(|e| cannot("copy QTfiles64", e))?;
+        if tool == Tool::Qaac {
+            share_apple_files(&in_use.qaac, dir)
+                .and_then(|()| std::fs::create_dir_all(dir.join("QTfiles64")))
+                .map_err(|e| cannot("copy QTfiles64", e))?;
         }
 
         stage("Testing", 0.75);
@@ -784,7 +807,11 @@ impl Op<'_> {
         if tool == Tool::Ffmpeg && !self.has_avisynth_demuxer(&new_tools.ffmpeg)? {
             return Err(Why::Bad("it cannot open AviSynth scripts".into()));
         }
-        match self.test(tool, &new_tools, &tmp.join("new")) {
+        let tested = match bare && needs_files(self.steps, &new_tools.qaac, &tmp, self.ctl)? {
+            true => Ok(()),
+            false => self.test(tool, &new_tools, &tmp.join("new")),
+        };
+        match tested {
             Ok(()) => {}
             Err(Error::Cancelled) => return Err(Why::Cancelled),
             Err(Error::Failed(why)) if timed_out(&why) => return Err(Why::Pc(why)),
@@ -844,6 +871,10 @@ impl Op<'_> {
         let used = choose(&dir, tool, &s, &stamp);
         let in_use = self.version(tool, &dir, &s, &used).unwrap_or_default();
         let (status, asked) = status(tool, &s, &used, &in_use);
+        let needs_files = tool == Tool::Qaac && used != Use::Nothing && {
+            let in_use = overlay(self.originals.clone());
+            self.tmp().and_then(|tmp| needs_files(self.steps, &in_use.qaac, &tmp, self.ctl)).unwrap_or(false)
+        };
         Item {
             tool,
             name: tool.name(),
@@ -851,23 +882,106 @@ impl Op<'_> {
             version: tool.label(&in_use),
             status,
             asked,
+            needs_files,
         }
     }
 }
 
-/// Apple's DLLs are not in qaac's archive: the ones beside the qaac in use come along.
-fn copy_apple_dlls(qaac: &Path, bin: &Path) -> std::io::Result<()> {
-    let from = qaac.with_file_name("QTfiles64");
+/// Whether qaac stops for want of Apple's DLLs. Whatever else goes wrong is not that.
+pub(crate) fn needs_files(steps: &dyn Steps, exe: &Path, work: &Path, ctl: &Control) -> Result<bool, Error> {
+    let mut c = tools::command(exe);
+    c.arg("--check");
+    match steps.run(Op::prepare(c, work), "qaac", CHECK_TIME, ctl) {
+        Ok(d) => Ok(d.code == Some(2) && d.stderr.lines().any(|l| l.starts_with("ERROR:") && l.contains("CoreAudioToolbox.dll"))),
+        Err(Error::Cancelled) => Err(Error::Cancelled),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Apple's DLLs beside the qaac in use, copied to the folder all versions share, while that one holds nothing.
+/// Whole or not at all: copied aside, then renamed into place.
+fn share_apple_files(qaac: &Path, dir: &Path) -> std::io::Result<()> {
+    let (from, to) = (qaac.with_file_name("QTfiles64"), dir.join("QTfiles64"));
+    match std::fs::read_dir(&to) {
+        Ok(entries) => {
+            for e in entries {
+                let path = e?.path();
+                if path.is_file() && path.extension().is_some_and(|x| x.eq_ignore_ascii_case("dll")) {
+                    return Ok(());
+                }
+            }
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        Err(_) => {}
+    }
     if !from.is_dir() {
         return Ok(());
     }
-    let to = bin.join("QTfiles64");
-    std::fs::create_dir_all(&to)?;
+    let mut files = Vec::new();
     for e in std::fs::read_dir(from)? {
-        let e = e?;
-        if e.path().is_file() {
-            std::fs::copy(e.path(), to.join(e.file_name()))?;
+        let path = e?.path();
+        // a name the folder already has stays as it is there
+        if path.is_file() && !path.file_name().is_some_and(|n| to.join(n).exists()) {
+            files.push(path);
         }
+    }
+    if files.is_empty() {
+        return Ok(());
+    }
+    let aside = dir.join("QTfiles64.new");
+    // from a copy that was cut short
+    let _ = std::fs::remove_dir_all(&aside);
+    let copied = std::fs::create_dir_all(&aside)
+        .and_then(|()| {
+            files.iter().try_for_each(|f| {
+                // on disk before the old version can go; not fs::copy, which copies a read-only mark too
+                let mut copy = std::fs::File::create(aside.join(f.file_name().unwrap_or_default()))?;
+                std::io::copy(&mut std::fs::File::open(f)?, &mut copy)?;
+                copy.sync_all()
+            })
+        })
+        .and_then(|()| put_in_place(&aside, &to));
+    if copied.is_err() {
+        let _ = std::fs::remove_dir_all(&aside);
+    }
+    copied
+}
+
+/// Renames `aside` to `to`. What `to` holds, none of it a DLL, is set beside it and then moved back, over nothing.
+fn put_in_place(aside: &Path, to: &Path) -> std::io::Result<()> {
+    // only an empty folder can be removed like this
+    let _ = std::fs::remove_dir(to);
+    let old = to.exists().then(|| (0..).map(|n| to.with_extension(format!("old{n}"))).find(|p| !p.exists())).flatten();
+    if let Some(old) = &old {
+        rename_held(to, old)?;
+    }
+    if let Err(e) = rename_held(aside, to) {
+        if let Some(old) = &old {
+            let _ = std::fs::rename(old, to);
+        }
+        return Err(e);
+    }
+    if let Some(old) = old {
+        for e in std::fs::read_dir(&old).into_iter().flatten().flatten() {
+            let back = to.join(e.file_name());
+            if !back.exists() {
+                let _ = std::fs::rename(e.path(), back);
+            }
+        }
+        let _ = std::fs::remove_dir(old);
+    }
+    Ok(())
+}
+
+/// A rename that waits while a scanner holds a new file.
+fn rename_held(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    while let Err(e) = std::fs::rename(from, to) {
+        if tries == 20 {
+            return Err(e);
+        }
+        tries += 1;
+        std::thread::sleep(Duration::from_millis(100));
     }
     Ok(())
 }

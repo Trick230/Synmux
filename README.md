@@ -18,7 +18,7 @@
 Synmux is a small desktop app, written in Rust with GPUI, for people who want to convert one file or a whole batch without writing command lines. It does not encode anything itself: it runs FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC, VCEEncC, QSVEncC, qaac and the Opus tools, and checks the result.
 
 > [!IMPORTANT]
-> Synmux does not include the encoders or muxers. Settings (the gear) installs FFmpeg, MKVToolNix, x264, x265, SVT-AV1 and opusenc, and for NVIDIA, AMD or Intel graphics NVEncC, VCEEncC or QSVEncC; qaac you add by hand (see [Tools layout](#tools-layout)). Only FFmpeg, mkvmerge and mkvextract are required.
+> Synmux does not include the encoders or muxers. Settings (the gear) installs FFmpeg, MKVToolNix, x264, x265, SVT-AV1, opusenc and qaac, and for NVIDIA, AMD or Intel graphics NVEncC, VCEEncC or QSVEncC; qaac also needs [Apple's files for AAC](#apples-files-for-aac). Only FFmpeg, mkvmerge and mkvextract are required.
 
 ## Highlights
 
@@ -39,7 +39,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 | --- | --- |
 | NVENC AV1, 1500-frame 1080p test pattern, RTX 4060, 24 threads | ~400 fps end to end (decode alone ~2390 fps); measured at 36a5baa with the older, lighter settings, not re-measured with the average cap |
 | A/V onset of a test beep, Opus and AAC, MKV and MP4, audio starting 0.5 s late | within 0.1 ms of the source (measured at 36a5baa) |
-| Tests passing | lib 119, bin 88, updates 52, engine 20, pipeline 139 (6 more are ignored by default: they need an NVIDIA GPU or large downloads) |
+| Tests passing | lib 119, bin 88, updates 62, engine 20, pipeline 140 (6 more are ignored by default: they need an NVIDIA GPU or large downloads) |
 
 Method: the NVENC job is the ignored `nvenc_throughput_over_the_pipe` test in `tests/pipeline.rs`, two interleaved runs; the onset cases are the `late_audio_*` tests, using generated clips with a 1 kHz beep.
 
@@ -69,7 +69,7 @@ tools/
 ├── nvencc/NVEncC64.exe          optional, for NVIDIA graphics
 ├── vceencc/VCEEncC64.exe        optional, for AMD graphics
 ├── qsvencc/QSVEncC64.exe        optional, for Intel graphics
-├── qaac/qaac64.exe
+├── qaac/qaac64.exe, QTfiles64/  QTfiles64 holds Apple's files
 ├── opus/opusenc.exe
 ├── avisynth/AviSynth.dll        optional, for .avs scripts
 ├── bestsource/BestSource.dll    optional, so that .avs scripts can open videos
@@ -79,7 +79,16 @@ tools/
 
 Tools installed or updated from Settings go into the same folders, beside your own files. The older layout (`mkvtools`, `Video`, `Audio`, `updates`) still works.
 
-An encoder that is missing only disables its own choice. ffprobe is not needed.
+An encoder that is missing only disables its own choice. ffprobe is not needed. AAC also needs [Apple's files](#apples-files-for-aac).
+
+### Apple's files for AAC
+
+qaac encodes with Apple's libraries. Synmux does not include or download them, since they are Apple's software.
+
+1. In Settings (the gear), click **Install** on qaac.
+2. Get the desktop iTunes installer from [apple.com](https://www.apple.com/itunes/download/win64) and install it. The Microsoft Store version [does not work with qaac](https://github.com/nu774/qaac/wiki/Installation).
+3. From its folder (usually `C:\Program Files\iTunes`; if they are not there, search the PC for `CoreAudioToolbox.dll` and use its folder), copy `ASL.dll`, `CoreAudioToolbox.dll`, `CoreFoundation.dll`, `icudt62.dll`, `libdispatch.dll`, `libicuin.dll`, `libicuuc.dll` and `objc.dll`.
+4. Click **Open folder** on qaac in Settings and paste them there (`tools/qaac/QTfiles64`).
 
 ## Usage
 

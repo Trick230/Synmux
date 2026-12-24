@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use crate::tools::engine::is_id;
+
 #[derive(Clone, Debug)]
 pub struct Tools {
     pub ffmpeg: PathBuf,
@@ -131,10 +133,28 @@ impl Tools {
     }
 }
 
+/// Where the user puts Apple's DLLs for this qaac: one folder for all the versions the app installs, else beside
+/// the exe.
+pub fn apple_dir(exe: &Path) -> PathBuf {
+    let version = exe.parent().filter(|bin| bin.file_name().is_some_and(|n| n == "bin")).and_then(Path::parent);
+    let installed = version.filter(|v| v.file_name().and_then(|n| n.to_str()).is_some_and(is_id));
+    match installed.and_then(Path::parent) {
+        Some(tool) => tool.join("QTfiles64"),
+        None => exe.with_file_name("QTfiles64"),
+    }
+}
+
 /// A command that opens no console window.
 pub fn command(exe: &Path) -> Command {
     #[allow(unused_mut)]
     let mut c = Command::new(exe);
+    // qaac looks for Apple's DLLs in the PATH
+    if exe.file_stem().is_some_and(|n| n.eq_ignore_ascii_case("qaac64")) {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if let Ok(path) = std::env::join_paths(std::iter::once(apple_dir(exe)).chain(std::env::split_paths(&path))) {
+            c.env("PATH", path);
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

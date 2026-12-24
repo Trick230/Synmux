@@ -153,6 +153,7 @@ struct MainWindow {
     name_box: Entity<TextBox>,
     delete_cancel: FocusHandle,
     _appearance: Subscription,
+    _activation: Subscription,
     _focus_lost: Subscription,
     _boxes: Vec<Subscription>,
 }
@@ -188,6 +189,13 @@ impl MainWindow {
             Theme::system_changed(window, cx);
             window.defer(cx, |window, cx| theme::apply_caption(window, cx));
             cx.notify();
+        });
+        // Apple's files may have been added meanwhile
+        let _activation = cx.observe_window_activation(window, |this, window, cx| {
+            let needs = this.tool_items.iter().flatten().any(|i| i.needs_files);
+            if window.is_window_active() && this.settings && needs && !this.running && this.filters.op().is_none() {
+                this.read_tools(cx);
+            }
         });
         let out_box = cx.new(|cx| TextBox::new(window, cx));
         out_box.update(cx, |t, cx| t.set_text(&options.out_dir, window, cx));
@@ -296,6 +304,7 @@ impl MainWindow {
             name_box,
             delete_cancel: cx.focus_handle().tab_stop(true),
             _appearance,
+            _activation,
             _focus_lost,
             _boxes,
         };

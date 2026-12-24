@@ -635,6 +635,23 @@ fn aac_51() {
 }
 
 #[test]
+fn aac_without_apples_files_is_said_and_any_other_answer_goes_on() {
+    let Some(mut c) = ctx("aac_files", &["opusenc", "qaac"]) else { return };
+    let src = make(&c, "src.mkv", &Spec { acodec: "ac3", subs: false, ..Default::default() });
+    let j = job(&c, &src);
+    let o = opts(VideoCodec::Copy, false, AudioCodec::Aac, Container::Mkv, &c.dir.join("out"));
+    let alone = c.dir.join("qaac64.exe");
+    // the real qaac with no QTfiles64 beside it
+    std::fs::copy(&c.t.qaac, &alone).unwrap();
+    c.t.qaac = alone.clone();
+    assert_eq!(failed(run(&c, &j, &o, &[])), "qaac needs Apple's files: see Settings");
+    // a program that answers --check in another way: the job runs it
+    std::fs::copy(&c.t.opusenc, &alone).unwrap();
+    let why = failed(run(&c, &j, &o, &[]));
+    assert!(!why.contains("Apple"), "{why}");
+}
+
+#[test]
 fn opus_in_mp4_and_mono() {
     audio_case("opus_mp4", AudioCodec::Opus, 1, Container::Mp4);
 }
