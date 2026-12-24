@@ -590,16 +590,32 @@ fn due(s: &State, now: u64) -> bool {
     now.abs_diff(s.checked) > DAY && now >= s.retry_after
 }
 
-/// Whether an engine is installed and its daily check is due.
+/// Whether an engine is installed and its daily check is due, or old versions are left to remove.
 pub fn check_due(tools: &Tools) -> bool {
     let root = root(tools);
     // its plugins need AVX2
     crate::tools::updates::cpu() == crate::tools::updates::Cpu::Avx2
         && Engine::find(tools).is_some()
-        && read_state(&root).is_ok_and(|(s, _)| due(&s, now()))
+        && read_state(&root).is_ok_and(|(s, recovered)| due(&s, now()) || !leftovers(&root, &s, recovered).is_empty())
 }
 
 // ---------- deleting ----------
+
+/// Removes the old engines, unless an operation is running or the one in use is not whole.
+pub fn clean(tools: &Tools) {
+    let root = root(tools);
+    if !cfg!(windows) || !root.is_dir() {
+        return;
+    }
+    let Ok(Some(_lock)) = busy(&root) else { return };
+    let Ok((s, recovered)) = read_state(&root) else { return };
+    if Engine::open(&root, &s.current).is_none() {
+        return;
+    }
+    for old in leftovers(&root, &s, recovered) {
+        delete_dir(&old);
+    }
+}
 
 /// Renames to <name>.del first, so a folder in use is left whole.
 pub(crate) fn delete_dir(path: &Path) -> bool {
@@ -1059,16 +1075,15 @@ impl Op<'_> {
     fn update(&mut self, kind: Kind) -> Result<Outcome, Error> {
         let (mut state, recovered) = read_state(&self.root).map_err(|e| Error::Failed(format!("Cannot read the engine state: {e}")))?;
         let current = Engine::open(&self.root, &state.current);
-        if kind == Kind::Check {
-            if current.is_none() {
-                return Err(Error::Failed("The filter engine is not installed".into()));
-            }
-            if !due(&state, now()) {
-                return Ok(Outcome::UpToDate);
-            }
+        if kind == Kind::Check && current.is_none() {
+            return Err(Error::Failed("The filter engine is not installed".into()));
         }
-        for old in leftovers(&self.root, &state, recovered || current.is_none()) {
+        let recovered = recovered || current.is_none();
+        for old in leftovers(&self.root, &state, recovered) {
             delete_dir(&old);
+        }
+        if kind == Kind::Check && !due(&state, now()) {
+            return Ok(Outcome::UpToDate);
         }
 
         if !self.tools.ffmpeg.is_file() {
@@ -1190,6 +1205,13 @@ impl Op<'_> {
             return Err(e);
         }
         new.1 = true;
+        // after an automatic update a conversion may still use the old one: a later pass removes it
+        if kind == Kind::Install {
+            drop(current);
+            for old in leftovers(&self.root, &state, recovered) {
+                delete_dir(&old);
+            }
+        }
         (self.progress)("Done".to_string(), 1.0);
         Ok(Outcome::Installed { version })
     }

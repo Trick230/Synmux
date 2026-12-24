@@ -525,7 +525,8 @@ Nothing is downloaded until **Install** is clicked. Then:
 - `vapoursynth-vszip` is held below version 25 until vsjetpack supports it.
 - Every download is checked against its published SHA-256 before it is used.
 - The engine is built in a new folder and must pass a self-test. Only then does it become the
-  engine in use. Only that one is kept: the old one is removed at a later check.
+  engine in use. Only that one is kept: the old one is removed right after an update you clicked, and
+  after an automatic one at the end of a run or the next start. A copy still in use is removed later.
 
 **Vulkan**
 
@@ -621,7 +622,8 @@ so a new build of opus-tools alone is not an update.
   try that version again.
 - **Update all** leaves a skipped version out too. The tool's own **Update** tries it again.
 - When a tool cannot be found at its source, Settings says so instead of the summary.
-- Only the version in use is kept. The old copy is removed at a later check: usually the next day.
+- Only the version in use is kept. The old copy is removed right after an update you clicked, and
+  after an automatic one at the end of a run or the next start. A copy still in use is removed later.
   While your own file is in use, updates already installed stay.
 
 **Your files**

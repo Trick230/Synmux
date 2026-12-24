@@ -339,11 +339,66 @@ fn after_an_update_the_next_check_leaves_only_the_new_engine() {
     let f = Fake::new();
     up(&f, &t, Kind::Install).unwrap();
     f.version.set(2);
-    up(&f, &t, Kind::Install).unwrap();
+    tomorrow(&filters);
+    assert_eq!(up(&f, &t, Kind::Check), installed());
     assert_eq!(folders(&filters).len(), 2);
     let new = Engine::find(&t).unwrap().dir.file_name().unwrap().to_string_lossy().into_owned();
-    tomorrow(&filters);
+    // due only for the old one: nothing is asked
+    assert!(check_due(&t));
+    let calls = f.calls.borrow().len();
     assert_eq!(up(&f, &t, Kind::Check), Ok(Outcome::UpToDate));
+    assert_eq!(folders(&filters), [new]);
+    assert_eq!(f.calls.borrow().len(), calls);
+    assert!(!check_due(&t));
+}
+
+#[test]
+fn a_clicked_update_leaves_only_the_new_engine() {
+    let (t, filters) = tools("clicked");
+    let f = Fake::new();
+    up(&f, &t, Kind::Install).unwrap();
+    f.version.set(2);
+    assert_eq!(up(&f, &t, Kind::Install), installed());
+    let new = Engine::find(&t).unwrap().dir.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(folders(&filters), [new.clone()]);
+    f.version.set(3);
+    f.test.set(Test::Crash);
+    assert!(up(&f, &t, Kind::Install).is_err());
+    assert_eq!(folders(&filters), [new]);
+}
+
+#[test]
+fn a_clicked_update_leaves_an_engine_in_use_for_later() {
+    let (t, filters) = tools("later");
+    let f = Fake::new();
+    up(&f, &t, Kind::Install).unwrap();
+    let held = Engine::find(&t).unwrap();
+    f.version.set(2);
+    assert_eq!(up(&f, &t, Kind::Install), installed());
+    assert!(held.python.is_file() && folders(&filters).len() == 2);
+    drop(held);
+    assert!(check_due(&t));
+    assert_eq!(up(&f, &t, Kind::Check), Ok(Outcome::UpToDate));
+    assert_eq!(folders(&filters).len(), 1);
+}
+
+#[test]
+fn clean_removes_the_old_engine_unless_locked() {
+    let (t, filters) = tools("clean");
+    let f = Fake::new();
+    up(&f, &t, Kind::Install).unwrap();
+    f.version.set(2);
+    tomorrow(&filters);
+    up(&f, &t, Kind::Check).unwrap();
+    let both = folders(&filters);
+    assert_eq!(both.len(), 2);
+    let new = Engine::find(&t).unwrap().dir.file_name().unwrap().to_string_lossy().into_owned();
+    let lock = std::fs::OpenOptions::new().write(true).open(filters.join("busy")).unwrap();
+    lock.try_lock().unwrap();
+    clean(&t);
+    assert_eq!(folders(&filters), both);
+    drop(lock);
+    clean(&t);
     assert_eq!(folders(&filters), [new]);
 }
 
@@ -476,7 +531,8 @@ fn a_damaged_current_engine_costs_no_older_one() {
     let f = Fake::new();
     up(&f, &t, Kind::Install).unwrap();
     f.version.set(2);
-    up(&f, &t, Kind::Install).unwrap();
+    tomorrow(&filters);
+    up(&f, &t, Kind::Check).unwrap();
     let both = folders(&filters);
     assert_eq!(both.len(), 2);
     let python = Engine::find(&t).unwrap().python;

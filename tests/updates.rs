@@ -639,6 +639,14 @@ impl Folder {
     fn item(&self, f: &Fake, tool: Tool) -> Item {
         list_with(f, &self.tools, &Control::new()).remove(tool as usize)
     }
+
+    /// The daily check installs `version` over an installed update.
+    fn auto_update(&self, f: &Fake, tool: Tool, version: &str) {
+        f.set(tool, vec![release(version)]);
+        self.installed_ago(tool, 8);
+        self.tomorrow(tool);
+        assert_eq!(self.check(f, tool), updated(tool, version));
+    }
 }
 
 fn updated(tool: Tool, version: &str) -> Outcome {
@@ -940,19 +948,22 @@ fn cancel_at_any_stage_leaves_nothing() {
 }
 
 #[test]
-fn a_damaged_state_deletes_nothing() {
+fn a_damaged_state_deletes_nothing_until_an_update_succeeds() {
     let t = Folder::new("damaged");
     let f = Fake::new();
     let tool = Tool::X264;
     t.one(&f, tool);
-    f.set(tool, vec![release("0.165.102")]);
-    t.one(&f, tool);
+    t.auto_update(&f, tool, "0.165.102");
     let both = t.folders(tool);
     assert_eq!(both.len(), 2);
     std::fs::write(t.tool_dir(tool).join("state.txt"), b"\0garbage").unwrap();
     assert_eq!(t.used(tool), original(tool));
-    assert_eq!(t.one(&f, tool), updated(tool, "0.165.102"));
+    f.cancel.set(Some(At::Test));
+    assert_eq!(t.up(&f, Kind::One(tool)), Err(Error::Cancelled));
     assert!(both.iter().all(|d| t.folders(tool).contains(d)));
+    f.cancel.set(None);
+    assert_eq!(t.one(&f, tool), updated(tool, "0.165.102"));
+    assert_eq!(t.folders(tool), [t.state(tool, "current")]);
     t.untouched();
 }
 
@@ -968,12 +979,81 @@ fn a_folder_in_use_is_not_removed() {
         t.one(&f, tool);
     }
     assert_eq!(std::fs::read_to_string(&job.x264).unwrap(), "0.165.101");
-    // the current one, the held one and what was left by the last run
-    assert_eq!(t.folders(tool).len(), 3);
+    // the current one and the held one
+    assert_eq!(t.folders(tool).len(), 2);
     drop(job);
+    assert!(check_due(&t.tools));
     // the next check: the held one goes too
     assert_eq!(t.check(&f, tool), Outcome::UpToDate);
     assert_eq!(t.folders(tool), [t.state(tool, "current")]);
+    t.untouched();
+}
+
+#[test]
+fn a_folder_still_in_use_costs_no_step_and_stays_whole() {
+    let t = Folder::new("still-held");
+    let f = Fake::new();
+    let tool = Tool::X264;
+    t.one(&f, tool);
+    // aged before it is held: a held folder cannot be renamed
+    t.installed_ago(tool, 8);
+    let job = overlay(t.tools.clone()).absolute();
+    f.set(tool, vec![release("0.165.102")]);
+    t.tomorrow(tool);
+    assert_eq!(t.check(&f, tool), updated(tool, "0.165.102"));
+    let both = t.folders(tool);
+    assert_eq!(both.len(), 2);
+    let calls = f.calls.borrow().len();
+    for _ in 0..2 {
+        assert_eq!(t.check(&f, tool), Outcome::UpToDate);
+    }
+    assert_eq!(f.calls.borrow().len(), calls);
+    assert_eq!(t.folders(tool), both);
+    assert_eq!(std::fs::read_to_string(&job.x264).unwrap(), "0.165.101");
+    assert!(job.x264.parent().unwrap().with_file_name("passed").is_file());
+    t.untouched();
+}
+
+#[test]
+fn clean_does_nothing_while_locked() {
+    let t = Folder::new("clean-locked");
+    let f = Fake::new();
+    let tool = Tool::X264;
+    t.one(&f, tool);
+    t.auto_update(&f, tool, "0.165.102");
+    let both = t.folders(tool);
+    assert_eq!(both.len(), 2);
+    std::fs::create_dir_all(t.dir.join("updates")).unwrap();
+    // this Synmux's lock, and an older one's
+    for name in ["busy", "updates/busy"] {
+        let lock = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(t.dir.join(name)).unwrap();
+        lock.try_lock().unwrap();
+        clean(&t.tools);
+        assert_eq!(t.folders(tool), both, "{name}");
+    }
+    clean(&t.tools);
+    assert_eq!(t.folders(tool), [t.state(tool, "current")]);
+    t.untouched();
+}
+
+#[test]
+fn clean_keeps_all_while_the_current_folder_is_not_whole() {
+    let t = Folder::new("clean-damaged");
+    let f = Fake::new();
+    let tool = Tool::X264;
+    t.one(&f, tool);
+    t.auto_update(&f, tool, "0.165.102");
+    let both = t.folders(tool);
+    assert_eq!(both.len(), 2);
+    let current = t.tool_dir(tool).join(t.state(tool, "current"));
+    std::fs::remove_file(current.join("passed")).unwrap();
+    clean(&t.tools);
+    assert_eq!(t.folders(tool), both);
+    std::fs::remove_dir_all(&current).unwrap();
+    let left = t.folders(tool);
+    assert_eq!(left.len(), 1);
+    clean(&t.tools);
+    assert_eq!(t.folders(tool), left);
     t.untouched();
 }
 
@@ -1020,7 +1100,7 @@ fn an_old_layout_is_found_and_updated_in_place() {
     f.set(tool, vec![release("0.165.102")]);
     assert_eq!(t.one(&f, tool), updated(tool, "0.165.102"));
     assert_eq!(t.used(tool), "0.165.102");
-    assert_eq!(ids(&old).len(), 2);
+    assert_eq!(ids(&old).len(), 1);
     assert!(!new.exists());
     // nothing of it in updates: its first update goes to the new place
     assert_eq!(t.one(&f, Tool::Mkvtoolnix), updated(Tool::Mkvtoolnix, newer(Tool::Mkvtoolnix)));
@@ -1093,17 +1173,53 @@ fn after_an_update_the_next_check_leaves_only_the_new_folder() {
     let tool = Tool::X264;
     t.one(&f, tool);
     let old = t.state(tool, "current");
-    f.set(tool, vec![release("0.165.102")]);
-    t.one(&f, tool);
+    t.auto_update(&f, tool, "0.165.102");
     assert_eq!(t.folders(tool).len(), 2);
     // an older state file also names the previous version
     let path = t.tool_dir(tool).join("state.txt");
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::write(path, format!("{text}previous={old}\n")).unwrap();
-    // not due, and the old one goes all the same
+    // not due, and the old one goes all the same, asking nothing
+    assert!(check_due(&t.tools));
+    let calls = f.calls.borrow().len();
     assert_eq!(t.check(&f, tool), Outcome::UpToDate);
     assert_eq!(t.folders(tool), [t.state(tool, "current")]);
+    assert_eq!(f.calls.borrow().len(), calls);
+    assert!(!check_due(&t.tools));
     assert_eq!(t.used(tool), "0.165.102");
+    t.untouched();
+}
+
+#[test]
+fn a_clicked_update_leaves_only_the_new_folder() {
+    let t = Folder::new("clicked");
+    let f = Fake::new();
+    let tool = Tool::X264;
+    t.one(&f, tool);
+    f.set(tool, vec![release("0.165.102")]);
+    assert_eq!(t.one(&f, tool), updated(tool, "0.165.102"));
+    let new = t.state(tool, "current");
+    assert_eq!(t.folders(tool), [new.clone()]);
+    f.set(tool, vec![release("0.165.103")]);
+    f.cancel.set(Some(At::Test));
+    assert_eq!(t.up(&f, Kind::One(tool)), Err(Error::Cancelled));
+    assert_eq!(t.folders(tool), [new]);
+    t.untouched();
+}
+
+#[test]
+fn a_clicked_update_leaves_a_folder_in_use_for_later() {
+    let t = Folder::new("later");
+    let f = Fake::new();
+    let tool = Tool::X264;
+    t.one(&f, tool);
+    let job = overlay(t.tools.clone());
+    f.set(tool, vec![release("0.165.102")]);
+    assert_eq!(t.one(&f, tool), updated(tool, "0.165.102"));
+    assert_eq!(t.folders(tool).len(), 2);
+    drop(job);
+    clean(&t.tools);
+    assert_eq!(t.folders(tool), [t.state(tool, "current")]);
     t.untouched();
 }
 
@@ -1113,8 +1229,7 @@ fn a_damaged_current_never_costs_the_last_good_copy() {
     let f = Fake::new();
     let tool = Tool::X264;
     t.one(&f, tool);
-    f.set(tool, vec![release("0.165.102")]);
-    t.one(&f, tool);
+    t.auto_update(&f, tool, "0.165.102");
     let both = t.folders(tool);
     assert_eq!(both.len(), 2);
     std::fs::remove_file(t.tool_dir(tool).join(t.state(tool, "current")).join("passed")).unwrap();

@@ -273,7 +273,7 @@ pub fn overlay(mut tools: Tools) -> Tools {
     tools
 }
 
-/// Whether the daily check has something to do.
+/// Whether the daily check has something to do: a tool to look up, or old versions to remove.
 pub fn check_due(tools: &Tools) -> bool {
     if !cfg!(windows) {
         return false;
@@ -282,8 +282,35 @@ pub fn check_due(tools: &Tools) -> bool {
     let own = originals(tools);
     Tool::ALL.into_iter().any(|tool| {
         let dir = tool_dir(&root, tool);
-        read_state(&dir).is_ok_and(|s| due(&s, tool, &choose(&dir, tool, &s, &stamp(tool, &own)), now()))
+        read_state(&dir).is_ok_and(|s| {
+            due(&s, tool, &choose(&dir, tool, &s, &stamp(tool, &own)), now()) || !leftovers(&dir, tool, &s).is_empty()
+        })
     })
+}
+
+/// Removes the old versions, once the caller no longer holds them.
+pub fn clean(tools: &Tools) {
+    let root = updates_root(tools);
+    if !cfg!(windows) || !root.is_dir() {
+        return;
+    }
+    let Ok(Some(_lock)) = busy(&root) else { return };
+    let older = root.join("updates");
+    let _older = match older.is_dir() {
+        true => match busy(&older) {
+            Ok(Some(lock)) => Some(lock),
+            _ => return,
+        },
+        false => None,
+    };
+    for tool in Tool::ALL {
+        let dir = tool_dir(&root, tool);
+        if let Ok(s) = read_state(&dir) {
+            for p in leftovers(&dir, tool, &s) {
+                delete_dir(&p);
+            }
+        }
+    }
 }
 
 fn status(tool: Tool, s: &State, used: &Use, version: &str) -> (Status, u64) {
@@ -351,8 +378,12 @@ pub(crate) fn no_links(dir: &Path) -> bool {
     })
 }
 
-fn leftovers(dir: &Path, tool: Tool, s: &State) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+/// The folders to remove; none while the current one is not whole.
+fn leftovers(dir: &Path, tool: Tool, s: &State) -> Vec<PathBuf> {
+    if !(real_dir(dir) && (has(dir, tool, &s.current) || (s.current == ORIGINAL && !s.original_stamp.is_empty()))) {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut old: Vec<PathBuf> = entries
         .flatten()
         .filter_map(|e| {
@@ -371,9 +402,7 @@ fn leftovers(dir: &Path, tool: Tool, s: &State) {
         .collect();
     // old .del folders first: they would block the rename
     old.sort_by_key(|p| p.extension().is_none_or(|e| e != "del"));
-    for p in old {
-        delete_dir(&p);
-    }
+    old
 }
 
 struct Op<'a> {
@@ -542,8 +571,8 @@ impl Op<'_> {
         let mut s = self.state(tool, &dir)?;
         let used = choose(&dir, tool, &s, &stamp(tool, &self.originals));
         let check = kind == Kind::Check;
-        if real_dir(&dir) && (has(&dir, tool, &s.current) || (s.current == ORIGINAL && !s.original_stamp.is_empty())) {
-            leftovers(&dir, tool, &s);
+        for p in leftovers(&dir, tool, &s) {
+            delete_dir(&p);
         }
         if check && !due(&s, tool, &used, now()) {
             return Ok(if used == Use::Nothing { Outcome::NotInstalled } else { Outcome::UpToDate });
@@ -606,7 +635,15 @@ impl Op<'_> {
         // after a cancel: still due, but what was found is known
         let cancelled = State { checked, ..s.clone() };
         match self.install(tool, &dir, &mut s, &used, &c, check, stage) {
-            Ok(()) => Ok(Outcome::Updated { version: tool.label(&c.version) }),
+            Ok(()) => {
+                // after an automatic update a conversion may still use the old one: a later pass removes it
+                if !check {
+                    for p in leftovers(&dir, tool, &s) {
+                        delete_dir(&p);
+                    }
+                }
+                Ok(Outcome::Updated { version: tool.label(&c.version) })
+            }
             Err(Why::Cancelled) => {
                 let _ = self.save(&dir, &cancelled);
                 Err(Error::Cancelled)
@@ -775,6 +812,14 @@ impl Op<'_> {
             }
             tries += 1;
             std::thread::sleep(Duration::from_millis(100));
+        }
+        // on disk before the old version can go; syncing needs write access
+        for p in tool.files(&new_tools) {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| cannot("finish the update", e))?;
         }
         write_synced(&folder.join(PASSED), &format!("version={}\nsha256={}\n", c.version, c.sha256))
             .map_err(|e| cannot("finish the update", e))?;
