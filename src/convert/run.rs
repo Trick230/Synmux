@@ -150,6 +150,16 @@ struct Runner<'a> {
     host: Option<Host>,
     /// What encodes the current video track, for AMD and Intel.
     program: Program,
+    /// The last video encode, for the track's tags.
+    seen: Seen,
+}
+
+#[derive(Default)]
+struct Seen {
+    /// The encoder's arguments, one list per piece.
+    args: Vec<Vec<OsString>>,
+    /// SVT-AV1's line about its compiler.
+    build: String,
 }
 
 fn valid_langs(tools: &Tools) -> &'static Option<std::collections::HashSet<String>> {
@@ -388,6 +398,7 @@ impl<'a> Runner<'a> {
             }));
         }
         self.check_written(out, &encp.name)?;
+        self.keep_build(&encp);
         let g = lock(&decp.prog);
         let mut frames = g.frames;
         if let (Some(m), Some(p)) = (mid, &midp) {
@@ -399,6 +410,12 @@ impl<'a> Runner<'a> {
         }
         self.note_damage(&decp, g.out_us, dur);
         Ok(Prog { out_us: g.out_us, fps: g.fps, frames, own_frames: false, dup: g.dup, drop: g.drop, pct: g.pct, peak: None, warnings: Vec::new() })
+    }
+
+    fn keep_build(&mut self, enc: &Proc) {
+        if let Some(l) = lock(&enc.tail).iter().find(|l| l.contains("SVT [build]")) {
+            self.seen.build = l.clone();
+        }
     }
 
     fn check_written(&self, out: &str, writer: &str) -> R<()> {
@@ -825,6 +842,8 @@ impl<'a> Runner<'a> {
         let mut filtered: Vec<(usize, VideoInfo)> = Vec::new(); // what came out of the filters, by track
         let mut vn = 0;
         let mut an = 0;
+        let mut tag_files: Vec<(usize, String)> = Vec::new(); // (track idx, file)
+        let mut banner: Option<(PathBuf, String)> = None; // what the encoder says about itself
         for &i in &kept {
             let t = media.tracks[i].clone();
             let src = self.track_src(&t);
@@ -978,7 +997,25 @@ impl<'a> Runner<'a> {
                             limits.extend(scenes::cap_args(c, vo.quality));
                         }
                         let enc = encode::encoder_args(o.video, self.program, &vo, o.content, &color, out_fps, &limits, &name);
+                        self.seen.args = vec![enc.clone()];
                         p = self.pipeline((&tl.ffmpeg, dec), script.as_ref(), (&exe, enc), &name, dur)?;
+                    }
+                    if !mp4 && encode::tagged(o.video) {
+                        if banner.as_ref().is_none_or(|(e, _)| *e != exe) {
+                            let mut cmd = tools::command(&exe);
+                            cmd.arg(if exe == tl.ffmpeg { "-version" } else { "--version" }).current_dir(&self.tmp);
+                            let rigaya = o.video != VideoCodec::SvtAv1 && exe != tl.ffmpeg;
+                            let said = capture_within(self.ctl, cmd, Duration::from_secs(5), rigaya).map(|c| c.stdout + &c.stderr);
+                            banner = Some((exe.clone(), said.unwrap_or_default()));
+                        }
+                        let said = format!("{}\n{}", banner.as_ref().map_or("", |b| &b.1), self.seen.build);
+                        let encoder = encode::encoder_text(o.video, self.program, &said, vo.ten_bit);
+                        let xml = encode::tags_xml(&encoder, &encode::common_settings(o.video, self.program, &self.seen.args));
+                        let file = format!("enctags{i}.xml");
+                        // without it the file only lacks the two lines
+                        if std::fs::write(self.tmp.join(&file), xml).is_ok() {
+                            tag_files.push((i, file));
+                        }
                     }
                     if capped {
                         let size = std::fs::metadata(self.tmp.join(&name)).map_or(0, |m| m.len());
@@ -1064,6 +1101,7 @@ impl<'a> Runner<'a> {
                     default: t.default,
                     forced: t.forced,
                     video: None,
+                    tags: None,
                     sync_ms: shift,
                 });
                 place_of[i] = Some((inp_idx, tid));
@@ -1087,6 +1125,7 @@ impl<'a> Runner<'a> {
                 }
                 _ => None,
             };
+            let tags = tag_files.iter().find(|(x, _)| x == i).map(|(_, f)| f.clone());
             let inp_idx = inputs.len();
             inputs.push(MuxInput {
                 file: name.clone(),
@@ -1094,7 +1133,7 @@ impl<'a> Runner<'a> {
                 chapters: false,
                 attachments: false,
                 chapter_sync_ms: None,
-                tracks: vec![MuxTrack { kind: t.kind, tid: 0, lang: self.lang(&t.lang), title: t.title.clone(), default: t.default, forced: t.forced, video, sync_ms: None }],
+                tracks: vec![MuxTrack { kind: t.kind, tid: 0, lang: self.lang(&t.lang), title: t.title.clone(), default: t.default, forced: t.forced, video, tags, sync_ms: None }],
             });
             place_of[*i] = Some((inp_idx, 0));
         }
@@ -1367,7 +1406,7 @@ fn run_inner(tools: &Tools, job: &Job, o: &Options, taken: &[PathBuf], ctl: &Con
             return Err(if ctl.cancelled() { Fail::Cancelled } else { Fail::Msg(e) });
         }
     };
-    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg };
+    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default() };
     let res = match o.mode {
         Mode::Convert => r.convert(taken),
         Mode::Extract => r.extract(),

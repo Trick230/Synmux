@@ -283,6 +283,11 @@ An MP4 is made from a finished MKV, by FFmpeg, without encoding again.
 Picture subtitles and attachments are left out, with a note. Any other copied video or audio codec
 stops the job with an error.
 
+In an MKV, video made by SVT-AV1 or by an NVIDIA, AMD or Intel encoder carries the encoder's name
+and version and the settings used, which MediaInfo shows as "Writing library" and "Encoding
+settings". Options that name a file are left out. x264 and x265 write their own into the video; MP4
+does not carry these two lines.
+
 ## Notes and errors
 
 A finished job can carry a note about what was changed or left out.
@@ -523,13 +528,13 @@ Nothing is downloaded until **Install** is clicked. Then:
 - Python comes from python.org, as the embeddable amd64 zip.
 - pip and the packages come from PyPI. Packages are resolved with a dry run, and only those
   published at least 3 days earlier are used. They are installed with the SHA-256 hashes PyPI lists.
+- Microsoft's Visual C++ files come from PyPI too (`msvc-runtime`, a fixed version). They must match
+  their SHA-256 and be signed by Microsoft, and they stay inside the engine's folder.
 - `vapoursynth-vszip` is held below version 25 until vsjetpack supports it.
 - Every download is checked against its published SHA-256 before it is used.
 - The engine is built in a new folder and must pass a self-test. Only then does it become the
   engine in use. Only that one is kept: the old one is removed right after an update you clicked, and
   after an automatic one at the end of a run or the next start. A copy still in use is removed later.
-- Microsoft's Visual C++ files come from PyPI too (`msvc-runtime`, a fixed version). They must match
-  their SHA-256 and be signed by Microsoft, and they stay inside the engine's folder.
 
 **Vulkan**
 
