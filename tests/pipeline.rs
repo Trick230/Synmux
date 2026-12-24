@@ -2555,6 +2555,56 @@ fn vulkan_gives_about_the_processors_picture_and_gives_way_to_it() {
     assert!(o.stdout == by_cpu, "the processor's picture was expected");
 }
 
+#[test]
+fn with_cuda_vulkan_gives_about_its_picture_and_gives_way_to_it() {
+    let Some(c) = filter_ctx("filter_vulkan_cuda") else { return };
+    let e = Engine::find(&c.t).unwrap();
+    let packages = e.dir.join("py").join("Lib").join("site-packages");
+    let plugin = std::fs::read_dir(packages).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("vapoursynth_bm3dvk2-"));
+    if !e.gpu || !plugin {
+        eprintln!("SKIP filter_vulkan_cuda: no usable NVIDIA GPU, or an engine without its Vulkan BM3D");
+        return;
+    }
+    let src = y4m_clip(&c);
+    let run = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let (code, out, err) = filter_py(&c, &src, &args);
+        assert_eq!(code, 0, "{args:?}: {err}");
+        assert!(!err.contains("Vulkan failed"), "{err}");
+        out
+    };
+    let rows = ["gpu=1", "vulkan=bm3d", "denoise=bm3d", "denoise_strength=20"];
+    let (by_cuda, by_vulkan) = (run(&["gpu=1", "denoise=bm3d", "denoise_strength=20"]), run(&rows));
+    let (a, b) = (y4m(&by_cuda).1, y4m(&by_vulkan).1);
+    assert_eq!((a.len(), b.len()), (30, 30));
+    for (x, y) in a.iter().zip(&b) {
+        let sum: u64 = x.iter().zip(y.iter()).map(|(p, q)| u64::from(p.abs_diff(*q))).sum();
+        assert!(sum < 2 * x.len() as u64, "mean difference {}", sum as f64 / x.len() as f64);
+    }
+    // a machine whose loader finds no Vulkan driver
+    let none = c.dir.join("none.json");
+    let o = synmux::tools::engine::engine_command(&e.dir, &e.python)
+        .arg(root().join("src").join("filters").join("filter.py"))
+        .args(rows)
+        .env("VK_DRIVER_FILES", &none)
+        .env("VK_ICD_FILENAMES", &none)
+        .stdin(std::fs::File::open(&src).unwrap())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    assert!(err.contains("Vulkan failed, using CUDA"), "{err}");
+    // two runs with CUDA differ by one step here and there
+    let c = y4m(&o.stdout).1;
+    assert_eq!(c.len(), 30);
+    let worst = a.iter().zip(&c).flat_map(|(x, y)| x.iter().zip(y.iter())).map(|(p, q)| p.abs_diff(*q)).max();
+    assert!(worst <= Some(1), "CUDA's picture was expected: {worst:?}");
+
+    let dfttest = ["denoise=dfttest", "denoise_strength=20"];
+    let by_cpu = run(&[&["gpu=0"][..], &dfttest].concat());
+    assert!(run(&[&["gpu=1", "cpu=dfttest"][..], &dfttest].concat()) == by_cpu, "the processor's picture was expected");
+}
+
 // ------------------------------------------------------------------ jobs with a script
 
 /// Filters with a script written for this test, its text read as Start does.

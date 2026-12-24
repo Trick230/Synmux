@@ -72,7 +72,7 @@ const NEEDS_VCRT: &str = "The Microsoft Visual C++ x64 runtime is needed: instal
 const PYPI: &str = "https://pypi.org/simple";
 const API: &str = "https://www.python.org/api/v2/downloads";
 /// Raise it when the self-test changes: a lock that failed the old one is tried again.
-const SELFTEST_REV: u32 = 3;
+const SELFTEST_REV: u32 = 4;
 const MARKER: &str = "synmux-engine.txt";
 pub(crate) const PASSED: &str = "passed";
 const RESULT: &str = "SYNMUX-RESULT ";
@@ -89,7 +89,7 @@ const RESOLVE_TIME: Duration = Duration::from_secs(5 * 60);
 const INSTALL_TIME: Duration = Duration::from_secs(30 * 60);
 const TEST_TIME: Duration = Duration::from_secs(2 * 60);
 
-/// Run by python (modes names, full, gpu, vulkan; ends with one result line) and by vspipe (mode vspipe).
+/// Run by python (modes names, full, gpu, vulkan, cuda; ends with one result line) and by vspipe (mode vspipe).
 const SELFTEST: &str = r#"import sys
 
 VSPIPE = __name__ == "__vapoursynth__"
@@ -127,30 +127,36 @@ def chain(path):
     return clip.resize.Point(format=vs.YUV420P10, dither_type="error_diffusion")
 
 
-def vulkan():
-    """The filters that Vulkan runs at least 1.2 times as fast as the processor, with about the same picture."""
+def fastest(cuda):
+    """The filters that run at least 1.2 times as fast, with about the same picture, with Vulkan and on the processor:
+    than with CUDA, or without it than on the processor."""
     import time
     import numpy as np
     import vapoursynth as vs
     from vapoursynth import core
     from vsaa import NNEDI3
-    from vsdenoise import bm3d
+    from vsdenoise import DFTTest, bm3d
     from vstools import get_y, join, split
 
-    base = core.std.BlankClip(width=1280, height=720, format=vs.YUV420P16, length=24, keep=True)
+    # a card needs a long enough run to show its speed; a processor alone would take too long at that size
+    width, height, length = (1920, 1080, 72) if cuda else (1280, 720, 24)
+    base = core.std.BlankClip(width=width, height=height, format=vs.YUV420P16, length=length, keep=True)
     textured = base.akarin.Expr(["X 9 / sin Y 7 / cos * 12000 * 32768 + X N 3 * + 64 / floor Y 48 / floor + 2 % 4000 * +",
                                  "X 30 / sin 6000 * 32768 +", "Y 25 / cos 6000 * 32768 +"])
     frames = [textured.get_frame(i) for i in range(textured.num_frames)]
     clip = base.std.ModifyFrame(base, lambda n, f: frames[n]).std.SetFieldBased(0)
 
-    def denoise(gpu):
+    def denoise(vulkan):
         flt = clip.resize.Point(format=vs.YUV420PS)
-        if gpu:
+        if vulkan:
             done = join([core.std.GPUDownload(bm3d(p, 0.7, tr=1, backend=bm3d.Backend.VULKAN)) for p in split(flt)])
             done = done.std.CopyFrameProps(flt)
         else:
-            done = bm3d(flt, 0.7, tr=1, backend=bm3d.Backend.CPU)
+            done = bm3d(flt, 0.7, tr=1, backend=bm3d.Backend.CUDA if cuda else bm3d.Backend.CPU)
         return done.resize.Point(format=vs.YUV420P16)
+
+    def dfttest(cpu):
+        return DFTTest(backend=DFTTest.Backend.CPU if cpu else DFTTest.Backend.cuFFT).denoise(clip, 2.0)
 
     def antialias(gpu):
         luma = get_y(clip)
@@ -165,17 +171,24 @@ def vulkan():
         f = c.get_frame(c.num_frames // 2)
         return speed, [np.asarray(f[p]).astype(np.float32) for p in range(f.format.num_planes)]
 
-    good = []
-    for name, make in (("nnedi3", antialias), ("bm3d", denoise)):
-        try:
-            cpu_speed, cpu = timed(make(False))
-            speed, got = timed(make(True))
-            # 257: one step of 8 bits
-            if speed >= 1.2 * cpu_speed and all(np.abs(a - b).mean() < 257 for a, b in zip(cpu, got)):
-                good.append(name)
-        except Exception as e:
-            print(f"{name}: {type(e).__name__}: {e}", file=sys.stderr)
-    return good
+    def faster(*tests):
+        good = []
+        for name, make in tests:
+            try:
+                usual_speed, usual = timed(make(False))
+                speed, got = timed(make(True))
+                # again: a card may only reach its full clock during the first run
+                usual_speed = max(usual_speed, timed(make(False))[0])
+                # 257: one step of 8 bits
+                if speed >= 1.2 * usual_speed and all(np.abs(a - b).mean() < 257 for a, b in zip(usual, got)):
+                    good.append(name)
+            except Exception as e:
+                print(f"{name}: {type(e).__name__}: {e}", file=sys.stderr)
+        return ",".join(good)
+
+    if cuda:
+        return f"vulkan={faster(('bm3d', denoise))} cpu={faster(('dfttest', dfttest))}"
+    return f"vulkan={faster(('nnedi3', antialias), ('bm3d', denoise))}"
 
 
 def run(mode, path, out):
@@ -190,9 +203,9 @@ def run(mode, path, out):
         for i in range(clip.num_frames):
             clip.get_frame(i)
         return "ok"
-    if mode == "vulkan":
-        step = "vulkan"
-        return "ok vulkan=" + ",".join(vulkan())
+    if mode in ("vulkan", "cuda"):
+        step = mode
+        return "ok " + fastest(mode == "cuda")
     step = "VapourSynth version"
     version = vs.__version__.release_major
     if version < 82:
@@ -439,8 +452,10 @@ pub struct Engine {
     /// The VapourSynth release, e.g. "82".
     pub version: String,
     pub gpu: bool,
-    /// The filters Vulkan runs faster than the processor, without CUDA: "nnedi3,bm3d", any subset, or "".
+    /// The filters Vulkan runs faster than CUDA, or than the processor without CUDA: "nnedi3,bm3d", any subset, or "".
     pub vulkan: String,
+    /// The filters the processor runs faster than CUDA: "dfttest" or "".
+    pub cpu: String,
     /// The plugin that runs AI models is there.
     pub ort: bool,
     _marker: Arc<File>,
@@ -473,10 +488,16 @@ impl Engine {
             version: value(&passed, "version")?.to_string(),
             gpu: value(&passed, "gpu") == Some("1"),
             vulkan: value(&passed, "vulkan").unwrap_or_default().to_string(),
+            cpu: value(&passed, "cpu").unwrap_or_default().to_string(),
             ort: value(&passed, "ort") == Some("1"),
             dir,
             _marker: Arc::new(marker),
         })
+    }
+
+    /// What filter.py is told about the faster ways.
+    pub fn faster_args(&self) -> impl Iterator<Item = String> + '_ {
+        [("vulkan", &self.vulkan), ("cpu", &self.cpu)].into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!("{k}={v}"))
     }
 }
 
@@ -1100,25 +1121,41 @@ impl Op<'_> {
             Err(Error::Cancelled) => return Err(Error::Cancelled.into()),
             Err(_) => false,
         };
-        let mut vulkan = String::new();
-        if !gpu {
-            let mut c = self.python_cmd(&dir);
-            c.arg(&script).arg("vulkan");
-            match self.run(c, "Vulkan test", TEST_TIME) {
-                Ok(d) if d.code == Some(0) => {
-                    if let Some(Ok(said)) = result_line(&d.stdout) {
-                        vulkan = value(&said, "vulkan").unwrap_or_default().to_string();
-                    }
-                }
-                Err(Error::Cancelled) => return Err(Error::Cancelled.into()),
-                _ => {}
-            }
-        }
+        let faster = self.speed_test(&dir, &script, gpu)?;
         let version = value(&rest.replace(' ', "\n"), "version").unwrap_or_default().to_string();
         let gpu_missing = value(&rest.replace(' ', "\n"), "gpu_missing").unwrap_or_default().to_string();
         let ort = value(&rest.replace(' ', "\n"), "ort").unwrap_or_default().to_string();
-        let passed = format!("version={version}\ngpu={}\ngpu_missing={gpu_missing}\nvulkan={vulkan}\nort={ort}\n", u8::from(gpu));
+        let passed = format!("version={version}\ngpu={}\ngpu_missing={gpu_missing}\n{faster}ort={ort}\n", u8::from(gpu));
         Ok((version, passed))
+    }
+
+    /// The lines of `passed` with the filters that run faster another way; none found is no error.
+    fn speed_test(&self, engine: &Path, script: &Path, gpu: bool) -> Result<String, Error> {
+        let mut c = self.python_cmd(engine);
+        c.arg(script).arg(if gpu { "cuda" } else { "vulkan" });
+        let said = match self.run(c, "Speed test", TEST_TIME) {
+            Ok(d) if d.code == Some(0) => result_line(&d.stdout).and_then(Result::ok).unwrap_or_default().replace(' ', "\n"),
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            _ => String::new(),
+        };
+        let of = |key| value(&said, key).unwrap_or_default();
+        Ok(format!("vulkan={}\ncpu={}\n", of("vulkan"), of("cpu")))
+    }
+
+    /// An engine from before the speed test against CUDA gets its lines without a new install.
+    fn add_speed(&mut self, e: &Engine) -> Result<(), Error> {
+        let path = e.dir.join(PASSED);
+        let Ok(passed) = std::fs::read_to_string(&path) else { return Ok(()) };
+        if value(&passed, "cpu").is_some() {
+            return Ok(());
+        }
+        self.stage("Testing the GPU", 0.95)?;
+        let faster = self.speed_test(&e.dir, &self.script()?, e.gpu)?;
+        let kept: String = passed.lines().filter(|l| !l.starts_with("vulkan=")).map(|l| format!("{l}\n")).collect();
+        // whole or not at all; a failure is tried again by the next update
+        let new = e.dir.join("passed.tmp");
+        let _ = write_synced(&new, &(kept + &faster)).and_then(|()| std::fs::rename(&new, &path));
+        Ok(())
     }
 
     /// The namespace part of the self-test on an installed engine.
@@ -1197,6 +1234,7 @@ impl Op<'_> {
                 && std::fs::read_to_string(e.dir.join(MARKER)).is_ok_and(|m| value(&m, "vcrt") == Some(VCRT_SHA256));
             if same && !broken {
                 if self.healthy(&e.dir)? {
+                    self.add_speed(e)?;
                     state.checked = now();
                     state.skipped = false;
                     write_state(&self.root, &state)?;

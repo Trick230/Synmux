@@ -54,6 +54,8 @@ struct Fake {
     gpu_ok: Cell<bool>,
     /// what the Vulkan test finds; None: it fails
     vulkan: Cell<Option<&'static str>>,
+    /// what the CUDA test finds; None: it fails
+    cuda: Cell<Option<&'static str>>,
     starts: Cell<bool>,
     offline: Cell<bool>,
     bad_zip: Cell<bool>,
@@ -77,6 +79,7 @@ impl Fake {
             held: RefCell::new(None),
             gpu_ok: Cell::new(true),
             vulkan: Cell::new(Some("")),
+            cuda: Cell::new(Some("vulkan= cpu=")),
             starts: Cell::new(true),
             offline: Cell::new(false),
             bad_zip: Cell::new(false),
@@ -256,6 +259,13 @@ impl Steps for Fake {
                     self.log("vulkan");
                     return match self.vulkan.get() {
                         Some(v) => done(0, &format!("SYNMUX-RESULT ok vulkan={v}")),
+                        None => Err(Error::Failed("timeout".into())),
+                    };
+                }
+                if has("cuda") {
+                    self.log("cuda");
+                    return match self.cuda.get() {
+                        Some(v) => done(0, &format!("SYNMUX-RESULT ok {v}")),
                         None => Err(Error::Failed("timeout".into())),
                     };
                 }
@@ -597,16 +607,56 @@ fn without_the_gpu_what_vulkan_does_faster_is_kept() {
         f.gpu_ok.set(false);
         f.vulkan.set(found);
         assert_eq!(up(&f, &t, Kind::Install), installed(), "{found:?}");
-        assert_eq!(Engine::find(&t).unwrap().vulkan, want, "{found:?}");
-        assert!(f.calls.borrow().iter().any(|c| c == "vulkan"));
+        let e = Engine::find(&t).unwrap();
+        assert_eq!((e.vulkan.as_str(), e.cpu.as_str()), (want, ""), "{found:?}");
+        assert_eq!((f.count("vulkan"), f.count("cuda")), (1, 0));
     }
-    // not asked with a usable GPU
-    let (t, _) = tools("vulkan-gpu");
+}
+
+#[test]
+fn with_the_gpu_what_is_faster_than_cuda_is_kept() {
+    for (found, vulkan, cpu) in [
+        (Some("vulkan=bm3d cpu=dfttest"), "bm3d", "dfttest"),
+        (Some("vulkan= cpu=dfttest"), "", "dfttest"),
+        (Some("vulkan=bm3d cpu="), "bm3d", ""),
+        (None, "", ""),
+    ] {
+        let (t, _) = tools("cuda");
+        let f = Fake::new();
+        f.cuda.set(found);
+        assert_eq!(up(&f, &t, Kind::Install), installed(), "{found:?}");
+        let e = Engine::find(&t).unwrap();
+        assert!(e.gpu);
+        assert_eq!((e.vulkan.as_str(), e.cpu.as_str()), (vulkan, cpu), "{found:?}");
+        let args: Vec<String> = [("vulkan", vulkan), ("cpu", cpu)].iter().filter(|a| !a.1.is_empty()).map(|(k, v)| format!("{k}={v}")).collect();
+        assert_eq!(e.faster_args().collect::<Vec<_>>(), args);
+        assert_eq!((f.count("vulkan"), f.count("cuda")), (0, 1));
+    }
+}
+
+#[test]
+fn an_engine_without_the_cpu_line_opens_and_gets_it_from_the_next_check() {
+    let (t, filters) = tools("no-cpu-line");
     let f = Fake::new();
-    f.vulkan.set(Some("bm3d"));
-    assert_eq!(up(&f, &t, Kind::Install), installed());
-    assert_eq!(Engine::find(&t).unwrap().vulkan, "");
-    assert!(!f.calls.borrow().iter().any(|c| c == "vulkan"));
+    f.cuda.set(Some("vulkan= cpu=dfttest"));
+    up(&f, &t, Kind::Install).unwrap();
+    let passed = Engine::find(&t).unwrap().dir.join("passed");
+    let text = std::fs::read_to_string(&passed).unwrap();
+    std::fs::write(&passed, text.replace("cpu=dfttest\n", "")).unwrap();
+    let e = Engine::find(&t).unwrap();
+    assert!(e.gpu);
+    assert_eq!((e.vulkan.as_str(), e.cpu.as_str()), ("", ""));
+    drop(e);
+
+    f.cuda.set(Some("vulkan=bm3d cpu=dfttest"));
+    for _ in 0..2 {
+        tomorrow(&filters);
+        assert_eq!(up(&f, &t, Kind::Check), Ok(Outcome::UpToDate));
+    }
+    assert_eq!(f.count("cuda"), 2, "one at the install, one at the first check");
+    let e = Engine::find(&t).unwrap();
+    assert!(e.gpu);
+    assert_eq!((e.version.as_str(), e.vulkan.as_str(), e.cpu.as_str()), ("82", "bm3d", "dfttest"));
 }
 
 #[test]

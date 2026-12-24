@@ -335,10 +335,7 @@ impl<'a> Runner<'a> {
         let mut midp = match (mid, ends) {
             (Some(m), Some((input, output))) => {
                 let mut cmd = engine::engine_command(&m.engine.dir, &m.engine.python);
-                cmd.arg(self.tmp.join(SCRIPT)).args(&m.args);
-                if !m.engine.gpu && !m.engine.vulkan.is_empty() {
-                    cmd.arg(format!("vulkan={}", m.engine.vulkan));
-                }
+                cmd.arg(self.tmp.join(SCRIPT)).args(&m.args).args(m.engine.faster_args());
                 Some(self.launch("Filters", cmd, Flavor::Ffmpeg, input, Some(output))?)
             }
             _ => None,
