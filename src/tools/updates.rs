@@ -735,8 +735,8 @@ impl Op<'_> {
             self.save(&dir, &s)?;
             return Ok(Outcome::UpToDate);
         }
-        // the libraries for scripts, VCEEncC and QSVEncC only by their own click
-        if used == Use::Nothing && (tool.is_dll() || tool.is_rigaya()) && !matches!(kind, Kind::One(_)) {
+        // the libraries for scripts, VCEEncC, QSVEncC and the HDR tools only by their own click
+        if used == Use::Nothing && (tool.is_dll() || tool.is_rigaya() || tool.is_hdr()) && !matches!(kind, Kind::One(_)) {
             return Ok(Outcome::NotInstalled);
         }
         // nothing is asked of GitHub for a card that is not there

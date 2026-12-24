@@ -334,15 +334,17 @@ pub fn parse_ffmpeg(text: &str) -> FfInfo {
                     // ffmpeg's decoder turns the picture
                     let turn = t.strip_prefix("Display Matrix: rotation of ").or_else(|| t.strip_prefix("displaymatrix: rotation of "));
                     if let Some(a) = turn.and_then(|r| r.split_whitespace().next()?.parse::<f64>().ok()) {
+                        v.rotated |= a.abs() >= 1.0;
                         if (a.abs() % 180.0 - 90.0).abs() < 1.0 {
                             (v.width, v.height) = (v.height, v.width);
                             v.dar = v.dar.map(|(n, d)| (d, n));
                         }
                     }
                     if let Some(p) = t.strip_prefix("DOVI configuration record") {
-                        if let Some(n) = p.split("profile:").nth(1) {
-                            v.dovi_profile = n.trim().split(|c: char| !c.is_ascii_digit()).next().and_then(|d| d.parse().ok());
-                        }
+                        let field = |key: &str| p.split(key).nth(1)?.trim().split(|c: char| !c.is_ascii_digit()).next()?.parse::<u8>().ok();
+                        v.dovi_profile = field("profile:");
+                        v.dovi_compat = field("compatibility id:");
+                        v.dovi_usable = field("rpu flag:") == Some(1) && field("bl flag:") == Some(1);
                     }
                 }
             }
@@ -622,8 +624,8 @@ fn mkv_pairs(kind: Kind, ff: &[&FfStream], mk: &Option<MkInfo>) -> Vec<Option<u3
     }
 }
 
-/// Showinfo of the first frame carries the HDR side data that sits in the bitstream (SEI) only.
-fn hdr_from_first_frame(tools: &Tools, path: &Path, index: u32, color: &mut Color) {
+/// Showinfo of the first frames carries the HDR side data that sits in the bitstream (SEI) only. True: HDR10+.
+fn hdr_from_first_frame(tools: &Tools, path: &Path, index: u32, color: &mut Color) -> bool {
     let map = format!("0:{index}");
     let Ok(c) = capture(
         &tools.ffmpeg,
@@ -635,7 +637,7 @@ fn hdr_from_first_frame(tools: &Tools, path: &Path, index: u32, color: &mut Colo
             "-map".as_ref(),
             map.as_ref(),
             "-frames:v".as_ref(),
-            "1".as_ref(),
+            "5".as_ref(),
             "-vf".as_ref(),
             "showinfo".as_ref(),
             "-f".as_ref(),
@@ -643,11 +645,12 @@ fn hdr_from_first_frame(tools: &Tools, path: &Path, index: u32, color: &mut Colo
             "-".as_ref(),
         ],
     ) else {
-        return;
+        return false;
     };
     for l in c.stderr.lines() {
         parse_side_data(l, color);
     }
+    c.stderr.contains("SMPTE2094-40")
 }
 
 fn snap_ns(ns: u64) -> Option<(u32, u32)> {
@@ -768,6 +771,10 @@ fn vpy_track(j: &serde_json::Value) -> Option<(Track, f64)> {
         unmark: false,
         color,
         dovi_profile: None,
+        dovi_compat: None,
+        dovi_usable: false,
+        hdr10plus: false,
+        rotated: false,
         turn: Default::default(),
     };
     let duration = j["frames"].as_u64()? as f64 * fps.1 as f64 / fps.0 as f64;
@@ -850,8 +857,16 @@ fn probe_media(tools: &Tools, path: &Path, need_video: bool, ctl: &Control) -> R
         let mut t = build_track(s, id, &mk, None);
         if let Some(v) = t.video.as_mut() {
             let hdr = v.color.transfer == Some(16) || v.color.transfer == Some(18);
-            if hdr && v.color.mastering.is_none() && v.color.cll.is_none() {
-                hdr_from_first_frame(tools, &path, s.index, &mut v.color);
+            let bare = hdr && v.color.mastering.is_none() && v.color.cll.is_none();
+            // a source only: a file the app made is not asked about HDR10+
+            let pq = need_video && v.color.transfer == Some(16);
+            if bare || pq {
+                let mut color = v.color.clone();
+                let plus = hdr_from_first_frame(tools, &path, s.index, &mut color);
+                if bare {
+                    v.color = color;
+                }
+                v.hdr10plus = pq && plus;
             }
         }
         tracks.push(t);
@@ -1063,6 +1078,12 @@ At least one output file must be specified
         let i = parse_ffmpeg(t);
         assert_eq!(i.streams[0].video.as_ref().unwrap().dovi_profile, Some(5));
         assert!(i.streams[0].default);
+
+        for (rpu, el, bl, compat, usable) in [(1, 0, 1, 1, true), (1, 1, 1, 6, true), (1, 0, 1, 4, true), (0, 0, 1, 1, false), (1, 1, 0, 0, false)] {
+            let t = t.replace("rpu flag: 1, el flag: 0, bl flag: 1, compatibility id: 0", &format!("rpu flag: {rpu}, el flag: {el}, bl flag: {bl}, compatibility id: {compat}"));
+            let v = parse_ffmpeg(&t).streams.remove(0).video.unwrap();
+            assert_eq!((v.dovi_compat, v.dovi_usable), (Some(compat), usable), "{t}");
+        }
     }
 
     #[test]

@@ -47,6 +47,14 @@ pub struct VideoInfo {
     pub unmark: bool,
     pub color: Color,
     pub dovi_profile: Option<u8>,
+    /// Dolby Vision's base layer compatibility id.
+    pub dovi_compat: Option<u8>,
+    /// The Dolby Vision record has a base layer and RPU data.
+    pub dovi_usable: bool,
+    /// The first pictures carry HDR10+; only sources are asked.
+    pub hdr10plus: bool,
+    /// The container turns the pictures.
+    pub rotated: bool,
     /// The turn ffmpeg is still to give the pictures; `width`, `height` and `dar` already describe them turned.
     pub turn: Rotate,
 }

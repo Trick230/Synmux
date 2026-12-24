@@ -75,6 +75,8 @@ pub enum Tool {
     Qsvencc,
     Qaac,
     Opus,
+    DoviTool,
+    Hdr10plusTool,
     Avisynth,
     Bestsource,
 }
@@ -94,7 +96,7 @@ pub(super) struct Spec {
     pub(super) gap: u64,
 }
 
-const SPECS: [Spec; 12] = [
+const SPECS: [Spec; 14] = [
     Spec {
         name: "FFmpeg",
         dir: "ffmpeg",
@@ -199,6 +201,26 @@ const SPECS: [Spec; 12] = [
         gap: 7,
     },
     Spec {
+        name: "dovi_tool",
+        dir: "dovi_tool",
+        repo: "quietvoid/dovi_tool",
+        per_page: 10,
+        tar: &["dovi_tool.exe"],
+        probe: "--version",
+        prefix: "dovi_tool ",
+        gap: 7,
+    },
+    Spec {
+        name: "hdr10plus_tool",
+        dir: "hdr10plus_tool",
+        repo: "quietvoid/hdr10plus_tool",
+        per_page: 10,
+        tar: &["hdr10plus_tool.exe"],
+        probe: "--version",
+        prefix: "hdr10plus_tool ",
+        gap: 7,
+    },
+    Spec {
         name: "AviSynth+",
         dir: "avisynth",
         repo: "AviSynth/AviSynthPlus",
@@ -222,7 +244,7 @@ const SPECS: [Spec; 12] = [
 ];
 
 impl Tool {
-    pub const ALL: [Tool; 12] = [
+    pub const ALL: [Tool; 14] = [
         Tool::Ffmpeg,
         Tool::Mkvtoolnix,
         Tool::X264,
@@ -233,6 +255,8 @@ impl Tool {
         Tool::Qsvencc,
         Tool::Qaac,
         Tool::Opus,
+        Tool::DoviTool,
+        Tool::Hdr10plusTool,
         Tool::Avisynth,
         Tool::Bestsource,
     ];
@@ -244,12 +268,17 @@ impl Tool {
 
     /// Needs Microsoft's Visual C++ DLLs, which come with it.
     pub(super) fn needs_vcrt(self) -> bool {
-        matches!(self, Tool::SvtAv1 | Tool::Avisynth)
+        matches!(self, Tool::SvtAv1 | Tool::DoviTool | Tool::Hdr10plusTool | Tool::Avisynth)
     }
 
     /// VCEEncC and QSVEncC: of use with one brand of graphics only.
     pub(super) fn is_rigaya(self) -> bool {
         matches!(self, Tool::Vceencc | Tool::Qsvencc)
+    }
+
+    /// dovi_tool and hdr10plus_tool: of use for HDR10+ and Dolby Vision sources only.
+    pub(super) fn is_hdr(self) -> bool {
+        matches!(self, Tool::DoviTool | Tool::Hdr10plusTool)
     }
 
     pub fn name(self) -> &'static str {
@@ -281,6 +310,8 @@ impl Tool {
             Tool::Qsvencc => vec![&mut tools.qsvencc],
             Tool::Qaac => vec![&mut tools.qaac],
             Tool::Opus => vec![&mut tools.opusenc],
+            Tool::DoviTool => vec![&mut tools.dovi_tool],
+            Tool::Hdr10plusTool => vec![&mut tools.hdr10plus_tool],
             Tool::Avisynth => vec![&mut tools.avisynth],
             Tool::Bestsource => vec![&mut tools.bestsource],
         }

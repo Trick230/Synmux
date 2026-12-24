@@ -51,6 +51,8 @@ impl Op<'_> {
             Tool::Qsvencc => self.test_encoder(VideoCodec::QsvH264, false, &tools.qsvencc, tools, work),
             Tool::Qaac => self.test_qaac(tools, work),
             Tool::Opus => self.test_opus(tools, work),
+            Tool::DoviTool => self.test_dovi_tool(tools, work),
+            Tool::Hdr10plusTool => self.test_hdr10plus_tool(tools, work),
             Tool::Avisynth => self.test_avisynth(tools, work),
             Tool::Bestsource => self.test_bestsource(tools, work),
         }
@@ -125,6 +127,52 @@ impl Op<'_> {
         let n = self.hashes(tools, work, &out, true)?.len();
         if n != FRAMES {
             return Err(Error::Failed(format!("{n} pictures of {FRAMES}")));
+        }
+        Ok(())
+    }
+
+    /// Data put into an HEVC clip comes out again, one entry per picture.
+    fn test_dovi_tool(&self, tools: &Tools, work: &Path) -> Result<(), Error> {
+        let level6 = r#"{"max_display_mastering_luminance":1000,"min_display_mastering_luminance":1,"max_content_light_level":1000,"max_frame_average_light_level":400}"#;
+        let config = format!(r#"{{"cm_version":"V40","length":{FRAMES},"level6":{level6}}}"#);
+        std::fs::write(work.join("config.json"), config).map_err(|e| cannot("prepare the test", e))?;
+        self.hevc_clip(tools, work)?;
+        let steps: [&[&str]; 3] = [
+            &["generate", "-j", "config.json", "-p", "8.1", "-o", "data.rpu"],
+            &["inject-rpu", "-i", "clip.hevc", "-r", "data.rpu", "-o", "with.hevc"],
+            &["extract-rpu", "-o", "back.rpu", "with.hevc"],
+        ];
+        self.hdr_steps(&tools.dovi_tool, "dovi_tool", work, &steps, "back.rpu", run::count_rpus)
+    }
+
+    fn test_hdr10plus_tool(&self, tools: &Tools, work: &Path) -> Result<(), Error> {
+        let scene = |i: usize| {
+            format!(
+                r#"{{"LuminanceParameters":{{"AverageRGB":1000,"LuminanceDistributions":{{"DistributionIndex":[1,5,10,25,50,75,90,95,99],"DistributionValues":[1,5,10,25,50,75,90,95,99]}},"MaxScl":[1000,1000,1000]}},"NumberOfWindows":1,"TargetedSystemDisplayMaximumLuminance":0,"SceneFrameIndex":{i},"SceneId":0,"SequenceFrameIndex":{i}}}"#
+            )
+        };
+        let scenes: Vec<String> = (0..FRAMES).map(scene).collect();
+        let summary = format!(r#""SceneInfoSummary":{{"SceneFirstFrameIndex":[0],"SceneFrameNumbers":[{FRAMES}]}},"ToolInfo":{{"Tool":"test","Version":"1"}}"#);
+        let data = format!(r#"{{"JSONInfo":{{"HDR10plusProfile":"A","Version":"1.0"}},"SceneInfo":[{}],{summary}}}"#, scenes.join(","));
+        std::fs::write(work.join("data.json"), data).map_err(|e| cannot("prepare the test", e))?;
+        self.hevc_clip(tools, work)?;
+        let steps: [&[&str]; 2] = [&["inject", "-i", "clip.hevc", "-j", "data.json", "-o", "with.hevc"], &["extract", "-o", "back.json", "with.hevc"]];
+        self.hdr_steps(&tools.hdr10plus_tool, "hdr10plus_tool", work, &steps, "back.json", run::count_scenes)
+    }
+
+    fn hevc_clip(&self, tools: &Tools, work: &Path) -> Result<(), Error> {
+        self.clip(tools, work, true, &["-c:v", "libx265", "-x265-params", "log-level=error", "-f", "hevc", "clip.hevc"])
+    }
+
+    fn hdr_steps(&self, exe: &Path, name: &str, work: &Path, steps: &[&[&str]], back: &str, count: fn(std::fs::File) -> std::io::Result<u64>) -> Result<(), Error> {
+        for args in steps {
+            let mut c = tools::command(exe);
+            c.args(*args);
+            self.ok(c, work, name, TEST_TIME)?;
+        }
+        let n = std::fs::File::open(work.join(back)).and_then(count).map_err(|e| Error::Failed(format!("{name} wrote no data: {e}")))?;
+        if n != FRAMES as u64 {
+            return Err(Error::Failed(format!("{name}: data for {n} pictures of {FRAMES}")));
         }
         Ok(())
     }

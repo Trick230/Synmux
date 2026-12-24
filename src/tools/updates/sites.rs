@@ -98,6 +98,8 @@ fn asset(tool: Tool, cpu: Cpu, name: &str) -> Option<&str> {
         .then_some(""),
         Tool::Nvencc => between("NVEncC_", "_x64.7z").filter(dotted).map(|_| ""),
         Tool::Vceencc => between("VCEEncC_", "_x64.7z").filter(dotted).map(|_| ""),
+        Tool::DoviTool => between("dovi_tool-", "-x86_64-pc-windows-msvc.zip").filter(dotted).map(|_| ""),
+        Tool::Hdr10plusTool => between("hdr10plus_tool-", "-x86_64-pc-windows-msvc.zip").filter(dotted).map(|_| ""),
         Tool::Qsvencc => between("QSVEncC_", "_x64.7z").filter(dotted).map(|_| ""),
         Tool::Qaac => between("qaac_", ".zip").filter(dotted).map(|_| ""),
         Tool::Avisynth => {
