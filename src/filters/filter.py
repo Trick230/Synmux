@@ -17,6 +17,7 @@ step = "start"
 assumed = False  # a script changed the size without saying what shape its pixels are
 modelled = False  # an AI model is in the graph: it takes few pictures at a time
 enlarged = False  # an AI model made the picture bigger
+windows = False  # pictures come in windows (keep), whose numbers may come back with other pictures
 
 
 class BadInput(Exception):
@@ -186,6 +187,18 @@ def memory_full():
     return full
 
 
+def piece(w, h, tile, overlap):
+    """The size of the pieces, no side over `tile`, that cut a `w`x`h` picture with the least waste."""
+
+    def side(n):
+        if n <= tile:
+            return n
+        count = -(-(n - 2 * overlap) // (tile - 2 * overlap))
+        return (-(-(n - 2 * overlap) // count) + 2 * overlap + 63) // 64 * 64
+
+    return side(w), side(h)
+
+
 def enlarge(rgb, path, half, tile):
     """The model's output for an RGBS clip, and the size the clip was padded to (mirrored) before it."""
     from vapoursynth import core
@@ -195,16 +208,40 @@ def enlarge(rgb, path, half, tile):
         raise RuntimeError("Update the filter engine in Settings")
     if not os.path.isfile(path):
         raise RuntimeError("The model file is missing")
-    w, h = (max(n, tile) if tile else (n + 63) // 64 * 64 for n in (rgb.width, rgb.height))
+    own = tile and input_side(path) == tile  # a model with a square of its own takes nothing else
+    w, h = (max(n, tile) if own else (n + 63) // 64 * 64 for n in (rgb.width, rgb.height))
     if (w, h) != (rgb.width, rgb.height):
         rgb = rgb.resize.Point(w, h, src_width=w, src_height=h)
-    tiles = {"tilesize": [tile, tile], "overlap": [32 if tile == 512 else 16] * 2} if tile else {}
+    overlap = 32 if tile >= 512 else 16
+    sides = [tile, tile] if own else piece(w, h, tile, overlap)
+    # a side in one piece has no seam
+    tiles = {"tilesize": list(sides), "overlap": [overlap if own or s < n else 0 for s, n in zip(sides, (w, h))]} if tile else {}
     return core.ort.Model([rgb], path, provider="DML", fp16=half, device_id=card(), **tiles), w, h
+
+
+def unrepeated(clip, out):
+    """`out`, made from `clip` one picture at a time, where a picture of `clip` equal to the one before is given that one's."""
+    before = clip.std.DuplicateFrames(0)[:-1]
+    stats = [clip.std.PlaneStats(before, plane=p) for p in range(3)]
+    lock, made = threading.Lock(), {}
+
+    def pick(n, f):
+        with lock:
+            at = n
+            if n and all(s.props["PlaneStatsDiff"] == 0 for s in f):
+                at = made.get(n - 1, n - 1)
+                if n - at > 8:  # not too far back: the input may be gone if it has to be made again
+                    at = n
+            made[n] = at
+            made.pop(n - 64, None)
+        return out if at == n else out[at]  # past its end a clip gives its last picture
+
+    return out.std.FrameEval(pick, prop_src=stats, clip_src=[out])
 
 
 def ai_model(clip, path, factor, half, tile, matrix):
     """`clip` (YUV420P16) enlarged `factor` times by the ONNX model at `path`. `half`: in half precision; `tile`: the side
-    of the squares the picture is cut into, 0 for the whole picture; `matrix`: the clip's."""
+    of the squares the picture is cut into, or the most a piece's side may be, 0 for the whole picture; `matrix`: the clip's."""
     global enlarged
     enlarged |= factor > 1
     import vapoursynth as vs
@@ -216,7 +253,8 @@ def ai_model(clip, path, factor, half, tile, matrix):
         raise RuntimeError(f"The model does not enlarge {factor} times")
     out = out.std.Crop(right=out.width - clip.width * factor, bottom=out.height - clip.height * factor)
     # the plugin's frames say RGB
-    return out.resize.Bicubic(format=vs.YUV420P16, matrix=matrix).std.CopyFrameProps(clip)
+    out = out.resize.Bicubic(format=vs.YUV420P16, matrix=matrix)
+    return (out if windows else unrepeated(clip, out)).std.CopyFrameProps(clip)
 
 
 def fields(data, at, end):
@@ -336,7 +374,7 @@ def check_model(path):
 
 
 def fit(path, size, run):
-    """Renders one picture of `size`, or one square, as `run` (factor:half:tile) says. Raises NoFit, or ends the process with 4 as soon
+    """Renders one picture of `size`, or one piece of it, as `run` (factor:half:tile) says. Raises NoFit, or ends the process with 4 as soon
     as the card's memory is nearly full: a full card does not fail, it crawls."""
     global step
     step = "AI model"
@@ -344,8 +382,8 @@ def fit(path, size, run):
     from vapoursynth import core
     w, h = map(int, size.split("x"))
     _, half, tile = map(int, run.split(":"))
-    if tile:  # one square takes as much memory as all of them in turn
-        w = h = tile
+    if tile:  # one piece takes as much memory as all of them in turn
+        w, h = (tile, tile) if input_side(path) == tile else piece((w + 63) // 64 * 64, (h + 63) // 64 * 64, tile, 32 if tile >= 512 else 16)
     full = memory_full()
     lock, done = threading.Lock(), threading.Event()
 
@@ -362,7 +400,7 @@ def fit(path, size, run):
     if full:
         threading.Thread(target=watch, daemon=True).start()
     try:
-        out = enlarge(core.std.BlankClip(width=w, height=h, format=vs.RGBS, length=1), path, half == 1, tile)[0]
+        out = enlarge(core.std.BlankClip(width=w, height=h, format=vs.RGBS, length=1), path, half == 1, 0)[0]
         with out.get_frame(0):
             look()
     except Exception as e:
@@ -712,6 +750,8 @@ def keep(opt):
     answer is a y4m stream of one picture, or `NONE` past the end. Some filters keep results by picture number:
     `base` must grow, and be a multiple of 5 for the inverse telecine."""
     from vapoursynth import core
+    global windows
+    windows = True
     src = None
     while True:
         line = IN.readline()
