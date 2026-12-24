@@ -535,8 +535,9 @@ fn a_stand_in_vceencc_is_used_tried_and_stopped() {
     let (out, _) = done(st);
     assert_eq!(frames_of(&c, &out), frames_of(&c, &src));
     let calls: Vec<&str> = calls.lines().collect();
-    assert_eq!(calls.len(), 2, "{calls:?}");
-    assert!(calls[0].contains("-i trial.y4m") && calls[1].contains("-i - "), "{calls:?}");
+    // then its version, for the name written into the MKV
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert!(calls[0].contains("-i trial.y4m") && calls[1].contains("-i - ") && calls[2] == "--version", "{calls:?}");
 
     // it fails the trial: FFmpeg's encoder, which finds no card here
     let (st, calls) = go(&c, "fail", "");
