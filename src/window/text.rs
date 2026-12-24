@@ -170,7 +170,7 @@ pub fn in_use(f: &Filters) -> Vec<&'static str> {
     [
         (f.crop != Crop::Off, "Crop"),
         (f.rotate != Rotate::Off, "Rotate"),
-        (f.deint != Deint::Auto, "Deinterlace"),
+        (f.deint != Deint::Off, "Deinterlace"),
         (f.deblock, "Deblock"),
         (rows && f.denoise != Denoise::Off, "Denoise"),
         (rows && f.dehalo, "Dehalo"),
@@ -327,7 +327,7 @@ mod tests {
     fn a_script_takes_the_place_of_the_filters_from_denoise_on() {
         let mut f = Filters::default();
         assert!(in_use(&f).is_empty());
-        f.deint = Deint::Off;
+        f.deint = Deint::Bwdif;
         f.denoise = Denoise::Dfttest;
         f.grain = true;
         assert_eq!(in_use(&f), ["Deinterlace", "Denoise", "Grain"]);

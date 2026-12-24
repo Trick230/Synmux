@@ -311,19 +311,22 @@ A finished job can carry a note about what was changed or left out.
 
 The **Filters** tab of Convert mode works with any video encoder but Copy. **Add filter** adds a row
 for a filter, with its choices; the × at the end of the row takes it out. The tab shows how many are in
-use. None is by default, and interlaced video is then deinterlaced automatically, without the engine.
+use. None is by default: interlaced video is left as it is unless you add Deinterlace.
+Left interlaced, x264 marks its video as interlaced, unless it is turned, its height is not divisible by 4 or a
+filter that needs the engine is on. The other encoders keep the lines but never the mark, so a player may not
+deinterlace it by itself. Add Deinterlace before you resize interlaced video or use other filters that change the picture.
 
 The filters run in this order: deinterlace, deblock, crop, rotate, denoise, dehalo, anti-aliasing, resize,
 sharpen, deband, grain. FFmpeg decodes the source, the VapourSynth script (`src/filter.py`) filters the pictures at 16
 bits, and the encoder gets the result.
 
 The choices that need VapourSynth are offered only when the [filter engine](#filter-engine) is
-installed. Without it, only Rotate, BWDIF deinterlacing, Off and a script of your own are offered. If the settings still
+installed. Without it, only Rotate, BWDIF deinterlacing and a script of your own are offered. If the settings still
 ask for an engine choice, **Start** does not run.
 
 | Filter | Choices | Notes |
 | --- | --- | --- |
-| Deinterlace | Off, BWDIF, QTGMC, Inverse telecine; Automatic when not added | Automatic and BWDIF use FFmpeg's bwdif; Automatic only for sources flagged interlaced. QTGMC keeps the frame rate. |
+| Deinterlace | BWDIF, QTGMC, Inverse telecine | For interlaced video. BWDIF is FFmpeg's and works without the engine. QTGMC keeps the frame rate. |
 | Field order | Automatic, top first, bottom first | Only for QTGMC and inverse telecine |
 | Crop | Automatic, Custom | Custom takes left, top, right and bottom in pixels: even numbers, up to 2000. Type them, step them with the arrows, or move the edges in the preview |
 | Rotate | 90 right, 180, 90 left, Flip horizontally, Flip vertically | 90 right is clockwise. Works without the engine |
@@ -416,7 +419,7 @@ clip.set_output()
 
 - Windows only, like the engine.
 - Every source is decoded to 4:2:0 before the filters, so the colour of 4:2:2 sources is reduced
-  first. With QTGMC or inverse telecine this can blur colour between the fields.
+  first. In interlaced video whose height is not divisible by 4 this can blur colour between the fields.
 
 **Filter messages**
 

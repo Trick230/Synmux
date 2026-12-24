@@ -1467,16 +1467,34 @@ fn frame_rate_and_length_unchanged() {
 }
 
 #[test]
-fn interlaced_input_is_deinterlaced() {
+fn interlaced_input_is_deinterlaced_only_when_asked() {
     let Some(c) = ctx("interlaced", &["x264"]) else { return };
     let src = make(&c, "src.mkv", &Spec { interlaced: true, subs: false, ..Default::default() });
     let j = job(&c, &src);
     assert!(j.media.tracks[0].video.as_ref().unwrap().interlaced, "probe did not see the interlacing: {}", ff_text(&c.t, &src));
-    let d = c.dir.join("out");
-    let (out, _) = done(run(&c, &j, &opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mkv, &d), &[]));
+    for (deint, interlaced) in [(Deint::Off, true), (Deint::Bwdif, false)] {
+        let mut o = opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mkv, &c.dir.join(format!("{deint:?}")));
+        o.filters.deint = deint;
+        let (out, _) = done(run(&c, &j, &o, &[]));
+        let m = probe::probe(&c.t, &out).unwrap();
+        // x264 is told by the pictures' header, and marks its video
+        assert_eq!(m.tracks[0].video.as_ref().unwrap().interlaced, interlaced, "{deint:?}");
+        assert_eq!(frames_of(&c, &out), frames_of(&c, &src));
+    }
+}
+
+#[test]
+fn x264_takes_an_interlaced_height_it_cannot_mark() {
+    let Some(c) = ctx("interlaced486", &["x264"]) else { return };
+    let src = c.dir.join("src.mkv");
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &"testsrc2=size=720x486:rate=25:duration=1", &"-vf", &"format=yuv422p,setparams=field_mode=tff", &"-c:v", &"ffv1", &"-frames:v", &"25", &src]);
+    let j = job(&c, &src);
+    assert!(j.media.tracks[0].video.as_ref().unwrap().interlaced);
+    let (out, _) = done(run(&c, &j, &opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mkv, &c.dir.join("out")), &[]));
     let m = probe::probe(&c.t, &out).unwrap();
-    assert!(!m.tracks[0].video.as_ref().unwrap().interlaced);
-    assert_eq!(frames_of(&c, &out), frames_of(&c, &src));
+    let v = m.tracks[0].video.as_ref().unwrap();
+    assert_eq!((v.width, v.height, v.interlaced), (720, 486, false));
+    assert_eq!(frames_of(&c, &out), 25);
 }
 
 #[test]

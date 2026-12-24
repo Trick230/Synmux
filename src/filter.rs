@@ -60,17 +60,17 @@ pub fn turned_sides([left, top, right, bottom]: [u32; 4], turn: Rotate) -> [u32;
     }
 }
 
-/// The source as ffmpeg is told about it: its own deinterlacer runs when `interlaced` is set, and it turns the
-/// pictures when the engine is not there to do it.
-pub fn decoded(v: &VideoInfo, fps: (u32, u32), f: &Filters) -> VideoInfo {
-    let interlaced = match f.deint {
-        Deint::Auto => v.interlaced,
-        Deint::Ivtc if !telecined(fps) => v.interlaced,
-        Deint::Bwdif => true,
-        Deint::Off | Deint::Qtgmc | Deint::Ivtc => false,
-    };
+/// The source as ffmpeg is told about it: it deinterlaces for BWDIF only, and it turns the pictures when the
+/// engine is not there to do it.
+pub fn decoded(v: &VideoInfo, f: &Filters) -> VideoInfo {
+    let bwdif = f.deint == Deint::Bwdif;
+    let interlaced = v.interlaced && !bwdif;
     let turn = if f.needs_engine() { Rotate::Off } else { f.rotate };
-    VideoInfo { interlaced, ..turned(v, turn) }
+    let v = turned(v, turn);
+    // a turn moves the lines or swaps the fields, and x264 takes interlaced video only at heights divisible by 4;
+    // the engine reads the field order from the mark and does not pass it on
+    let wrong = !matches!(turn, Rotate::Off | Rotate::FlipH) || (v.height & !1) % 4 != 0;
+    VideoInfo { interlaced, bwdif, unmark: interlaced && wrong && !f.needs_engine(), ..v }
 }
 
 fn gcd(a: u64, b: u64) -> u64 {
@@ -207,7 +207,7 @@ pub fn plan(
         notes.push("The script changed the size: square pixels assumed".into());
     }
     let color = encode::effective_color(v);
-    let info = VideoInfo { width, height, dar, fps: Some(out_fps), interlaced: false, color: color.clone(), ..v.clone() };
+    let info = VideoInfo { width, height, dar, fps: Some(out_fps), interlaced: false, bwdif: false, unmark: false, color: color.clone(), ..v.clone() };
 
     let mut args = Vec::new();
     let mut arg = |k: &str, value: String| args.push(format!("{k}={value}"));
@@ -257,7 +257,7 @@ pub fn plan(
         arg("expect", format!("{width}x{height}@{}:{}{aspect}", out_fps.0, out_fps.1));
     }
     let kept = if cropped { turned_sides([left, top, right, bottom], f.rotate) } else { [0; 4] };
-    Ok(Plan { info, fps: out_fps, args, decoded: decoded(v, fps, f), kept })
+    Ok(Plan { info, fps: out_fps, args, decoded: decoded(v, f), kept })
 }
 
 /// The last x, y, w, h that cropdetect wrote.
@@ -383,11 +383,11 @@ mod tests {
         let f = Filters { deint: Deint::Ivtc, field: Field::Bottom, ..Default::default() };
         let p = planned(&v, NTSC, &f);
         assert_eq!(p.fps, FILM);
-        assert!(!p.decoded.interlaced);
+        assert!(!p.decoded.bwdif);
         assert_eq!(p.args, ["deint=ivtc", "field=bff", "source=720x480", "expect=720x480@24000:1001"]);
         let mut notes = Vec::new();
         let p = plan(&v, (25, 1), &f, None, false, None, &mut notes).unwrap();
-        assert_eq!((p.fps, p.decoded.interlaced), ((25, 1), true));
+        assert_eq!((p.fps, p.decoded.bwdif), ((25, 1), false));
         assert_eq!(p.args, ["source=720x480", "expect=720x480@25:1"]);
         assert_eq!(notes, ["Inverse telecine skipped: the source is not 29.97 fps"]);
     }
@@ -396,11 +396,19 @@ mod tests {
     fn deinterlacing_choices_set_what_ffmpeg_is_told() {
         let mut v = video(720, 480, None);
         v.interlaced = true;
-        for (deint, expected) in [(Deint::Auto, true), (Deint::Off, false), (Deint::Bwdif, true), (Deint::Qtgmc, false)] {
+        for (deint, expected) in [(Deint::Off, false), (Deint::Bwdif, true), (Deint::Qtgmc, false)] {
             let f = Filters { deint, ..Default::default() };
-            assert_eq!(decoded(&v, NTSC, &f).interlaced, expected, "{deint:?}");
+            assert_eq!(decoded(&v, &f).bwdif, expected, "{deint:?}");
         }
-        assert_eq!(decoded(&v, NTSC, &Filters::default()), v);
+        // a source flagged interlaced is left as it is unless the filter is added
+        assert_eq!(decoded(&v, &Filters::default()), v);
+        // its mark goes when a turn makes it wrong or x264 would refuse the height, but never on the engine's way
+        let unmark = |height: u32, f: Filters| decoded(&VideoInfo { height, ..v.clone() }, &f).unmark;
+        let turn = |rotate: Rotate| Filters { rotate, ..Default::default() };
+        assert!(!unmark(480, turn(Rotate::FlipH)) && unmark(480, turn(Rotate::FlipV)) && unmark(480, turn(Rotate::Right)));
+        assert!(unmark(486, turn(Rotate::Off)) && !unmark(485, turn(Rotate::Off)));
+        assert!(!unmark(486, Filters { deint: Deint::Qtgmc, ..Default::default() }));
+        assert!(!unmark(486, Filters { deint: Deint::Bwdif, ..Default::default() }));
     }
 
     #[test]
@@ -426,10 +434,10 @@ mod tests {
     fn ffmpeg_turns_only_without_the_engine() {
         let v = video(720, 576, Some((16, 9)));
         let mut f = Filters { rotate: Rotate::Left, ..Default::default() };
-        let d = decoded(&v, FILM, &f);
+        let d = decoded(&v, &f);
         assert_eq!((d.width, d.height, d.dar, d.turn), (576, 720, Some((9, 16)), Rotate::Left));
         f.grain = true;
-        assert_eq!(decoded(&v, FILM, &f), v);
+        assert_eq!(decoded(&v, &f), v);
         assert_eq!(planned(&v, FILM, &f).decoded, v);
     }
 

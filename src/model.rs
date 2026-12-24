@@ -41,6 +41,10 @@ pub struct VideoInfo {
     pub fps: Option<(u32, u32)>, // exact, 24000/1001 for 23.98
     pub dar: Option<(u32, u32)>, // only when the pixels are not square
     pub interlaced: bool,
+    /// ffmpeg's bwdif is still to run.
+    pub bwdif: bool,
+    /// The pictures' interlaced mark is to be taken off: it would be wrong, or x264 would refuse the height.
+    pub unmark: bool,
     pub color: Color,
     pub dovi_profile: Option<u8>,
     /// The turn ffmpeg is still to give the pictures; `width`, `height` and `dar` already describe them turned.
@@ -456,21 +460,19 @@ impl Crop {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Deint {
-    /// ffmpeg's bwdif when the source is flagged interlaced.
     #[default]
-    Auto,
     Off,
+    /// ffmpeg's bwdif.
     Bwdif,
     Qtgmc,
     Ivtc,
 }
 
 impl Deint {
-    pub const ALL: [Deint; 5] = [Deint::Auto, Deint::Off, Deint::Bwdif, Deint::Qtgmc, Deint::Ivtc];
+    pub const ALL: [Deint; 4] = [Deint::Off, Deint::Bwdif, Deint::Qtgmc, Deint::Ivtc];
 
     pub fn label(self) -> &'static str {
         match self {
-            Deint::Auto => "Automatic",
             Deint::Off => "Off",
             Deint::Bwdif => "BWDIF",
             Deint::Qtgmc => "QTGMC",
@@ -663,7 +665,7 @@ impl Default for Filters {
             crop: Crop::Off,
             crop_px: [0; 4],
             rotate: Rotate::Off,
-            deint: Deint::Auto,
+            deint: Deint::Off,
             field: Field::Auto,
             deblock: false,
             deblock_strength: Strength::DEBLOCK.profiles[1],

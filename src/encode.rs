@@ -55,7 +55,7 @@ pub fn effective_color(v: &VideoInfo) -> Color {
 /// The filters every reading of a track goes through, so that all of them see the same pictures.
 fn filters(v: &VideoInfo) -> Vec<String> {
     let mut vf: Vec<String> = Vec::new();
-    if v.interlaced {
+    if v.bwdif {
         vf.push("bwdif=mode=send_frame:deint=all".into());
     }
     if v.width % 2 == 1 || v.height % 2 == 1 {
@@ -69,11 +69,25 @@ fn filters(v: &VideoInfo) -> Vec<String> {
         Rotate::FlipH => vf.push("hflip".into()),
         Rotate::FlipV => vf.push("vflip".into()),
     }
+    let unmark = || v.unmark.then(|| "setparams=field_mode=prog".to_string());
+    // field by field is only possible with whole 4:2:0 fields, and after a quarter turn the fields are no longer lines
+    let fields = v.interlaced && (v.height & !1) % 4 == 0 && !matches!(v.turn, Rotate::Right | Rotate::Left);
+    vf.extend(unmark().filter(|_| !fields));
+    let mut scale: Vec<&str> = Vec::new();
     if v.color.rgb {
-        vf.push("scale=out_color_matrix=bt709:out_range=tv".into());
-    } else if v.color.full_range {
-        vf.push("scale=out_range=tv".into());
+        scale.push("out_color_matrix=bt709");
     }
+    if v.color.rgb || v.color.full_range {
+        scale.push("out_range=tv");
+    }
+    if fields {
+        // pictures marked interlaced: each field's colour is reduced to 4:2:0 by itself
+        scale.push("interl=-1");
+    }
+    if !scale.is_empty() {
+        vf.push(format!("scale={}", scale.join(":")));
+    }
+    vf.extend(unmark().filter(|_| fields));
     vf
 }
 
@@ -1030,7 +1044,7 @@ mod tests {
 
     #[test]
     fn decoder_filters() {
-        let v = VideoInfo { width: 1919, height: 1080, interlaced: true, color: Color { full_range: true, ..Default::default() }, ..Default::default() };
+        let v = VideoInfo { width: 1919, height: 1080, bwdif: true, color: Color { full_range: true, ..Default::default() }, ..Default::default() };
         let a = strs(&decoder_args(Path::new("a b.mkv"), 2, &v, true, (24000, 1001)));
         let s = a.join(" ");
         assert!(s.contains("-i a b.mkv -map 0:2 -an -sn -dn -vf bwdif=mode=send_frame:deint=all,crop=trunc(iw/2)*2:trunc(ih/2)*2,scale=out_range=tv "));
@@ -1043,8 +1057,20 @@ mod tests {
     }
 
     #[test]
+    fn interlaced_pictures_keep_their_fields_where_they_can() {
+        let chain = |height: u32, turn: Rotate, unmark: bool| {
+            filters(&VideoInfo { width: 720, height, interlaced: true, turn, unmark, ..Default::default() }).join(",")
+        };
+        assert_eq!(chain(480, Rotate::Off, false), "scale=interl=-1");
+        assert_eq!(chain(486, Rotate::Off, true), "setparams=field_mode=prog");
+        assert_eq!(chain(486, Rotate::Off, false), "");
+        assert_eq!(chain(480, Rotate::FlipV, true), "vflip,scale=interl=-1,setparams=field_mode=prog");
+        assert_eq!(chain(480, Rotate::Right, true), "transpose=clock,setparams=field_mode=prog");
+    }
+
+    #[test]
     fn a_turn_comes_after_the_even_crop() {
-        let mut v = VideoInfo { width: 1919, height: 1080, interlaced: true, color: Color { full_range: true, ..Default::default() }, ..Default::default() };
+        let mut v = VideoInfo { width: 1919, height: 1080, bwdif: true, color: Color { full_range: true, ..Default::default() }, ..Default::default() };
         for (turn, expected) in [
             (Rotate::Right, "transpose=clock"),
             (Rotate::Half, "hflip,vflip"),

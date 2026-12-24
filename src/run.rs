@@ -1385,6 +1385,8 @@ impl<'a> Runner<'a> {
                     width: s.info.width & !1,
                     height: s.info.height & !1,
                     interlaced: false,
+                    bwdif: false,
+                    unmark: false,
                     turn: Rotate::Off, // the sample is already turned
                     color: encode::effective_color(s.info),
                     ..s.info.clone()
@@ -1986,7 +1988,7 @@ impl<'a> Runner<'a> {
             return Err(Fail::msg(preview::NO_PICTURE));
         }
         let engine = if req.filters.needs_engine() { Some(self.load_engine(&req.filters)?) } else { None };
-        let seen = filter::decoded(v, fps, &req.filters);
+        let seen = filter::decoded(v, &req.filters);
         let source = Source { path: &path, index: req.index, info: &seen, ten_bit: req.ten_bit, fps };
         let mut crop = req.crop;
         let plan = match &engine {
@@ -2025,7 +2027,7 @@ impl<'a> Runner<'a> {
         let after = self.picture(dec, script.as_ref(), (offset, matrix), "after.raw", size, count as f64 / rate)?;
 
         let before = if req.before {
-            let info = VideoInfo { interlaced: false, ..turned.clone() };
+            let info = VideoInfo { bwdif: false, ..turned.clone() };
             let untouched = Source { path: &path, index: req.index, info: &info, ten_bit: req.ten_bit, fps };
             // from the same seek as "after": another one can land on another source picture (late or VFR video)
             let (count, at) = (req.frame - first + 1, req.frame - first);
@@ -2206,7 +2208,8 @@ impl<'a> Runner<'a> {
                     let scan = engine.is_none()
                         && self.host.is_none()
                         && !o.video.hardware()
-                        && !filter::decoded(&v, v.fps.unwrap_or((25, 1)), &o.filters).interlaced
+                        && !v.interlaced
+                        && !filter::decoded(&v, &o.filters).bwdif
                         && !chunk::one_piece(o.video, &vo.extra)
                         && dur > chunk::WORTH
                         && chunk::workers(v.width, v.height, chunk::free_ram()) > 1;
@@ -2284,7 +2287,7 @@ impl<'a> Runner<'a> {
                     let (scan, skip) = ways[vn];
                     vn += 1;
                     let dur = if t.duration > 0.0 { t.duration } else { media.duration };
-                    let seen = filter::decoded(&v, fps, &o.filters);
+                    let seen = filter::decoded(&v, &o.filters);
                     let source = Source { path: &src, index: t.index, info: &seen, ten_bit: vo.ten_bit, fps };
                     let plan = match &engine {
                         Some(e) => {
