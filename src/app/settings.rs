@@ -211,6 +211,7 @@ pub fn render(o: &Options) -> String {
     put("deband_strength", &f.deband_strength.to_string());
     put("grain", if f.grain { "1" } else { "0" });
     put("grain_strength", &f.grain_strength.to_string());
+    put("model", &f.model.as_ref().map_or_else(String::new, |p| p.to_string_lossy().into_owned()));
     put("script", &f.script.as_ref().map_or_else(String::new, |p| p.to_string_lossy().into_owned()));
     s
 }
@@ -401,6 +402,7 @@ pub fn parse(text: &str) -> Options {
             "deband_strength" => number(v, &mut o.filters.deband_strength),
             "grain" => flag(v, &mut o.filters.grain),
             "grain_strength" => number(v, &mut o.filters.grain_strength),
+            "model" => o.filters.model = Some(PathBuf::from(v)).filter(|p| p.is_absolute()),
             "script" => o.filters.script = Some(PathBuf::from(v)).filter(|p| p.is_absolute()),
             key => {
                 let Some((name, field)) = key.split_once('.') else { continue };
@@ -485,6 +487,7 @@ mod tests {
             deband_strength: 400,
             grain: true,
             grain_strength: 7,
+            model: Some(std::env::temp_dir().join("my model.onnx")),
             script: Some(std::env::temp_dir().join("my script.vpy")),
             script_text: None,
         };
@@ -625,6 +628,7 @@ mod tests {
                 deband_strength: 400,
                 grain: true,
                 grain_strength: 7,
+                model: Some(std::env::temp_dir().join("my model.onnx")),
                 script: Some(std::env::temp_dir().join("my script.vpy")),
                 script_text: None,
             };

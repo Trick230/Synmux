@@ -87,6 +87,7 @@ enum Dialog {
     Track(u64),
     Script,
     SaveScript,
+    Model,
 }
 
 /// The tabs under the list, in their order.
@@ -294,6 +295,7 @@ impl MainWindow {
             _boxes,
         };
         this.check_script(cx);
+        this.check_model_file(cx);
         this.find_hardware(cx);
         this
     }
@@ -500,11 +502,14 @@ impl MainWindow {
         if self.browsing {
             return;
         }
-        // scripted UI runs answer the script dialogs themselves (`pick:PATH`)
+        // scripted UI runs answer the script and model dialogs themselves (`pick:PATH`)
         #[cfg(feature = "drive")]
-        if matches!(what, Dialog::Script | Dialog::SaveScript) {
+        if matches!(what, Dialog::Script | Dialog::SaveScript | Dialog::Model) {
             if let Some(path) = crate::app::drive::PICK.lock().unwrap().take() {
-                return self.picked_script(what, path, cx);
+                return match what {
+                    Dialog::Model => self.picked_model(path, cx),
+                    _ => self.picked_script(what, path, cx),
+                };
             }
         }
         self.browsing = true;
@@ -522,6 +527,12 @@ impl MainWindow {
                 Dialog::Folder | Dialog::Output => dialog.pick_folder().await.map(|f| vec![f]),
                 Dialog::Script => dialog.add_filter("VapourSynth script", &["vpy"]).pick_file().await.map(|f| vec![f]),
                 Dialog::SaveScript => dialog.add_filter("VapourSynth script", &["vpy"]).save_file().await.map(|f| vec![f]),
+                Dialog::Model => dialog
+                    .set_title("Choose an AI model. Only use models you trust.")
+                    .add_filter("ONNX model", &["onnx"])
+                    .pick_file()
+                    .await
+                    .map(|f| vec![f]),
             }
             .map(|v| v.iter().map(|f| f.path().to_path_buf()).collect())
             .unwrap_or_default();
@@ -543,6 +554,11 @@ impl MainWindow {
                     Dialog::Script | Dialog::SaveScript => {
                         if let Some(p) = picked.into_iter().next() {
                             t.picked_script(what, p, cx);
+                        }
+                    }
+                    Dialog::Model => {
+                        if let Some(p) = picked.into_iter().next() {
+                            t.picked_model(p, cx);
                         }
                     }
                 }
@@ -570,12 +586,14 @@ impl MainWindow {
         let Some((name, text)) = self.profiles.get(name).map(|(n, t)| (n.to_string(), t.to_string())) else { return };
         self.filters.script_error = None;
         self.forget_script_gone();
+        self.forget_model_gone();
         self.options = settings::apply_profile(&text, &self.options);
         self.sync_extra(window, cx);
         let (opus, qaac) = (self.options.opus_extra.clone(), self.options.qaac_extra.clone());
         self.opus_box.update(cx, |t, cx| t.set_text(&opus, window, cx));
         self.qaac_box.update(cx, |t, cx| t.set_text(&qaac, window, cx));
         self.check_script(cx);
+        self.check_model_file(cx);
         self.save();
         self.profile = Some(name);
         self.profile_row = None;
@@ -782,6 +800,14 @@ impl MainWindow {
         // the script's text is read once, for the whole batch
         let mut options = self.options.clone();
         if options.mode == Mode::Convert && options.video != VideoCodec::Copy {
+            if let Some(path) = options.filters.model.as_ref().filter(|_| options.filters.script.is_none()) {
+                self.check_model_file(cx);
+                let ort = self.filters.installed.as_ref().is_some_and(|e| e.ort);
+                if let Err(e) = run::model_stamp(path).and_then(|_| ort.then_some(()).ok_or_else(|| run::NO_ORT.into())) {
+                    self.message = e.into();
+                    return;
+                }
+            }
             if let Some(path) = &options.filters.script {
                 match run::read_script(path) {
                     Ok(text) => {

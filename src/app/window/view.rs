@@ -5,6 +5,7 @@ use gpui::{
     canvas, div, point, prelude::*, px, relative, App, Context, Div, ElementId, Entity, ExternalPaths, FontWeight, IntoElement, KeyDownEvent, LineCap, LineJoin, MouseButton,
     PathBuilder, PathStyle, Render, Rgba, Role, SharedString, StrokeOptions, TextRun, Window,
 };
+use synmux::convert::run;
 use synmux::tools::engine;
 use synmux::tools::updates::{cpu, Cpu, Kind as Updates, Status, Tool, NO_SVT};
 use synmux::media::model::{
@@ -958,6 +959,19 @@ impl MainWindow {
                 })))
             })
         };
+        // a file's name or what is wrong with it, cut short when the row has no room
+        let named = |id: &'static str, said: String, warn: bool| {
+            div()
+                .id(id)
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .when(warn, |d| d.text_color(c.warn))
+                .aria_label(SharedString::from(said.clone()))
+                .child(said)
+        };
 
         if cfg!(windows) && (!engine || engine_busy) {
             panel = panel.child(self.filters_row(line(), c, this));
@@ -977,6 +991,7 @@ impl MainWindow {
             ("Denoise", engine && rows_free),
             ("Dehalo", engine && rows_free),
             ("Anti-aliasing", engine && rows_free),
+            ("AI model", engine && rows_free),
             ("Resize", engine && rows_free),
             ("Sharpen", engine && rows_free),
             ("Deband", engine && rows_free),
@@ -991,7 +1006,11 @@ impl MainWindow {
             line()
                 .child(Dropdown::menu("filter-add", "Add filter", items).width(130.).enabled(free && any).on_select(act1(
                     this,
-                    move |t, i: usize, _, _| {
+                    move |t, i: usize, w, cx| {
+                        // added once a file is picked
+                        if add[i] == "AI model" {
+                            return t.browse(Dialog::Model, w, cx);
+                        }
                         let f = &mut t.options.filters;
                         match add[i] {
                             "Crop" => f.crop = Crop::Auto,
@@ -1125,6 +1144,26 @@ impl MainWindow {
             panel = panel.child(remove(aa, "filter-remove-aa", "Remove Anti-aliasing", |t: &mut MainWindow| t.options.filters.aa = Aa::Off));
         }
 
+        if used.contains(&"AI model") {
+            let name = f.model.as_ref().map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).unwrap_or_default();
+            let (said, warn) = if self.filters.installed.as_ref().is_some_and(|e| !e.ort) {
+                (run::NO_ORT.to_string(), true)
+            } else if self.filters.model_gone {
+                (format!("The model is gone: {name}"), true)
+            } else {
+                (name, false)
+            };
+            let model = row("AI model").child(named("model-name", said, warn)).child(
+                Btn::new("model-choose", "Choose...")
+                    .enabled(free && engine)
+                    .on_click(act(this, |t, w, cx| t.browse(Dialog::Model, w, cx))),
+            );
+            panel = panel.child(remove(model, "filter-remove-model", "Remove AI model", |t: &mut MainWindow| {
+                t.options.filters.model = None;
+                t.forget_model_gone();
+            }));
+        }
+
         if used.contains(&"Resize") {
             let items = allowed(&HEIGHTS[1..], f.height, engine, |_| true, |v| format!("{v}p at most").into());
             let n = items.len();
@@ -1160,18 +1199,7 @@ impl MainWindow {
             (None, Some(name)) if self.filters.script_gone => Some((format!("The script is gone: {name}"), true)),
             (None, name) => name.map(|name| (name, false)),
         };
-        let said = said.map(|(said, warn)| {
-            div()
-                .id("script-name")
-                .flex_1()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .when(warn, |d| d.text_color(c.warn))
-                .aria_label(SharedString::from(said.clone()))
-                .child(said)
-        });
+        let said = said.map(|(said, warn)| named("script-name", said, warn));
         if let Some(path) = script {
             let own = row("Script")
                 .children(said)

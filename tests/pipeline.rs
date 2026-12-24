@@ -3284,3 +3284,354 @@ fn the_preview_of_a_script_shows_the_wanted_picture() {
     }
     no_host(c);
 }
+
+// ----- AI models: tiny ONNX files written here, as protobuf -----
+
+fn pb_number(mut n: u64, out: &mut Vec<u8>) {
+    while n > 127 {
+        out.push(n as u8 | 128);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+fn pb_int(field: u64, n: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    pb_number(field << 3, &mut out);
+    pb_number(n, &mut out);
+    out
+}
+
+fn pb(field: u64, data: impl AsRef<[u8]>) -> Vec<u8> {
+    let mut out = Vec::new();
+    pb_number(field << 3 | 2, &mut out);
+    pb_number(data.as_ref().len() as u64, &mut out);
+    out.extend_from_slice(data.as_ref());
+    out
+}
+
+/// A picture of 1 x `channels` x the two `sides` (0: any).
+fn pb_picture(name: &str, channels: u64, sides: [u64; 2]) -> Vec<u8> {
+    let dim = |n: u64, any: &str| pb(1, if n > 0 { pb_int(1, n) } else { pb(2, any) });
+    let shape = [dim(1, ""), dim(channels, ""), dim(sides[0], "h"), dim(sides[1], "w")].concat();
+    [pb(1, name), pb(2, pb(1, [pb_int(1, 1), pb(2, shape)].concat()))].concat()
+}
+
+fn pb_node(op: &str, inputs: &[&str], output: &str, attributes: &[u8]) -> Vec<u8> {
+    let inputs: Vec<u8> = inputs.iter().flat_map(|i| pb(1, i)).collect();
+    [inputs, pb(2, output), pb(4, op), attributes.to_vec()].concat()
+}
+
+fn pb_floats(name: &str, data: &[f32]) -> Vec<u8> {
+    let raw: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
+    [pb_int(1, data.len() as u64), pb_int(2, 1), pb(8, name), pb(9, raw)].concat()
+}
+
+/// A model from `x` to `y`.
+fn onnx(nodes: &[Vec<u8>], weights: &[Vec<u8>], input: (u64, [u64; 2]), output: (u64, [u64; 2])) -> Vec<u8> {
+    let mut graph: Vec<u8> = nodes.iter().flat_map(|n| pb(1, n)).collect();
+    graph.extend(pb(2, "g"));
+    graph.extend(weights.iter().flat_map(|w| pb(5, w)));
+    graph.extend(pb(11, pb_picture("x", input.0, input.1)));
+    graph.extend(pb(12, pb_picture("y", output.0, output.1)));
+    [pb_int(1, 8), pb(7, graph), pb(8, pb_int(2, 13))].concat()
+}
+
+/// Nearest neighbour, `h` by `w` times.
+fn resize_node(from: &str) -> Vec<u8> {
+    let mode = pb(5, [pb(1, "mode"), pb(4, "nearest"), pb_int(20, 3)].concat());
+    pb_node("Resize", &[from, "", "s"], "y", &mode)
+}
+
+fn enlarging(h: u32, w: u32, channels: u64) -> Vec<u8> {
+    let scales = pb_floats("s", &[1.0, 1.0, h as f32, w as f32]);
+    onnx(&[resize_node("x")], &[scales], (channels, [0, 0]), (channels, [0, 0]))
+}
+
+/// Only takes pictures of 64x64, which it doubles.
+fn fixed_model() -> Vec<u8> {
+    let raw: Vec<u8> = [1i64, 3, 64, 64].iter().flat_map(|x| x.to_le_bytes()).collect();
+    let shape = [pb_int(1, 4), pb_int(2, 7), pb(8, "r"), pb(9, raw)].concat();
+    let nodes = [pb_node("Reshape", &["x", "r"], "z", &[]), resize_node("z")];
+    onnx(&nodes, &[pb_floats("s", &[1.0, 1.0, 2.0, 2.0]), shape], (3, [64, 64]), (3, [128, 128]))
+}
+
+/// The picture as it is in full precision; infinite on the way in half.
+fn overflowing_model() -> Vec<u8> {
+    let nodes = [("Mul", "x", "a"), ("Mul", "a", "b"), ("Div", "b", "d"), ("Div", "d", "y")].map(|(op, i, o)| pb_node(op, &[i, "c"], o, &[]));
+    onnx(&nodes, &[pb_floats("c", &[1e4])], (3, [0, 0]), (3, [0, 0]))
+}
+
+/// Its weight is said to be in the file `place`.
+fn outside_model(place: &str) -> Vec<u8> {
+    let entry = pb(13, [pb(1, "location"), pb(2, place)].concat());
+    let weight = [pb_int(1, 1), pb_int(2, 1), pb(8, "w"), entry, pb_int(14, 1)].concat();
+    onnx(&[pb_node("Mul", &["x", "w"], "y", &[])], &[weight], (3, [0, 0]), (3, [0, 0]))
+}
+
+fn model_file(c: &Ctx, name: &str, data: &[u8]) -> PathBuf {
+    let p = c.dir.join(name);
+    std::fs::write(&p, data).unwrap();
+    p
+}
+
+fn ai_ctx(name: &str) -> Option<Ctx> {
+    let c = filter_ctx(name)?;
+    if !Engine::find(&c.t).unwrap().ort {
+        eprintln!("SKIP {name}: the filter engine has no AI model plugin (update it in Settings)");
+        return None;
+    }
+    Some(c)
+}
+
+/// What the check says of a model: its answer, or the line that says why not.
+fn checked_model(c: &Ctx, src: &Path, model: &Path) -> String {
+    let (code, out, err) = filter_py(c, src, &[format!("check={}", model.display())]);
+    let said = if code == 0 { String::from_utf8_lossy(&out).into_owned() } else { err.lines().last().unwrap_or("").to_string() };
+    said.trim().to_string()
+}
+
+#[test]
+fn ai_check_says_what_a_model_is() {
+    let Some(c) = ai_ctx("ai_check") else { return };
+    let src = y4m_clip(&c);
+    std::fs::write(c.dir.join("secret.bin"), 0.5f32.to_le_bytes()).unwrap();
+    std::fs::create_dir(c.dir.join("in")).unwrap();
+    let image = "Filters: AI model: Not an image model (3 colour channels in and out, any picture size)";
+    let outside = "Filters: AI model: The model keeps data in other files, which is not allowed";
+    let cases: [(&str, Vec<u8>, &str); 11] = [
+        ("x1.onnx", onnx(&[pb_node("Identity", &["x"], "y", &[])], &[], (3, [0, 0]), (3, [0, 0])), "1 1 0"),
+        ("x2 çã.onnx", enlarging(2, 2, 3), "2 1 0"),
+        ("x4.onnx", enlarging(4, 4, 3), "4 1 0"),
+        ("fixed.onnx", fixed_model(), "2 1 64"),
+        ("nan.onnx", overflowing_model(), "1 0 0"),
+        ("grey.onnx", enlarging(2, 2, 1), image),
+        ("wide.onnx", enlarging(1, 2, 3), image),
+        ("in/up.onnx", outside_model("..\\secret.bin"), outside),
+        ("in/absolute.onnx", outside_model(&c.dir.join("secret.bin").to_string_lossy()), outside),
+        ("damaged.onnx", enlarging(2, 2, 3)[..40].to_vec(), "Filters: AI model: The model file cannot be read"),
+        ("empty.onnx", Vec::new(), "Filters: AI model: The model file cannot be read"),
+    ];
+    for (name, data, expected) in cases {
+        let said = checked_model(&c, &src, &model_file(&c, name, &data));
+        assert_eq!(said, expected, "{name}");
+    }
+    assert_eq!(checked_model(&c, &src, &c.dir.join("none.onnx")), "Filters: AI model: The model file is missing");
+}
+
+#[test]
+fn ai_written_script_gives_what_the_rows_give() {
+    let Some(c) = ai_ctx("ai_script_written") else { return };
+    let src = y4m_clip(&c);
+    let model = model_file(&c, "x2 ã.onnx", &enlarging(2, 2, 3));
+    let rows: Vec<String> = [format!("model={}", model.display()), "model_run=2:1:0".into(), "par=16:15".into(), "kernel=sharp".into(), "grain=10".into()].to_vec();
+    // 240 lines, 480 out of the model: resized to 360; and to nothing, past the model's own height
+    for (height, size, head) in [(360, Some("size=512x360"), "YUV4MPEG2 W512 H360 "), (720, None, "YUV4MPEG2 W640 H480 ")] {
+        let file = c.dir.join(format!("written{height}.vpy"));
+        let mut args = rows.clone();
+        args.extend([format!("height={height}"), format!("write={}", file.display())]);
+        let (code, out, err) = filter_py(&c, &src, &args);
+        assert_eq!((code, out.len()), (0, 0), "{err}");
+        let mut args = rows.clone();
+        args.extend(size.map(String::from));
+        let (code, by_rows, err) = filter_py(&c, &src, &args);
+        assert_eq!(code, 0, "{err}");
+        let (code, by_script, err) = filter_py(&c, &src, &[format!("script={}", file.display()), "par=16:15".into()]);
+        assert_eq!(code, 0, "{err}");
+        assert!(y4m(&by_rows).0.starts_with(head), "{}", y4m(&by_rows).0);
+        assert_eq!(y4m(&by_rows).0, y4m(&by_script).0);
+        assert!(y4m(&by_rows).1 == y4m(&by_script).1, "the written script differs from the rows");
+    }
+    let mut args = rows.clone();
+    args.push("model_stamp=1:1".into());
+    let (code, _, err) = filter_py(&c, &src, &args);
+    assert_eq!((code, err.lines().last().unwrap()), (2, "Filters: AI model: The model changed"));
+    // a crop must not hide a factor that is not the model's
+    let args = [format!("model={}", model_file(&c, "x4.onnx", &enlarging(4, 4, 3)).display()), "model_run=2:1:0".into()];
+    let (code, _, err) = filter_py(&c, &src, &args);
+    assert_eq!((code, err.lines().last().unwrap()), (2, "Filters: AI model: The model does not enlarge 2 times"), "{err}");
+}
+
+#[test]
+fn ai_fixed_size_model_converts_without_seams() {
+    let Some(c) = ai_ctx("ai_fixed") else { return };
+    let src = y4m_clip(&c);
+    let fixed = model_file(&c, "fixed.onnx", &fixed_model());
+    let any = model_file(&c, "any.onnx", &enlarging(2, 2, 3));
+    // the same nearest neighbour, in tiles and in one piece
+    let of = |model: &Path, run: &str| {
+        let (code, out, err) = filter_py(&c, &src, &[format!("model={}", model.display()), format!("model_run={run}")]);
+        assert_eq!(code, 0, "{err}");
+        out
+    };
+    let (tiled, whole) = (of(&fixed, "2:1:64"), of(&any, "2:1:0"));
+    let (tiled, whole) = (y4m(&tiled), y4m(&whole));
+    assert!(tiled.0.starts_with("YUV4MPEG2 W640 H480 "), "{}", tiled.0);
+    assert_eq!((&tiled.0, tiled.1.len()), (&whole.0, whole.1.len()));
+    let most = tiled.1.iter().zip(&whole.1).flat_map(|(a, b)| a.iter().zip(*b)).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(most <= 1, "off by {most}");
+    let d = c.dir.join("out");
+    let video = filter_clip(&c, "testsrc2=size=320x240:rate=24:duration=1", &[]);
+    let (out, _) = done(run(&c, &job(&c, &video), &filter_opts(&d, Filters { model: Some(fixed), ..Default::default() }), &[]));
+    let v = video_of(&c, &out);
+    assert_eq!((v.width, v.height, frames_of(&c, &out)), (640, 480, 24));
+    no_temp(&d);
+}
+
+#[test]
+fn ai_model_tags_the_matrix_of_an_untagged_source() {
+    let Some(c) = ai_ctx("ai_matrix") else { return };
+    let src = filter_clip(&c, "testsrc2=size=640x480:rate=24:duration=1", &[]);
+    assert!(matches!(video_of(&c, &src).color.matrix, None | Some(2)));
+    let model = model_file(&c, "model.onnx", &enlarging(2, 2, 3));
+    let file = c.dir.join("saved.vpy");
+    let args = [format!("model={}", model.display()), "model_run=2:1:0".into(), format!("write={}", file.display())];
+    let (code, _, err) = filter_py(&c, &y4m_clip(&c), &args);
+    assert_eq!(code, 0, "{err}");
+    let d = c.dir.join("out");
+    let rows = Filters { model: Some(model), ..Default::default() };
+    let saved = Filters { script_text: Some(std::fs::read(&file).unwrap().into()), script: Some(file), ..Default::default() };
+    for f in [rows, saved] {
+        let (out, _) = done(run(&c, &job(&c, &src), &filter_opts(&d, f), &[]));
+        let v = video_of(&c, &out);
+        assert_eq!((v.width, v.height, v.color.matrix), (1280, 960, Some(6)), "{}", ff_text(&c.t, &out));
+    }
+    no_temp(&d);
+}
+
+/// The mean of each plane of all the pictures of an 8-bit 4:2:0 stream.
+fn plane_means(data: &[u8]) -> [f64; 3] {
+    let (head, pictures) = y4m(data);
+    let of = |t: &str| head.split(' ').find_map(|p| p.strip_prefix(t)).unwrap().parse::<usize>().unwrap();
+    let luma = of("W") * of("H");
+    let mut sum = [0.0; 3];
+    for p in &pictures {
+        let p = &p["FRAME\n".len()..];
+        for (i, plane) in [&p[..luma], &p[luma..luma * 5 / 4], &p[luma * 5 / 4..]].into_iter().enumerate() {
+            sum[i] += plane.iter().map(|b| *b as f64).sum::<f64>() / plane.len() as f64;
+        }
+    }
+    sum.map(|s| s / pictures.len() as f64)
+}
+
+/// Models and a clip of real footage kept for trying by hand; skipped when they are not there. Real footage: a model
+/// trained on it can paint a test pattern in other colours.
+#[test]
+fn ai_real_models_keep_the_colours() {
+    let Some(c) = ai_ctx("ai_real") else { return };
+    let exp = root().join("build").join("test").join("exp");
+    let dl = exp.join("ai").join("dl");
+    let footage = exp.join("f3").join("clips").join("forest.mkv");
+    if !footage.is_file() {
+        eprintln!("SKIP ai_real: no {}", footage.display());
+        return;
+    }
+    let clip = c.dir.join("src.y4m");
+    ff(&c.t, &[&"-i", &footage, &"-frames:v", &"6", &"-vf", &"scale=320:240", &"-pix_fmt", &"yuv420p", &"-f", &"yuv4mpegpipe", &clip]);
+    let (code, plain, err) = filter_py(&c, &clip, &[]);
+    assert_eq!(code, 0, "{err}");
+    for (folder, start, run) in [("openproteus", "2x_OpenProteus", "2 1 0"), ("realplksr", "2xPublic_realplksr", "2 0 256")] {
+        let found = std::fs::read_dir(dl.join(folder)).ok().and_then(|d| {
+            d.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(start) && n.to_string_lossy().ends_with(".onnx")))
+        });
+        let Some(model) = found else {
+            eprintln!("SKIP ai_real: no {folder} model in {}", dl.display());
+            continue;
+        };
+        assert_eq!(checked_model(&c, &clip, &model), run);
+        let args = [format!("model={}", model.display()), format!("model_run={}", run.replace(' ', ":"))];
+        let (code, out, err) = filter_py(&c, &clip, &args);
+        assert_eq!(code, 0, "{folder}: {err}");
+        assert!(y4m(&out).0.starts_with("YUV4MPEG2 W640 H480 ") && y4m(&out).1.len() == 6, "{}", y4m(&out).0);
+        let (before, after) = (plane_means(&plain), plane_means(&out));
+        eprintln!("{folder}: plane means {before:?} -> {after:?}");
+        assert!(before.iter().zip(after).all(|(a, b)| (a - b).abs() < 3.0), "{folder}: {before:?} -> {after:?}");
+    }
+}
+
+#[test]
+fn ai_model_converts_an_anamorphic_video() {
+    let Some(c) = ai_ctx("ai_convert") else { return };
+    // 320x240 shown at 16:9
+    let src = filter_clip(&c, "testsrc2=size=320x240:rate=24:duration=1,setsar=4/3", &[]);
+    let model = model_file(&c, "model.onnx", &enlarging(2, 2, 3));
+    let d = c.dir.join("out");
+    let mut f = Filters { model: Some(model.clone()), ..Default::default() };
+    for (height, size, dar) in [(0, (640, 480), Some((16, 9))), (360, (640, 360), None)] {
+        f.height = height;
+        let (out, _) = done(run(&c, &job(&c, &src), &filter_opts(&d, f.clone()), &[]));
+        let v = video_of(&c, &out);
+        assert_eq!((v.width, v.height), size, "{}", ff_text(&c.t, &out));
+        match dar {
+            Some(dar) => assert_eq!(v.dar, Some(dar)),
+            None => assert!(v.dar.is_none_or(|(n, d)| n * 9 == d * 16), "{:?}", v.dar),
+        }
+        assert_eq!(frames_of(&c, &out), 24);
+    }
+    // another file under the same name is checked again
+    std::fs::write(&model, [enlarging(4, 4, 3), pb(6, "x4")].concat()).unwrap();
+    f.height = 0;
+    f.crop = Crop::Custom;
+    f.crop_px = [0, 40, 0, 40];
+    f.rotate = Rotate::Right;
+    let (out, _) = done(run(&c, &job(&c, &src), &filter_opts(&d, f.clone()), &[]));
+    let v = video_of(&c, &out);
+    assert_eq!((v.width, v.height), (640, 1280));
+    // too wide for a card's H.264 encoder
+    let wide = c.dir.join("wide.mkv");
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &"testsrc2=size=1100x64:rate=24:duration=0.25", &"-c:v", &"libx264", &"-pix_fmt", &"yuv420p", &wide]);
+    let mut o = filter_opts(&d, Filters { model: Some(model.clone()), ..Default::default() });
+    o.video = VideoCodec::AmfH264;
+    let e = failed(run(&c, &job(&c, &wide), &o, &[]));
+    assert_eq!(e, "The enlarged picture is too big for this encoder. Add Resize or choose another encoder.");
+    // a model that wants to read another file
+    std::fs::write(c.dir.join("secret.bin"), 0.5f32.to_le_bytes()).unwrap();
+    f.model = Some(model_file(&c, "hostile.onnx", &outside_model(&c.dir.join("secret.bin").to_string_lossy())));
+    let e = failed(run(&c, &job(&c, &src), &filter_opts(&d, f.clone()), &[]));
+    assert_eq!(e, "Filters: AI model: The model keeps data in other files, which is not allowed");
+    f.model = Some(c.dir.join("gone.onnx"));
+    let e = failed(run(&c, &job(&c, &src), &filter_opts(&d, f), &[]));
+    assert_eq!(e, "The model is gone: gone.onnx");
+    no_temp(&d);
+}
+
+#[test]
+fn ai_model_in_the_preview_and_the_quality_samples() {
+    let Some(c) = ai_ctx("ai_preview") else { return };
+    let src = make(&c, "src.mkv", &Spec { frames: 360, subs: false, chapters: false, ..Default::default() });
+    let f = Filters { model: Some(model_file(&c, "model.onnx", &enlarging(2, 2, 3))), ..Default::default() };
+    let both = shown(&c, &request(&c, &src, f.clone(), 5));
+    assert_eq!((both.after.width, both.after.height), (640, 360));
+    let d = c.dir.join("out");
+    let mut o = filter_opts(&d, f);
+    o.auto_quality = true;
+    let (out, note) = done(run(&c, &job(&c, &src), &o, &[]));
+    assert!(note.contains("Auto quality: CRF "), "{note}");
+    assert_eq!(video_of(&c, &out).height, 360);
+    assert_eq!(frames_of(&c, &out), 360);
+    no_temp(&d);
+}
+
+#[test]
+fn ai_cancel_leaves_nothing() {
+    let Some(c) = ai_ctx("ai_cancel") else { return };
+    let src = filter_clip(&c, "testsrc2=size=640x360:rate=24:duration=60", &[]);
+    let d = c.dir.join("out");
+    let j = job(&c, &src);
+    let o = filter_opts(&d, Filters { model: Some(model_file(&c, "model.onnx", &enlarging(2, 2, 3))), ..Default::default() });
+    let ctl = Control::new();
+    let (c2, t) = (ctl.clone(), c.t.clone());
+    let seen = std::sync::Arc::new(Mutex::new(0.0f32));
+    let seen2 = seen.clone();
+    let h = std::thread::spawn(move || run_job(&t, &j, &o, &[], &c2, &mut |_, p, _| *seen2.lock().unwrap() = p));
+    let start = std::time::Instant::now();
+    while *seen.lock().unwrap() <= 0.0 && !h.is_finished() {
+        assert!(start.elapsed().as_secs() < 60, "no progress");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    ctl.cancel();
+    let st = h.join().unwrap();
+    assert!(matches!(st, State::Cancelled), "{st:?}");
+    assert_eq!(processes_naming(&c.dir.file_name().unwrap().to_string_lossy()), "");
+    no_temp(&d);
+}

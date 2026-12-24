@@ -24,7 +24,7 @@ const NAMES: &[&str] = &[
     "vapoursynth-eedi3vk2", "dfttest2", "vapoursynth-descale", "vapoursynth-resize2", "vapoursynth-edgemasks", "vapoursynth-hysteresis",
     "vapoursynth-sangnom", "vapoursynth-awarp", "vapoursynth-fmtconv", "vapoursynth-mvutensils", "vapoursynth-vivtc",
     "vapoursynth-dmetrics", "vapoursynth-bwdif", "vapoursynth-deblock", "vapoursynth-zsmooth", "vs-placebo", "vsnoise", "platformdirs",
-    "vapoursynth-vszipcu", "vapoursynth-vszip",
+    "vapoursynth-vszipcu", "vapoursynth-vszip", "vapoursynth-mlrt-ort",
 ];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -226,7 +226,7 @@ impl Steps for Fake {
                     Test::Timeout => Err(Error::Failed("Self-test took too long".into())),
                     t => {
                         y4m(&out, if t == Test::ShortOutput { 3 } else { 8 });
-                        done(0, "SYNMUX-RESULT ok version=82 gpu_missing=placebo")
+                        done(0, "SYNMUX-RESULT ok version=82 gpu_missing=placebo ort=1")
                     }
                 }
             }
@@ -300,7 +300,11 @@ fn install_then_up_to_date_then_update() {
     let first = Engine::find(&t).unwrap();
     assert!(first.gpu && first.version == "82" && first.python.is_file() && first.vspipe.is_file());
     assert!(!first.dir.join("tmp").exists() && !first.vspipe.with_file_name("a.pdb").exists());
-    assert!(std::fs::read_to_string(first.dir.join("passed")).unwrap().contains("gpu_missing=placebo"));
+    let passed = std::fs::read_to_string(first.dir.join("passed")).unwrap();
+    assert!(passed.contains("gpu_missing=placebo\n") && first.ort, "{passed}");
+    // an engine from before the plugin
+    std::fs::write(first.dir.join("passed"), passed.replace("ort=1\n", "")).unwrap();
+    assert!(!Engine::find(&t).unwrap().ort);
     assert!(!check_due(&t));
 
     // not due: nothing is run

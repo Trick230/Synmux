@@ -44,7 +44,7 @@ impl<'a> Runner<'a> {
         let mut ready = None;
         let ratio = match &engine {
             Some(_) if req.filters.script.is_some() => ready.insert(planned(self)?).0.as_ref().map_or((1, 1), ratio_of),
-            Some(e) => filter::plan(v, fps, &req.filters, None, e.gpu, None, &mut Vec::new()).map_or((1, 1), |p| ratio_of(&p)),
+            Some(e) => filter::plan(v, fps, &req.filters, None, e.gpu, None, None, &mut Vec::new()).map_or((1, 1), |p| ratio_of(&p)),
             None => (1, 1),
         };
         let matrix = preview::matrix(v);

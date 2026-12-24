@@ -13,6 +13,8 @@ pub struct Plan {
     pub decoded: VideoInfo,
     /// Left, top, right, bottom taken off by the crop, in pixels of the turned source.
     pub kept: [u32; 4],
+    /// An AI model makes the picture bigger.
+    pub enlarged: bool,
 }
 
 /// What a script makes of the decoder's pictures, as filter.py's probe says it.
@@ -23,9 +25,30 @@ pub struct Answer {
     pub par: (u32, u32),
     /// The script changed the size and did not say what shape the pixels are: square.
     pub assumed: bool,
+    /// An AI model made the picture bigger.
+    pub enlarged: bool,
 }
 
-/// `WxH@num:den par=n:d`, then `assumed` or nothing.
+/// What filter.py's check says of an AI model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Model {
+    /// How many times it enlarges.
+    pub factor: u32,
+    pub half: bool,
+    /// The side of the squares the picture is cut into, 0 for the whole picture.
+    pub tile: u32,
+    /// The file that was checked: `len:time`.
+    pub stamp: String,
+}
+
+/// `factor half tile`.
+pub fn parse_model(text: &str, stamp: &str) -> Option<Model> {
+    let mut words = text.split_whitespace().map(|w| w.parse::<u32>().ok());
+    let (factor, half, tile) = (words.next()??, words.next()??, words.next()??);
+    (factor > 0).then(|| Model { factor, half: half == 1, tile, stamp: stamp.into() })
+}
+
+/// `WxH@num:den par=n:d`, then `assumed` and `enlarged`, each when it is so.
 pub fn parse_answer(text: &str) -> Option<Answer> {
     fn pair(t: &str, at: char) -> Option<(u32, u32)> {
         let (a, b) = t.split_once(at)?;
@@ -34,7 +57,9 @@ pub fn parse_answer(text: &str) -> Option<Answer> {
     let mut words = text.split_whitespace();
     let (size, fps) = words.next()?.split_once('@')?;
     let par = pair(words.next()?.strip_prefix("par=")?, ':')?;
-    Some(Answer { size: pair(size, 'x')?, fps: pair(fps, ':')?, par, assumed: words.next() == Some("assumed") })
+    let said: Vec<&str> = words.collect();
+    let (assumed, enlarged) = (said.contains(&"assumed"), said.contains(&"enlarged"));
+    Some(Answer { size: pair(size, 'x')?, fps: pair(fps, ':')?, par, assumed, enlarged })
 }
 
 /// Inverse telecine only undoes a 29.97 fps source's pulldown.
@@ -96,7 +121,7 @@ fn nearest_even(x: f64) -> u32 {
 }
 
 /// The rows after the crop as filter.py's arguments; `resize`: its key and value.
-fn rows(f: &Filters, resize: Option<(&str, String)>, arg: &mut dyn FnMut(&str, String)) {
+fn rows(f: &Filters, model: Option<&Model>, resize: Option<(&str, String)>, arg: &mut dyn FnMut(&str, String)) {
     let denoise = match f.denoise {
         Denoise::Off => None,
         Denoise::Dfttest => Some("dfttest"),
@@ -114,6 +139,10 @@ fn rows(f: &Filters, resize: Option<(&str, String)>, arg: &mut dyn FnMut(&str, S
     if f.aa != Aa::Off {
         arg("aa", if f.aa == Aa::Eedi3 { "eedi3" } else { "nnedi3" }.into());
         arg("aa_strength", f.aa_strength.to_string());
+    }
+    if let Some((path, m)) = f.model.as_ref().zip(model) {
+        arg("model", path.to_string_lossy().into_owned());
+        arg("model_run", format!("{}:{}:{}", m.factor, u8::from(m.half), m.tile));
     }
     if let Some((key, value)) = resize {
         arg(key, value);
@@ -136,21 +165,23 @@ fn rows(f: &Filters, resize: Option<(&str, String)>, arg: &mut dyn FnMut(&str, S
 }
 
 /// filter.py's arguments that describe the rows for a script of the user's own.
-pub fn row_args(f: &Filters) -> Vec<String> {
+pub fn row_args(f: &Filters, model: Option<&Model>) -> Vec<String> {
     let mut args = Vec::new();
     let resize = (f.height > 0).then(|| ("height", f.height.to_string()));
-    rows(f, resize, &mut |k, value| args.push(format!("{k}={value}")));
+    rows(f, model, resize, &mut |k, value| args.push(format!("{k}={value}")));
     args
 }
 
 /// `crop`: what the detection found, used when the crop is automatic. `answer`: the probe's, with a script; None
-/// gives the arguments the probe is asked with.
+/// gives the arguments the probe is asked with. `model`: the check's, with an AI model and no script.
+#[allow(clippy::too_many_arguments)]
 pub fn plan(
     v: &VideoInfo,
     fps: (u32, u32),
     f: &Filters,
     crop: Option<[u32; 4]>,
     gpu: bool,
+    model: Option<&Model>,
     answer: Option<&Answer>,
     notes: &mut Vec<String>,
 ) -> Result<Plan, String> {
@@ -186,12 +217,14 @@ pub fn plan(
     if f.rotate.quarter() {
         (cw, ch) = (ch, cw);
     }
-    let size = (!script && f.height > 0 && th > f.height).then(|| {
+    let model = model.filter(|_| !script && f.model.is_some());
+    let factor = model.map_or(1, |m| m.factor);
+    let size = (!script && f.height > 0 && th.saturating_mul(factor) > f.height).then(|| {
         let s = f.height as f64 / th as f64;
         let aspect = t.dar.map_or(1.0, |(n, d)| (n as f64 * th as f64) / (d as f64 * tw as f64));
         (nearest_even(cw as f64 * aspect * s), nearest_even(ch as f64 * s))
     });
-    let (width, height) = answer.map(|a| a.size).or(size).unwrap_or((cw, ch));
+    let (width, height) = answer.map(|a| a.size).or(size).unwrap_or((cw.saturating_mul(factor), ch.saturating_mul(factor)));
     let out_fps = answer.map_or(out_fps, |a| a.fps);
     let par = t.dar.map_or((1, 1), |(n, d)| reduced(n as u64 * th as u64, d as u64 * tw as u64));
     let dar = match answer {
@@ -206,7 +239,12 @@ pub fn plan(
     if answer.is_some_and(|a| a.assumed) && par.0 != par.1 {
         notes.push("The script changed the size: square pixels assumed".into());
     }
-    let color = encode::effective_color(v);
+    let enlarged = factor > 1 || answer.is_some_and(|a| a.enlarged);
+    let mut color = encode::effective_color(v);
+    // filter.py guesses the matrix from the source's height; players would guess it from the bigger one
+    if enlarged && color.matrix.is_none_or(|n| n == 0 || n == 2) {
+        color.matrix = Some(if h > 576 { 1 } else { 6 });
+    }
     let info = VideoInfo { width, height, dar, fps: Some(out_fps), interlaced: false, bwdif: false, unmark: false, color: color.clone(), ..v.clone() };
 
     let mut args = Vec::new();
@@ -249,7 +287,10 @@ pub fn plan(
         let (n, d) = if f.rotate.quarter() { (par.1, par.0) } else { par };
         arg("par", format!("{n}:{d}"));
     } else {
-        rows(f, size.map(|(w, h)| ("size", format!("{w}x{h}"))), &mut arg);
+        rows(f, model, size.map(|(w, h)| ("size", format!("{w}x{h}"))), &mut arg);
+        if let Some(m) = model {
+            arg("model_stamp", m.stamp.clone());
+        }
     }
     if !script || answer.is_some() {
         arg("source", format!("{w}x{h}"));
@@ -257,7 +298,7 @@ pub fn plan(
         arg("expect", format!("{width}x{height}@{}:{}{aspect}", out_fps.0, out_fps.1));
     }
     let kept = if cropped { turned_sides([left, top, right, bottom], f.rotate) } else { [0; 4] };
-    Ok(Plan { info, fps: out_fps, args, decoded: decoded(v, f), kept })
+    Ok(Plan { info, fps: out_fps, args, decoded: decoded(v, f), kept, enlarged })
 }
 
 /// The last x, y, w, h that cropdetect wrote.
@@ -303,7 +344,7 @@ mod tests {
     }
 
     fn planned(v: &VideoInfo, fps: (u32, u32), f: &Filters) -> Plan {
-        plan(v, fps, f, None, false, None, &mut Vec::new()).unwrap()
+        plan(v, fps, f, None, false, None, None, &mut Vec::new()).unwrap()
     }
 
     fn size(p: &Plan) -> (u32, u32) {
@@ -340,22 +381,72 @@ mod tests {
         assert_eq!(probe.args, ["crop=0,72,0,72", "par=64:45"]);
         let answer = parse_answer("640x360@12000:1001 par=1:1 assumed\r\n").unwrap();
         let mut notes = Vec::new();
-        let p = plan(&v, FILM, &f, None, false, Some(&answer), &mut notes).unwrap();
+        let p = plan(&v, FILM, &f, None, false, None, Some(&answer), &mut notes).unwrap();
         assert_eq!((size(&p), p.fps, p.info.dar), ((640, 360), (12000, 1001), None));
         assert_eq!(p.args, ["crop=0,72,0,72", "par=64:45", "source=720x576", "expect=640x360@12000:1001 par=1:1"]);
         assert_eq!(notes, ["The script changed the size: square pixels assumed"]);
         // the source's own shape, kept
         let same = parse_answer("720x432@24000:1001 par=64:45").unwrap();
-        let p = plan(&v, FILM, &f, None, false, Some(&same), &mut Vec::new()).unwrap();
+        let p = plan(&v, FILM, &f, None, false, None, Some(&same), &mut Vec::new()).unwrap();
         assert_eq!(p.info.dar, Some((64, 27)));
         assert!(parse_answer("").is_none() && parse_answer("640x360 par=1:1").is_none());
+    }
+
+    #[test]
+    fn a_model_enlarges_and_the_resize_brings_it_to_its_height() {
+        let v = video(720, 576, Some((16, 9)));
+        let mut f = Filters { model: Some("D:\\m.onnx".into()), ..crop([0, 72, 0, 72]) };
+        let m = parse_model("2 1 0\r\n", "9:7").unwrap();
+        let run = |f: &Filters| plan(&v, FILM, f, None, false, Some(&m), None, &mut Vec::new()).unwrap();
+        // no resize: the crop, times the factor, in the source's shape
+        let p = run(&f);
+        assert_eq!(size(&p), (1440, 864));
+        assert_eq!(p.info.dar, Some((64, 27)));
+        assert_eq!(p.args, ["matrix=6", "crop=0,72,0,72", "model=D:\\m.onnx", "model_run=2:1:0", "model_stamp=9:7", "source=720x576", "expect=1440x864@24000:1001"]);
+        // above the source's height and below the model's: still a resize
+        f.height = 720;
+        let p = run(&f);
+        assert_eq!((size(&p), p.info.dar), ((1280, 540), None));
+        assert!(p.args.contains(&"size=1280x540".into()), "{:?}", p.args);
+        f.height = 2160;
+        assert_eq!(size(&run(&f)), (1440, 864));
+        assert_eq!(row_args(&f, Some(&m)), ["model=D:\\m.onnx", "model_run=2:1:0", "height=2160"]);
+        // a script replaces the model
+        f.script = Some("D:\\s.vpy".into());
+        assert!(plan(&v, FILM, &f, None, false, Some(&m), None, &mut Vec::new()).unwrap().args.iter().all(|a| !a.starts_with("model")));
+        assert!(parse_model("", "1:1").is_none() && parse_model("0 0 0", "1:1").is_none() && parse_model("2 1", "1:1").is_none());
+    }
+
+    #[test]
+    fn an_untagged_source_a_model_enlarges_gets_its_matrix() {
+        let f = Filters { model: Some("D:\\m.onnx".into()), ..Default::default() };
+        let matrix = |height, tagged, run: &str| {
+            let v = VideoInfo { color: Color { matrix: tagged, ..Default::default() }, ..video(720, height, None) };
+            let m = parse_model(run, "9:7").unwrap();
+            let p = plan(&v, FILM, &f, None, false, Some(&m), None, &mut Vec::new()).unwrap();
+            assert_eq!(p.args.contains(&format!("matrix={}", p.info.color.matrix.unwrap_or(0))), p.info.color.matrix.is_some());
+            p.info.color.matrix
+        };
+        assert_eq!(matrix(480, None, "2 1 0"), Some(6));
+        assert_eq!(matrix(576, Some(2), "2 1 0"), Some(6));
+        assert_eq!(matrix(720, None, "2 1 0"), Some(1));
+        assert_eq!(matrix(480, Some(1), "2 1 0"), Some(1));
+        assert_eq!(matrix(480, None, "1 1 0"), None);
+        // the same from a script that runs a model
+        let f = Filters { script: Some("D:\\s.vpy".into()), ..Default::default() };
+        let v = video(720, 480, None);
+        for (said, expected) in [("1440x960@24000:1001 par=1:1 enlarged", Some(6)), ("1440x960@24000:1001 par=1:1 assumed", None)] {
+            let answer = parse_answer(said).unwrap();
+            let p = plan(&v, FILM, &f, None, false, None, Some(&answer), &mut Vec::new()).unwrap();
+            assert_eq!(p.info.color.matrix, expected, "{said}");
+        }
     }
 
     #[test]
     fn a_crop_that_leaves_nothing_is_an_error() {
         let v = video(320, 180, None);
         for px in [[128, 0, 130, 0], [0, 60, 0, 60], [2000, 2000, 2000, 2000]] {
-            assert_eq!(plan(&v, FILM, &crop(px), None, false, None, &mut Vec::new()).err().unwrap(), "The crop leaves no picture");
+            assert_eq!(plan(&v, FILM, &crop(px), None, false, None, None, &mut Vec::new()).err().unwrap(), "The crop leaves no picture");
         }
         assert_eq!(size(&planned(&v, FILM, &crop([128, 58, 128, 58]))), (64, 64));
     }
@@ -366,13 +457,13 @@ mod tests {
         let f = Filters { crop: Crop::Auto, ..Default::default() };
         for px in [[130, 0, 128, 0], [0, 60, 0, 60]] {
             let mut notes = Vec::new();
-            let p = plan(&v, FILM, &f, Some(px), false, None, &mut notes).unwrap();
+            let p = plan(&v, FILM, &f, Some(px), false, None, None, &mut notes).unwrap();
             assert_eq!(size(&p), (320, 180));
             assert!(!p.args.iter().any(|a| a.starts_with("crop=")));
             assert!(notes.is_empty(), "{notes:?}");
         }
         let mut notes = Vec::new();
-        plan(&v, FILM, &f, Some([0, 24, 0, 24]), false, None, &mut notes).unwrap();
+        plan(&v, FILM, &f, Some([0, 24, 0, 24]), false, None, None, &mut notes).unwrap();
         assert_eq!(notes, ["Cropped to 320x132"]);
     }
 
@@ -386,7 +477,7 @@ mod tests {
         assert!(!p.decoded.bwdif);
         assert_eq!(p.args, ["deint=ivtc", "field=bff", "source=720x480", "expect=720x480@24000:1001"]);
         let mut notes = Vec::new();
-        let p = plan(&v, (25, 1), &f, None, false, None, &mut notes).unwrap();
+        let p = plan(&v, (25, 1), &f, None, false, None, None, &mut notes).unwrap();
         assert_eq!((p.fps, p.decoded.bwdif), ((25, 1), false));
         assert_eq!(p.args, ["source=720x480", "expect=720x480@25:1"]);
         assert_eq!(notes, ["Inverse telecine skipped: the source is not 29.97 fps"]);
@@ -467,7 +558,7 @@ mod tests {
             grain_strength: 5,
             ..Default::default()
         };
-        let p = plan(&v, NTSC, &f, Some([0, 140, 0, 140]), true, None, &mut Vec::new()).unwrap();
+        let p = plan(&v, NTSC, &f, Some([0, 140, 0, 140]), true, None, None, &mut Vec::new()).unwrap();
         let expected = "gpu=1 matrix=1 primaries=1 deint=qtgmc field=tff deblock=32 crop=0,140,0,140 denoise=nlmeans \
                         denoise_strength=20 dehalo=50 aa=eedi3 aa_strength=35 size=1280x534 kernel=soft sharpen=10 deband=f3k deband_strength=32 grain=5 \
                         source=1920x1080 expect=1280x534@30000:1001";

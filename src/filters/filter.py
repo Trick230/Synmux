@@ -10,8 +10,11 @@ from fractions import Fraction
 
 KEEP = 64  # pictures behind the newest one that a filter may still ask for
 LENGTH = 120120000  # the real length is only known when the input ends; 2^6*3*5^4*7*11*13 divides by the usual rate changes
+NOT_IMAGE = "Not an image model (3 colour channels in and out, any picture size)"
 step = "start"
 assumed = False  # a script changed the size without saying what shape its pixels are
+modelled = False  # an AI model is in the graph: it takes few pictures at a time
+enlarged = False  # an AI model made the picture bigger
 
 
 class BadInput(Exception):
@@ -115,6 +118,201 @@ class Shape(Input):
         return f
 
 
+def card():
+    """The number DirectML gives the graphics card with the most memory of its own."""
+    import ctypes
+
+    class Desc(ctypes.Structure):  # DXGI_ADAPTER_DESC1
+        _fields_ = [("name", ctypes.c_wchar * 128), ("ids", ctypes.c_uint * 4), ("video", ctypes.c_size_t),
+                    ("system", ctypes.c_size_t), ("shared", ctypes.c_size_t), ("luid", ctypes.c_uint * 2), ("flags", ctypes.c_uint)]
+
+    def method(this, index, *types):
+        table = ctypes.cast(this, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
+        call = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *types)(table[index])
+        return lambda *args: call(this, *args)
+
+    iid = bytes.fromhex("78ae0a776ff2ba4da829253c83d1b387")  # IDXGIFactory1
+    factory = ctypes.c_void_p()
+    best = None
+    if ctypes.WinDLL("dxgi").CreateDXGIFactory1(iid, ctypes.byref(factory)) >= 0:
+        enum = method(factory, 12, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p))  # EnumAdapters1
+        n, adapter = 0, ctypes.c_void_p()
+        while enum(n, ctypes.byref(adapter)) >= 0:
+            desc = Desc()
+            if method(adapter, 10, ctypes.POINTER(Desc))(ctypes.byref(desc)) >= 0 and not desc.flags & 2:  # 2: software
+                if best is None or desc.video > best[0]:
+                    best = desc.video, n
+            n += 1
+    if best is None:
+        raise RuntimeError("No DirectX 12 graphics card")
+    return best[1]
+
+
+def enlarge(rgb, path, half, tile):
+    """The model's output for an RGBS clip, and the size the clip was padded to (mirrored) before it."""
+    from vapoursynth import core
+    global modelled
+    modelled = True
+    if not hasattr(core, "ort"):
+        raise RuntimeError("Update the filter engine in Settings")
+    if not os.path.isfile(path):
+        raise RuntimeError("The model file is missing")
+    w, h = (max(n, tile) if tile else (n + 63) // 64 * 64 for n in (rgb.width, rgb.height))
+    if (w, h) != (rgb.width, rgb.height):
+        rgb = rgb.resize.Point(w, h, src_width=w, src_height=h)
+    tiles = {"tilesize": [tile, tile], "overlap": [16, 16]} if tile else {}
+    return core.ort.Model([rgb], path, provider="DML", fp16=half, device_id=card(), **tiles), w, h
+
+
+def ai_model(clip, path, factor, half, tile, matrix):
+    """`clip` (YUV420P16) enlarged `factor` times by the ONNX model at `path`. `half`: in half precision; `tile`: the side
+    of the squares the picture is cut into, 0 for the whole picture; `matrix`: the clip's."""
+    global enlarged
+    enlarged |= factor > 1
+    import vapoursynth as vs
+    if matrix == 14:
+        raise RuntimeError("AI models cannot take ICtCp video")
+    rgb = clip.resize.Bicubic(format=vs.RGBS, matrix_in=matrix).std.Expr("x 0 max 1 min")
+    out, w, h = enlarge(rgb, path, half, tile)
+    if (out.width, out.height) != (w * factor, h * factor):
+        raise RuntimeError(f"The model does not enlarge {factor} times")
+    out = out.std.Crop(right=out.width - clip.width * factor, bottom=out.height - clip.height * factor)
+    # the plugin's frames say RGB
+    return out.resize.Bicubic(format=vs.YUV420P16, matrix=matrix).std.CopyFrameProps(clip)
+
+
+def fields(data, at, end):
+    """The (number, value) pairs of a protobuf message; a value is a number or the (start, end) of its bytes."""
+
+    def varint():
+        nonlocal at
+        n = 0
+        for shift in range(0, 70, 7):
+            if at >= end:
+                break
+            byte = data[at]
+            at += 1
+            n |= (byte & 127) << shift
+            if byte < 128:
+                return n
+        raise ValueError
+
+    while at < end:
+        key = varint()
+        wire = key & 7
+        if wire == 0:
+            yield key >> 3, varint()
+        elif wire == 2:
+            n = varint()
+            if n > end - at:
+                raise ValueError
+            yield key >> 3, (at, at + n)
+            at += n
+        elif wire in (1, 5):
+            at += 8 if wire == 1 else 4
+        else:
+            raise ValueError
+
+
+def input_side(path):
+    """The side of the square picture the model's input declares, 0 if it declares none of a usable size."""
+    import mmap
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        left = 1_000_000  # fields read in all: a file made of tiny ones must not use up the memory
+
+        def read(span):
+            nonlocal left
+            for field in fields(data, *span):
+                left -= 1
+                if left < 0:
+                    raise ValueError
+                yield field
+
+        def inner(span, number):
+            return (v for k, v in read(span) if k == number and isinstance(v, tuple))
+
+        try:
+            for graph in inner((0, len(data)), 7):
+                weights = {data[slice(*name)] for t in inner(graph, 5) for name in inner(t, 8)}
+                for value in inner(graph, 11):  # old models list their weights as inputs too
+                    if any(data[slice(*name)] in weights for name in inner(value, 1)):
+                        continue
+                    dims = [dict(read(d)).get(1) for t in inner(value, 2) for tensor in inner(t, 1)
+                            for shape in inner(tensor, 2) for d in inner(shape, 1)]
+                    if len(dims) == 4 and dims[2] == dims[3] and isinstance(dims[2], int) and 64 <= dims[2] <= 1024:
+                        return dims[2]
+                    return 0
+        except ValueError:
+            pass
+    return 0
+
+
+def check_model(path):
+    """Tries the model on one picture: how many times it enlarges, whether half precision will do, and its tile."""
+    global step
+    step = "AI model"
+    import numpy
+    import vapoursynth as vs
+    from vapoursynth import core
+    if not os.path.isfile(path):
+        raise RuntimeError("The model file is missing")
+    if not os.path.getsize(path):  # nothing to map: input_side would say something else
+        raise RuntimeError("The model file cannot be read")
+    if os.path.getsize(path) > 1 << 30:
+        raise RuntimeError("The model file is over 1 GB")
+
+    def texture(n, f):
+        out = f.copy()
+        y, x = numpy.mgrid[0:64, 0:192]
+        for p in range(3):
+            numpy.asarray(out[p])[:] = ((x * (7 + p) + y * 13) % 32 / 31 * 0.6 + x / 960).astype(numpy.float32)
+        return out
+
+    blank = core.std.BlankClip(width=192, height=64, format=vs.RGBS, length=1)
+    picture = blank.std.ModifyFrame(blank, texture)
+
+    def run(half, tile):
+        out, w, h = enlarge(picture, path, half, tile)
+        factor = out.width // w
+        if out.format.id != vs.RGBS or factor < 1 or (out.width, out.height) != (w * factor, h * factor):
+            raise RuntimeError(NOT_IMAGE)
+        with out.get_frame(0) as f:
+            return factor, numpy.stack([numpy.asarray(f[p]) for p in range(3)])
+
+    tile = 0
+    try:
+        factor, full = run(False, 0)
+    except Exception:
+        tile = input_side(path)
+        if not tile:
+            raise
+        factor, full = run(False, tile)
+    if not numpy.isfinite(full).all():
+        raise RuntimeError(NOT_IMAGE)
+    try:
+        halved = run(True, tile)[1]
+        half = bool(numpy.isfinite(halved).all() and numpy.abs(halved - full).mean() < 0.01)
+    except Exception:
+        half = False
+    return factor, half, tile
+
+
+def model_error(text):
+    """The plugin's and ONNX Runtime's long errors, as one of a few plain texts."""
+    low = text.lower()
+    if "external data" in low:
+        return "The model keeps data in other files, which is not allowed"
+    if any(s in low for s in ("out of memory", "not enough memory", "8007000e", "887a0005", "887a0006")):
+        return "Not enough graphics card memory for this model"
+    if "887a0004" in low:
+        return "No DirectX 12 graphics card"
+    if "parse" in low:
+        return "The model file cannot be read"
+    if any(s in low for s in ("input planes", "shape", "dimension", "80070057")):
+        return NOT_IMAGE
+    return "ONNX Runtime cannot run this model"
+
+
 def graph(src, opt):
     """The filtered clip, in the format that came in; its pixel aspect; with a script, the colours it was given."""
     global step
@@ -181,11 +379,17 @@ def graph(src, opt):
     if quarter:
         shape = ":".join(reversed(shape.split(":")))
     par = fraction(shape)
-    space = {"vs": vs, "core": core, "clip": clip, "gpu": gpu, "vulkan": vulkan, "full_height": src.w if quarter else src.h, "par": par}
+    space = {"vs": vs, "core": core, "clip": clip, "gpu": gpu, "vulkan": vulkan, "full_height": src.w if quarter else src.h, "par": par,
+             "ai_model": ai_model, "matrix": color["Matrix"]}
     if opt("script"):
         step = "script"
         clip, aspect = script(opt("script"), opt("script_name") or opt("script"), space)
     else:
+        if opt("model_stamp"):
+            step = "AI model"
+            found = os.stat(opt("model")) if os.path.isfile(opt("model")) else None
+            if found and f"{found.st_size}:{found.st_mtime_ns}" != opt("model_stamp"):
+                raise RuntimeError("The model changed")
         for step, text in chain(opt):
             exec(text, space)
         clip = space["clip"]
@@ -242,6 +446,12 @@ done = core.std.Merge(luma, way.antialias(luma), {int(opt("aa_strength")) / 100}
 edges = Prewitt.edgemask(luma).std.Maximum().std.Maximum()
 clip = join(core.std.MaskedMerge(luma, done, edges.std.Binarize(60 << 8)), clip)"""))
 
+    if opt("model"):  # par * 1: a written script says the pixel aspect, which a change of size would lose
+        factor, half, tile = map(int, opt("model_run").split(":"))
+        pieces.append(("AI model", f"""clip = ai_model(clip, {opt("model")!r}, {factor}, {bool(half)}, {tile}, matrix)
+par = par * 1
+full_height *= {factor}"""))
+
     kernel = {"soft": "Hermite", "sharp": "Lanczos"}.get(opt("kernel"), "Spline36")
     if opt("size"):
         w, h = map(int, opt("size").split("x"))
@@ -275,7 +485,8 @@ def write(path, opt):
     """The rows as a script of the user's own."""
     text = """# Synmux sets: vs, core, clip (YUV420P16, after deinterlace, deblock, crop and rotate), gpu (True with a usable NVIDIA GPU),
 # vulkan (without one, the filters that are faster with Vulkan: "bm3d", "nnedi3"),
-# full_height (the height before the crop, once rotated), par (pixel aspect, a Fraction), __file__ (this script).
+# full_height (the height before the crop, once rotated), par (pixel aspect, a Fraction), __file__ (this script),
+# ai_model(clip, path, factor, half, tile, matrix) (runs an ONNX model), matrix (the video's).
 # The result is output 0.
 """
     for name, piece in chain(opt):
@@ -390,6 +601,8 @@ def checked(src, opt, offset=0):
             ratio = clip.fps / src.num * src.den
             clip.get_frame(-(-src.first * ratio.numerator // ratio.denominator) + offset)
         except Exception as e:
+            if step == "AI model" or "ortapi->" in str(e):
+                raise  # the model's own failure
             print(f"Filters: Vulkan failed, using the processor: {' '.join(str(e).split())}", file=ERR, flush=True)
             clip, opt = None, lambda key, default=None, o=opt: default if key == "vulkan" else o(key, default)
     if clip is None:
@@ -463,7 +676,12 @@ def main():
     if opt("probe"):
         step = "input"
         clip, aspect, _ = graph(Shape(opt("probe"), opt("par", "1:1")), opt)
-        OUT.write(f"{clip.width}x{clip.height}@{clip.fps.numerator}:{clip.fps.denominator} par={aspect}{' assumed' if assumed else ''}\n".encode())
+        OUT.write(f"{clip.width}x{clip.height}@{clip.fps.numerator}:{clip.fps.denominator} par={aspect}{' assumed' if assumed else ''}{' enlarged' if enlarged else ''}\n".encode())
+        OUT.flush()
+        return
+    if opt("check"):
+        factor, half, tile = check_model(opt("check"))
+        OUT.write(f"{factor} {half:d} {tile}\n".encode())
         OUT.flush()
         return
     if opt("keep"):
@@ -483,7 +701,8 @@ def main():
     first = -(-src.first * ratio.numerator // ratio.denominator)  # the output picture at the input's first one
     keyed = bool(opt("script"))
     rest = clip[first:] if first else clip
-    for f in rest.frames(prefetch=int(opt("ahead", 16)), backlog=32, close=True):
+    prefetch, backlog = (4, 4) if modelled else (int(opt("ahead", 16)), 32)
+    for f in rest.frames(prefetch=prefetch, backlog=backlog, close=True):
         at = first + n
         # a script may not have asked for the input this far
         if past_end(src, at, ratio):
@@ -527,6 +746,8 @@ if __name__ == "__main__":  # multiprocessing in a script imports this file agai
         if step == "filters" and text.startswith("Traceback"):  # a script's own function, run for a picture
             text = text.splitlines()[-1]
         text = " ".join(text.split()) or type(e).__name__
+        if modelled and ("operator ()" in text or "ortapi->" in text):
+            step, text = "AI model", model_error(text)
         failure = f"\nFilters: {step}: {text}"
     for stream in (sys.__stdout__, sys.__stderr__, sys.stdout, sys.stderr):
         try:
