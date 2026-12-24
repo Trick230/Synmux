@@ -112,7 +112,15 @@ pub struct TensorRt {
     pub dir: PathBuf,
     /// The CUDA device number of filter.py's card.
     pub device: u32,
+    pub(crate) cc: String,
     _marker: Arc<File>,
+}
+
+impl TensorRt {
+    /// The lock of an operation on the installs; None when another one has it.
+    pub(crate) fn busy(&self) -> Result<Option<File>, Error> {
+        busy(self.dir.parent().unwrap_or(&self.dir))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,19 +157,24 @@ fn open(root: &Path, card: &Card) -> Option<TensorRt> {
     let dir = root.join(installs(root).into_iter().next()?);
     let marker = hold(&dir.join(MARKER)).ok()?;
     let passed = std::fs::read_to_string(dir.join(PASSED)).ok()?;
-    (passed == card.passed(&card.builder().ok()?)).then(|| TensorRt { dir, device: card.device, _marker: Arc::new(marker) })
+    (passed == card.passed(&card.builder().ok()?)).then(|| TensorRt { dir, device: card.device, cc: card.cc.clone(), _marker: Arc::new(marker) })
 }
 
 /// A process of the engine's Python in `dir`; no CUDA_ variable of the user's changes the device numbers.
 fn python(engine: &Engine, dir: &Path) -> Command {
     let mut c = engine_command(dir, &engine.python);
+    plain_devices(&mut c);
+    c.arg("-B");
+    c
+}
+
+/// Leaves out the CUDA_ variables, some of which change the device numbers.
+pub(crate) fn plain_devices(c: &mut Command) {
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().to_ascii_uppercase().starts_with("CUDA_") {
             c.env_remove(&name);
         }
     }
-    c.arg("-B");
-    c
 }
 
 /// Puts the script, and the filter.py it asks about the card, in <root>/scripts.

@@ -1,7 +1,7 @@
 # Runs in the filter engine's Python, between the decoder and the encoder: y4m on stdin, the filters asked for as
 # key=value arguments, y4m on stdout, progress on stderr like ffmpeg's -progress. A failure ends with one line
 # that says why. Exit code: 1 the encoder left, 2 a filter failed, 3 the input is bad, 4 (only with fit=) the
-# picture does not fit the graphics card's memory.
+# picture does not fit the graphics card's memory, 5 (only with tensorrt=prepare) TensorRT cannot use the model.
 # With keep=1 it stays, for the preview: keep() says what then goes in and out.
 import os
 import sys
@@ -17,6 +17,7 @@ step = "start"
 assumed = False  # a script changed the size without saying what shape its pixels are
 modelled = False  # an AI model is in the graph: it takes few pictures at a time
 enlarged = False  # an AI model made the picture bigger
+trt = None  # the prepared model that TensorRT runs in place of the ONNX one, and the CUDA device
 windows = False  # pictures come in windows (keep), whose numbers may come back with other pictures
 
 
@@ -29,6 +30,10 @@ class EncoderLeft(Exception):
 
 
 class NoFit(Exception):
+    pass
+
+
+class Refused(Exception):
     pass
 
 
@@ -199,6 +204,16 @@ def piece(w, h, tile, overlap):
     return side(w), side(h)
 
 
+def layout(path, w, h, tile):
+    """For a `w`x`h` picture: the size it is padded to, its pieces' size (the whole when `tile` is 0) and their overlaps."""
+    own = tile and input_side(path) == tile  # a model with a square of its own takes nothing else
+    w, h = (max(n, tile) if own else (n + 63) // 64 * 64 for n in (w, h))
+    overlap = 32 if tile >= 512 else 16
+    sides = [tile, tile] if own else piece(w, h, tile, overlap) if tile else [w, h]
+    # a side in one piece has no seam
+    return w, h, list(sides), [overlap if own or s < n else 0 for s, n in zip(sides, (w, h))]
+
+
 def enlarge(rgb, path, half, tile):
     """The model's output for an RGBS clip, and the size the clip was padded to (mirrored) before it."""
     from vapoursynth import core
@@ -208,15 +223,27 @@ def enlarge(rgb, path, half, tile):
         raise RuntimeError("Update the filter engine in Settings")
     if not os.path.isfile(path):
         raise RuntimeError("The model file is missing")
-    own = tile and input_side(path) == tile  # a model with a square of its own takes nothing else
-    w, h = (max(n, tile) if own else (n + 63) // 64 * 64 for n in (rgb.width, rgb.height))
+    w, h, sides, overlap = layout(path, rgb.width, rgb.height, tile)
     if (w, h) != (rgb.width, rgb.height):
         rgb = rgb.resize.Point(w, h, src_width=w, src_height=h)
-    overlap = 32 if tile >= 512 else 16
-    sides = [tile, tile] if own else piece(w, h, tile, overlap)
-    # a side in one piece has no seam
-    tiles = {"tilesize": list(sides), "overlap": [overlap if own or s < n else 0 for s, n in zip(sides, (w, h))]} if tile else {}
+    tiles = {"tilesize": sides, "overlap": overlap} if tile else {}
+    if trt:
+        engine, device = trt
+        libraries(engine)
+        return core.trt.Model([rgb], engine, num_streams=1, device_id=device, **tiles), w, h
     return core.ort.Model([rgb], path, provider="DML", fp16=half, device_id=card(), **tiles), w, h
+
+
+def libraries(engine):
+    """Loads TensorRT and its plugin from the install whose models folder holds `engine`; the install's folder."""
+    import ctypes
+    from vapoursynth import core
+    root = os.path.dirname(os.path.dirname(engine))
+    for name in ("nvinfer_11.dll", "nvinfer_plugin_11.dll", "nvonnxparser_11.dll"):
+        ctypes.WinDLL(os.path.join(root, "tensorrt_libs", name))
+    if not hasattr(core, "trt"):
+        core.std.LoadPlugin(os.path.join(root, "vapoursynth", "plugins", "trt", "vstrt.dll"))
+    return root
 
 
 def unrepeated(clip, out):
@@ -323,6 +350,16 @@ def input_side(path):
     return 0
 
 
+def texture(n, f):
+    """A picture's colour planes filled with fine detail, for a model to work on."""
+    import numpy
+    out = f.copy()
+    y, x = numpy.mgrid[0:f.height, 0:f.width]
+    for p in range(3):
+        numpy.asarray(out[p])[:] = ((x * (7 + p) + y * 13) % 32 / 31 * 0.6 + x / 960).astype(numpy.float32)
+    return out
+
+
 def check_model(path):
     """Tries the model on one picture: how many times it enlarges, whether half precision will do, and its tile."""
     global step
@@ -336,13 +373,6 @@ def check_model(path):
         raise RuntimeError("The model file cannot be read")
     if os.path.getsize(path) > 1 << 30:
         raise RuntimeError("The model file is over 1 GB")
-
-    def texture(n, f):
-        out = f.copy()
-        y, x = numpy.mgrid[0:64, 0:192]
-        for p in range(3):
-            numpy.asarray(out[p])[:] = ((x * (7 + p) + y * 13) % 32 / 31 * 0.6 + x / 960).astype(numpy.float32)
-        return out
 
     blank = core.std.BlankClip(width=192, height=64, format=vs.RGBS, length=1)
     picture = blank.std.ModifyFrame(blank, texture)
@@ -410,6 +440,130 @@ def fit(path, size, run):
     finally:
         with lock:
             done.set()
+
+
+def model_key(path, w, h, half):
+    """What a prepared model depends on, on one line; the model file's sha256 is its first word."""
+    import ctypes
+    import hashlib
+    with open(path, "rb") as f:
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    adapter, desc, driver = ctypes.c_void_p(card(True)[2]), ctypes.create_string_buffer(512), ctypes.c_int64()
+    iid = bytes.fromhex("fa77ec547713e6448c3288fd5f44c84c")  # IDXGIDevice
+    if (method(adapter, 10, ctypes.c_void_p)(desc) < 0  # GetDesc1, which starts with the name
+            or method(adapter, 9, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int64))(iid, ctypes.byref(driver)) < 0):  # CheckInterfaceSupport
+        raise RuntimeError("DirectX cannot describe the graphics card")
+    return f"{digest} {w}x{h} half={half:d} driver={driver.value} card={ctypes.wstring_at(desc)}"
+
+
+def prepare(path, w, h, half, digest):
+    """Compiles the model whose sha256 is `digest` for the CUDA device and pieces of `w`x`h`, into the file of model_trt=."""
+    import ctypes
+    import hashlib
+    engine, device = trt
+    with open(path, "rb") as f:
+        data = f.read()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise RuntimeError("The model changed")
+    if half:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # the engine's ._pth leaves it off
+        from half import convert
+        data = convert(data)
+    root = libraries(engine)
+    cuda = ctypes.WinDLL("nvcuda")
+    handle, context = ctypes.c_int(), ctypes.c_void_p()
+    for result in (cuda.cuInit(0), cuda.cuDeviceGet(ctypes.byref(handle), device),
+                   cuda.cuDevicePrimaryCtxRetain(ctypes.byref(context), handle), cuda.cuCtxSetCurrent(context)):
+        if result != 0:
+            raise RuntimeError(f"CUDA error {result}")
+    sys.path.insert(0, root)
+    import tensorrt_bindings as tensorrt
+    log = tensorrt.Logger(tensorrt.Logger.ERROR)
+    builder = tensorrt.Builder(log)
+    network = builder.create_network(0)
+    parser = tensorrt.OnnxParser(network, log)
+    if not parser.parse(data):
+        raise Refused("TensorRT cannot read it: " + " | ".join(str(parser.get_error(i)) for i in range(parser.num_errors)))
+    del data
+    given = network.get_input(0)
+    if len(given.shape) != 4 or any(n not in (-1, want) for n, want in zip(given.shape, (1, 3, h, w))):
+        raise RuntimeError(f"The model does not take {w}x{h} pictures")
+    given.shape = (1, 3, h, w)
+    config = builder.create_builder_config()
+    config.builder_optimization_level = 5
+    if not half:  # such a model is touchy: TF32, on by default, rounds its products to 10 bits
+        config.clear_flag(tensorrt.BuilderFlag.TF32)
+    made = builder.build_serialized_network(network, config)
+    if made is None:
+        raise RuntimeError("TensorRT cannot compile it")
+    if memoryview(made).nbytes > 1 << 30:
+        raise Refused("TensorRT makes more than 1 GB of it")
+    with open(engine, "wb") as f:
+        f.write(made)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def trial(path, w, h, half, tile, picture, result):
+    """Runs one piece of the y4m file `picture` again and again: pictures a second. Without TensorRT the enlarged piece is
+    saved as `result`; with it, also the PSNR against that one."""
+    import numpy
+    import vapoursynth as vs
+    from vapoursynth import core
+    with open(picture, "rb") as f:
+        src = Input(f)
+        blank = core.std.BlankClip(width=src.w, height=src.h, format=src.fmt, length=1, keep=True)
+        clip = blank.std.ModifyFrame(blank, src.frame)
+        scale = max(w / src.w, h / src.h, 1)
+        clip = clip.resize.Bicubic(-int(-src.w * scale // 1), -int(-src.h * scale // 1), format=vs.RGBS, matrix_in=1, range_in=0)
+        left, top = (clip.width - w) // 2, (clip.height - h) // 2
+        clip = clip.std.Crop(left, clip.width - w - left, top, clip.height - h - top)
+        # a black or flat middle must not let a poor model pass: detail and black above the real picture
+        quarter = core.std.BlankClip(width=w // 2, height=h // 2, format=vs.RGBS, length=1)
+        black = core.std.BlankClip(width=w - w // 2, height=h // 2, format=vs.RGBS, length=1)
+        above = core.std.StackHorizontal([quarter.std.ModifyFrame(quarter, texture), black])
+        clip = core.std.StackVertical([above, clip.std.Crop(top=h // 2)]).std.Expr("x 0 max 1 min")
+        clip.get_frame(0).close()
+        out = enlarge(clip.std.Loop(1000000), path, half, tile)[0]
+        n, begin, counted = 0, time.monotonic(), None
+        for f in out.frames(prefetch=4, backlog=4, close=True):
+            if n == 0:
+                made = numpy.stack([numpy.asarray(f[p]) for p in range(3)])
+            n += 1
+            now = time.monotonic()
+            if counted is None:  # the first pictures wait for the card to wake up
+                if n >= 3 and now - begin > 1:
+                    counted = n, now
+            elif n - counted[0] >= 3 and now - counted[1] > 3:
+                break
+    rate = (n - counted[0]) / (now - counted[1])
+    good = bool(numpy.isfinite(made).all())
+    made = made.clip(0, 1)
+    if not trt:
+        if not good:
+            raise RuntimeError(NOT_IMAGE)
+        numpy.save(result, made)
+        return f"{rate:.3f}"
+    want = numpy.load(result)
+    if want.shape != made.shape:
+        raise RuntimeError("TensorRT gives another picture size")
+    error = float(((made.astype("f8") - want) ** 2).mean()) if good else 1
+    return f"{rate:.3f} {min(-10 * numpy.log10(max(error, 1e-12)), 120):.2f}"
+
+
+def tensorrt(what, opt):
+    """TensorRT's tasks, for the model on a picture of the size fit=, run as model_run= says."""
+    global step
+    step = "AI model"
+    path = opt("model")
+    _, half, tile = map(int, opt("model_run").split(":"))
+    w, h = layout(path, *map(int, opt("fit").split("x")), tile)[2]
+    if what == "key":
+        return model_key(path, w, h, half == 1)
+    if what == "prepare":
+        prepare(path, w, h, half == 1, opt("sha256"))
+        return ""
+    return trial(path, w, h, half == 1, tile, opt("picture"), opt("result"))
 
 
 def model_error(text):
@@ -789,7 +943,7 @@ def keep(opt):
 
 
 def main():
-    global step
+    global step, trt
     opt = options(sys.argv[1:])
     if opt("write"):
         step = "write"
@@ -811,6 +965,13 @@ def main():
         return
     if opt("keep"):
         keep(opt)
+        return
+    if opt("model_trt"):
+        engine, device = opt("model_trt").rsplit(":", 1)
+        trt = engine, int(device)
+    if opt("tensorrt"):
+        OUT.write(f"{tensorrt(opt('tensorrt'), opt)}\n".encode())
+        OUT.flush()
         return
     step = "input"
     src = Input(IN, int(opt("start", 0)))
@@ -866,12 +1027,12 @@ if __name__ == "__main__":  # multiprocessing in a script imports this file agai
     except EncoderLeft:
         code = 1  # the encoder is gone; it says why
     except BaseException as e:
-        code = 3 if isinstance(e, BadInput) else 4 if isinstance(e, NoFit) else 2
+        code = 3 if isinstance(e, BadInput) else 4 if isinstance(e, NoFit) else 5 if isinstance(e, Refused) else 2
         text = str(e).strip()  # VapourSynth puts a newline before a traceback
         if step == "filters" and text.startswith("Traceback"):  # a script's own function, run for a picture
             text = text.splitlines()[-1]
         text = " ".join(text.split()) or type(e).__name__
-        if modelled and ("operator ()" in text or "ortapi->" in text):
+        if modelled and not trt and ("operator ()" in text or "ortapi->" in text):
             step, text = "AI model", model_error(text)
         failure = f"\nFilters: {step}: {text}"
     for stream in (sys.__stdout__, sys.__stderr__, sys.stdout, sys.stderr):

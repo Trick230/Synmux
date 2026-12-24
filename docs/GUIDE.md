@@ -403,8 +403,25 @@ malicious file.
 - H.264 on a graphics card takes at most 4096 pixels on a side, HEVC and AV1 on a card 8192: a bigger
   picture fails the job.
 - Most models are made for SDR video; an HDR source gets a note.
-- Slow. One measured example, the model alone on the RTX 4060: a light x2 model ran at about 7 fps from
+- Slow. One measured example, the model alone on the RTX 4060 with DirectML: a light x2 model ran at about 7 fps from
   1080p to 4K.
+
+**TensorRT (optional, NVIDIA)**
+
+**TensorRT** in Settings installs NVIDIA's own engine for AI models, under
+[NVIDIA's licence](https://docs.nvidia.com/deeplearning/tensorrt/latest/reference/sla.html). Conversions then use
+it where it is faster; the preview and saved scripts stay on DirectML.
+
+- Needs a GeForce GTX 16 or RTX card, or a professional one of the same age or newer, a recent driver, and
+  4.5 GB of free space. The download is about 2 GB.
+- The first conversion with a model prepares it for the card and the picture size, which takes from one to a few
+  minutes. That is kept, up to 2 GB in all, and done again after a driver update.
+- A prepared model is tried on a picture of the video. It is used only when its picture is about the same as
+  DirectML's and it is at least 1.2 times as fast. Otherwise, or when TensorRT fails, DirectML does the job and
+  a note says why.
+- Whole conversions measured on the RTX 4060, with HEVC on the card: a light x2 model from 1080p to 4K went from
+  6.4 to 10.7 fps, a heavy one from 1024x576 from 0.34 to 0.48 fps. With x265 the encoder is often the limit, and
+  the light one gained almost nothing.
 
 ### Your own script
 
@@ -472,6 +489,7 @@ clip.set_output()
 | The script is gone: NAME | The chosen script is not there any more. Choose another or remove it |
 | The model is gone: NAME | The chosen model is not there any more. Choose another or remove it |
 | Update the filter engine in Settings | The engine was installed without the ONNX plugin |
+| TensorRT could not be used with this model: REASON. DirectML was used. | See [AI model](#ai-model). The job goes on, only slower |
 | The enlarged picture is too big for this encoder. Add Resize or choose another encoder. | Over the graphics card encoder's limit |
 | No filters on: both are the same | No filter is on, so the before and after pictures are identical (preview status line) |
 | No picture at this position | The position is past the last picture, or the decoder gave none there (preview) |

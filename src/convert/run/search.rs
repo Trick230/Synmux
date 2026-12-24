@@ -131,7 +131,9 @@ impl<'a> Runner<'a> {
             }
         }
         self.span = WHOLE;
-        self.notes.truncate(notes); // the whole encode judges the source
+        // the whole encode judges the source
+        let said = self.notes.split_off(notes);
+        self.notes.extend(said.into_iter().filter(|n| prepared::is_note(n)));
         self.begin("Finding quality");
         let found = match made {
             Ok(()) => {
