@@ -47,12 +47,15 @@ Content profiles, filter strengths, automatic quality and chunked encoding have 
 
 ## Installation
 
+The portable build is a zip with one folder: extract it somewhere you can write to and open `synmux.exe`. It is made for an up-to-date 64-bit Windows 11; on Windows 10, which is not tested, the system `tar.exe` may be unable to unpack the tools. Then install the tools you want from Settings (the gear). There is no published download yet; `./build.ps1 package` makes the zip.
+
 Building needs PowerShell 7 and a prepared toolchain folder, named by `SYNMUX_TOOLCHAIN`. That folder holds a Rust GNU toolchain (`rust/rustup/toolchains/stable-x86_64-pc-windows-gnu`), LLVM tools (`mingw64/bin`: `lld-link`, `clang-cl`, `llvm-lib`), the MSVC CRT and SDK from xwin (`xwin/`) and `fxc.exe` (`bin/`).
 
 ```pwsh
 $env:SYNMUX_TOOLCHAIN = 'C:\path\to\toolchain'
 ./build.ps1                       # release build, offline, into build/cargo
 # the exe is copied to build/app/synmux.exe
+./build.ps1 package               # the same, plus the portable zip in build/package
 ```
 
 ### Tools layout
@@ -92,7 +95,7 @@ qaac encodes with Apple's libraries. Synmux does not include or download them, s
 
 ## Usage
 
-Start the app with `build/app/synmux.exe`, add sources, choose the options, and start the batch. Cancel stops every child process.
+Open `synmux.exe` (`build/app/synmux.exe` after a build), add sources, choose the options, and start the batch. Cancel stops every child process.
 
 | Option | Default | Description |
 | --- | --- | --- |
@@ -172,4 +175,4 @@ The settings are kept in `settings.txt` beside `synmux.exe`, and the named profi
 
 ## License
 
-Released under the [MIT License](LICENSE). The tools it runs have their own licenses.
+Released under the [MIT License](LICENSE). The portable zip carries the licences of the libraries inside the exe, in `licenses`. The tools it runs have their own licenses.
