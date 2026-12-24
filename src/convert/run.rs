@@ -34,7 +34,7 @@ pub(crate) use cards::encoder_trial;
 pub use cards::{encoder_works, hardware_encoders, nvenc_encoders};
 pub use files::{model_stamp, move_noreplace, place, read_script};
 use files::{check_model, make_tmp, remove_tmp, script_gone, OWN_SCRIPT, PROBE_LIMIT, SCRIPT};
-use process::{capture_within, lock, make_pipe, reader, run_task, winjob, Flavor, Proc, Prog, BAD_CPU, NO_AMF, NO_QSV, R};
+use process::{capture_within, lock, make_pipe, reader, run_task, winjob, Flavor, Proc, Prog, BAD_CPU, NO_AMF, NO_QSV, R, UPDATE_CPU};
 pub use kept::Kept;
 pub use preview::preview;
 pub use process::Control;
@@ -240,6 +240,7 @@ impl<'a> Runner<'a> {
         cmd.stdin(stdin).stderr(Stdio::piped());
         let piped = stdout.is_none();
         cmd.stdout(stdout.unwrap_or_else(Stdio::piped));
+        let offers_update = name == "x265" && updates::offers_update(Path::new(cmd.get_program()), updates::cpu());
         let mut child = self.ctl.spawn(cmd, name)?;
         let tail = Arc::new(Mutex::new(VecDeque::new()));
         let prog = Arc::new(Mutex::new(Prog::default()));
@@ -266,6 +267,7 @@ impl<'a> Runner<'a> {
             enough: None,
             unwanted: false,
             closing: None,
+            offers_update,
             #[cfg(windows)]
             scope: None,
         })
@@ -694,6 +696,9 @@ impl<'a> Runner<'a> {
                     return Err(Fail::msg(NO_SVT));
                 }
                 return Err(Fail::msg(format!("{} not found", exe.file_name().unwrap_or_default().to_string_lossy())));
+            }
+            if o.video == VideoCodec::X265 && updates::needs_newer(exe, updates::cpu()) {
+                return Err(Fail::msg(updates::NEWER_X265));
             }
             for &i in &kept {
                 if act[i] == Act::Video {

@@ -429,7 +429,7 @@ impl<'a> Runner<'a> {
             Ok(v) => Ok(Ok(v)),
             Err(Stop::Fail(Fail::Cancelled)) => Err(Fail::Cancelled),
             // no other quality would do either: the file fails now
-            Err(Stop::Encoder(m)) if m == NO_AMF || m == NO_QSV || m == NO_SVT || m.ends_with(BAD_CPU) => Err(Fail::Msg(m)),
+            Err(Stop::Encoder(m)) if m == NO_AMF || m == NO_QSV || m == NO_SVT || m.ends_with(BAD_CPU) || m.ends_with(UPDATE_CPU) => Err(Fail::Msg(m)),
             Err(Stop::Fail(Fail::Msg(m)) | Stop::Encoder(m) | Stop::Pictures(m)) => {
                 self.check()?;
                 Ok(Err(m))

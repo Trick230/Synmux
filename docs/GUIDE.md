@@ -577,12 +577,13 @@ every tool now and installs the missing ones (except VCEEncC, QSVEncC, AviSynth+
 BestSource). Beside them a
 summary says whether everything is up to date, how many updates are available or skipped, or how
 many tools were not checked yet. After an update, its result takes the place of the summary.
-A dot shows on the gear when an update is available.
+A dot shows on the gear when an update is available, in the warning colour when x265 is for another
+processor, which the summary then says.
 
 Each tool has a line with its version and its state: **Up to date** (with the days
-since the last check, after the first day), a version **available**, a version **skipped**, or **Not
-checked yet**. A line has **Update** only when there is something to do, or **Install** when the tool
-is missing.
+since the last check, after the first day), a version **available**, a version **skipped**, **For another
+processor** (see below), or **Not checked yet**. A line has **Update** only when there is something to
+do, or **Install** when the tool is missing.
 
 Covered: FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC, VCEEncC, QSVEncC, qaac, opusenc, and AviSynth+
 and BestSource for `.avs` scripts.
@@ -600,12 +601,20 @@ so a new build of opus-tools alone is not an update.
   else the plain x64 gcc build.
 - SVT-AV1 needs AVX2. Without it nothing is fetched, its line says so when it is missing, and the Output
   page warns when it is chosen.
-- A tools folder moved to an older processor keeps its x265 with AVX2, which does not run there: delete
-  its folder in the tools folder and install it again.
+- One tools folder is meant for one kind of processor. Moved to another, the x265 that Synmux installed
+  follows it (your own file is never touched):
+  - On a processor that cannot run it, its line says **For another processor**. **Update automatically**
+    replaces it at once, with the same or another version, and **Update** does it by hand. Offline, the
+    old one stays and Synmux tries again. A conversion with it stops before any work when the build it was
+    fetched for is recorded.
+  - On a processor that could run a faster build, the daily check fetches that one as any update (at most
+    every 7 days), never an older version.
+  - An x265 installed by an older Synmux has no build recorded: without AVX2 it is fetched again once.
 
 **Checks**
 
-- At most once a day, when the app opens or a run ends, and never during a conversion.
+- At most once a day (except for an x265 that cannot run here), when the app opens or a run ends, and
+  never during a conversion.
 - FFmpeg is updated at most every 30 days, the others every 7.
 - A version is used only 3 days after it was published. For opusenc the page gives only a date, so the
   3 days count from the end of that day, and the automatic check also waits 3 days after it first
@@ -634,8 +643,9 @@ so a new build of opus-tools alone is not an update.
 - Your own files are never changed or deleted. Updates live beside your own file, in the tool's folder.
   The older layout, with an `updates` folder, still works.
 - An FFmpeg of your own must be version 7.1 or newer: encoding audio needs it.
-- A file you put in the tools folder by hand is used. If it reports an older version than the
-  update, the next check puts the update back.
+- A file you put in the tools folder by hand is used, unless it is an x265 that this processor cannot
+  run and an update is installed. If it reports an older version than the update, the next check puts
+  the update back.
 
 **Missing tools**
 
