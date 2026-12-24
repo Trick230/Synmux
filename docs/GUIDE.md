@@ -512,7 +512,6 @@ the system. Only the video filters that need VapourSynth use it; see [Video filt
 - Windows x64.
 - A processor with AVX2: its plugins need it. Without it the engine's row says so, with no **Install**,
   and nothing installs or updates it by itself.
-- The Microsoft Visual C++ x64 runtime; the install stops with a message when it is missing.
 - FFmpeg in the tools folder: the self-test uses it.
 - About 460 MB downloaded and 1 GB on disk, with 3 GB free on the drive of the engine folder.
 - A tools folder path of at most 100 characters.
@@ -529,6 +528,8 @@ Nothing is downloaded until **Install** is clicked. Then:
 - The engine is built in a new folder and must pass a self-test. Only then does it become the
   engine in use. Only that one is kept: the old one is removed right after an update you clicked, and
   after an automatic one at the end of a run or the next start. A copy still in use is removed later.
+- Microsoft's Visual C++ files come from PyPI too (`msvc-runtime`, a fixed version). They must match
+  their SHA-256 and be signed by Microsoft, and they stay inside the engine's folder.
 
 **Vulkan**
 
@@ -564,7 +565,7 @@ see [Tool updates](#tool-updates).
 | Message | Meaning |
 | --- | --- |
 | The filter engine needs 3 GB of free disk space | Free space on the drive of the engine folder is short |
-| The Microsoft Visual C++ x64 runtime is needed | Install it, then try again |
+| The Microsoft Visual C++ x64 runtime is needed | A program of the engine did not find a DLL: install the runtime, then try again |
 | The tools folder path is longer than 100 characters | Move the tools folder to a shorter path |
 | ffmpeg not found: it is needed to test the engine | Put FFmpeg in the tools folder |
 | Behind a proxy, set HTTPS_PROXY | Added to a failed download message; set the variable and try again |
