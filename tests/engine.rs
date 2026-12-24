@@ -9,10 +9,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use synmux::engine::*;
-use synmux::run::Control;
+use synmux::tools::engine::*;
+use synmux::convert::run::Control;
 use synmux::tools::Tools;
-use synmux::updates::Status;
+use synmux::tools::updates::Status;
 
 static N: AtomicU32 = AtomicU32::new(0);
 

@@ -131,13 +131,11 @@ The settings are kept in `%APPDATA%\Synmux\settings.txt`, and the named profiles
 
 | Path | Contents |
 | --- | --- |
-| `src/model.rs`, `probe.rs`, `encode.rs`, `run.rs`, `files.rs`, `tools.rs` | Engine (library): options, probing, encoder arguments, the job runner, file naming, tool lookup |
-| `src/engine.rs` | Filter engine (library): install, checks and self-test of its own Python folder |
-| `src/updates.rs` | Tool updates (library): sources, checks and self-tests of the command-line tools |
-| `src/filter.rs`, `src/filter.py` | Video filters: the plan and script arguments, crop detection; the VapourSynth script that runs the filters |
-| `src/script.rs`, `src/source.py` | Scripts as sources: how an `.avs` is opened and a `.vpy` is read |
-| `src/preview.rs`, `src/window/preview.rs` | Filter preview: the one-picture request and its arithmetic; the preview window |
-| `src/main.rs`, `window.rs`, `window/`, `widgets/`, `editor.rs`, `queue.rs`, `theme.rs`, `settings.rs`, `profiles.rs` | Window: the GPUI front end, lists, widgets, themes, settings file, named profiles |
+| `src/main.rs`, `src/app/` | Window: the GPUI front end, lists, widgets, themes, settings file, named profiles, the preview window |
+| `src/media/` | Sources (library): options, probing, file naming; how an `.avs` is opened and a `.vpy` is read |
+| `src/convert/` | Conversion (library): the job runner, encoder arguments, chunked encoding, automatic quality, scenes |
+| `src/filters/` | Video filters (library): the plan and script arguments, crop detection, the VapourSynth script; the preview's one-picture request |
+| `src/tools/` | Tools (library): tool lookup; the filter engine's install, checks and self-test; tool updates |
 | `tests/pipeline.rs` | End-to-end tests with the real tools on generated clips |
 | `tests/engine.rs`, `tests/updates.rs` | Filter engine and tool update tests with fake tools and no network; the real installs are ignored by default |
 

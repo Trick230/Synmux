@@ -48,5 +48,5 @@ lto = "thin"
 strip = true
 
 [features]
-# a script of input played into the window (src/drive.rs), for checks without real input
+# a script of input played into the window (src/app/drive.rs), for checks without real input
 drive = []

@@ -1,0 +1,381 @@
+// The texts the list and the track boxes show, made from the model: no GUI code in here.
+use synmux::media::model::{Aa, AudioCodec, Container, Crop, Deband, Deint, Denoise, Filters, Kind, Media, Mode, Options, Rotate, State, Track, VideoCodec, Volume};
+
+/// What stands between the parts of one line: a wide space, no sign.
+pub const GAP: &str = "\u{2003}";
+
+/// 3:12 or 1:03:12.
+pub fn clock(seconds: u64) -> String {
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// A codec's usual name; ffmpeg's own short name in capitals when it has no better one.
+fn codec_name(codec: &str) -> String {
+    let name = match codec {
+        "hevc" => "HEVC",
+        "h264" => "H.264",
+        "av1" => "AV1",
+        "vp9" => "VP9",
+        "vc1" => "VC-1",
+        "mpeg2video" => "MPEG-2",
+        "mpeg4" => "MPEG-4",
+        "ac3" => "AC-3",
+        "eac3" => "E-AC-3",
+        "dts" => "DTS",
+        "truehd" => "TrueHD",
+        "flac" => "FLAC",
+        "opus" => "Opus",
+        "vorbis" => "Vorbis",
+        "aac" => "AAC",
+        "mp3" => "MP3",
+        "subrip" => "SRT",
+        "ass" => "ASS",
+        "ssa" => "SSA",
+        "webvtt" => "WebVTT",
+        "mov_text" => "TX3G",
+        "hdmv_pgs_subtitle" => "PGS",
+        "dvd_subtitle" => "VobSub",
+        c if c.starts_with("pcm_") => "PCM",
+        c => return c.to_uppercase(),
+    };
+    name.to_string()
+}
+
+fn layout(channels: u32) -> String {
+    match channels {
+        1 => "mono".into(),
+        2 => "2.0".into(),
+        3 => "2.1".into(),
+        6 => "5.1".into(),
+        8 => "7.1".into(),
+        n => format!("{n}ch"),
+    }
+}
+
+/// 24000/1001 as 23.976, 25 as 25.
+fn rate(fps: (u32, u32)) -> String {
+    if fps.1 == 0 {
+        return String::new();
+    }
+    let s = format!("{:.3}", fps.0 as f64 / fps.1 as f64);
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// A track's columns: `Audio`, `jpn`, `FLAC 5.1`, `title (forced)`. The language is empty for video.
+pub fn track_label(t: &Track) -> Vec<String> {
+    let mut parts: Vec<String> = vec![match t.kind {
+        Kind::Video => "Video",
+        Kind::Audio => "Audio",
+        Kind::Subtitle => "Subtitle",
+    }
+    .to_string()];
+    parts.push(if t.kind == Kind::Video { String::new() } else { t.lang.clone() });
+    let mut codec = codec_name(&t.codec);
+    if t.kind == Kind::Audio && t.channels > 0 {
+        codec = format!("{codec} {}", layout(t.channels));
+    }
+    parts.push(codec);
+    if let Some(v) = t.video.as_ref().filter(|v| v.width > 0) {
+        parts.push(format!("{}x{}", v.width, v.height));
+    }
+    if !t.title.is_empty() {
+        parts.push(t.title.clone());
+    }
+    if let Some(last) = parts.last_mut().filter(|_| t.forced) {
+        last.push_str(" (forced)");
+    }
+    parts
+}
+
+/// `HEVC 1920x1080 23.976 HDR10`, `2 audio`, `3 subtitles`, `24:01`, with a gap between them.
+pub fn summary(m: &Media) -> String {
+    let own = || m.tracks.iter().filter(|t| t.file.is_none());
+    let mut parts: Vec<String> = vec![];
+    if let Some(t) = own().find(|t| t.kind == Kind::Video) {
+        let mut v = vec![codec_name(&t.codec)];
+        if let Some(i) = &t.video {
+            if i.width > 0 {
+                v.push(format!("{}x{}", i.width, i.height));
+            }
+            if i.interlaced {
+                v.push("Interlaced".into());
+            }
+            if let Some(f) = i.fps.map(rate).filter(|f| !f.is_empty()) {
+                v.push(f);
+            }
+            if i.dovi_profile.is_some() {
+                v.push("Dolby Vision".into());
+            } else if i.color.transfer == Some(16) {
+                v.push("HDR10".into());
+            } else if i.color.transfer == Some(18) {
+                v.push("HLG".into());
+            }
+        }
+        parts.push(v.join(" "));
+    }
+    let audio = own().filter(|t| t.kind == Kind::Audio).count();
+    let subs = own().filter(|t| t.kind == Kind::Subtitle).count();
+    if audio > 0 {
+        parts.push(format!("{audio} audio"));
+    }
+    if subs > 0 {
+        parts.push(format!("{subs} subtitle{}", if subs == 1 { "" } else { "s" }));
+    }
+    if m.duration > 0. {
+        parts.push(clock(m.duration as u64));
+    }
+    parts.join(GAP)
+}
+
+/// Rounded down, so that nothing says 100% before it is done.
+pub fn percent(done: f32) -> String {
+    format!("{:.0}%", (done.clamp(0., 1.) * 100.).floor())
+}
+
+/// What the right side of a row says: nothing while waiting.
+pub fn status(state: &State) -> String {
+    match state {
+        State::Waiting => String::new(),
+        State::Running { stage, progress, fps, started } => {
+            let mut s = format!("{stage} {}", percent(*progress));
+            if *fps >= 1. {
+                s.push_str(&format!("{GAP}{:.0} fps", fps));
+            }
+            let done = *progress as f64;
+            let elapsed = started.elapsed().as_secs_f64();
+            // too early for a useful guess
+            if done > 0.02 {
+                s.push_str(&format!("{GAP}{} left", clock((elapsed * (1. - done) / done).round() as u64)));
+            }
+            s
+        }
+        State::Done { seconds, note, .. } => {
+            let mut s = format!("Done{GAP}{}", clock(*seconds as u64));
+            if !note.is_empty() {
+                s.push_str(GAP);
+                s.push_str(note);
+            }
+            s
+        }
+        State::Failed { error } => format!("Failed: {}", error.lines().next().unwrap_or("").trim()),
+        State::Cancelled => "Cancelled".into(),
+    }
+}
+
+/// The filters in use, in the rows' order. A script takes the place of those from denoise on.
+pub fn in_use(f: &Filters) -> Vec<&'static str> {
+    let rows = f.script.is_none();
+    [
+        (f.crop != Crop::Off, "Crop"),
+        (f.rotate != Rotate::Off, "Rotate"),
+        (f.deint != Deint::Off, "Deinterlace"),
+        (f.deblock, "Deblock"),
+        (rows && f.denoise != Denoise::Off, "Denoise"),
+        (rows && f.dehalo, "Dehalo"),
+        (rows && f.aa != Aa::Off, "Anti-aliasing"),
+        (rows && f.height > 0, "Resize"),
+        (rows && f.sharpen, "Sharpen"),
+        (rows && f.deband != Deband::Off, "Deband"),
+        (rows && f.grain, "Grain"),
+        (!rows, "Script"),
+    ]
+    .into_iter()
+    .filter_map(|(on, name)| on.then_some(name))
+    .collect()
+}
+
+/// What is set behind the closed "More options" button. `used`: the codecs some audio is re-encoded to.
+pub fn more_set(o: &Options, used: &[AudioCodec]) -> Vec<String> {
+    let mut set = Vec::new();
+    if o.video != VideoCodec::Copy {
+        let vo = o.vo();
+        let presets = o.video.preset_labels();
+        set.push(o.content.label().to_string());
+        set.extend(presets.get(vo.preset.min(presets.len().saturating_sub(1))).cloned());
+        if vo.ten_bit {
+            set.push("10-bit".to_string());
+        }
+        if !vo.extra.trim().is_empty() {
+            set.push("extra arguments".to_string());
+        }
+    }
+    if !used.is_empty() {
+        if o.stereo {
+            set.push("Stereo".to_string());
+        }
+        if o.volume != Volume::Original {
+            set.push(o.volume.label());
+        }
+        let extra = |c: &AudioCodec| match c {
+            AudioCodec::Opus => !o.opus_extra.trim().is_empty(),
+            AudioCodec::Aac => !o.qaac_extra.trim().is_empty(),
+            AudioCodec::Copy | AudioCodec::Flac => false,
+        };
+        if used.iter().any(extra) {
+            set.push("extra audio arguments".to_string());
+        }
+    }
+    set
+}
+
+/// The footer's line when there are sources and nothing else to say: what Start would do.
+pub fn ready(files: usize, o: &Options, own_audio: bool) -> String {
+    let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    let files = count(files, "file");
+    if o.mode == Mode::Extract {
+        return format!("{files}{GAP}Extracts the chosen tracks");
+    }
+    if o.video == VideoCodec::Copy && o.audio == AudioCodec::Copy && !own_audio {
+        return format!("{files}{GAP}Copies the tracks without re-encoding");
+    }
+    let container = if o.container == Container::Mp4 { "MP4" } else { "MKV" };
+    let mut s = format!("{files}{GAP}{}, {}, {container}", o.video.label(), o.audio.label());
+    let filters = in_use(&o.filters).len();
+    if filters > 0 && o.video != VideoCodec::Copy {
+        s.push_str(&format!("{GAP}{}", count(filters, "filter")));
+    }
+    if own_audio && o.audio == AudioCodec::Copy {
+        s.push_str(GAP);
+        s.push_str("some audio re-encoded");
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use synmux::media::model::{Color, VideoInfo};
+
+    fn track(kind: Kind, codec: &str, lang: &str) -> Track {
+        Track {
+            kind,
+            index: 0,
+            mkv_id: None,
+            file: None,
+            codec: codec.into(),
+            lang: lang.into(),
+            title: String::new(),
+            channels: 0,
+            bits16: false,
+            default: false,
+            forced: false,
+            video: None,
+            duration: 0.0,
+            keep: true,
+            audio: None,
+        }
+    }
+
+    #[test]
+    fn clocks() {
+        assert_eq!(clock(0), "0:00");
+        assert_eq!(clock(310), "5:10");
+        assert_eq!(clock(1441), "24:01");
+        assert_eq!(clock(3792), "1:03:12");
+    }
+
+    #[test]
+    fn frame_rates() {
+        assert_eq!(rate((24000, 1001)), "23.976");
+        assert_eq!(rate((25, 1)), "25");
+        assert_eq!(rate((30000, 1001)), "29.97");
+        assert_eq!(rate((1, 0)), "");
+    }
+
+    #[test]
+    fn labels() {
+        let mut a = track(Kind::Audio, "flac", "jpn");
+        a.channels = 6;
+        a.title = "Commentary".into();
+        assert_eq!(track_label(&a), ["Audio", "jpn", "FLAC 5.1", "Commentary"]);
+        let mut s = track(Kind::Subtitle, "ass", "eng");
+        s.forced = true;
+        assert_eq!(track_label(&s), ["Subtitle", "eng", "ASS (forced)"]);
+        let mut v = track(Kind::Video, "hevc", "und");
+        v.video = Some(VideoInfo { width: 1920, height: 1080, ..VideoInfo::default() });
+        assert_eq!(track_label(&v), ["Video", "", "HEVC", "1920x1080"]);
+        assert_eq!(track_label(&track(Kind::Subtitle, "xsub", "und")), ["Subtitle", "und", "XSUB"]);
+    }
+
+    #[test]
+    fn summaries() {
+        let mut v = track(Kind::Video, "hevc", "und");
+        v.video = Some(VideoInfo {
+            width: 1920,
+            height: 1080,
+            fps: Some((24000, 1001)),
+            color: Color { transfer: Some(16), ..Color::default() },
+            ..VideoInfo::default()
+        });
+        let mut ext = track(Kind::Subtitle, "subrip", "eng");
+        ext.file = Some(PathBuf::from("x.srt"));
+        let tracks = vec![
+            v,
+            track(Kind::Audio, "aac", "jpn"),
+            track(Kind::Audio, "aac", "eng"),
+            track(Kind::Subtitle, "ass", "eng"),
+            ext,
+        ];
+        let mut m = Media { path: PathBuf::from("a.mkv"), matroska: true, duration: 1441.2, start: 0., tracks, attachments: 0, chapters: 0 };
+        assert_eq!(summary(&m), "HEVC 1920x1080 23.976 HDR10\u{2003}2 audio\u{2003}1 subtitle\u{2003}24:01");
+        m.tracks[0].video.as_mut().unwrap().interlaced = true;
+        assert!(summary(&m).starts_with("HEVC 1920x1080 Interlaced 23.976 HDR10\u{2003}"));
+    }
+
+    #[test]
+    fn a_script_takes_the_place_of_the_filters_from_denoise_on() {
+        let mut f = Filters::default();
+        assert!(in_use(&f).is_empty());
+        f.deint = Deint::Bwdif;
+        f.denoise = Denoise::Dfttest;
+        f.grain = true;
+        assert_eq!(in_use(&f), ["Deinterlace", "Denoise", "Grain"]);
+        f.script = Some(PathBuf::from("a.vpy"));
+        assert_eq!(in_use(&f), ["Deinterlace", "Script"]);
+    }
+
+    #[test]
+    fn the_footer_says_what_start_would_do() {
+        let mut o = Options::default();
+        o.filters.grain = true;
+        assert_eq!(ready(1, &o, false), "1 file\u{2003}Copies the tracks without re-encoding");
+        assert_eq!(ready(2, &o, true), "2 files\u{2003}Copy, Copy, MKV\u{2003}some audio re-encoded");
+        o.video = VideoCodec::X265;
+        o.container = Container::Mp4;
+        assert_eq!(ready(2, &o, false), "2 files\u{2003}HEVC (x265), Copy, MP4\u{2003}1 filter");
+        o.filters.dehalo = true;
+        assert_eq!(ready(1, &o, false), "1 file\u{2003}HEVC (x265), Copy, MP4\u{2003}2 filters");
+        o.mode = Mode::Extract;
+        assert_eq!(ready(3, &o, false), "3 files\u{2003}Extracts the chosen tracks");
+    }
+
+    #[test]
+    fn what_is_set_behind_more_options() {
+        let mut o = Options { video: VideoCodec::X265, opus_extra: "--framesize 40".into(), ..Options::default() };
+        assert_eq!(more_set(&o, &[]), ["Anime", "slower", "10-bit"]);
+        o.video = VideoCodec::Copy;
+        o.stereo = true;
+        o.volume = Volume::Gain(3);
+        assert!(more_set(&o, &[]).is_empty());
+        assert_eq!(more_set(&o, &[AudioCodec::Aac]), ["Stereo", "+3 dB"]);
+        o.volume = Volume::Normalize;
+        assert_eq!(more_set(&o, &[AudioCodec::Aac, AudioCodec::Opus]), ["Stereo", "Normalize", "extra audio arguments"]);
+    }
+
+    #[test]
+    fn statuses() {
+        assert_eq!(percent(0.996), "99%");
+        assert_eq!(percent(1.), "100%");
+        assert_eq!(status(&State::Waiting), "");
+        assert_eq!(status(&State::Cancelled), "Cancelled");
+        assert_eq!(status(&State::Failed { error: "boom\nmore".into() }), "Failed: boom");
+        let done = State::Done { output: PathBuf::new(), seconds: 310, note: "no chapters".into() };
+        assert_eq!(status(&done), "Done\u{2003}5:10\u{2003}no chapters");
+    }
+}
