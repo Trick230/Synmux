@@ -588,7 +588,12 @@ impl Drop for Proc {
 
 /// Runs a task of filter.py that takes no pictures to its end: exit code, standard output (through the file
 /// `answer`) and the last line of standard error. What it started ends with it.
-pub(super) fn run_task(ctl: &Control, mut cmd: Command, answer: &Path, limit: Duration) -> R<(Option<i32>, String, Option<String>)> {
+pub(super) fn run_task(ctl: &Control, cmd: Command, answer: &Path, limit: Duration) -> R<(Option<i32>, String, Option<String>)> {
+    run_task_with(ctl, cmd, answer, limit, &mut || {})
+}
+
+/// `run_task` that calls `tick` while it waits.
+pub(super) fn run_task_with(ctl: &Control, mut cmd: Command, answer: &Path, limit: Duration, tick: &mut dyn FnMut()) -> R<(Option<i32>, String, Option<String>)> {
     let out = std::fs::File::create(answer).map_err(|e| Fail::msg(format!("Filters: {e}")))?;
     cmd.stdin(Stdio::null()).stdout(out).stderr(Stdio::piped());
     let mut child = ctl.spawn(cmd, "Filters")?;
@@ -609,7 +614,10 @@ pub(super) fn run_task(ctl: &Control, mut cmd: Command, answer: &Path, limit: Du
             Ok(Some(s)) => break Ok(s),
             Ok(None) if ctl.cancelled() => break Err(Fail::Cancelled),
             Ok(None) if started.elapsed() >= limit => break Err(Fail::msg(format!("Filters: script: took longer than {} s and was stopped", limit.as_secs()))),
-            Ok(None) => std::thread::sleep(Duration::from_millis(30)),
+            Ok(None) => {
+                tick();
+                std::thread::sleep(Duration::from_millis(30));
+            }
             Err(e) => break Err(Fail::msg(format!("Filters: {e}"))),
         }
     };

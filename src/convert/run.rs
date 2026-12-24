@@ -26,6 +26,7 @@ use crate::tools::updates::{self, NO_SVT};
 mod cards;
 mod files;
 mod kept;
+mod prepared;
 mod preview;
 mod process;
 mod search;
@@ -34,12 +35,15 @@ pub(crate) use cards::encoder_trial;
 pub use cards::{encoder_works, hardware_encoders, nvenc_encoders};
 pub use files::{model_stamp, move_noreplace, place, read_script};
 use files::{check_model, make_tmp, remove_tmp, script_gone, OWN_SCRIPT, PROBE_LIMIT, SCRIPT};
-use process::{capture_within, lock, make_pipe, reader, run_task, winjob, Flavor, Proc, Prog, BAD_CPU, NO_AMF, NO_QSV, R, UPDATE_CPU};
+use process::{capture_within, lock, make_pipe, reader, run_task, run_task_with, winjob, Flavor, Proc, Prog, BAD_CPU, NO_AMF, NO_QSV, R, UPDATE_CPU};
 pub use kept::Kept;
+#[doc(hidden)]
+pub use prepared::forget_refused;
 pub use preview::preview;
 pub use process::Control;
 pub(crate) use process::{capture_scoped, Fail};
 use cards::{program_choice, rigaya_exe, rigaya_works, Choice};
+use prepared::Prepared;
 use search::{converted, DAMAGED, WHOLE};
 
 /// Why a job (and a Start) with filters cannot run without the engine.
@@ -152,6 +156,8 @@ struct Runner<'a> {
     program: Program,
     /// The last video encode, for the track's tags.
     seen: Seen,
+    /// The current video track's AI model as TensorRT runs it; None: DirectML does.
+    trt: Option<Prepared>,
 }
 
 #[derive(Default)]
@@ -320,8 +326,30 @@ impl<'a> Runner<'a> {
     }
 
     /// Decoder into encoder, through the filter script when there is one. Returns the decoder's final numbers,
-    /// with the script's picture count.
+    /// with the script's picture count. When the script fails with TensorRT, all is run once more with DirectML.
     fn pipeline(&mut self, dec: (&Path, Vec<OsString>), mid: Option<&Script>, enc: (&Path, Vec<OsString>), out: &str, dur: f64) -> R<Prog> {
+        if mid.is_none() || self.trt.is_none() {
+            return self.pipeline_once(dec, mid, enc, out, dur, &mut false);
+        }
+        let mut script_failed = false;
+        let first = self.pipeline_once((dec.0, dec.1.clone()), mid, (enc.0, enc.1.clone()), out, dur, &mut script_failed);
+        match first {
+            Err(Fail::Msg(why)) if script_failed => {
+                self.check()?;
+                if let Some(p) = self.trt.take() {
+                    p.refuse(&why);
+                }
+                self.notes.push(prepared::note(&why));
+                let _ = std::fs::remove_file(self.tmp.join(out));
+                self.stages.restart();
+                self.pipeline_once(dec, mid, enc, out, dur, &mut false)
+            }
+            r => r,
+        }
+    }
+
+    /// `script_failed`: whether the failure was the script's own.
+    fn pipeline_once(&mut self, dec: (&Path, Vec<OsString>), mid: Option<&Script>, enc: (&Path, Vec<OsString>), out: &str, dur: f64, script_failed: &mut bool) -> R<Prog> {
         let pipe = || make_pipe().map_err(|e| Fail::msg(format!("Cannot make a pipe: {e}")));
         let (mut r, w) = pipe()?;
         // the script's end of the decoder's pipe and its own pipe into the encoder
@@ -336,6 +364,9 @@ impl<'a> Runner<'a> {
             (Some(m), Some((input, output))) => {
                 let mut cmd = engine::engine_command(&m.engine.dir, &m.engine.python);
                 cmd.arg(self.tmp.join(SCRIPT)).args(&m.args).args(m.engine.faster_args());
+                if let Some(p) = &self.trt {
+                    p.apply(&mut cmd);
+                }
                 Some(self.launch("Filters", cmd, Flavor::Ffmpeg, input, Some(output))?)
             }
             _ => None,
@@ -365,7 +396,8 @@ impl<'a> Runner<'a> {
             return Err(e);
         }
         // the script failed or crashed; 1 (the encoder left) and 3 (bad input) are judged after the others
-        if let Some(p) = midp.as_ref().filter(|p| !matches!(p.code(), Some(0 | 1 | 3))) {
+        if let Some(p) = midp.as_ref().filter(|p| prepared::own_failure(p.code())) {
+            *script_failed = true;
             return Err(Fail::msg(match p.code() {
                 Some(2) => p.last_line(),
                 Some(c) => format!("{}: crashed with exit code {c}", p.name),
@@ -888,6 +920,10 @@ impl<'a> Runner<'a> {
                     if o.filters.model.is_some() && o.filters.script.is_none() && out.width.max(out.height) > limit {
                         return Err(Fail::msg(TOO_BIG));
                     }
+                    self.trt = match engine.as_ref().zip(plan.as_ref()) {
+                        Some((e, p)) => self.tensorrt(e, p, &source, dur)?,
+                        None => None,
+                    };
                     let color = encode::effective_color(out);
                     let mut exe = match o.video {
                         VideoCodec::X264 => tl.x264.clone(),
@@ -1403,7 +1439,7 @@ fn run_inner(tools: &Tools, job: &Job, o: &Options, taken: &[PathBuf], ctl: &Con
             return Err(if ctl.cancelled() { Fail::Cancelled } else { Fail::Msg(e) });
         }
     };
-    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default() };
+    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: None };
     let res = match o.mode {
         Mode::Convert => r.convert(taken),
         Mode::Extract => r.extract(),
