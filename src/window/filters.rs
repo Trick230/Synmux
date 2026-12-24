@@ -34,6 +34,7 @@ impl Op {
 pub struct Installed {
     pub version: String,
     pub gpu: bool,
+    pub vulkan: bool,
     pub status: Status,
     /// When the last check was; 0: never.
     pub asked: u64,
@@ -42,7 +43,7 @@ pub struct Installed {
 fn installed(tools: &Tools) -> Option<Installed> {
     Engine::find(tools).map(|e| {
         let (status, asked) = engine::status(tools);
-        Installed { version: e.version, gpu: e.gpu, status, asked }
+        Installed { version: e.version, gpu: e.gpu, vulkan: !e.vulkan.is_empty(), status, asked }
     })
 }
 

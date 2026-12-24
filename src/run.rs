@@ -22,6 +22,7 @@ use crate::quality;
 use crate::scenes;
 use crate::script::{self, Host};
 use crate::tools::{self, Tools};
+use crate::updates::{self, NO_SVT};
 
 /// Why a job (and a Start) with filters cannot run without the engine.
 pub const NO_ENGINE: &str = "The filters need VapourSynth: install it in Settings";
@@ -355,6 +356,7 @@ const TAIL: usize = 40;
 const NO_SOUND: &str = "No sound could be read from an audio track; leave that track out";
 const NO_AMF: &str = "No AMD graphics card or driver that can encode was found";
 const NO_QSV: &str = "No Intel graphics chip or driver that can encode was found";
+const BAD_CPU: &str = "does not run on this processor. Delete its folder in tools and install it again.";
 
 struct Proc {
     name: String,
@@ -514,6 +516,14 @@ fn hung(seen: &mut Option<Instant>, said: bool) -> bool {
     said && seen.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2)
 }
 
+/// Said of a program that ended with STATUS_ILLEGAL_INSTRUCTION.
+fn bad_cpu(name: &str, code: Option<i32>) -> Option<String> {
+    (code == Some(0xC000_001D_u32 as i32)).then(|| match name {
+        "SvtAv1EncApp" => NO_SVT.to_string(),
+        _ => format!("{name} {BAD_CPU}"),
+    })
+}
+
 impl Proc {
     /// The one line worth showing when this child failed.
     fn error_line(&self) -> String {
@@ -521,7 +531,7 @@ impl Proc {
             return m;
         }
         if let Some(m) = self.no_device() {
-            return m.into();
+            return m;
         }
         let t = lock(&self.tail);
         // the filters' step of an audio track found nothing to work on
@@ -542,8 +552,12 @@ impl Proc {
         format!("{}: {}", self.name, line)
     }
 
-    /// The plain sentence when an AMF or QSV encoder found no device to run on.
-    fn no_device(&self) -> Option<&'static str> {
+    /// The plain sentence when an AMF or QSV encoder found no device to run on, or the processor cannot run the
+    /// program at all.
+    fn no_device(&self) -> Option<String> {
+        if let Some(m) = bad_cpu(&self.name, self.code()) {
+            return Some(m);
+        }
         const AMF: &[&str] = &["DLL amfrt64.dll failed to open", "hardware device context (AMF)", "Failed to load amfrt64.dll.", "Failed to initialize VCE factory"];
         const QSV: &[&str] = &["Error creating a MFX session", "Failed to init session", "failed to initialize session"];
         lock(&self.tail).iter().find_map(|l| {
@@ -553,6 +567,7 @@ impl Proc {
                 QSV.iter().any(|k| l.contains(k)).then_some(NO_QSV)
             }
         })
+        .map(str::to_string)
     }
 
     /// The last line it wrote: the filter script's says why it failed.
@@ -1167,6 +1182,9 @@ impl<'a> Runner<'a> {
             (Some(m), Some((input, output))) => {
                 let mut cmd = engine::engine_command(&m.engine.dir, &m.engine.python);
                 cmd.arg(self.tmp.join(SCRIPT)).args(&m.args);
+                if !m.engine.gpu && !m.engine.vulkan.is_empty() {
+                    cmd.arg(format!("vulkan={}", m.engine.vulkan));
+                }
                 Some(self.launch("Filters", cmd, Flavor::Ffmpeg, input, Some(output))?)
             }
             _ => None,
@@ -1618,7 +1636,7 @@ impl<'a> Runner<'a> {
             Ok(v) => Ok(Ok(v)),
             Err(Stop::Fail(Fail::Cancelled)) => Err(Fail::Cancelled),
             // no other quality would do either: the file fails now
-            Err(Stop::Encoder(m)) if m == NO_AMF || m == NO_QSV => Err(Fail::Msg(m)),
+            Err(Stop::Encoder(m)) if m == NO_AMF || m == NO_QSV || m == NO_SVT || m.ends_with(BAD_CPU) => Err(Fail::Msg(m)),
             Err(Stop::Fail(Fail::Msg(m)) | Stop::Encoder(m) | Stop::Pictures(m)) => {
                 self.check()?;
                 Ok(Err(m))
@@ -1934,6 +1952,9 @@ impl<'a> Runner<'a> {
         self.begin_hold("Analysing");
         let mut cmd = engine::engine_command(&e.dir, &e.python);
         cmd.arg(self.tmp.join(SCRIPT)).args(&key.3);
+        if !e.gpu && !e.vulkan.is_empty() {
+            cmd.arg(format!("vulkan={}", e.vulkan));
+        }
         cmd.arg(format!("script={}", self.tmp.join(OWN_SCRIPT).display())).arg(format!("script_name={}", path.display()));
         let (code, out, said) = run_task(self.ctl, cmd, &self.tmp.join("probe.txt"), PROBE_LIMIT)?;
         match (code, filter::parse_answer(&out), said) {
@@ -2123,6 +2144,9 @@ impl<'a> Runner<'a> {
                 _ => &tl.nvencc,
             };
             if !exe.exists() {
+                if o.video == VideoCodec::SvtAv1 && updates::cpu() != updates::Cpu::Avx2 {
+                    return Err(Fail::msg(NO_SVT));
+                }
                 return Err(Fail::msg(format!("{} not found", exe.file_name().unwrap_or_default().to_string_lossy())));
             }
             for &i in &kept {
@@ -2975,6 +2999,15 @@ fn preview_inner(tools: &Tools, req: &Request, ctl: &Control) -> R<Shown> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_the_processor_cannot_run_is_told_by_its_exit_code() {
+        let code = Some(-1073741795);
+        assert_eq!(bad_cpu("SvtAv1EncApp", code).as_deref(), Some(NO_SVT));
+        assert_eq!(bad_cpu("x265", code), Some(format!("x265 {BAD_CPU}")));
+        assert_eq!(bad_cpu("x265", Some(1)), None);
+        assert_eq!(bad_cpu("x265", None), None);
+    }
 
     #[test]
     fn the_program_of_an_amd_or_intel_encode() {

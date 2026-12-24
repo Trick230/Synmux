@@ -22,6 +22,7 @@ const REQUIREMENTS: &[&str] = &[
     "vapoursynth-bm3d",
     "vapoursynth-znedi3",
     "vapoursynth-nnedi3vk",
+    "vapoursynth-bm3dvk2>=4.0",
     "vapoursynth-eedi3vk2",
     "dfttest2[cpu,cufft]",
     "vapoursynth-descale",
@@ -52,7 +53,7 @@ const PIP_SHA256: &str = "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4a
 const PYPI: &str = "https://pypi.org/simple";
 const API: &str = "https://www.python.org/api/v2/downloads";
 /// Raise it when the self-test changes: a lock that failed the old one is tried again.
-const SELFTEST_REV: u32 = 1;
+const SELFTEST_REV: u32 = 2;
 const MARKER: &str = "synmux-engine.txt";
 pub(crate) const PASSED: &str = "passed";
 const RESULT: &str = "SYNMUX-RESULT ";
@@ -69,12 +70,12 @@ const RESOLVE_TIME: Duration = Duration::from_secs(5 * 60);
 const INSTALL_TIME: Duration = Duration::from_secs(30 * 60);
 const TEST_TIME: Duration = Duration::from_secs(2 * 60);
 
-/// Run by python (modes names, full, gpu; ends with one result line) and by vspipe (mode vspipe).
+/// Run by python (modes names, full, gpu, vulkan; ends with one result line) and by vspipe (mode vspipe).
 const SELFTEST: &str = r#"import sys
 
 VSPIPE = __name__ == "__vapoursynth__"
 CPU = "akarin awarp bm3d bs bwdif deblock descale dfttest2_cpu dmetrics edgemasks fmtc hysteresis mvu noise resize2 sangnom std vivtc vszip znedi3 zsmooth".split()
-GPU = "placebo nnedi3vk eedi3vk2 dfttest2_cuda vszipcu".split()
+GPU = "placebo nnedi3vk eedi3vk2 dfttest2_cuda vszipcu bm3dvk2".split()
 MODULES = "vsdenoise vsdeband vsdehalo vsaa vsdeinterlace vsscale vsmasktools vsexprtools vsrgtools vskernels vssource".split()
 step = "start"
 
@@ -107,6 +108,57 @@ def chain(path):
     return clip.resize.Point(format=vs.YUV420P10, dither_type="error_diffusion")
 
 
+def vulkan():
+    """The filters that Vulkan runs at least 1.2 times as fast as the processor, with about the same picture."""
+    import time
+    import numpy as np
+    import vapoursynth as vs
+    from vapoursynth import core
+    from vsaa import NNEDI3
+    from vsdenoise import bm3d
+    from vstools import get_y, join, split
+
+    base = core.std.BlankClip(width=1280, height=720, format=vs.YUV420P16, length=24, keep=True)
+    textured = base.akarin.Expr(["X 9 / sin Y 7 / cos * 12000 * 32768 + X N 3 * + 64 / floor Y 48 / floor + 2 % 4000 * +",
+                                 "X 30 / sin 6000 * 32768 +", "Y 25 / cos 6000 * 32768 +"])
+    frames = [textured.get_frame(i) for i in range(textured.num_frames)]
+    clip = base.std.ModifyFrame(base, lambda n, f: frames[n]).std.SetFieldBased(0)
+
+    def denoise(gpu):
+        flt = clip.resize.Point(format=vs.YUV420PS)
+        if gpu:
+            done = join([core.std.GPUDownload(bm3d(p, 0.7, tr=1, backend=bm3d.Backend.VULKAN)) for p in split(flt)])
+            done = done.std.CopyFrameProps(flt)
+        else:
+            done = bm3d(flt, 0.7, tr=1, backend=bm3d.Backend.CPU)
+        return done.resize.Point(format=vs.YUV420P16)
+
+    def antialias(gpu):
+        luma = get_y(clip)
+        return core.std.Merge(luma, NNEDI3(gpu=gpu).antialias(luma), 0.5)
+
+    def timed(c):
+        c.get_frame(0)
+        start = time.perf_counter()
+        for _ in c[1:].frames(close=True):
+            pass
+        speed = (c.num_frames - 1) / max(time.perf_counter() - start, 1e-6)
+        f = c.get_frame(c.num_frames // 2)
+        return speed, [np.asarray(f[p]).astype(np.float32) for p in range(f.format.num_planes)]
+
+    good = []
+    for name, make in (("nnedi3", antialias), ("bm3d", denoise)):
+        try:
+            cpu_speed, cpu = timed(make(False))
+            speed, got = timed(make(True))
+            # 257: one step of 8 bits
+            if speed >= 1.2 * cpu_speed and all(np.abs(a - b).mean() < 257 for a, b in zip(cpu, got)):
+                good.append(name)
+        except Exception as e:
+            print(f"{name}: {type(e).__name__}: {e}", file=sys.stderr)
+    return good
+
+
 def run(mode, path, out):
     global step
     step = "import vapoursynth"
@@ -119,6 +171,9 @@ def run(mode, path, out):
         for i in range(clip.num_frames):
             clip.get_frame(i)
         return "ok"
+    if mode == "vulkan":
+        step = "vulkan"
+        return "ok vulkan=" + ",".join(vulkan())
     step = "VapourSynth version"
     version = vs.__version__.release_major
     if version < 82:
@@ -232,6 +287,11 @@ pub trait Steps {
 
     fn nvenc(&self) -> bool {
         nvidia_driver()
+    }
+
+    /// The processor's kind: which builds can run.
+    fn cpu(&self) -> crate::updates::Cpu {
+        crate::updates::cpu()
     }
 }
 
@@ -351,6 +411,8 @@ pub struct Engine {
     /// The VapourSynth release, e.g. "82".
     pub version: String,
     pub gpu: bool,
+    /// The filters Vulkan runs faster than the processor, without CUDA: "nnedi3,bm3d", any subset, or "".
+    pub vulkan: String,
     _marker: Arc<File>,
 }
 
@@ -380,6 +442,7 @@ impl Engine {
             python,
             version: value(&passed, "version")?.to_string(),
             gpu: value(&passed, "gpu") == Some("1"),
+            vulkan: value(&passed, "vulkan").unwrap_or_default().to_string(),
             dir,
             _marker: Arc::new(marker),
         })
@@ -526,7 +589,10 @@ fn due(s: &State, now: u64) -> bool {
 /// Whether an engine is installed and its daily check is due.
 pub fn check_due(tools: &Tools) -> bool {
     let root = root(tools);
-    Engine::find(tools).is_some() && read_state(&root).is_ok_and(|(s, _)| due(&s, now()))
+    // its plugins need AVX2
+    crate::updates::cpu() == crate::updates::Cpu::Avx2
+        && Engine::find(tools).is_some()
+        && read_state(&root).is_ok_and(|(s, _)| due(&s, now()))
 }
 
 // ---------- deleting ----------
@@ -955,9 +1021,23 @@ impl Op<'_> {
             Err(Error::Cancelled) => return Err(Error::Cancelled.into()),
             Err(_) => false,
         };
+        let mut vulkan = String::new();
+        if !gpu {
+            let mut c = self.python_cmd(&dir);
+            c.arg(&script).arg("vulkan");
+            match self.run(c, "Vulkan test", TEST_TIME) {
+                Ok(d) if d.code == Some(0) => {
+                    if let Some(Ok(said)) = result_line(&d.stdout) {
+                        vulkan = value(&said, "vulkan").unwrap_or_default().to_string();
+                    }
+                }
+                Err(Error::Cancelled) => return Err(Error::Cancelled.into()),
+                _ => {}
+            }
+        }
         let version = value(&rest.replace(' ', "\n"), "version").unwrap_or_default().to_string();
         let gpu_missing = value(&rest.replace(' ', "\n"), "gpu_missing").unwrap_or_default().to_string();
-        let passed = format!("version={version}\ngpu={}\ngpu_missing={gpu_missing}\n", u8::from(gpu));
+        let passed = format!("version={version}\ngpu={}\ngpu_missing={gpu_missing}\nvulkan={vulkan}\n", u8::from(gpu));
         Ok((version, passed))
     }
 
