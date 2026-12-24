@@ -325,7 +325,7 @@ ask for an engine choice, **Start** does not run.
 | --- | --- | --- |
 | Deinterlace | Off, BWDIF, QTGMC, Inverse telecine; Automatic when not added | Automatic and BWDIF use FFmpeg's bwdif; Automatic only for sources flagged interlaced. QTGMC keeps the frame rate. |
 | Field order | Automatic, top first, bottom first | Only for QTGMC and inverse telecine |
-| Crop | Automatic, Custom | Custom takes left, top, right and bottom in pixels: even numbers, up to 2000 |
+| Crop | Automatic, Custom | Custom takes left, top, right and bottom in pixels: even numbers, up to 2000. Type them, step them with the arrows, or move the edges in the preview |
 | Rotate | 90 right, 180, 90 left, Flip horizontally, Flip vertically | 90 right is clockwise. Works without the engine |
 | Deblock | Deblock QED | For old or heavily compressed videos with visible squares. Strength below |
 | Denoise | DFTTest, NLMeans, BM3D, SMDegrain | SMDegrain cleans using neighbouring pictures: best for real footage with grain, and slow. Strength below |
@@ -444,9 +444,13 @@ after the last change. One picture typically takes about 0.4 to 1.4 s at 1080p o
 (synthetic clips). This is not real-time playback.
 
 - **Views:** Split (a draggable divider, before on the left), Before or After.
+- **Crop:** shows the source with the four edges of the crop and what goes in the dark. The arrow keys
+  move the white edge by 2 pixels, with Shift by 20; an arrow across it picks the edge on that side.
+  Edges can also be dragged. Moving one sets the crop to Custom. It needs the filter engine and is
+  not available with a script of your own.
 - **Zoom:** Fit, 100% or 200%; drag to pan. At 100% each row of the after picture takes one screen
   pixel row, and with a resize the before picture is scaled to match.
-- **Position:** the seek bar, **-1 s**, **<**, **>** and **+1 s**. Left and Right move one picture,
+- **Position:** the seek bar, **-1 s**, **<**, **>** and **+1 s**. Left and Right move one picture (outside the Crop view),
   Shift+Left and Shift+Right one second, Space swaps before and after. After Tab, Space presses the
   focused button.
 - **Reload** (with a script of your own): reads the script again after an edit.

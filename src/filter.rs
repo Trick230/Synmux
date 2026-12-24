@@ -49,7 +49,7 @@ pub fn turned(v: &VideoInfo, turn: Rotate) -> VideoInfo {
 }
 
 /// What is taken off each side, after the turn.
-fn turned_sides([left, top, right, bottom]: [u32; 4], turn: Rotate) -> [u32; 4] {
+pub fn turned_sides([left, top, right, bottom]: [u32; 4], turn: Rotate) -> [u32; 4] {
     match turn {
         Rotate::Off => [left, top, right, bottom],
         Rotate::Right => [bottom, left, top, right],
