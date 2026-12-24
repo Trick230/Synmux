@@ -18,6 +18,12 @@ static N: AtomicU32 = AtomicU32::new(0);
 
 const PIP: &[u8] = b"fake pip";
 const ZIP: &[u8] = b"fake python";
+const VCRT: &[u8] = b"fake vcrt";
+const VCRT_FILE: &str = "msvc_runtime-14.51.36231-cp314-cp314-win_amd64.whl";
+const DLLS: [&str; 8] = [
+    "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "msvcp140_atomic_wait.dll", "msvcp140_codecvt_ids.dll",
+    "vcruntime140.dll", "vcruntime140_1.dll", "vcruntime140_threads.dll",
+];
 
 const NAMES: &[&str] = &[
     "vapoursynth", "vsjetpack", "scipy", "vapoursynth-bestsource", "vapoursynth-bm3d", "vapoursynth-bm3dvk2", "vapoursynth-znedi3", "vapoursynth-nnedi3vk",
@@ -35,6 +41,8 @@ enum Test {
     Timeout,
     VspipeFails,
     ShortOutput,
+    NoDll,
+    VspipeNoDll,
 }
 
 struct Fake {
@@ -49,6 +57,9 @@ struct Fake {
     starts: Cell<bool>,
     offline: Cell<bool>,
     bad_zip: Cell<bool>,
+    bad_vcrt: Cell<bool>,
+    /// a DLL whose signature is refused
+    unsigned: Cell<Option<&'static str>>,
     cancel_at_install: Cell<bool>,
     patch: Cell<u32>,
     listed: Cell<bool>,
@@ -69,6 +80,8 @@ impl Fake {
             starts: Cell::new(true),
             offline: Cell::new(false),
             bad_zip: Cell::new(false),
+            bad_vcrt: Cell::new(false),
+            unsigned: Cell::new(None),
             cancel_at_install: Cell::new(false),
             patch: Cell::new(11),
             listed: Cell::new(true),
@@ -104,6 +117,15 @@ impl Steps for Fake {
         sha256_hex(PIP)
     }
 
+    fn vcrt_sha256(&self) -> String {
+        sha256_hex(VCRT)
+    }
+
+    fn microsoft(&self, file: &Path) -> bool {
+        assert!(file.is_file(), "{file:?}");
+        self.unsigned.get().is_none_or(|d| !file.ends_with(d))
+    }
+
     fn run(&self, cmd: Command, _: &str, _: Duration, ctl: &Control) -> Result<Done, Error> {
         let exe = cmd.get_program().to_owned();
         let exe = Path::new(&exe);
@@ -131,6 +153,9 @@ impl Steps for Fake {
                 } else if url.contains("/release/") {
                     self.log("api-releases");
                     std::fs::write(to, format!(r#"[{{"name":"Python 3.14.{n}","resource_uri":"https://x/release/5/"}}]"#)).unwrap();
+                } else if url.ends_with(VCRT_FILE) {
+                    self.log("get-vcrt");
+                    std::fs::write(to, if self.bad_vcrt.get() { b"other".as_slice() } else { VCRT }).unwrap();
                 } else if url.ends_with(".whl") {
                     self.log("get-pip");
                     std::fs::write(to, PIP).unwrap();
@@ -141,11 +166,24 @@ impl Steps for Fake {
                 done(0, "")
             }
             "tar" => {
-                self.log("tar");
                 let cwd = cmd.get_current_dir().unwrap();
+                if cwd.ends_with("vcrt") {
+                    self.log("tar-vcrt");
+                    assert!(cwd.join(&args[1]).is_file(), "{args:?}");
+                    assert_eq!(args.len(), 2 + DLLS.len());
+                    for (member, dll) in args[2..].iter().zip(DLLS) {
+                        assert_eq!(member, &format!("msvc_runtime-14.51.36231.data/data/Scripts/{dll}"));
+                        std::fs::create_dir_all(cwd.join(member).parent().unwrap()).unwrap();
+                        std::fs::write(cwd.join(member), "vcrt").unwrap();
+                    }
+                    return done(0, "");
+                }
+                self.log("tar");
                 assert!(cwd.ends_with("py"));
                 assert_eq!(args, ["-xf", "..\\tmp\\py.zip"]);
-                std::fs::write(cwd.join("python.exe"), "x").unwrap();
+                for file in ["python.exe", "vcruntime140.dll", "vcruntime140_1.dll"] {
+                    std::fs::write(cwd.join(file), "x").unwrap();
+                }
                 done(0, "")
             }
             "ffmpeg" => {
@@ -155,6 +193,9 @@ impl Steps for Fake {
             "vspipe" => {
                 self.log("vspipe");
                 y4m(Path::new(args.last().unwrap()), 8);
+                if self.test.get() == Test::VspipeNoDll {
+                    return done(0xC000_0135_u32 as i32, "");
+                }
                 done(if self.test.get() == Test::VspipeFails { 1 } else { 0 }, "")
             }
             "python" => {
@@ -223,6 +264,7 @@ impl Steps for Fake {
                 match self.test.get() {
                     Test::Report => done(0, "SYNMUX-RESULT fail plugins: RuntimeError: missing plugin: bm3d"),
                     Test::Crash => done(-1073741819, ""),
+                    Test::NoDll => done(0xC000_0135_u32 as i32, ""),
                     Test::Timeout => Err(Error::Failed("Self-test took too long".into())),
                     t => {
                         y4m(&out, if t == Test::ShortOutput { 3 } else { 8 });
@@ -411,6 +453,71 @@ fn a_hash_mismatch_refuses_before_unpacking() {
     assert!(e.to_string().contains("sha256"), "{e}");
     assert_eq!((f.count("tar"), f.count("resolve")), (0, 0));
     assert!(Engine::find(&t).is_none() && folders(&filters).is_empty());
+}
+
+#[test]
+fn the_vc_dlls_are_beside_python_and_vspipe() {
+    let (t, _) = tools("vcrt");
+    let f = Fake::new();
+    up(&f, &t, Kind::Install).unwrap();
+    let e = Engine::find(&t).unwrap();
+    for dll in DLLS {
+        // Python's own two stay
+        let own = if ["vcruntime140.dll", "vcruntime140_1.dll"].contains(&dll) { "x" } else { "vcrt" };
+        assert_eq!(std::fs::read_to_string(e.python.with_file_name(dll)).unwrap(), own, "{dll}");
+        assert_eq!(std::fs::read_to_string(e.vspipe.with_file_name(dll)).unwrap(), "vcrt", "{dll}");
+    }
+}
+
+#[test]
+fn bad_vc_files_stop_the_install_and_keep_the_engine() {
+    for hash in [true, false] {
+        let (t, filters) = tools("vcrt-bad");
+        let f = Fake::new();
+        up(&f, &t, Kind::Install).unwrap();
+        let first = Engine::find(&t).unwrap().dir;
+        if hash {
+            std::fs::remove_file(filters.join(VCRT_FILE)).unwrap();
+            f.bad_vcrt.set(true);
+        } else {
+            f.unsigned.set(Some("vcruntime140_threads.dll"));
+        }
+        f.version.set(2);
+        let e = up(&f, &t, Kind::Install).unwrap_err().to_string();
+        assert!(e.contains(if hash { "sha256" } else { "not signed by Microsoft" }), "{e}");
+        assert_eq!(f.count("tar-vcrt"), if hash { 1 } else { 2 });
+        assert_eq!(f.count("selftest"), 1);
+        assert_eq!(Engine::find(&t).unwrap().dir, first);
+        assert_eq!(folders(&filters).len(), 1);
+        assert_eq!(state(&filters, "skip"), "");
+    }
+}
+
+#[test]
+fn an_engine_without_the_vc_files_is_replaced_by_the_next_update() {
+    let (t, filters) = tools("vcrt-old");
+    let f = Fake::new();
+    up(&f, &t, Kind::Install).unwrap();
+    let marker = Engine::find(&t).unwrap().dir.join("synmux-engine.txt");
+    let text = std::fs::read_to_string(&marker).unwrap();
+    let old: String = text.lines().filter(|l| !l.starts_with("vcrt=")).map(|l| format!("{l}\n")).collect();
+    assert_ne!(old, text);
+    std::fs::write(&marker, old).unwrap();
+    tomorrow(&filters);
+    assert_eq!(up(&f, &t, Kind::Check), installed());
+}
+
+#[test]
+fn a_self_test_without_a_dll_names_the_vc_runtime() {
+    for test in [Test::NoDll, Test::VspipeNoDll] {
+        let (t, filters) = tools("vcrt-dll");
+        let f = Fake::new();
+        f.test.set(test);
+        let e = up(&f, &t, Kind::Install).unwrap_err().to_string();
+        assert!(e.contains("Microsoft Visual C++"), "{test:?} {e}");
+        assert_eq!(state(&filters, "skip"), "");
+        assert!(Engine::find(&t).is_none());
+    }
 }
 
 #[test]

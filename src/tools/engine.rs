@@ -51,6 +51,24 @@ const PY_MINOR: u32 = 14;
 const PIP_FILE: &str = "pip-26.3.1-py3-none-any.whl";
 const PIP_URL: &str = "https://files.pythonhosted.org/packages/81/58/267b69da183283de67d6f1567dca30b7725f556a5a96451a096e426097e4/pip-26.3.1-py3-none-any.whl";
 const PIP_SHA256: &str = "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb";
+/// Microsoft's Visual C++ DLLs, put inside the engine. Raise the version together with the app.
+const VCRT_FILE: &str = "msvc_runtime-14.51.36231-cp314-cp314-win_amd64.whl";
+const VCRT_URL: &str = "https://files.pythonhosted.org/packages/57/99/0571bb13baed5596b7b941254a51ed1bb70fa81e6f8d2bac25b104a84aa3/msvc_runtime-14.51.36231-cp314-cp314-win_amd64.whl";
+const VCRT_SHA256: &str = "55a017355394fa78f87dbab6967cf2131398671ca0a77f8c97dadfc6c6f3de38";
+const VCRT_DIR: &str = "msvc_runtime-14.51.36231.data/data/Scripts";
+const VCRT_DLLS: [&str; 8] = [
+    "msvcp140.dll",
+    "msvcp140_1.dll",
+    "msvcp140_2.dll",
+    "msvcp140_atomic_wait.dll",
+    "msvcp140_codecvt_ids.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "vcruntime140_threads.dll",
+];
+/// A process's exit code when a DLL it needs is not found (0xC0000135).
+const NO_DLL: i32 = 0xC000_0135_u32 as i32;
+const NEEDS_VCRT: &str = "The Microsoft Visual C++ x64 runtime is needed: install it and try again";
 const PYPI: &str = "https://pypi.org/simple";
 const API: &str = "https://www.python.org/api/v2/downloads";
 /// Raise it when the self-test changes: a lock that failed the old one is tried again.
@@ -273,6 +291,15 @@ pub trait Steps {
 
     fn pip_sha256(&self) -> String {
         PIP_SHA256.into()
+    }
+
+    fn vcrt_sha256(&self) -> String {
+        VCRT_SHA256.into()
+    }
+
+    /// Whether the file is validly signed, by Microsoft.
+    fn microsoft(&self, file: &Path) -> bool {
+        self.signed(file) && organization(file).as_deref() == Some("Microsoft Corporation")
     }
 
     /// The same with a file as the child's stdin.
@@ -785,7 +812,7 @@ fn lock_from_report(json: &str) -> Result<String, String> {
 }
 
 fn digest(lock: &str, python: &str) -> String {
-    sha256_hex(format!("{lock}python={python}\nselftest={SELFTEST_REV}\n").as_bytes())
+    sha256_hex(format!("{lock}python={python}\nselftest={SELFTEST_REV}\nvcrt={VCRT_SHA256}\n").as_bytes())
 }
 
 /// The last result line: Ok(rest) for "ok", Err(detail) for "fail"; None when the script did not get that far.
@@ -822,10 +849,6 @@ fn check_y4m(path: &Path) -> Result<(), String> {
 pub(crate) fn tail(text: &str) -> String {
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     lines[lines.len().saturating_sub(12)..].join("\n")
-}
-
-fn missing_runtime(system: &Path) -> bool {
-    ["msvcp140.dll", "vcruntime140_1.dll"].iter().any(|d| !system.join(d).is_file())
 }
 
 // ---------- an operation ----------
@@ -899,19 +922,52 @@ impl Op<'_> {
 
     /// The pip wheel, its hash checked.
     fn pip(&self) -> Result<PathBuf, Error> {
-        let path = self.root.join(PIP_FILE);
-        let sha = self.steps.pip_sha256();
+        self.wheel(PIP_FILE, PIP_URL, &self.steps.pip_sha256(), "pip")
+    }
+
+    /// A wheel of a fixed version, kept beside the engines.
+    fn wheel(&self, file: &str, url: &str, sha: &str, name: &str) -> Result<PathBuf, Error> {
+        let path = self.root.join(file);
         let good = |p: &Path| std::fs::read(p).is_ok_and(|b| sha256_hex(&b) == sha);
         if good(&path) {
             return Ok(path);
         }
-        let new = self.tmp.join(PIP_FILE);
-        self.download(PIP_URL, &new, INSTALL_TIME)?;
+        let new = self.tmp.join(file);
+        self.download(url, &new, INSTALL_TIME)?;
         if !good(&new) {
-            return Err(Error::Failed("pip: the download does not match its sha256".into()));
+            return Err(Error::Failed(format!("{name}: the download does not match its sha256")));
         }
-        std::fs::rename(&new, &path).map_err(|e| Error::Failed(format!("Cannot keep pip: {e}")))?;
+        std::fs::rename(&new, &path).map_err(|e| Error::Failed(format!("Cannot keep {name}: {e}")))?;
         Ok(path)
+    }
+
+    /// The wheel with the Visual C++ DLLs, its hash checked.
+    fn vcrt(&self) -> Result<PathBuf, Error> {
+        self.wheel(VCRT_FILE, VCRT_URL, &self.steps.vcrt_sha256(), "Visual C++ files")
+    }
+
+    /// The Visual C++ DLLs beside python.exe and vspipe.exe; a file already there stays.
+    fn add_vcrt(&self, engine: &Path) -> Result<(), Error> {
+        let failed = |e: std::io::Error| Error::Failed(format!("Cannot add the Visual C++ files: {e}"));
+        self.vcrt()?;
+        let out = self.tmp.join("vcrt");
+        std::fs::create_dir_all(&out).map_err(failed)?;
+        let mut c = tools::command(&system_dir().join("tar.exe"));
+        c.current_dir(&out).arg("-xf").arg(format!("..\\..\\..\\{VCRT_FILE}"));
+        c.args(VCRT_DLLS.map(|d| format!("{VCRT_DIR}/{d}")));
+        self.ok(c, "Unpacking the Visual C++ files", INSTALL_TIME)?;
+        let from = out.join(VCRT_DIR);
+        if let Some(d) = VCRT_DLLS.iter().find(|d| !self.steps.microsoft(&from.join(d))) {
+            return Err(Error::Failed(format!("Visual C++ files: {d} is not signed by Microsoft")));
+        }
+        for to in [engine.join("py"), vspipe_exe(engine).with_file_name("")] {
+            for d in VCRT_DLLS {
+                if !to.join(d).exists() {
+                    std::fs::copy(from.join(d), to.join(d)).map_err(failed)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn python_cmd(&self, engine: &Path) -> Command {
@@ -999,6 +1055,7 @@ impl Op<'_> {
         c.args(["--require-hashes", "--no-deps", "--no-compile", "-r", "lock.txt"]);
         self.ok(c, "Installing packages", INSTALL_TIME)?;
         delete_pdb(&dir.join("py"));
+        self.add_vcrt(&dir)?;
 
         self.stage("Testing the engine", 0.85)?;
         let script = self.script()?;
@@ -1016,6 +1073,7 @@ impl Op<'_> {
         let rest = match result_line(&done.stdout) {
             Some(Err(why)) => return Err(Verdict::Reported(why)),
             Some(Ok(rest)) if done.code == Some(0) => rest,
+            _ if done.code == Some(NO_DLL) => return Err(Error::Failed(NEEDS_VCRT.into()).into()),
             _ => return Err(Error::Failed(format!("The self-test crashed: {}", tail(&done.stderr))).into()),
         };
         check_y4m(&out).map_err(|e| Verdict::Reported(format!("render: {e}")))?;
@@ -1030,6 +1088,7 @@ impl Op<'_> {
             Some(0) => check_y4m(&out).map_err(|e| Verdict::Reported(format!("vspipe: {e}")))?,
             // its own error exit; anything else is a crash
             Some(1) => return Err(Verdict::Reported(format!("vspipe: {}", tail(&done.stderr)))),
+            Some(NO_DLL) => return Err(Error::Failed(NEEDS_VCRT.into()).into()),
             _ => return Err(Error::Failed(format!("vspipe crashed: {}", tail(&done.stderr))).into()),
         }
 
@@ -1096,9 +1155,6 @@ impl Op<'_> {
         if free_space(&self.root).is_some_and(|n| n < FREE_NEEDED) {
             return Err(Error::Failed("The filter engine needs 3 GB of free disk space".into()));
         }
-        if missing_runtime(&system_dir()) {
-            return Err(Error::Failed("The Microsoft Visual C++ x64 runtime is needed: install it and try again".into()));
-        }
 
         let mut new = new_dir(&self.root, MARKER, "engine")?;
         self.dir = new.0.clone();
@@ -1109,9 +1165,11 @@ impl Op<'_> {
             Some(Python { version: value(&m, "python")?.to_string(), sha256: value(&m, "python_sha256")?.to_string() })
         });
         self.stage("Looking for Python", 0.02)?;
+        // the small files first: without them the big downloads would be for nothing
         self.pip()?;
+        self.vcrt()?;
         let python = self.newest_python(installed.as_ref())?;
-        let marker = format!("python={}\npython_sha256={}\n", python.version, python.sha256);
+        let marker = format!("python={}\npython_sha256={}\nvcrt={VCRT_SHA256}\n", python.version, python.sha256);
         write_synced(&self.dir.join(MARKER), &marker).map_err(|e| Error::Failed(format!("Cannot write the engine: {e}")))?;
 
         let broken = match &current {
@@ -1134,7 +1192,9 @@ impl Op<'_> {
         let digest = digest(&lock, &python.version);
 
         if let (Some(e), Some(p)) = (&current, &installed) {
-            let same = p.version == python.version && std::fs::read_to_string(e.dir.join("lock.txt")).is_ok_and(|t| t == lock);
+            let same = p.version == python.version
+                && std::fs::read_to_string(e.dir.join("lock.txt")).is_ok_and(|t| t == lock)
+                && std::fs::read_to_string(e.dir.join(MARKER)).is_ok_and(|m| value(&m, "vcrt") == Some(VCRT_SHA256));
             if same && !broken {
                 if self.healthy(&e.dir)? {
                     state.checked = now();
@@ -1302,6 +1362,67 @@ fn quiet_errors() {
 #[cfg(not(windows))]
 fn quiet_errors() {}
 
+/// The organization (O=) of the certificate that signed the file; the signature itself is not checked here.
+#[cfg(windows)]
+fn organization(file: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Security::Cryptography::*;
+    let path: Vec<u16> = file.as_os_str().encode_wide().chain(Some(0)).collect();
+    let (mut store, mut msg) = (std::ptr::null_mut(), std::ptr::null_mut());
+    // SAFETY: a NUL terminated path; only the store and the message are asked for, and both are closed below.
+    let found = unsafe {
+        CryptQueryObject(
+            CERT_QUERY_OBJECT_FILE,
+            path.as_ptr().cast(),
+            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_FORMAT_FLAG_BINARY,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut store,
+            &mut msg,
+            std::ptr::null_mut(),
+        )
+    };
+    if found == 0 {
+        return None;
+    }
+    let name = (|| {
+        let mut size = 0u32;
+        // SAFETY: asks for the size, then fills an aligned buffer of at least that size.
+        unsafe {
+            if CryptMsgGetParam(msg, CMSG_SIGNER_CERT_INFO_PARAM, 0, std::ptr::null_mut(), &mut size) == 0 {
+                return None;
+            }
+            let mut info = vec![0u64; (size as usize).div_ceil(8)];
+            if CryptMsgGetParam(msg, CMSG_SIGNER_CERT_INFO_PARAM, 0, info.as_mut_ptr().cast(), &mut size) == 0 {
+                return None;
+            }
+            let cert = CertGetSubjectCertificateFromStore(store, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, info.as_ptr().cast());
+            if cert.is_null() {
+                return None;
+            }
+            let mut text = [0u16; 256];
+            let n = CertGetNameStringW(cert, CERT_NAME_ATTR_TYPE, 0, szOID_ORGANIZATION_NAME.cast(), text.as_mut_ptr(), 256);
+            CertFreeCertificateContext(cert);
+            // the length counts the NUL
+            Some(String::from_utf16_lossy(text.get(..(n as usize).checked_sub(1)?)?))
+        }
+    })();
+    // SAFETY: both came from CryptQueryObject.
+    unsafe {
+        CryptMsgClose(msg);
+        CertCloseStore(store, 0);
+    }
+    name
+}
+
+#[cfg(not(windows))]
+fn organization(_: &Path) -> Option<String> {
+    None
+}
+
 /// Whether the NVIDIA driver's encoder library is there.
 pub fn nvidia_driver() -> bool {
     system_dir().join("nvEncodeAPI64.dll").is_file()
@@ -1437,7 +1558,8 @@ mod tests {
         assert_eq!(digest("a\n", "3.14.1"), digest("a\n", "3.14.1"));
         assert_ne!(digest("a\n", "3.14.1"), digest("b\n", "3.14.1"));
         assert_ne!(digest("a\n", "3.14.1"), digest("a\n", "3.14.2"));
-        assert_eq!(digest("a\n", "3.14.1"), sha256_hex(format!("a\npython=3.14.1\nselftest={SELFTEST_REV}\n").as_bytes()));
+        let text = format!("a\npython=3.14.1\nselftest={SELFTEST_REV}\nvcrt={VCRT_SHA256}\n");
+        assert_eq!(digest("a\n", "3.14.1"), sha256_hex(text.as_bytes()));
     }
 
     #[cfg(windows)]
@@ -1518,16 +1640,6 @@ mod tests {
         assert!(c.get_envs().any(|(k, v)| k == "PYTHONNOUSERSITE" && v == Some(OsStr::new("1"))));
         assert_eq!(c.get_args().collect::<Vec<_>>(), ["-X", "utf8"]);
         assert_eq!(engine_command(Path::new("d"), Path::new("d/vspipe.exe")).get_args().count(), 0);
-    }
-
-    #[test]
-    fn missing_vc_runtime_is_noticed() {
-        let d = dir("runtime");
-        assert!(missing_runtime(&d));
-        std::fs::write(d.join("msvcp140.dll"), "x").unwrap();
-        assert!(missing_runtime(&d));
-        std::fs::write(d.join("vcruntime140_1.dll"), "x").unwrap();
-        assert!(!missing_runtime(&d));
     }
 
     #[cfg(windows)]
