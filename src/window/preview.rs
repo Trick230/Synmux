@@ -12,10 +12,11 @@ use gpui::{
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, DispatchPhase, Pixels, Point, Render, RenderImage, SharedString,
     Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
+use synmux::files;
 use synmux::filter;
 use synmux::model::{Crop, Deint, Filters, Kind, Mode, Rotate, VideoCodec, CROP_MAX};
-use synmux::preview::{self, Error, Picture, Request, Shown};
-use synmux::run::{self, Control};
+use synmux::preview::{self, Before, Error, Picture, Request, Shown};
+use synmux::run::{self, Control, Kept};
 use synmux::tools::Tools;
 
 use super::text::GAP;
@@ -23,8 +24,10 @@ use super::{Done, MainWindow, RunHandle, Slot, Tab, TabPrev};
 use crate::theme::{self, Theme};
 use crate::widgets::{self, Btn};
 
-/// A change waits this long before a new picture is asked for.
+/// A change of the options waits this long before a new picture is asked for.
 const PAUSE: Duration = Duration::from_millis(250);
+/// Work that takes longer is told.
+const SLOW: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum View {
@@ -137,11 +140,57 @@ struct Wanted {
     engine: Option<String>,
 }
 
+impl Wanted {
+    /// The two are the same but for the picture's number.
+    fn moved(&self, to: &Wanted) -> bool {
+        self.engine == to.engine && Request { frame: to.request.frame, ..self.request.clone() } == to.request
+    }
+
+    /// Whether a change to `to` waits: a new option may be followed by more, another place or source is meant.
+    fn waits(&self, to: &Wanted) -> bool {
+        (&self.request.path, self.request.index) == (&to.request.path, to.request.index) && !self.moved(to)
+    }
+}
+
+/// Whether the live picture goes on until the source's is there, for something to show while the rail is dragged.
+/// `pending`: that one was asked for and is not there yet.
+fn goes_on(live: Option<&Wanted>, wanted: &Wanted, pending: bool) -> bool {
+    pending && live.is_some_and(|l| l.moved(wanted))
+}
+
+/// Whether the filter process that stays makes this picture (run::preview).
+fn keeps(r: &Request) -> bool {
+    r.filters.needs_engine() && r.filters.script.is_none() && files::script_format(&r.path).is_none()
+}
+
+/// Stops the worker in `slot` and ends the filter process, off the UI thread. They stay in `slot` until both are
+/// gone, so a quit and the next picture wait for that.
+pub(super) fn end_kept(kept: &Kept, slot: &Slot) {
+    let finished = Arc::new(AtomicBool::new(false));
+    let mut slot = slot.lock().unwrap();
+    let worker = slot.take();
+    let control = worker.as_ref().map_or_else(Control::new, |r| r.control.clone());
+    control.cancel();
+    *slot = Some(RunHandle { control, finished: finished.clone() });
+    let kept = kept.clone();
+    std::thread::spawn(move || {
+        let _done = Done(finished);
+        kept.end();
+        while worker.as_ref().is_some_and(|r| !r.finished.load(Ordering::SeqCst)) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+}
+
 type End = Arc<Mutex<Option<Result<Shown, Error>>>>;
 
 struct Live {
     request: Request,
     handle: RunHandle,
+    /// The source's picture, until it is on screen.
+    early: Arc<Mutex<Option<Before>>>,
+    /// It was asked for and is not there yet.
+    pending: bool,
     end: End,
 }
 
@@ -168,6 +217,11 @@ fn before_key(r: &Request) -> Request {
     Request { filters: Filters { rotate: r.filters.rotate, ..Default::default() }, duration: 0., crop: None, before: false, ..r.clone() }
 }
 
+/// The place and the way up of a picture: halves of two different ones are never shown side by side.
+fn spot(r: &Request) -> (PathBuf, u32, u64, Rotate) {
+    (r.path.clone(), r.index, r.frame, r.filters.rotate)
+}
+
 fn image(p: Picture) -> Option<Arc<RenderImage>> {
     // gpui takes the bytes as BGRA
     let pixels = image::RgbaImage::from_raw(p.width, p.height, p.bgra)?;
@@ -184,6 +238,8 @@ pub struct PreviewWindow {
     main: Entity<MainWindow>,
     tools: Tools,
     slot: Slot,
+    kept: Kept,
+    keeping: bool, // the filter process may be there
     source: Option<(PathBuf, u32)>,
     frame: u64,
     frames: u64,
@@ -194,14 +250,17 @@ pub struct PreviewWindow {
     wanted: Option<Wanted>, // None: nothing to ask for
     asked: Option<Wanted>,
     due: bool, // the pause after the last change is over
-    paused: bool,
+    paused: Option<&'static str>, // why
     closed: bool,
     live: Option<Live>,
     since: Option<Instant>, // when the work on screen began
+    slow: bool, // it is told by now
     before: Option<Arc<RenderImage>>,
     before_of: Option<Request>,
     after: Option<Arc<RenderImage>>,
+    after_of: Option<(PathBuf, u32, u64, Rotate)>,
     info: Option<Info>,
+    after_info: Option<Info>, // of an "after" that is still the one of another source
     error: Option<String>,
     view: View,
     zoom: Zoom,
@@ -219,7 +278,7 @@ pub struct PreviewWindow {
 }
 
 impl PreviewWindow {
-    fn new(main: Entity<MainWindow>, tools: Tools, slot: Slot, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(main: Entity<MainWindow>, tools: Tools, slot: Slot, kept: Kept, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let subscriptions = [
@@ -234,6 +293,8 @@ impl PreviewWindow {
             main,
             tools,
             slot,
+            kept,
+            keeping: false,
             source: None,
             frame: 0,
             frames: 1,
@@ -244,14 +305,17 @@ impl PreviewWindow {
             wanted: None,
             asked: None,
             due: false,
-            paused: false,
+            paused: None,
             closed: false,
             live: None,
             since: None,
+            slow: false,
             before: None,
             before_of: None,
             after: None,
+            after_of: None,
             info: None,
+            after_info: None,
             error: None,
             view: View::Split,
             zoom: Zoom::Fit,
@@ -279,22 +343,30 @@ impl PreviewWindow {
 
     /// The window goes: the worker is stopped (not waited for) and the pictures are released.
     fn shut(&mut self, window: &mut Window) {
+        if self.closed {
+            return;
+        }
         self.closed = true;
         self.cancel();
+        end_kept(&self.kept, &self.slot);
         (self.live, self.pause, self.poll) = (None, None, None);
         replace(&mut self.before, None, window);
         replace(&mut self.after, None, window);
     }
 
-    /// Something may have changed: a different picture is asked for after a pause.
+    /// Something may have changed: a different picture is asked for, after a pause when it was an option.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.closed {
             return;
         }
         let main = self.main.read(cx);
         let paused = self.paused;
-        self.paused = main.running;
-        let found = if self.paused { None } else { main.preview_source() };
+        self.paused = if main.running {
+            Some("Paused while converting")
+        } else {
+            main.filters.clicked().then_some("Paused while updating")
+        };
+        let found = if self.paused.is_some() { None } else { main.preview_source() };
         let engine = main.filters.installed.as_ref().map(|e| e.version.clone());
         let Some(mut request) = found else {
             self.cancel();
@@ -325,11 +397,22 @@ impl PreviewWindow {
             self.script = request.filters.script.as_ref().map(|p| (p.clone(), run::read_script(p).ok()));
         }
         request.filters.script_text = self.script.as_ref().and_then(|s| s.1.clone());
-        let wanted = Some(Wanted { request, engine });
-        if self.wanted == wanted {
+        let wanted = Wanted { request, engine };
+        if self.wanted.as_ref() == Some(&wanted) {
             return;
         }
-        self.wanted = wanted;
+        // with other filters the process is of no use, and may still be loading them
+        if self.keeping && self.wanted.as_ref().is_none_or(|w| w.request.filters != wanted.request.filters || !keeps(&wanted.request)) {
+            self.keeping = false;
+            end_kept(&self.kept, &self.slot);
+        }
+        let waits = self.wanted.as_ref().is_some_and(|w| w.waits(&wanted));
+        self.wanted = Some(wanted);
+        if !waits {
+            self.pause = None;
+            self.ask(window, cx);
+            return;
+        }
         self.due = false;
         self.pause = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(PAUSE).await;
@@ -344,7 +427,7 @@ impl PreviewWindow {
         self.dispatch(cx);
         if self.poll.is_none() && self.busy() {
             self.poll = Some(cx.spawn_in(window, async move |this, cx| loop {
-                cx.background_executor().timer(Duration::from_millis(50)).await;
+                cx.background_executor().timer(Duration::from_millis(15)).await;
                 match this.update_in(cx, |t, window, cx| t.tick(window, cx)) {
                     Ok(true) => {}
                     _ => break,
@@ -359,7 +442,7 @@ impl PreviewWindow {
         self.live.is_some() || (self.due && self.wanted.is_some() && self.wanted != self.asked)
     }
 
-    /// Starts the wanted picture; a live worker is cancelled first, so there are never two.
+    /// Starts the wanted picture; a live worker is stopped first, so there are never two.
     fn dispatch(&mut self, cx: &mut Context<Self>) {
         if !self.due || self.wanted == self.asked {
             return;
@@ -368,7 +451,9 @@ impl PreviewWindow {
         self.since.get_or_insert_with(Instant::now);
         // the slot may hold the worker of a preview window closed before this one
         if let Some(r) = self.slot.lock().unwrap().as_ref().filter(|r| !r.finished.load(Ordering::SeqCst)) {
-            r.control.cancel();
+            if !goes_on(self.asked.as_ref(), &wanted, self.live.as_ref().is_some_and(|l| l.pending)) {
+                r.control.cancel();
+            }
             return;
         }
         if self.live.is_some() {
@@ -378,25 +463,36 @@ impl PreviewWindow {
         request.crop = self.crop;
         request.before = self.before_of.as_ref() != Some(&before_key(&request));
         self.asked = Some(wanted);
+        self.keeping |= keeps(&request);
 
         let control = Control::new();
         let finished = Arc::new(AtomicBool::new(false));
         let handle = RunHandle { control: control.clone(), finished: finished.clone() };
         *self.slot.lock().unwrap() = Some(handle.clone());
-        let end = End::default();
-        let (tools, asked, result) = (self.tools.clone(), request.clone(), end.clone());
+        let (early, end) = (Arc::new(Mutex::new(None)), End::default());
+        let (tools, kept, asked, first, result) = (self.tools.clone(), self.kept.clone(), request.clone(), early.clone(), end.clone());
         std::thread::spawn(move || {
             let _done = Done(finished);
-            let r = run::preview(&tools, &asked, &control);
+            let r = run::preview(&tools, &asked, &kept, &|b| *first.lock().unwrap() = Some(b), &control);
             *result.lock().unwrap() = Some(r);
         });
-        self.live = Some(Live { request, handle, end });
+        self.live = Some(Live { pending: request.before, request, handle, early, end });
         cx.notify();
     }
 
-    /// The 50 ms timer of the work. False: there is nothing left to wait for.
+    /// The 15 ms timer of the work. False: there is nothing left to wait for.
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.live.as_ref().is_some_and(|l| l.handle.finished.load(Ordering::SeqCst)) {
+        let finished = self.live.as_ref().is_some_and(|l| l.handle.finished.load(Ordering::SeqCst));
+        let early = self.live.as_mut().and_then(|l| {
+            let b = l.early.lock().ok()?.take()?;
+            l.pending = false;
+            Some((l.request.clone(), b))
+        });
+        if let Some((request, b)) = early {
+            self.show_before(&request, b, window);
+            cx.notify();
+        }
+        if finished {
             if let Some(live) = self.live.take() {
                 let end = live.end.lock().ok().and_then(|mut e| e.take());
                 self.finish(live.request, end.unwrap_or_else(|| Err(Error::Failed("Internal error".into()))), window);
@@ -409,16 +505,45 @@ impl PreviewWindow {
             (self.since, self.poll) = (None, None);
         }
         // "Working..." appears a moment after the work began
-        cx.notify();
+        let slow = self.since.is_some_and(|s| s.elapsed() > SLOW);
+        if self.slow != slow {
+            self.slow = slow;
+            cx.notify();
+        }
         busy
     }
 
+    /// Another source was selected meanwhile.
+    fn stale(&self, request: &Request) -> bool {
+        self.source.as_ref() != Some(&(request.path.clone(), request.index))
+    }
+
+    /// The source's picture is there before the filtered one.
+    fn show_before(&mut self, request: &Request, b: Before, window: &mut Window) {
+        if self.stale(request) {
+            return;
+        }
+        let of = |r: &Request| (r.path.clone(), r.index, r.filters.rotate);
+        // a jump keeps the size and the crop of the last picture; for another source they are not known yet
+        if self.info.is_none() || self.before_of.as_ref().map(of) != Some(of(request)) {
+            let source = (b.picture.width, b.picture.height);
+            let new = Info { source, after: source, kept: [0; 4], dar_before: b.dar, notes: Vec::new(), unfiltered: false };
+            let old = self.info.replace(new);
+            self.after_info = self.after_info.take().or(old);
+        }
+        replace(&mut self.before, image(b.picture), window);
+        self.before_of = Some(before_key(request));
+    }
+
+    /// The source's picture is there and the filtered one on screen is of another place.
+    fn ahead(&self) -> bool {
+        self.before_of.as_ref().is_some_and(|r| self.after_of != Some(spot(r)))
+    }
+
     fn finish(&mut self, request: Request, end: Result<Shown, Error>, window: &mut Window) {
-        // another source was selected meanwhile
-        let stale = self.source.as_ref() != Some(&(request.path.clone(), request.index));
         match end {
             Err(Error::Cancelled) => self.asked = None,
-            _ if stale => {}
+            _ if self.stale(&request) => {}
             Err(Error::Failed(m)) => self.error = Some(m.lines().collect::<Vec<_>>().join(" ")),
             Ok(shown) => {
                 let v = &request.video;
@@ -427,7 +552,7 @@ impl PreviewWindow {
                     source: (turned.width & !1, turned.height & !1),
                     after: (shown.after.width, shown.after.height),
                     kept: shown.kept,
-                    dar_before: shown.dar_before,
+                    dar_before: turned.dar,
                     notes: shown.notes,
                     unfiltered: request.filters.rotate == Rotate::Off && !request.filters.needs_engine() && !filter::decoded(v, &request.filters).bwdif,
                 });
@@ -435,10 +560,8 @@ impl PreviewWindow {
                     self.crop = shown.crop;
                 }
                 self.error = None;
-                if let Some(p) = shown.before {
-                    replace(&mut self.before, image(p), window);
-                    self.before_of = Some(before_key(&request));
-                }
+                self.after_info = None;
+                self.after_of = Some(spot(&request));
                 replace(&mut self.after, image(shown.after), window);
             }
         }
@@ -464,7 +587,7 @@ impl PreviewWindow {
     }
 
     fn place(&self, scale: f32) -> Option<Place> {
-        let i = self.info.as_ref()?;
+        let i = self.after_info.as_ref().filter(|_| self.view == View::After).or(self.info.as_ref())?;
         let a = self.area.get().size;
         // the canvas has the source's aspect; a resize only changes how sharp the after picture is
         let (kept, after) = if self.view == View::Crop { ([0; 4], i.source) } else { (i.kept, i.after) };
@@ -571,18 +694,15 @@ impl PreviewWindow {
         cx.notify();
     }
 
-    fn drop_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.drag.take(), Some(Drag::Rail)) && self.wanted != self.asked {
-            self.pause = None;
-            self.ask(window, cx);
-        }
+    fn drop_drag(&mut self, cx: &mut Context<Self>) {
+        self.drag = None;
         cx.notify();
     }
 
     /// The status line, and whether it is a warning.
     fn status(&self, cx: &App) -> (String, bool) {
-        if self.paused {
-            return ("Paused while converting".into(), false);
+        if let Some(why) = self.paused {
+            return (why.into(), false);
         }
         if self.wanted.is_none() {
             return ("Select a video that is re-encoded".into(), false);
@@ -599,7 +719,7 @@ impl PreviewWindow {
             let (w, h) = (i.source.0.saturating_sub(sides[0] + sides[2]), i.source.1.saturating_sub(sides[1] + sides[3]));
             return (format!("{s}{w}x{h}"), false);
         }
-        if self.since.is_some_and(|s| s.elapsed() > Duration::from_millis(300)) {
+        if self.slow {
             return ("Working...".into(), false);
         }
         if let Some(e) = &self.error {
@@ -629,13 +749,14 @@ impl PreviewWindow {
             move |b, _, window, cx| {
                 let t = painter.read(cx);
                 let (view, split, dragging) = (t.view, t.split, t.drag.is_some());
+                let ahead = t.ahead();
                 if let Some(p) = t.place(scale) {
                     let at = |r: Rect| Bounds::new(b.origin + point(px(r.x), px(r.y)), size(px(r.w), px(r.h)));
                     let cut = b.size.width * split;
                     let left = Bounds::new(b.origin, size(cut, b.size.height));
                     let right = Bounds::new(b.origin + point(cut, px(0.)), size(b.size.width - cut, b.size.height));
-                    let before = (view != View::After).then(|| (t.before.clone(), at(p.canvas), if view == View::Split { left } else { b }));
-                    let after = matches!(view, View::Split | View::After).then(|| (t.after.clone(), at(p.after), if view == View::Split { right } else { b }));
+                    let before = (view != View::After).then(|| (t.before.clone(), at(p.canvas), if view == View::Split && !ahead { left } else { b }));
+                    let after = (view == View::After || view == View::Split && !ahead).then(|| (t.after.clone(), at(p.after), if view == View::Split { right } else { b }));
                     for (picture, rect, clip) in [before, after].into_iter().flatten() {
                         let Some(picture) = picture else { continue };
                         window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
@@ -689,14 +810,14 @@ impl PreviewWindow {
                             if e.pressed_button == Some(MouseButton::Left) {
                                 t.drag_to(e.position, window, cx);
                             } else {
-                                t.drop_drag(window, cx); // the release came unseen
+                                t.drop_drag(cx); // the release came unseen
                             }
                         });
                     }
                 });
-                window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                     if phase == DispatchPhase::Bubble {
-                        up.update(cx, |t, cx| t.drop_drag(window, cx));
+                        up.update(cx, |t, cx| t.drop_drag(cx));
                     }
                 });
             },
@@ -726,7 +847,7 @@ impl PreviewWindow {
                 }),
             )
             .child(paint)
-            .when(self.view == View::Split, |d| {
+            .when(self.view == View::Split && !self.ahead(), |d| {
                 d.child(
                     div()
                         .id("preview-divider")
@@ -954,7 +1075,7 @@ impl MainWindow {
         let hidden = std::env::var_os("SYNMUX_HIDDEN").is_some();
         #[cfg(not(feature = "drive"))]
         let hidden = false;
-        let (main, tools, slot) = (cx.entity(), self.tools.clone(), self.preview_slot.clone());
+        let (main, tools, slot, kept) = (cx.entity(), self.tools.clone(), self.preview_slot.clone(), self.kept.clone());
         let bounds = Bounds::centered(None, size(px(960.), px(640.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -971,7 +1092,7 @@ impl MainWindow {
                     crate::winapi::move_off(window);
                 }
             }
-            let view = cx.new(|cx| PreviewWindow::new(main, tools, slot, window, cx));
+            let view = cx.new(|cx| PreviewWindow::new(main, tools, slot, kept, window, cx));
             let closing = view.clone();
             window.on_window_should_close(cx, move |window, cx: &mut App| {
                 closing.update(cx, |t, _| t.shut(window));
@@ -1063,6 +1184,29 @@ mod tests {
         for turn in Rotate::ALL {
             assert_eq!(filter::turned_sides(filter::turned_sides([2, 4, 6, 8], turn), undo(turn)), [2, 4, 6, 8]);
         }
+    }
+
+    fn wanted(path: &str, frame: u64, height: u32) -> Wanted {
+        let filters = Filters { height, ..Default::default() };
+        let request = Request { path: path.into(), index: 0, video: Default::default(), duration: 10., filters, ten_bit: false, frame, crop: None, before: false };
+        Wanted { request, engine: Some("82".into()) }
+    }
+
+    #[test]
+    fn only_a_changed_option_waits() {
+        let now = wanted("a", 5, 720);
+        assert!(!now.waits(&wanted("a", 90, 720)) && !now.waits(&wanted("b", 5, 720)) && !now.waits(&wanted("b", 9, 480)));
+        assert!(now.waits(&wanted("a", 5, 480)) && now.waits(&wanted("a", 6, 480)));
+        assert!(now.waits(&Wanted { engine: None, ..now.clone() }));
+    }
+
+    #[test]
+    fn a_jump_lets_the_sources_picture_through() {
+        let live = wanted("a", 5, 720);
+        assert!(goes_on(Some(&live), &wanted("a", 6, 720), true));
+        assert!(!goes_on(Some(&live), &wanted("a", 6, 720), false));
+        assert!(!goes_on(Some(&live), &wanted("a", 6, 480), true) && !goes_on(Some(&live), &wanted("b", 6, 720), true));
+        assert!(!goes_on(None, &live, true));
     }
 
     #[test]

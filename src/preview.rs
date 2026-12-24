@@ -31,13 +31,17 @@ pub struct Request {
     pub before: bool,
 }
 
+/// The picture before the filters, which is ready first.
+pub struct Before {
+    pub picture: Picture,
+    /// The source's display aspect; None: square pixels.
+    pub dar: Option<(u32, u32)>,
+}
+
 pub struct Shown {
-    pub before: Option<Picture>,
     pub after: Picture,
     /// Left, top, right, bottom taken off by the crop, in pixels of the turned source.
     pub kept: [u32; 4],
-    /// The source's display aspect; None: square pixels.
-    pub dar_before: Option<(u32, u32)>,
     /// To pass back next time.
     pub crop: Option<Option<[u32; 4]>>,
     pub notes: Vec<String>,

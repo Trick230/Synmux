@@ -1,6 +1,7 @@
 # Runs in the filter engine's Python, between the decoder and the encoder: y4m on stdin, the filters asked for as
 # key=value arguments, y4m on stdout, progress on stderr like ffmpeg's -progress. A failure ends with one line
 # that says why. Exit code: 1 the encoder left, 2 a filter failed, 3 the input is bad.
+# With keep=1 it stays, for the preview: keep() says what then goes in and out.
 import os
 import sys
 import threading
@@ -22,11 +23,12 @@ class EncoderLeft(Exception):
 
 
 class Input:
-    def __init__(self, f, start=0):
+    def __init__(self, f, start=0, last=b""):
         import numpy
         import vapoursynth as vs
-        self.np, self.f = numpy, f
-        head = f.readline().decode("ascii", "replace").split()
+        self.np, self.f, self.last = numpy, f, last  # the line that ends the input
+        self.line = f.readline()
+        head = self.line.decode("ascii", "replace").split()
         if not head or head[0] != "YUV4MPEG2":
             raise BadInput("no picture arrived")
         tag = {t[0]: t[1:] for t in head[1:] if t[0] != "X"}
@@ -43,12 +45,15 @@ class Input:
         self.planes = [(self.h, self.w), (self.h // 2, self.w // 2), (self.h // 2, self.w // 2)]
         self.size = sum(a * b for a, b in self.planes) * self.dt.itemsize
         # pictures are numbered as in the whole source: the first one here is number `start`
-        self.have, self.first, self.next, self.end, self.error = {}, start, start, None, None
+        self.begin(start)
         self.lock = threading.Lock()
+
+    def begin(self, start):
+        self.have, self.first, self.next, self.end, self.error = {}, start, start, None, None
 
     def read(self):
         line = self.f.readline()
-        if not line:
+        if line == self.last:
             self.end = self.next
             return
         if not line.startswith(b"FRAME"):
@@ -347,6 +352,107 @@ def report(n, clip, fps, keyed, end=False):
     print(f"\n{own}frame={n}\nfps={fps:.2f}\nout_time_us={us}\nprogress={'end' if end else 'continue'}", file=ERR, flush=True)
 
 
+def send(data):
+    try:
+        OUT.write(data)
+    except OSError as e:  # Windows calls a closed pipe an invalid argument
+        raise EncoderLeft from e
+
+
+def flush():
+    try:
+        OUT.flush()
+    except OSError as e:
+        raise EncoderLeft from e
+
+
+def send_header(src, clip, aspect):
+    chroma = "420p10 XYSCSS=420P10" if src.dt.itemsize == 2 else "420mpeg2 XYSCSS=420MPEG2"
+    send(f"YUV4MPEG2 W{clip.width} H{clip.height} F{clip.fps.numerator}:{clip.fps.denominator} Ip A{aspect} C{chroma}\n".encode())
+
+
+def send_picture(np, f):
+    send(b"FRAME\n")
+    for p in range(3):
+        send(np.ascontiguousarray(np.asarray(f[p])).data)
+
+
+def checked(src, opt, offset=0):
+    """What graph() gives for this input, once the first picture was read and the sizes are the planned ones."""
+    planned = opt("source")  # WxH, what the sizes were worked out from
+    if planned and planned != f"{src.w}x{src.h}":
+        raise RuntimeError(f"the decoder gives {src.w}x{src.h} instead of {planned}")
+    clip = None
+    # the rows with Vulkan: a card that fails at the first picture gives way to the processor
+    if opt("vulkan") and not opt("script") and src.end != src.first:
+        try:
+            clip, aspect, colors = graph(src, opt)
+            ratio = clip.fps / src.num * src.den
+            clip.get_frame(-(-src.first * ratio.numerator // ratio.denominator) + offset)
+        except Exception as e:
+            print(f"Filters: Vulkan failed, using the processor: {' '.join(str(e).split())}", file=ERR, flush=True)
+            clip, opt = None, lambda key, default=None, o=opt: default if key == "vulkan" else o(key, default)
+    if clip is None:
+        clip, aspect, colors = graph(src, opt)
+    want = opt("expect")  # WxH@num:den, what the encoder is told; with a script, par=n:d too
+    got = f"{clip.width}x{clip.height}@{clip.fps.numerator}:{clip.fps.denominator}"
+    if opt("script"):
+        got += f" par={aspect}"
+    if want and want != got and src.end != src.first:  # a header with no picture after it may lie
+        raise RuntimeError(f"the filters give {got} instead of {want}")
+    return clip, aspect, colors
+
+
+def past_end(src, at, ratio):
+    """Whether output picture `at` lies past the input's end; reads on until that is known."""
+    with src.lock:
+        while src.end is None and src.next * ratio.numerator <= at * ratio.denominator:
+            src.read()
+    return src.end is not None and at >= -(-src.end * ratio.numerator // ratio.denominator)
+
+
+def keep(opt):
+    """One output picture per window of source pictures, until stdin ends. A window is `WINDOW base offset`, a y4m
+    stream and `END`; its pictures are numbered from `base` on, and output picture `offset` of it is wanted. The
+    answer is a y4m stream of one picture, or `NONE` past the end. Some filters keep results by picture number:
+    `base` must grow, and be a multiple of 5 for the inverse telecine."""
+    from vapoursynth import core
+    src = None
+    while True:
+        line = IN.readline()
+        if not line:
+            return
+        word, base, offset = line.split()
+        if word != b"WINDOW":
+            raise BadInput("what arrived is not a window")
+        base, offset = int(base), int(offset)
+        if src is None:
+            src = Input(IN, base, b"END\n")
+            src.read()
+            clip, aspect, _ = checked(src, opt, offset)
+            ratio = clip.fps / src.num * src.den
+        else:
+            if IN.readline() != src.line:
+                raise BadInput("the pictures changed their format")
+            core.clear_cache()
+            with src.lock:
+                src.begin(base)
+        at = -(-base * ratio.numerator // ratio.denominator) + offset
+        if past_end(src, at, ratio):
+            send(b"NONE\n")
+        else:
+            with clip.get_frame(at) as f:
+                send_header(src, clip, aspect)
+                send_picture(src.np, f)
+        flush()
+        with src.lock:
+            while src.end is None:
+                src.read()
+        if src.error:
+            raise BadInput(src.error)
+        core.clear_cache()
+
+
 def main():
     global step
     opt = options(sys.argv[1:])
@@ -360,41 +466,16 @@ def main():
         OUT.write(f"{clip.width}x{clip.height}@{clip.fps.numerator}:{clip.fps.denominator} par={aspect}{' assumed' if assumed else ''}\n".encode())
         OUT.flush()
         return
+    if opt("keep"):
+        keep(opt)
+        return
     step = "input"
     src = Input(IN, int(opt("start", 0)))
     src.read()
-    planned = opt("source")  # WxH, what the sizes were worked out from
-    if planned and planned != f"{src.w}x{src.h}":
-        raise RuntimeError(f"the decoder gives {src.w}x{src.h} instead of {planned}")
-    clip = None
-    # the rows with Vulkan: a card that fails at the first picture gives way to the processor
-    if opt("vulkan") and not opt("script") and src.end != src.first:
-        try:
-            clip, aspect, colors = graph(src, opt)
-            ratio = clip.fps / src.num * src.den
-            clip.get_frame(-(-src.first * ratio.numerator // ratio.denominator))
-        except Exception as e:
-            print(f"Filters: Vulkan failed, using the processor: {' '.join(str(e).split())}", file=ERR, flush=True)
-            clip, opt = None, lambda key, default=None, o=opt: default if key == "vulkan" else o(key, default)
-    if clip is None:
-        clip, aspect, colors = graph(src, opt)
-    want = opt("expect")  # WxH@num:den, what the encoder is told; with a script, par=n:d too
-    got = f"{clip.width}x{clip.height}@{clip.fps.numerator}:{clip.fps.denominator}"
-    if opt("script"):
-        got += f" par={aspect}"
-    if want and want != got and src.end != src.first:  # a header with no picture after it may lie
-        raise RuntimeError(f"the filters give {got} instead of {want}")
+    clip, aspect, colors = checked(src, opt)
     step = "filters"
-    np, out = src.np, OUT
-    chroma = "420p10 XYSCSS=420P10" if src.dt.itemsize == 2 else "420mpeg2 XYSCSS=420MPEG2"
-
-    def send(data):
-        try:
-            out.write(data)
-        except OSError as e:  # Windows calls a closed pipe an invalid argument
-            raise EncoderLeft from e
-
-    send(f"YUV4MPEG2 W{clip.width} H{clip.height} F{clip.fps.numerator}:{clip.fps.denominator} Ip A{aspect} C{chroma}\n".encode())
+    np = src.np
+    send_header(src, clip, aspect)
     ratio = clip.fps / src.num * src.den
     n, start, last = 0, time.monotonic(), 0.0
     if src.end == src.first:
@@ -404,11 +485,8 @@ def main():
     rest = clip[first:] if first else clip
     for f in rest.frames(prefetch=int(opt("ahead", 16)), backlog=32, close=True):
         at = first + n
-        # a script may not have asked for the input this far: read on until the end is known or lies past it
-        with src.lock:
-            while src.end is None and src.next * ratio.numerator <= at * ratio.denominator:
-                src.read()
-        if src.end is not None and at >= -(-src.end * ratio.numerator // ratio.denominator):
+        # a script may not have asked for the input this far
+        if past_end(src, at, ratio):
             break
         if n == 0 and colors:
             for key, value in colors.items():
@@ -417,18 +495,13 @@ def main():
                 if got is not None and got != value and (key == "Range" or got != 2):
                     step = "script"
                     raise RuntimeError(f"The script changes the colours ({key.lower()} {value} to {int(got)}); Synmux would label the video wrong")
-        send(b"FRAME\n")
-        for p in range(3):
-            send(np.ascontiguousarray(np.asarray(f[p])).data)
+        send_picture(np, f)
         n += 1
         now = time.monotonic()
         if now - last > 0.5:
             last = now
             report(n, clip, n / max(now - start, 1e-6), keyed)
-    try:
-        out.flush()
-    except OSError as e:
-        raise EncoderLeft from e
+    flush()
     if src.error:
         raise BadInput(src.error)
     report(n, clip, n / max(time.monotonic() - start, 1e-6), keyed, True)

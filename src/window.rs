@@ -13,7 +13,7 @@ use gpui_platform::application;
 use synmux::files;
 use synmux::model::{AudioPick, Job, Kind, Mode, Options, State, Track, VideoCodec};
 use synmux::probe;
-use synmux::run::{self, Control, NO_ENGINE};
+use synmux::run::{self, Control, Kept, NO_ENGINE};
 use synmux::tools::Tools;
 
 use crate::profiles::{self, Profiles};
@@ -131,6 +131,7 @@ struct MainWindow {
     preview: Option<WindowHandle<preview::PreviewWindow>>,
     preview_opening: bool,
     preview_slot: Slot, // the preview's worker
+    kept: Kept, // its filter process
     sig: u64, // what the list looked like when the window last changed because of the worker
     poll: Option<Task<()>>, // dropping it stops the polling
     focus: FocusHandle,
@@ -254,6 +255,7 @@ impl MainWindow {
             preview: None,
             preview_opening: false,
             preview_slot,
+            kept: Kept::default(),
             missing: tools.missing(),
             blocked: !tools.missing_required().is_empty(),
             tools,
@@ -820,9 +822,10 @@ impl MainWindow {
         let control = Control::new();
         let finished = Arc::new(AtomicBool::new(false));
         *self.slot.lock().unwrap() = Some(RunHandle { control: control.clone(), finished: finished.clone() });
-        let (list, tools) = (self.list.clone(), self.tools.clone());
+        let (list, tools, kept) = (self.list.clone(), self.tools.clone(), self.kept.clone());
         std::thread::spawn(move || {
             let _done = Done(finished);
+            kept.end();
             work(&list, &tools, &options, &control);
         });
         self.running = true;
@@ -973,6 +976,7 @@ pub fn run(hidden: bool) {
                         // cancelled first, so both stop at once
                         quit_view.read(cx).filters.cancel();
                         quit_view.read(cx).cancel_reads();
+                        preview::end_kept(&quit_view.read(cx).kept, &preview_slot);
                         shutdown(&quit_slot, Duration::from_secs(3));
                         shutdown(&engine_slot, Duration::from_secs(3));
                         shutdown(&preview_slot, Duration::from_secs(3));

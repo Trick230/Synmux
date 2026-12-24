@@ -16,13 +16,16 @@ use crate::engine::{self, Engine};
 use crate::files;
 use crate::filter;
 use crate::model::{AudioCodec, AudioPick, Color, Container, Content, Crop, Filters, Job, Kind, Media, Mode, Options, RateMode, Rotate, State, Track, VideoCodec, VideoInfo, VideoOptions, Volume};
-use crate::preview::{self, Picture, Request, Shown};
+use crate::preview::{self, Before, Picture, Request, Shown};
 use crate::probe::{self, MkAttachment};
 use crate::quality;
 use crate::scenes;
 use crate::script::{self, Host};
 use crate::tools::{self, Tools};
 use crate::updates::{self, NO_SVT};
+
+mod kept;
+pub use kept::Kept;
 
 /// Why a job (and a Start) with filters cannot run without the engine.
 pub const NO_ENGINE: &str = "The filters need VapourSynth: install it in Settings";
@@ -1973,7 +1976,8 @@ impl<'a> Runner<'a> {
 
     // ----- preview -----
 
-    fn preview(&mut self, req: &Request) -> R<Shown> {
+    /// `Ok(Err(..))`: the picture before the filters failed, and the other one was stopped for that.
+    fn preview(&mut self, req: &Request, kept: &Kept, before: &(dyn Fn(Before) + Sync)) -> R<Result<Shown, String>> {
         let path = a(&req.path);
         let v = &req.video;
         if v.dovi_profile == Some(5) {
@@ -1990,59 +1994,102 @@ impl<'a> Runner<'a> {
         let engine = if req.filters.needs_engine() { Some(self.load_engine(&req.filters)?) } else { None };
         let seen = filter::decoded(v, &req.filters);
         let source = Source { path: &path, index: req.index, info: &seen, ten_bit: req.ten_bit, fps };
-        let mut crop = req.crop;
-        let plan = match &engine {
-            Some(e) => {
-                let mut found = None;
-                if req.filters.crop == Crop::Auto {
-                    if crop.is_none() {
-                        if req.duration > 0.0 {
-                            crop = Some(self.detect_crop(&source, req.duration)?);
-                        } else {
-                            self.notes.push("Automatic crop skipped: the length is unknown".into());
-                        }
+        let planned = |r: &mut Runner| -> R<(Option<filter::Plan>, Option<Option<[u32; 4]>>)> {
+            let mut crop = req.crop;
+            let Some(e) = &engine else { return Ok((None, crop)) };
+            let mut found = None;
+            if req.filters.crop == Crop::Auto {
+                if crop.is_none() {
+                    if req.duration > 0.0 {
+                        crop = Some(r.detect_crop(&source, req.duration)?);
+                    } else {
+                        r.notes.push("Automatic crop skipped: the length is unknown".into());
                     }
-                    found = crop.flatten();
                 }
-                Some(self.plan(e, v, fps, &req.filters, found, req.ten_bit)?)
+                found = crop.flatten();
             }
-            None => None,
+            Ok((Some(r.plan(e, v, fps, &req.filters, found, req.ten_bit)?), crop))
         };
-        // what the pipeline notes about a short window says nothing about the source
-        let notes = self.notes.clone();
+        let ratio_of = |p: &filter::Plan| filter::reduced(p.fps.0 as u64 * fps.1 as u64, p.fps.1 as u64 * fps.0 as u64);
+        // only a script's rate waits for the crop to be found
+        let mut ready = None;
+        let ratio = match &engine {
+            Some(_) if req.filters.script.is_some() => ready.insert(planned(self)?).0.as_ref().map_or((1, 1), ratio_of),
+            Some(e) => filter::plan(v, fps, &req.filters, None, e.gpu, None, &mut Vec::new()).map_or((1, 1), |p| ratio_of(&p)),
+            None => (1, 1),
+        };
         let matrix = preview::matrix(v);
         let turned = filter::turned(v, req.filters.rotate);
         let even = (turned.width & !1, turned.height & !1);
-
-        let ratio = plan.as_ref().map_or((1, 1), |p| filter::reduced(p.fps.0 as u64 * fps.1 as u64, p.fps.1 as u64 * fps.0 as u64));
         let (first, count, offset) = preview::window(req.frame, ratio);
-        let decoded = Source { info: plan.as_ref().map_or(&seen, |p| &p.decoded), ..source };
-        let dec = decoded.sample_args(chunk::seek_to(first, 0.0, rate), count);
-        let mut script = engine.as_ref().zip(plan.as_ref()).map(|(e, p)| Script { engine: e, args: p.args.clone(), rates: (fps, p.fps), start: 0 });
-        if let Some(s) = script.as_mut().filter(|_| req.filters.script.is_some()) {
-            s.args.push(format!("start={first}"));
-            s.start = first;
-        }
-        let size = plan.as_ref().map_or(even, |p| (p.info.width, p.info.height));
-        let after = self.picture(dec, script.as_ref(), (offset, matrix), "after.raw", size, count as f64 / rate)?;
 
-        let before = if req.before {
+        let make_before = |r: &mut Runner| -> R<()> {
+            if !req.before {
+                return Ok(());
+            }
             let info = VideoInfo { bwdif: false, ..turned.clone() };
             let untouched = Source { path: &path, index: req.index, info: &info, ten_bit: req.ten_bit, fps };
             // from the same seek as "after": another one can land on another source picture (late or VFR video)
             let (count, at) = (req.frame - first + 1, req.frame - first);
             let dec = untouched.sample_args(chunk::seek_to(first, 0.0, rate), count);
-            Some(self.picture(dec, None, (at, matrix), "before.raw", even, count as f64 / rate)?)
-        } else {
-            None
+            let picture = r.picture(dec, None, (at, matrix), "before.raw", even, count as f64 / rate)?;
+            before(Before { picture, dar: turned.dar });
+            Ok(())
         };
-        Ok(Shown {
-            before,
-            after,
-            kept: plan.as_ref().map_or([0; 4], |p| p.kept),
-            dar_before: turned.dar,
-            crop,
-            notes,
+        let make_after = |r: &mut Runner| -> R<Shown> {
+            let (plan, crop) = match ready {
+                Some(p) => p,
+                None => planned(r)?,
+            };
+            // what the pipeline notes about a short window says nothing about the source
+            let notes = r.notes.clone();
+            let decoded = Source { info: plan.as_ref().map_or(&seen, |p| &p.decoded), ..source };
+            let dec = decoded.sample_args(chunk::seek_to(first, 0.0, rate), count);
+            let mut script = engine.as_ref().zip(plan.as_ref()).map(|(e, p)| Script { engine: e, args: p.args.clone(), rates: (fps, p.fps), start: 0 });
+            if let Some(s) = script.as_mut().filter(|_| req.filters.script.is_some()) {
+                s.args.push(format!("start={first}"));
+                s.start = first;
+            }
+            let size = plan.as_ref().map_or(even, |p| (p.info.width, p.info.height));
+            let mut after = None;
+            if let Some(s) = script.as_ref().filter(|_| req.filters.script.is_none() && r.host.is_none()) {
+                after = kept.picture(r, &dec, s, (offset, matrix), size)?;
+            }
+            let after = match after {
+                Some(p) => p,
+                None => r.picture(dec, script.as_ref(), (offset, matrix), "after.raw", size, count as f64 / rate)?,
+            };
+            Ok(Shown { after, kept: plan.as_ref().map_or([0; 4], |p| p.kept), crop, notes })
+        };
+
+        // a script as the source is read once at a time
+        if self.host.is_some() {
+            // nor does what it notes here say anything about the source
+            let notes = self.notes.clone();
+            make_before(self)?;
+            self.notes = notes;
+            return make_after(self).map(Ok);
+        }
+        let (tools, job, o, ctl, tmp) = (self.tools.clone(), self.job, self.o, self.ctl, self.tmp.clone());
+        std::thread::scope(|s| {
+            let other = s.spawn(move || {
+                let mut report = |_: String, _: f32, _: f32| {};
+                let mut r = Runner { tools, job, o, ctl, report: &mut report, tmp, notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg };
+                match make_before(&mut r) {
+                    // without it the other one is no use
+                    Err(Fail::Msg(m)) if !ctl.cancelled() => {
+                        ctl.cancel();
+                        Some(m)
+                    }
+                    _ => None,
+                }
+            });
+            let after = make_after(self);
+            match other.join() {
+                Ok(None) => after.map(Ok),
+                Ok(Some(m)) => Ok(Err(m)),
+                Err(_) => Err(Fail::msg("Internal error")),
+            }
         })
     }
 
@@ -2053,18 +2100,22 @@ impl<'a> Runner<'a> {
         script: Option<&Script>,
         (offset, matrix): (u64, u8),
         out: &str,
-        (width, height): (u32, u32),
+        size: (u32, u32),
         dur: f64,
     ) -> R<Picture> {
         let ff = self.tools.ffmpeg.clone();
-        let none = || Fail::msg(preview::NO_PICTURE);
         if let Err(e) = self.pipeline((&ff, dec), script, (&ff, preview::bgra_args(offset, matrix, out)), out, dur) {
             return Err(match e {
                 // the position lies past the last picture: nothing was selected
-                Fail::Msg(m) if m.ends_with(" wrote nothing") || m.ends_with("no picture arrived") => none(),
+                Fail::Msg(m) if m.ends_with(" wrote nothing") || m.ends_with("no picture arrived") => Fail::msg(preview::NO_PICTURE),
                 e => e,
             });
         }
+        self.written(out, size)
+    }
+
+    fn written(&self, out: &str, (width, height): (u32, u32)) -> R<Picture> {
+        let none = || Fail::msg(preview::NO_PICTURE);
         let bgra = std::fs::read(self.tmp.join(out)).map_err(|_| none())?;
         if bgra.len() as u64 != width as u64 * height as u64 * 4 {
             return Err(none());
@@ -2957,18 +3008,20 @@ fn lists_codec(listed: &str, codec: VideoCodec) -> bool {
     listed.lines().any(|l| l.trim() == name)
 }
 
-/// One picture of a source before and after the filters, on the calling thread. Writes nothing next to the source.
-pub fn preview(tools: &Tools, req: &Request, ctl: &Control) -> Result<Shown, preview::Error> {
-    let res = preview_inner(tools, req, ctl);
+/// One picture of a source before and after the filters, on the calling thread; the first one goes to `before` as
+/// soon as it is there. Writes nothing next to the source. `ctl` serves one call: a failure may use it to stop the rest.
+pub fn preview(tools: &Tools, req: &Request, kept: &Kept, before: &(dyn Fn(Before) + Sync), ctl: &Control) -> Result<Shown, preview::Error> {
+    let res = preview_inner(tools, req, kept, before, ctl);
     match res {
+        Ok(Err(m)) => Err(preview::Error::Failed(m)),
         _ if ctl.cancelled() => Err(preview::Error::Cancelled),
-        Ok(shown) => Ok(shown),
+        Ok(Ok(shown)) => Ok(shown),
         Err(Fail::Cancelled) => Err(preview::Error::Cancelled),
         Err(Fail::Msg(m)) => Err(preview::Error::Failed(m)),
     }
 }
 
-fn preview_inner(tools: &Tools, req: &Request, ctl: &Control) -> R<Shown> {
+fn preview_inner(tools: &Tools, req: &Request, kept: &Kept, before: &(dyn Fn(Before) + Sync), ctl: &Control) -> R<Result<Shown, String>> {
     if !req.path.is_file() {
         return Err(Fail::msg("Source file not found"));
     }
@@ -2994,7 +3047,7 @@ fn preview_inner(tools: &Tools, req: &Request, ctl: &Control) -> R<Shown> {
     let o = Options::default();
     let mut report = |_: String, _: f32, _: f32| {};
     let mut r = Runner { tools, job: &job, o: &o, ctl, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg };
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.preview(req)));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.preview(req, kept, before)));
     remove_tmp(&tmp);
     res.unwrap_or_else(|_| Err(Fail::msg("Internal error")))
 }

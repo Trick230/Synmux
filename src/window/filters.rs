@@ -321,8 +321,13 @@ impl MainWindow {
         if !cfg!(windows) || self.running || self.filters.live.is_some() {
             return;
         }
-        if !matches!(op, Op::Check | Op::Tools(Kind::Check)) {
+        let clicked = !matches!(op, Op::Check | Op::Tools(Kind::Check));
+        if clicked {
             self.message.clear(); // the footer has the progress to show
+            // the preview is paused meanwhile: its worker must not start the filters again
+            if let Some(r) = self.preview_slot.lock().unwrap().as_ref() {
+                r.control.cancel();
+            }
         }
         let control = Control::new();
         let finished = Arc::new(AtomicBool::new(false));
@@ -330,9 +335,12 @@ impl MainWindow {
         *self.filters.slot.lock().unwrap() = Some(handle.clone());
         let progress = Arc::new(Mutex::new(("Starting".to_string(), 0)));
         let end = End::default();
-        let (tools, at, result) = (self.tools.clone(), progress.clone(), end.clone());
+        let (tools, kept, at, result) = (self.tools.clone(), self.kept.clone(), progress.clone(), end.clone());
         std::thread::spawn(move || {
             let _done = Done(finished);
+            if clicked {
+                kept.end();
+            }
             let kind = if op == Op::Check { engine::Kind::Check } else { engine::Kind::Install };
             let mut report = |stage, f: f32| *at.lock().unwrap() = (stage, (f * 100.) as u32);
             let r = match op {

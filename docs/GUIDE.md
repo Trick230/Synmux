@@ -444,8 +444,10 @@ while a job runs. Without a selected video that is re-encoded, the window says s
 profile 5 is refused, as in a conversion.
 
 The window follows the options of the main window: after a change, the picture is made again 0.25 s
-after the last change. One picture typically takes about 0.4 to 1.4 s at 1080p on an RTX 4060
-(synthetic clips). This is not real-time playback.
+after the last change. A move to another position starts at once, and the source's picture shows
+first. The filter engine stays loaded between pictures, so the first one after a filter change takes
+longer. On an RTX 4060 with a 1080p HEVC source, a move takes about 0.3 s with DFTTest and 0.6 s with
+QTGMC. A script of your own is started again for each picture. This is not real-time playback.
 
 - **Views:** Split (a draggable divider, before on the left), Before or After.
 - **Crop:** shows the source with the four edges of the crop and what goes in the dark. The arrow keys
@@ -459,12 +461,13 @@ after the last change. One picture typically takes about 0.4 to 1.4 s at 1080p o
   focused button.
 - **Reload** (with a script of your own): reads the script again after an edit.
 - **While converting:** the window says "Paused while converting". **Start** cancels a preview in
-  progress.
+  progress and unloads its filter engine. An update started in Settings does the same ("Paused while
+  updating").
 - **Scope:** it shows the effect of the filters only, not the encoder's loss. Grain is
   random, so its exact pattern differs from the conversion. BM3D can differ by about 1
   level in 1023. With inverse telecine, the after picture is the one nearest in time.
-- **Files:** temporary files go to the system temp folder and are always removed; nothing is written
-  next to the source.
+- **Files:** temporary files go to the system temp folder and are removed, at the latest when the
+  window closes; nothing is written next to the source.
 
 ## Filter engine
 
