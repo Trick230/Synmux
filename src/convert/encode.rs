@@ -606,6 +606,127 @@ fn nv_matrix(n: u8) -> Option<&'static str> {
     })
 }
 
+// ---------- the encoder's name and settings, as track tags ----------
+
+/// x264 and x265 write their own into the video.
+pub fn tagged(codec: VideoCodec) -> bool {
+    codec == VideoCodec::SvtAv1 || codec.hardware()
+}
+
+/// Whether an argument names an option: a negative number and a lone "-" are values.
+fn is_option(a: &str) -> bool {
+    a.strip_prefix('-').is_some_and(|r| r.starts_with(|c: char| c != '.' && !c.is_ascii_digit()))
+}
+
+/// Whether a text is, or holds, a path or a file name. 24000/1001 and 2.5M are numbers.
+fn names_a_file(v: &str) -> bool {
+    let number = |s: &str| s.strip_suffix(|c: char| c.is_ascii_alphabetic()).unwrap_or(s).parse::<f64>().is_ok();
+    v.contains('\\')
+        || v.split(|c: char| "=,:;'\"()[]|".contains(c)).any(|p| {
+            let extension = p.rsplit_once('.').is_some_and(|(_, e)| e.contains(char::is_alphabetic));
+            (p.contains('/') && !p.split('/').all(number)) || (extension && !number(p))
+        })
+}
+
+/// The options that shape the picture, each with its value.
+fn settings(codec: VideoCodec, program: Program, args: &[OsString]) -> Vec<String> {
+    let ffmpeg = codec.ffmpeg_hw() && program == Program::Ffmpeg;
+    // ffmpeg's output is the last argument
+    let args = if ffmpeg { &args[..args.len().saturating_sub(1)] } else { args };
+    let mut args = args.iter().map(|a| a.to_string_lossy()).peekable();
+    let mut out = Vec::new();
+    while let Some(a) = args.next() {
+        if !is_option(&a) {
+            continue;
+        }
+        let (name, value) = match a.split_once('=') {
+            Some((n, v)) => (n.to_string(), Some(v.to_string())),
+            None => {
+                let alone = matches!(&*a, "--y4m" | "-hide_banner" | "-nostdin" | "-y");
+                (a.to_string(), args.next_if(|v| !alone && !is_option(v)).map(|v| v.into_owned()))
+            }
+        };
+        let name = name.trim_start_matches('-');
+        let dropped = matches!(name, "i" | "input" | "y4m" | "f" | "map" | "o" | "output" | "progress" | "log-level" | "log" | "loglevel" | "hide_banner" | "nostdin" | "y")
+            || (codec == VideoCodec::SvtAv1 && matches!(name, "b" | "lp"));
+        // metadata is free text
+        if dropped || name.contains("metadata") || names_a_file(name) || value.as_deref().is_some_and(names_a_file) {
+            continue;
+        }
+        out.push(match value {
+            Some(v) => format!("{name}={v}"),
+            None => name.to_string(),
+        });
+    }
+    out
+}
+
+/// `name=value / name=value` of the encoder's command line, without anything about files or how it was run.
+pub fn settings_text(codec: VideoCodec, program: Program, args: &[OsString]) -> String {
+    settings(codec, program, args).join(" / ")
+}
+
+/// The same for a track encoded in pieces: what every piece was given.
+pub fn common_settings(codec: VideoCodec, program: Program, pieces: &[Vec<OsString>]) -> String {
+    let mut all = pieces.iter().map(|p| settings(codec, program, p));
+    let mut common = all.next().unwrap_or_default();
+    for other in all {
+        common.retain(|o| other.contains(o));
+    }
+    common.join(" / ")
+}
+
+/// The encoder's name and version, from what it says about itself (`banner`). What cannot be read is left out.
+pub fn encoder_text(codec: VideoCodec, program: Program, banner: &str, ten_bit: bool) -> String {
+    let depth = if ten_bit { "10bit" } else { "8bit" };
+    let line = |start: &str| banner.lines().map(str::trim).find(|l| l.starts_with(start));
+    if codec == VideoCodec::SvtAv1 {
+        // SVT-AV1 [5fish] v2.3.261212 (release)
+        let words: Vec<&str> = line("SVT-AV1 ").map_or(Vec::new(), |l| l.split_whitespace().collect());
+        let Some(at) = words.iter().position(|w| w.strip_prefix('v').is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))) else {
+            return "SVT-AV1".into();
+        };
+        // Svt[info]: SVT [build]  : Clang 22.1.8 / 261213
+        let built = banner.lines().find_map(|l| l.split_once("SVT [build]")?.1.split_once(':')?.1.split('/').next().map(str::trim));
+        let built = built.filter(|b| !b.is_empty()).map_or(String::new(), |b| format!("[{b}]"));
+        return format!("{}:[Windows]{built}[64 bit] {depth}", words[..=at].join(" "));
+    }
+    if codec.ffmpeg_hw() && program == Program::Ffmpeg {
+        let name = codec.ffmpeg_name().unwrap_or_default();
+        return match line("ffmpeg version ").and_then(|l| l.split_whitespace().nth(2)) {
+            Some(v) => format!("{name}, FFmpeg {v}:[Windows][64 bit] {depth}"),
+            None => name.into(),
+        };
+    }
+    // NVEncC (x64) 9.44 (r4350) by rigaya, Dec 13 2026 05:07:48 (VC 1944/Win)
+    let name = match codec {
+        VideoCodec::AmfAv1 | VideoCodec::AmfHevc | VideoCodec::AmfH264 => "VCEEncC",
+        VideoCodec::QsvAv1 | VideoCodec::QsvHevc | VideoCodec::QsvH264 => "QSVEncC",
+        _ => "NVEncC",
+    };
+    let Some(l) = line(name) else { return name.into() };
+    let words: Vec<&str> = l.split_whitespace().collect();
+    let Some(at) = words.iter().position(|w| w.starts_with(|c: char| c.is_ascii_digit())) else { return name.into() };
+    let revision = words.get(at + 1).filter(|w| w.starts_with("(r")).map_or(String::new(), |w| format!(" {w}"));
+    let built = l.rsplit_once('(').and_then(|(_, b)| b.strip_suffix("/Win)")).map_or(String::new(), |b| format!("[{b}]"));
+    let bits = match words.get(1) {
+        Some(&"(x64)") => "[64 bit]",
+        Some(&"(x86)") => "[32 bit]",
+        _ => "",
+    };
+    format!("{name} {}{revision}:[Windows]{built}{bits} {depth}", words[at])
+}
+
+/// mkvmerge's XML for the two tags of a track; MediaInfo shows them as "Writing library" and "Encoding settings".
+pub fn tags_xml(encoder: &str, settings: &str) -> String {
+    let text = |s: &str| {
+        let s: String = s.chars().filter(|c| !c.is_control() && !matches!(c, '\u{fffe}' | '\u{ffff}')).collect();
+        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    };
+    let simple = |n: &str, v: &str| format!("<Simple><Name>{n}</Name><String>{}</String></Simple>\n", text(v));
+    format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Tags>\n<Tag>\n{}{}</Tag>\n</Tags>\n", simple("ENCODER", encoder), simple("ENCODER_SETTINGS", settings))
+}
+
 // ---------- audio ----------
 
 /// ffmpeg's standard layout for a channel count; None above 8.
@@ -818,6 +939,8 @@ pub struct MuxTrack {
     pub default: bool,
     pub forced: bool,
     pub video: Option<EncodedVideo>,
+    /// The XML file with the track's tags.
+    pub tags: Option<String>,
     /// Shift in ms (copied tracks of a source whose container starts late).
     pub sync_ms: Option<i64>,
 }
@@ -878,6 +1001,9 @@ pub fn mux_args(out: &str, inputs: &[MuxInput], order: &[(usize, u32)], timestam
             kv("--forced-display-flag", yn(t.forced).into());
             if let Some(ms) = t.sync_ms.filter(|m| *m != 0) {
                 kv("--sync", ms.to_string());
+            }
+            if let Some(f) = &t.tags {
+                kv("--tags", f.clone());
             }
             if let Some(v) = &t.video {
                 kv("--default-duration", format!("{}/{}p", v.fps.0, v.fps.1));
@@ -1417,7 +1543,7 @@ mod tests {
     }
 
     fn track(kind: Kind, tid: u32) -> MuxTrack {
-        MuxTrack { kind, tid, lang: "eng".into(), title: "T".into(), default: true, forced: false, video: None, sync_ms: None }
+        MuxTrack { kind, tid, lang: "eng".into(), title: "T".into(), default: true, forced: false, video: None, tags: None, sync_ms: None }
     }
 
     #[test]
@@ -1446,6 +1572,97 @@ mod tests {
         assert!(s.contains("--sync 1:-500"));
         assert!(s.contains("--chapter-sync -500 --no-attachments =D:\\a & b\\s.mkv --track-order 0:0,1:1,1:2"));
         assert!(!s.contains("--sync 2:"));
+        assert!(!s.contains("--tags"));
+        let mut tagged = track(Kind::Video, 0);
+        tagged.tags = Some("enctags0.xml".into());
+        let inputs = [MuxInput { file: "v.ivf".into(), primary: false, chapters: false, attachments: false, chapter_sync_ms: None, tracks: vec![tagged] }];
+        assert!(mux_args("o.mkv", &inputs, &[(0, 0)], None).join(" ").contains("--tags 0:enctags0.xml --no-chapters --no-attachments =v.ivf"));
+    }
+
+    fn settings_of(codec: VC, program: Program, extra: &str) -> String {
+        let mut o = Options { video: codec, ..Default::default() };
+        let vo = o.vo_mut();
+        vo.extra = extra.into();
+        let args = encoder_args(codec, program, vo, Content::Film, &hdr(), FPS, &[], "v0.out");
+        settings_text(codec, program, &args)
+    }
+
+    #[test]
+    fn settings_for_each_encoder_name_no_file() {
+        for (codec, program, has) in [
+            (VC::SvtAv1, Program::Ffmpeg, "crf="),
+            (VC::NvencAv1, Program::Ffmpeg, "codec=av1 / qvbr="),
+            (VC::AmfHevc, Program::Ffmpeg, "c:v=hevc_amf / usage=transcoding"),
+            (VC::QsvAv1, Program::Ffmpeg, "c:v=av1_qsv / preset="),
+            (VC::AmfAv1, Program::Rigaya, "codec=av1"),
+            (VC::QsvHevc, Program::Rigaya, "codec=hevc"),
+        ] {
+            let s = settings_of(codec, program, "");
+            assert!(s.contains(has), "{s}");
+            for no in ["stdin", "v0.out", "yuv4mpegpipe", "y4m", "progress", "log", "banner", "nostdin", "map=", "i=", " - ", "\\"] {
+                assert!(!s.split(" / ").any(|o| o == no || o.starts_with(&format!("{no}="))) && !s.contains("v0.out"), "{no}: {s}");
+            }
+        }
+    }
+
+    #[test]
+    fn settings_keep_values_and_drop_paths() {
+        let extra = r#"--film-grain 8 --sharpness=-2 --qp-scale -3 --fgs-table "C:\Users\me\g.tbl" --rpu=D:/x/r.bin --stats /tmp/s --qpfile frames.txt --flag --lp 4 --rate 24000/1001 --tune 0 --tune 1"#;
+        let s = settings_of(VC::SvtAv1, Program::Ffmpeg, extra);
+        assert!(s.ends_with("film-grain=8 / sharpness=-2 / qp-scale=-3 / flag / rate=24000/1001 / tune=0 / tune=1"), "{s}");
+        // -b is NVEncC's B-frames, SVT-AV1's output
+        assert!(settings_of(VC::NvencAv1, Program::Ffmpeg, "-b 4").ends_with("/ b=4"));
+        let s = settings_of(VC::AmfAv1, Program::Ffmpeg, "-b:v 5M -vf movie=/a/b -x y/z=C:/q");
+        assert!(s.ends_with("/ b:v=5M"), "{s}");
+        let kept = "-b:v 2.5M -level 5.1 -profile high@5.1 -vf scale=-2:-2,setparams=range=tv";
+        let s = settings_of(VC::AmfAv1, Program::Ffmpeg, kept);
+        assert!(s.ends_with("/ b:v=2.5M / level=5.1 / profile=high@5.1 / vf=scale=-2:-2,setparams=range=tv"), "{s}");
+        for leak in [
+            r#"--vpp-subburn "filename=John Smith.srt,charcode=utf-8""#,
+            "--vpp-subburn filename=John.srt,scale=1.5",
+            r#"-vf "subtitles='John Smith.srt'""#,
+            "--vpp-libplacebo-shader shader=John.glsl,x=1",
+            r#"--fgs-table "subs/John Smith/grain""#,
+            r#"-metadata:s:v title="John Smith""#,
+            r#"--video-metadata "artist=John Smith""#,
+        ] {
+            let s = settings_of(VC::NvencAv1, Program::Ffmpeg, leak);
+            assert!(!s.contains("John") && !s.contains("Smith"), "{leak}: {s}");
+        }
+    }
+
+    #[test]
+    fn settings_of_pieces_keep_what_is_the_same() {
+        let piece = |a: &str| split_args(a).iter().map(|s| os(s)).collect::<Vec<_>>();
+        let pieces = [piece("--crf 30 --zone 1 --preset 4 -b c0.ivf"), piece("--crf 30 --zone 2 --preset 4 -b c1.ivf")];
+        assert_eq!(common_settings(VC::SvtAv1, Program::Ffmpeg, &pieces), "crf=30 / preset=4");
+    }
+
+    #[test]
+    fn encoder_name_and_version() {
+        let text = |c, p, b: &str| encoder_text(c, p, b, true);
+        let nv = "NVEncC (x64) 9.44 (r4350) by rigaya, Dec 13 2026 05:07:48 (VC 1944/Win)\n  [NVENC API v13.1, CUDA 11.8]";
+        assert_eq!(text(VC::NvencHevc, Program::Ffmpeg, nv), "NVEncC 9.44 (r4350):[Windows][VC 1944][64 bit] 10bit");
+        let vce = nv.replace("NVEncC", "VCEEncC");
+        assert_eq!(text(VC::AmfAv1, Program::Rigaya, &vce), "VCEEncC 9.44 (r4350):[Windows][VC 1944][64 bit] 10bit");
+        let svt = "SVT-AV1 [5fish] v2.3.261212 (release)\n";
+        assert_eq!(text(VC::SvtAv1, Program::Ffmpeg, svt), "SVT-AV1 [5fish] v2.3.261212:[Windows][64 bit] 10bit");
+        let built = format!("{svt}Svt[info]: SVT [build]  : Clang 22.1.8 / 261213");
+        assert_eq!(text(VC::SvtAv1, Program::Ffmpeg, &built), "SVT-AV1 [5fish] v2.3.261212:[Windows][Clang 22.1.8][64 bit] 10bit");
+        let ff = "ffmpeg version N-1-gabc Copyright (c) 2000-2026 the FFmpeg developers";
+        assert_eq!(encoder_text(VC::QsvH264, Program::Ffmpeg, ff, false), "h264_qsv, FFmpeg N-1-gabc:[Windows][64 bit] 8bit");
+        for (c, p, name) in [(VC::SvtAv1, Program::Ffmpeg, "SVT-AV1"), (VC::NvencAv1, Program::Ffmpeg, "NVEncC"), (VC::QsvAv1, Program::Rigaya, "QSVEncC"), (VC::AmfH264, Program::Ffmpeg, "h264_amf")] {
+            assert_eq!(text(c, p, "something else"), name);
+        }
+    }
+
+    #[test]
+    fn tags_are_escaped_and_only_for_encoders_that_write_nothing() {
+        let x = tags_xml("a<b>", "p=1&2 / q=\u{1}\n3");
+        assert!(x.contains("<Name>ENCODER</Name><String>a&lt;b&gt;</String>"), "{x}");
+        assert!(x.contains("<Name>ENCODER_SETTINGS</Name><String>p=1&amp;2 / q=3</String>"), "{x}");
+        assert!(!tagged(VC::X264) && !tagged(VC::X265) && !tagged(VC::Copy));
+        assert!(tagged(VC::SvtAv1) && tagged(VC::NvencH264) && tagged(VC::AmfAv1) && tagged(VC::QsvHevc));
     }
 
     #[test]

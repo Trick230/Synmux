@@ -375,6 +375,40 @@ fn nvenc_h264() {
     encode_case("nvenc_h264", VideoCodec::NvencH264, "NVEncC", false);
 }
 
+/// A real conversion whose two tags are read back with mkvextract.
+fn tags_case(name: &str, v: VideoCodec, need: &str, start: &str, has: &str) {
+    let Some(c) = ctx(name, &[need]) else { return };
+    if v.nvenc() && !gpu(&c.t) {
+        eprintln!("SKIP {name}: no NVIDIA GPU");
+        return;
+    }
+    let src = make(&c, "src.mkv", &Spec::default());
+    let out_dir = c.dir.join("out");
+    let (out, note) = done(run(&c, &job(&c, &src), &opts(v, true, AudioCodec::Copy, Container::Mkv, &out_dir), &[]));
+    assert_eq!(note, "", "unexpected note");
+    let xml = c.dir.join("tags.xml");
+    assert!(Command::new(&c.t.mkvextract).arg(&out).arg("tags").arg(&xml).output().unwrap().status.success());
+    let xml = std::fs::read_to_string(xml).unwrap();
+    assert_eq!(xml.matches("<Name>ENCODER_SETTINGS</Name>").count(), 1, "{xml}");
+    let tag = xml.split("</Tag>").find(|t| t.contains("<Name>ENCODER_SETTINGS</Name>")).unwrap();
+    let value = |n: &str| tag.split_once(&format!("<Name>{n}</Name>")).and_then(|(_, r)| r.split_once("<String>")?.1.split_once("</String>")).map(|(v, _)| v.to_string()).unwrap_or_else(|| panic!("no {n}: {tag}"));
+    let (encoder, settings) = (value("ENCODER"), value("ENCODER_SETTINGS"));
+    eprintln!("ENCODER: {encoder}\nENCODER_SETTINGS: {settings}");
+    assert!(encoder.starts_with(start) && encoder.contains(":[Windows][") && encoder.ends_with("[64 bit] 10bit"), "{encoder}");
+    assert!(settings.contains(has) && !settings.contains('\\') && !settings.contains(".ivf"), "{settings}");
+    no_temp(&out_dir);
+}
+
+#[test]
+fn tags_of_svt() {
+    tags_case("tags_svt", VideoCodec::SvtAv1, "SvtAv1", "SVT-AV1 ", "crf=40 / preset=12 / input-depth=10");
+}
+
+#[test]
+fn tags_of_nvenc() {
+    tags_case("tags_nvenc", VideoCodec::NvencAv1, "NVEncC", "NVEncC ", "codec=av1 / qvbr=36 / preset=");
+}
+
 #[test]
 fn mp4_of_nvenc_hevc_and_h264() {
     let Some(c) = ctx("mp4_nvenc_hevc_h264", &["NVEncC"]) else { return };

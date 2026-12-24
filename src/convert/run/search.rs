@@ -250,6 +250,7 @@ impl<'a> Runner<'a> {
                         return Err(Stop::Pictures(x.dec.error_line()));
                     }
                     accept(x.k, Part::File).map_err(Stop::Pictures)?;
+                    self.keep_build(&x.enc);
                     sent[x.k] = frames;
                     finished += jobs[x.k].frames;
                     now += jobs[x.k].frames;
@@ -394,6 +395,7 @@ impl<'a> Runner<'a> {
             let _ = std::fs::remove_file(tmp.join(out));
         }
         self.check()?;
+        self.seen.args = jobs.into_iter().map(|j| j.enc).collect();
         Ok(done)
     }
 
