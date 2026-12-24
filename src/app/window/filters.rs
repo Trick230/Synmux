@@ -35,6 +35,8 @@ pub struct Installed {
     pub version: String,
     pub gpu: bool,
     pub vulkan: bool,
+    /// The plugin that runs AI models is there.
+    pub ort: bool,
     pub status: Status,
     /// When the last check was; 0: never.
     pub asked: u64,
@@ -43,7 +45,7 @@ pub struct Installed {
 fn installed(tools: &Tools) -> Option<Installed> {
     Engine::find(tools).map(|e| {
         let (status, asked) = engine::status(tools);
-        Installed { version: e.version, gpu: e.gpu, vulkan: !e.vulkan.is_empty(), status, asked }
+        Installed { version: e.version, gpu: e.gpu, vulkan: !e.vulkan.is_empty(), ort: e.ort, status, asked }
     })
 }
 
@@ -79,6 +81,8 @@ pub struct Filters {
     pub script_error: Option<String>,
     /// The chosen script's file was not there when last looked for.
     pub script_gone: bool,
+    /// The same for the AI model's file.
+    pub model_gone: bool,
 }
 
 impl Filters {
@@ -96,6 +100,7 @@ impl Filters {
             script_saving: false,
             script_error: None,
             script_gone: false,
+            model_gone: false,
         }
     }
 
@@ -282,6 +287,38 @@ impl MainWindow {
         if self.message.starts_with("The script is gone") {
             self.message.clear();
         }
+    }
+
+    /// Looks whether the chosen AI model is still there, like `check_script`.
+    pub(super) fn check_model_file(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.options.filters.model.clone() else { return };
+        cx.spawn(async move |this, cx| {
+            let at = path.clone();
+            let gone = cx.background_executor().spawn(async move { !at.is_file() }).await;
+            this.update(cx, |t, cx| {
+                if t.options.filters.model.as_ref() == Some(&path) {
+                    t.filters.model_gone = gone;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn forget_model_gone(&mut self) {
+        self.filters.model_gone = false;
+        if self.message.starts_with("The model is gone") {
+            self.message.clear();
+        }
+    }
+
+    /// What the model dialog answered.
+    pub(super) fn picked_model(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.forget_model_gone();
+        self.options.filters.model = Some(path);
+        self.check_model_file(cx);
+        cx.notify();
     }
 
     /// What a script dialog answered.

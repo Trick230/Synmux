@@ -117,14 +117,65 @@ pub(super) fn remove_tmp(p: &Path) {
     }
 }
 
+/// The last model check, and the file and engine it was for.
+static CHECKED: Mutex<Option<((PathBuf, PathBuf), filter::Model)>> = Mutex::new(None);
+
+/// What tells a model file from another one under the same name: its length and time. An error when it is not there.
+pub fn model_stamp(path: &Path) -> Result<String, String> {
+    let gone = || format!("The model is gone: {}", path.file_name().unwrap_or_default().to_string_lossy());
+    let file = std::fs::metadata(path).ok().filter(|m| m.is_file()).ok_or_else(gone)?;
+    let time = file.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).ok_or_else(gone)?;
+    Ok(format!("{}:{}", file.len(), time.as_nanos()))
+}
+
+/// Tries the model in filter.py, which must be in `tmp`; the answer is kept until the file or the engine changes.
+pub(super) fn check_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path) -> R<filter::Model> {
+    if !e.ort {
+        return Err(Fail::msg(NO_ORT));
+    }
+    let stamp = model_stamp(path)?;
+    let key = (path.to_path_buf(), e.dir.clone());
+    if let Some((_, m)) = lock(&CHECKED).as_ref().filter(|c| c.0 == key && c.1.stamp == stamp) {
+        return Ok(m.clone());
+    }
+    let mut cmd = engine::engine_command(&e.dir, &e.python);
+    cmd.arg(tmp.join(SCRIPT)).arg(format!("check={}", path.display()));
+    let (code, out, said) = run_task(ctl, cmd, &tmp.join("check.txt"), PROBE_LIMIT).map_err(|e| match e {
+        // run_task speaks of a script
+        Fail::Msg(m) if m.contains("took longer than") => Fail::msg(format!("The model took longer than {} s to load", PROBE_LIMIT.as_secs())),
+        e => e,
+    })?;
+    match (code, filter::parse_model(&out, &stamp), said) {
+        (Some(0), Some(m), _) => {
+            *lock(&CHECKED) = Some((key, m.clone()));
+            Ok(m)
+        }
+        (Some(2), _, Some(line)) => Err(Fail::Msg(line)),
+        _ => Err(Fail::msg(format!("Filters: crashed with exit code {}", code.unwrap_or(-1)))),
+    }
+}
+
 impl<'a> Runner<'a> {
     /// What the filters make of a track. With a script, filter.py is asked first, without any picture.
     pub(super) fn plan(&mut self, e: &Engine, v: &VideoInfo, fps: (u32, u32), f: &Filters, crop: Option<[u32; 4]>, ten_bit: bool) -> R<filter::Plan> {
-        let Some(path) = &f.script else { return Ok(filter::plan(v, fps, f, crop, e.gpu, None, &mut self.notes)?) };
-        let mut args = filter::plan(v, fps, f, crop, e.gpu, None, &mut Vec::new())?.args;
+        let Some(path) = &f.script else {
+            let model = match &f.model {
+                Some(path) => {
+                    self.check()?;
+                    self.begin_hold("Analysing");
+                    Some(check_model(e, &self.tmp, self.ctl, path)?)
+                }
+                None => None,
+            };
+            if model.is_some() && matches!(v.color.transfer, Some(16) | Some(18)) {
+                self.notes.push("HDR source: most AI models are made for SDR video".into());
+            }
+            return Ok(filter::plan(v, fps, f, crop, e.gpu, model.as_ref(), None, &mut self.notes)?);
+        };
+        let mut args = filter::plan(v, fps, f, crop, e.gpu, None, None, &mut Vec::new())?.args;
         args.push(format!("probe={}x{}@{}:{}:{}", v.width & !1, v.height & !1, fps.0, fps.1, if ten_bit { 10 } else { 8 }));
         let answer = self.probe(e, f.script_text.clone().unwrap_or_default(), path, args)?;
-        let mut plan = filter::plan(v, fps, f, crop, e.gpu, Some(&answer), &mut self.notes)?;
+        let mut plan = filter::plan(v, fps, f, crop, e.gpu, None, Some(&answer), &mut self.notes)?;
         plan.args.push(format!("script={}", self.tmp.join(OWN_SCRIPT).display()));
         plan.args.push(format!("script_name={}", path.display()));
         Ok(plan)

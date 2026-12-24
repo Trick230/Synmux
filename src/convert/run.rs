@@ -32,8 +32,8 @@ mod search;
 
 pub(crate) use cards::encoder_trial;
 pub use cards::{encoder_works, hardware_encoders, nvenc_encoders};
-pub use files::{move_noreplace, place, read_script};
-use files::{make_tmp, remove_tmp, script_gone, OWN_SCRIPT, PROBE_LIMIT, SCRIPT};
+pub use files::{model_stamp, move_noreplace, place, read_script};
+use files::{check_model, make_tmp, remove_tmp, script_gone, OWN_SCRIPT, PROBE_LIMIT, SCRIPT};
 use process::{capture_within, lock, make_pipe, reader, run_task, winjob, Flavor, Proc, Prog, BAD_CPU, NO_AMF, NO_QSV, R};
 pub use kept::Kept;
 pub use preview::preview;
@@ -44,6 +44,9 @@ use search::{converted, DAMAGED, WHOLE};
 
 /// Why a job (and a Start) with filters cannot run without the engine.
 pub const NO_ENGINE: &str = "The filters need VapourSynth: install it in Settings";
+/// Why an AI model cannot run: the engine was installed without its plugin.
+pub const NO_ORT: &str = "Update the filter engine in Settings";
+const TOO_BIG: &str = "The enlarged picture is too big for this encoder. Add Resize or choose another encoder.";
 const DOVI_5: &str = "Dolby Vision profile 5 cannot be re-encoded without wrong colours";
 const FPS_ASSUMED: &str = "Frame rate unknown, 25 fps assumed";
 
@@ -54,8 +57,12 @@ pub fn write_script(tools: &Tools, filters: &Filters, path: &Path) -> Result<(),
     let res = (|| {
         let engine = Engine::find(&tools).ok_or_else(|| Fail::msg(NO_ENGINE))?;
         std::fs::write(tmp.join(SCRIPT), include_str!("../filters/filter.py")).map_err(|e| Fail::msg(format!("Cannot write the filter script: {e}")))?;
+        let model = match filters.model.as_ref().filter(|_| filters.script.is_none()) {
+            Some(path) => Some(check_model(&engine, &tmp, &Control::new(), path)?),
+            None => None,
+        };
         let mut cmd = engine::engine_command(&engine.dir, &engine.python);
-        cmd.arg(tmp.join(SCRIPT)).args(filter::row_args(filters)).arg(format!("write={}", a(path).display()));
+        cmd.arg(tmp.join(SCRIPT)).args(filter::row_args(filters, model.as_ref())).arg(format!("write={}", a(path).display()));
         match run_task(&Control::new(), cmd, &tmp.join("answer.txt"), PROBE_LIMIT)? {
             (Some(0), ..) => Ok(()),
             (code, _, said) => Err(Fail::Msg(said.unwrap_or_else(|| format!("Filters: exit code {}", code.unwrap_or(-1))))),
@@ -601,6 +608,8 @@ impl<'a> Runner<'a> {
         if let Some(path) = &f.script {
             let text = f.script_text.as_deref().ok_or_else(|| Fail::msg(script_gone(path)))?;
             std::fs::write(self.tmp.join(OWN_SCRIPT), text).map_err(|e| Fail::msg(format!("Cannot write the filter script: {e}")))?;
+        } else if f.model.is_some() && !engine.ort {
+            return Err(Fail::msg(NO_ORT));
         }
         Ok(engine)
     }
@@ -841,6 +850,15 @@ impl<'a> Runner<'a> {
                     let dec = encode::decoder_args(&src, t.index, plan.as_ref().map_or(&seen, |p| &p.decoded), vo.ten_bit, fps);
                     // what the encoder gets
                     let (out, out_fps) = plan.as_ref().map_or((&seen, fps), |p| (&p.info, p.fps));
+                    // the most a graphics card's encoder takes
+                    let limit = match o.video {
+                        VideoCodec::NvencH264 | VideoCodec::AmfH264 | VideoCodec::QsvH264 => 4096,
+                        c if c.hardware() => 8192,
+                        _ => u32::MAX,
+                    };
+                    if o.filters.model.is_some() && o.filters.script.is_none() && out.width.max(out.height) > limit {
+                        return Err(Fail::msg(TOO_BIG));
+                    }
                     let color = encode::effective_color(out);
                     let mut exe = match o.video {
                         VideoCodec::X264 => tl.x264.clone(),
@@ -881,7 +899,8 @@ impl<'a> Runner<'a> {
                         self.begin("Analysing");
                         let r = self.packets(&source, dur);
                         if let Ok((bytes, span, hard)) = self.measured(r)? {
-                            (source_bytes, source_span) = (bytes, span);
+                            let model = plan.as_ref().is_some_and(|p| p.enlarged);
+                            (source_bytes, source_span) = (source_bound(bytes, model, (out.width, out.height), (v.width, v.height)), span);
                             if !hard.is_empty() {
                                 starts = hard;
                             }
@@ -1274,6 +1293,13 @@ impl<'a> Runner<'a> {
     }
 }
 
+/// The source video's bytes that the result is capped by and compared with; 0, neither, for a picture a model made
+/// bigger than the source's, which needs more.
+fn source_bound(bytes: u64, model: bool, out: (u32, u32), source: (u32, u32)) -> u64 {
+    let area = |(w, h): (u32, u32)| w as u64 * h as u64;
+    if model && area(out) > area(source) { 0 } else { bytes }
+}
+
 fn exe_name(p: &Path) -> String {
     p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "tool".into())
 }
@@ -1354,6 +1380,14 @@ fn open_script(tools: &Tools, job: &Job, tmp: &Path, ctl: &Control) -> Result<Ho
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_a_model_made_bigger_is_not_held_to_the_source() {
+        let (sd, hd) = ((720, 480), (1440, 960));
+        assert_eq!(source_bound(1000, true, hd, sd), 0);
+        assert_eq!(source_bound(1000, true, sd, sd), 1000, "resized back");
+        assert_eq!(source_bound(1000, false, hd, sd), 1000);
+    }
 
     #[test]
     fn progress_is_weighted_monotonic_and_never_one() {

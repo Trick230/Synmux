@@ -39,6 +39,7 @@ const REQUIREMENTS: &[&str] = &[
     "vapoursynth-deblock",
     "vapoursynth-zsmooth",
     "vs-placebo",
+    "vapoursynth-mlrt-ort",
     "vsnoise",
     "platformdirs",
     "vapoursynth-vszipcu",
@@ -53,7 +54,7 @@ const PIP_SHA256: &str = "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4a
 const PYPI: &str = "https://pypi.org/simple";
 const API: &str = "https://www.python.org/api/v2/downloads";
 /// Raise it when the self-test changes: a lock that failed the old one is tried again.
-const SELFTEST_REV: u32 = 2;
+const SELFTEST_REV: u32 = 3;
 const MARKER: &str = "synmux-engine.txt";
 pub(crate) const PASSED: &str = "passed";
 const RESULT: &str = "SYNMUX-RESULT ";
@@ -192,7 +193,7 @@ def run(mode, path, out):
         step = "render"
         with open(out, "wb") as f:
             clip.output(f, y4m=True)
-    return f"ok version={version} gpu_missing={','.join(n for n in GPU if n not in have)}"
+    return f"ok version={version} gpu_missing={','.join(n for n in GPU if n not in have)} ort={int('ort' in have)}"
 
 
 if VSPIPE:
@@ -413,6 +414,8 @@ pub struct Engine {
     pub gpu: bool,
     /// The filters Vulkan runs faster than the processor, without CUDA: "nnedi3,bm3d", any subset, or "".
     pub vulkan: String,
+    /// The plugin that runs AI models is there.
+    pub ort: bool,
     _marker: Arc<File>,
 }
 
@@ -443,6 +446,7 @@ impl Engine {
             version: value(&passed, "version")?.to_string(),
             gpu: value(&passed, "gpu") == Some("1"),
             vulkan: value(&passed, "vulkan").unwrap_or_default().to_string(),
+            ort: value(&passed, "ort") == Some("1"),
             dir,
             _marker: Arc::new(marker),
         })
@@ -1037,7 +1041,8 @@ impl Op<'_> {
         }
         let version = value(&rest.replace(' ', "\n"), "version").unwrap_or_default().to_string();
         let gpu_missing = value(&rest.replace(' ', "\n"), "gpu_missing").unwrap_or_default().to_string();
-        let passed = format!("version={version}\ngpu={}\ngpu_missing={gpu_missing}\nvulkan={vulkan}\n", u8::from(gpu));
+        let ort = value(&rest.replace(' ', "\n"), "ort").unwrap_or_default().to_string();
+        let passed = format!("version={version}\ngpu={}\ngpu_missing={gpu_missing}\nvulkan={vulkan}\nort={ort}\n", u8::from(gpu));
         Ok((version, passed))
     }
 

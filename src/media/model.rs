@@ -653,6 +653,8 @@ pub struct Filters {
     pub deband_strength: u32,
     pub grain: bool,
     pub grain_strength: u32,
+    /// An ONNX model (absolute) that enlarges the picture, run before the resize.
+    pub model: Option<PathBuf>,
     /// The user's own script (absolute), in place of the rows from denoise on.
     pub script: Option<PathBuf>,
     /// Its text as read at Start or for the preview; not saved.
@@ -683,6 +685,7 @@ impl Default for Filters {
             deband_strength: Strength::F3K.profiles[1],
             grain: false,
             grain_strength: Strength::GRAIN.profiles[1],
+            model: None,
             script: None,
             script_text: None,
         }
@@ -699,6 +702,7 @@ impl Filters {
             || self.denoise != Denoise::Off
             || self.dehalo
             || self.aa != Aa::Off
+            || self.model.is_some()
             || self.height > 0
             || self.sharpen
             || self.deband != Deband::Off

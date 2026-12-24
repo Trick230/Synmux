@@ -199,7 +199,8 @@ source).
 track is then encoded once, with two limits:
 
 - **Average:** 3900 kb/s at 1920x1080, scaled with the picture size and never above the source
-  video's own average. It also applies when the samples are skipped. It does not apply with Auto
+  video's own average (not the last when an [AI model](#ai-model) makes the picture bigger than the
+  source's). It also applies when the samples are skipped. It does not apply with Auto
   quality off or with a rate in the extra arguments.
 - **Peak:** 40 Mb/s up to 1920x1200, 60 Mb/s above. `--max-bitrate` in the extra arguments
   replaces it.
@@ -317,8 +318,8 @@ Left interlaced, x264 marks its video as interlaced, unless it is turned, its he
 filter that needs the engine is on. The other encoders keep the lines but never the mark, so a player may not
 deinterlace it by itself. Add Deinterlace before you resize interlaced video or use other filters that change the picture.
 
-The filters run in this order: deinterlace, deblock, crop, rotate, denoise, dehalo, anti-aliasing, resize,
-sharpen, deband, grain. FFmpeg decodes the source, the VapourSynth script (`src/filters/filter.py`) filters the pictures at 16
+The filters run in this order: deinterlace, deblock, crop, rotate, denoise, dehalo, anti-aliasing, AI model,
+resize, sharpen, deband, grain. FFmpeg decodes the source, the VapourSynth script (`src/filters/filter.py`) filters the pictures at 16
 bits, and the encoder gets the result.
 
 The choices that need VapourSynth are offered only when the [filter engine](#filter-engine) is
@@ -335,6 +336,7 @@ ask for an engine choice, **Start** does not run.
 | Denoise | DFTTest, NLMeans, BM3D, SMDegrain | SMDegrain cleans using neighbouring pictures: best for real footage with grain, and slow. Strength below |
 | Dehalo | FineDehalo | Strength below |
 | Anti-aliasing | NNEDI3, EEDI3 | Works on the luma only, along the edges |
+| AI model | An `.onnx` file of your own | Enlarges or restores the picture. See [AI model](#ai-model) |
 | Resize | A maximum height of 2160, 1440, 1080, 900, 720, 576, 540 or 480 | Never enlarges. Pixels become square. Kernel: Neutral (Spline36), Soft (Hermite) or Sharp (Lanczos) |
 | Sharpen | FineSharp | Makes edges and detail crisper; high values make coloured specks. Strength below |
 | Deband | f3kdb | Strength below |
@@ -372,6 +374,29 @@ the filtered picture, not with the source. A video that uses the engine is encod
 Filters help sources with noise, banding or halos, and may take detail from clean ones. They can make
 a conversion much slower: BM3D and SMDegrain are the slowest, and several filters together add up.
 
+### AI model
+
+**Add filter**, **AI model** asks for an `.onnx` file and adds its row once one is picked; **Choose...** picks
+another. No model comes with Synmux, and no other format is taken.
+
+**Only use models you trust.** The model runs in a separate process, which does not protect you from a
+malicious file.
+
+- Needs the [filter engine](#filter-engine) with its ONNX plugin (an engine installed before it: **Update**
+  it in Settings) and a DirectX 12 graphics card. There is no processor fallback. Of several cards, the one
+  with the most memory of its own is used.
+- Tested only on an NVIDIA RTX 4060, not on AMD or Intel.
+- The model takes 3 colour channels and gives 3, and enlarges by a whole factor (1 keeps the size). A model
+  made for one fixed square size runs in overlapping tiles. The file is at most 1 GB and keeps all its
+  data in itself.
+- With a model, **Resize** comes after it and only shrinks its picture to the chosen height, which may be
+  above the source's. Without **Resize** the picture is the model's size.
+- H.264 on a graphics card takes at most 4096 pixels on a side, HEVC and AV1 on a card 8192: a bigger
+  picture fails the job.
+- Most models are made for SDR video; an HDR source gets a note.
+- Slow. One measured example, the model alone on the RTX 4060: a light x2 model ran at about 7 fps from
+  1080p to 4K.
+
 ### Your own script
 
 **Load script...** puts a VapourSynth script of your own in the place of the filters
@@ -400,6 +425,8 @@ The script finds these names ready:
 | `full_height` | The height before the crop, once rotated |
 | `par` | The pixel aspect, a `Fraction`; assign it if the script changes the shape of the pixels |
 | `__file__` | The script's own path. Its folder is the current folder, so it can import modules beside it |
+| `ai_model(clip, path, factor, half, tile, matrix)` | Runs an ONNX model; **Save as script...** fills it in |
+| `matrix` | The video's colour matrix, for `ai_model` |
 
 The result is output 0 (`clip.set_output()`), or the `clip` variable without one. For example:
 
@@ -433,6 +460,9 @@ clip.set_output()
 | Automatic crop skipped: the length is unknown | No crop detection; the picture is not cropped |
 | Inverse telecine skipped: the source is not 29.97 fps | The deinterlacing is left out for this source |
 | The script is gone: NAME | The chosen script is not there any more. Choose another or remove it |
+| The model is gone: NAME | The chosen model is not there any more. Choose another or remove it |
+| Update the filter engine in Settings | The engine was installed without the ONNX plugin |
+| The enlarged picture is too big for this encoder. Add Resize or choose another encoder. | Over the graphics card encoder's limit |
 | No filters on: both are the same | No filter is on, so the before and after pictures are identical (preview status line) |
 | No picture at this position | The position is past the last picture, or the decoder gave none there (preview) |
 
@@ -472,7 +502,7 @@ QTGMC. A script of your own is started again for each picture. This is not real-
 ## Filter engine
 
 **Filter engine** in Settings (the gear), on Windows only, installs an isolated Python 3.14 with
-VapourSynth and filter plugins into `<tools folder>/filters`. Nothing is installed in or changed on
+VapourSynth, filter plugins and the ONNX plugin for AI models into `<tools folder>/filters`. Nothing is installed in or changed on
 the system. Only the video filters that need VapourSynth use it; see [Video filters](#video-filters).
 
 **Requirements**
@@ -482,7 +512,7 @@ the system. Only the video filters that need VapourSynth use it; see [Video filt
   and nothing installs or updates it by itself.
 - The Microsoft Visual C++ x64 runtime; the install stops with a message when it is missing.
 - FFmpeg in the tools folder: the self-test uses it.
-- About 440 MB downloaded and 1 GB on disk, with 3 GB free on the drive of the engine folder.
+- About 460 MB downloaded and 1 GB on disk, with 3 GB free on the drive of the engine folder.
 - A tools folder path of at most 100 characters.
 
 **Install**
@@ -641,7 +671,7 @@ values fall back to the defaults.
 ./build.ps1 test --test pipeline -- --ignored --nocapture   # GPU and speed measurements
 ./build.ps1 test --test engine          # filter engine, with fake tools and no network
 ./build.ps1 test --test updates         # tool updates, with fake downloads
-./build.ps1 test --test engine -- --ignored --nocapture     # real install, about 440 MB download
+./build.ps1 test --test engine -- --ignored --nocapture     # real install, about 460 MB download
 ```
 
 The pipeline tests generate their own clips with FFmpeg and need the tools in place. A test whose

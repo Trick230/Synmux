@@ -178,6 +178,7 @@ pub fn in_use(f: &Filters) -> Vec<&'static str> {
         (rows && f.denoise != Denoise::Off, "Denoise"),
         (rows && f.dehalo, "Dehalo"),
         (rows && f.aa != Aa::Off, "Anti-aliasing"),
+        (rows && f.model.is_some(), "AI model"),
         (rows && f.height > 0, "Resize"),
         (rows && f.sharpen, "Sharpen"),
         (rows && f.deband != Deband::Off, "Deband"),
@@ -336,6 +337,9 @@ mod tests {
         f.denoise = Denoise::Dfttest;
         f.grain = true;
         assert_eq!(in_use(&f), ["Deinterlace", "Denoise", "Grain"]);
+        f.model = Some(PathBuf::from("a.onnx"));
+        f.height = 1080;
+        assert_eq!(in_use(&f), ["Deinterlace", "Denoise", "AI model", "Resize", "Grain"]);
         f.script = Some(PathBuf::from("a.vpy"));
         assert_eq!(in_use(&f), ["Deinterlace", "Script"]);
     }
