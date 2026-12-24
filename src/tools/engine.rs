@@ -638,11 +638,18 @@ fn due(s: &State, now: u64) -> bool {
     now.abs_diff(s.checked) > DAY && now >= s.retry_after
 }
 
+/// Whether this processor can run the engine: NumPy asks for x86-64-v2, the plugins pick a build of theirs by themselves.
+pub fn runs_here() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return is_x86_feature_detected!("sse4.2") && is_x86_feature_detected!("popcnt");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
 /// Whether an engine is installed and its daily check is due, or old versions are left to remove.
 pub fn check_due(tools: &Tools) -> bool {
     let root = root(tools);
-    // its plugins need AVX2
-    crate::tools::updates::cpu() == crate::tools::updates::Cpu::Avx2
+    runs_here()
         && Engine::find(tools).is_some()
         && read_state(&root).is_ok_and(|(s, recovered)| due(&s, now()) || !leftovers(&root, &s, recovered).is_empty())
 }

@@ -516,8 +516,8 @@ the system. Only the video filters that need VapourSynth use it; see [Video filt
 **Requirements**
 
 - Windows x64.
-- A processor with AVX2: its plugins need it. Without it the engine's row says so, with no **Install**,
-  and nothing installs or updates it by itself.
+- A processor with SSE4.2 and POPCNT (Intel since 2008, AMD since 2011). Without them the engine's row says
+  so, with no **Install**, and nothing installs or updates it by itself. With AVX2 the filters are faster.
 - FFmpeg in the tools folder: the self-test uses it.
 - About 460 MB downloaded and 1 GB on disk, with 3 GB free on the drive of the engine folder.
 - A tools folder path of at most 100 characters.
