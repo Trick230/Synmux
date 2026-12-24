@@ -948,6 +948,8 @@ impl MainWindow {
         let cap = |t: &'static str| div().flex_none().text_color(c.dim).child(t);
         // a list of one choice has nothing to pick
         let pick = |d: Dropdown, n: usize| d.width(160.).enabled(free && n > 1);
+        // the name of the only method, where the others have their list
+        let method = |t: &'static str, name: &'static str| row(t).child(div().flex_none().w(px(160.)).pl(px(8.)).child(name));
         // the button that ends a row
         let remove = |row: Div, id: &'static str, label: &'static str, off: fn(&mut MainWindow)| {
             row.when(free, |d| {
@@ -1081,7 +1083,7 @@ impl MainWindow {
 
         if used.contains(&"Deblock") {
             let ids = ("deblock-profile", "deblock-strength");
-            let deblock = strength(row("Deblock"), ids, Strength::DEBLOCK, f.deblock_strength, free && engine, this, |f, v| f.deblock_strength = v);
+            let deblock = strength(method("Deblock", "Deblock QED"), ids, Strength::DEBLOCK, f.deblock_strength, free && engine, this, |f, v| f.deblock_strength = v);
             panel = panel.child(remove(deblock, "filter-remove-deblock", "Remove Deblock", |t: &mut MainWindow| t.options.filters.deblock = false));
         }
 
@@ -1102,7 +1104,7 @@ impl MainWindow {
 
         if used.contains(&"Dehalo") {
             let ids = ("dehalo-profile", "dehalo-strength");
-            let dehalo = strength(row("Dehalo"), ids, Strength::DEHALO, f.dehalo_strength, free && engine, this, |f, v| f.dehalo_strength = v);
+            let dehalo = strength(method("Dehalo", "FineDehalo"), ids, Strength::DEHALO, f.dehalo_strength, free && engine, this, |f, v| f.dehalo_strength = v);
             panel = panel.child(remove(dehalo, "filter-remove-dehalo", "Remove Dehalo", |t: &mut MainWindow| t.options.filters.dehalo = false));
         }
 
@@ -1131,19 +1133,19 @@ impl MainWindow {
 
         if used.contains(&"Sharpen") {
             let ids = ("sharpen-profile", "sharpen-strength");
-            let sharpen = strength(row("Sharpen"), ids, Strength::SHARPEN, f.sharpen_strength, free && engine, this, |f, v| f.sharpen_strength = v);
+            let sharpen = strength(method("Sharpen", "FineSharp"), ids, Strength::SHARPEN, f.sharpen_strength, free && engine, this, |f, v| f.sharpen_strength = v);
             panel = panel.child(remove(sharpen, "filter-remove-sharpen", "Remove Sharpen", |t: &mut MainWindow| t.options.filters.sharpen = false));
         }
 
         if used.contains(&"Deband") {
             let ids = ("deband-profile", "deband-strength");
-            let deband = strength(row("Deband"), ids, f.deband.strength(), f.deband_strength, free && engine, this, |f, v| f.deband_strength = v);
+            let deband = strength(method("Deband", "f3kdb"), ids, f.deband.strength(), f.deband_strength, free && engine, this, |f, v| f.deband_strength = v);
             panel = panel.child(remove(deband, "filter-remove-deband", "Remove Deband", |t: &mut MainWindow| t.options.filters.deband = Deband::Off));
         }
 
         if used.contains(&"Grain") {
             let ids = ("grain-profile", "grain-strength");
-            let grain = strength(row("Grain"), ids, Strength::GRAIN, f.grain_strength, free && engine, this, |f, v| f.grain_strength = v);
+            let grain = strength(method("Grain", "Gaussian"), ids, Strength::GRAIN, f.grain_strength, free && engine, this, |f, v| f.grain_strength = v);
             panel = panel.child(remove(grain, "filter-remove-grain", "Remove Grain", |t: &mut MainWindow| t.options.filters.grain = false));
         }
 

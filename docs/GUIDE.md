@@ -327,14 +327,14 @@ ask for an engine choice, **Start** does not run.
 | Field order | Automatic, top first, bottom first | Only for QTGMC and inverse telecine |
 | Crop | Automatic, Custom | Custom takes left, top, right and bottom in pixels: even numbers, up to 2000 |
 | Rotate | 90 right, 180, 90 left, Flip horizontally, Flip vertically | 90 right is clockwise. Works without the engine |
-| Deblock | | For old or heavily compressed videos with visible squares. Strength below |
+| Deblock | Deblock QED | For old or heavily compressed videos with visible squares. Strength below |
 | Denoise | DFTTest, NLMeans, BM3D, SMDegrain | SMDegrain cleans using neighbouring pictures: best for real footage with grain, and slow. Strength below |
-| Dehalo | | Strength below |
+| Dehalo | FineDehalo | Strength below |
 | Anti-aliasing | NNEDI3, EEDI3 | Works on the luma only, along the edges |
 | Resize | A maximum height of 2160, 1440, 1080, 900, 720, 576, 540 or 480 | Never enlarges. Pixels become square. Kernel: Neutral (Spline36), Soft (Hermite) or Sharp (Lanczos) |
-| Sharpen | | Makes edges and detail crisper; high values make coloured specks. Strength below |
-| Deband | | Strength below |
-| Grain | | Strength below |
+| Sharpen | FineSharp | Makes edges and detail crisper; high values make coloured specks. Strength below |
+| Deband | f3kdb | Strength below |
+| Grain | Gaussian | Strength below |
 
 - **Automatic crop** looks at nine places over the video and crops only the border that all of them
   share. Black pictures are ignored. It is skipped, with a note, when the length is unknown. A result
