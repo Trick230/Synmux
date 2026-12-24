@@ -1439,8 +1439,9 @@ impl Render for MainWindow {
                 s.push_str(&format!(", {} failed", snap.failed));
             }
             (s, false)
-        } else if let Some(off) = &self.profiles_off {
-            (off.clone(), true)
+        } else if self.settings_off.is_some() || self.profiles_off.is_some() {
+            let off: Vec<&str> = self.settings_off.iter().chain(&self.profiles_off).map(String::as_str).collect();
+            (off.join("; "), true)
         } else if good > 0 {
             (text::ready(good, o, !snap.own_codecs.is_empty()), false)
         } else if sources == 0 && !self.missing.is_empty() {

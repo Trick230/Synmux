@@ -39,7 +39,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 | --- | --- |
 | NVENC AV1, 1500-frame 1080p test pattern, RTX 4060, 24 threads | ~400 fps end to end (decode alone ~2390 fps); measured at 36a5baa with the older, lighter settings, not re-measured with the average cap |
 | A/V onset of a test beep, Opus and AAC, MKV and MP4, audio starting 0.5 s late | within 0.1 ms of the source (measured at 36a5baa) |
-| Tests passing | lib 111, bin 66, updates 47, engine 17, pipeline 121 (6 more are ignored by default: they need an NVIDIA GPU or large downloads) |
+| Tests passing | lib 119, bin 88, updates 47, engine 17, pipeline 139 (6 more are ignored by default: they need an NVIDIA GPU or large downloads) |
 
 Method: the NVENC job is the ignored `nvenc_throughput_over_the_pipe` test in `tests/pipeline.rs`, two interleaved runs; the onset cases are the `late_audio_*` tests, using generated clips with a 1 kHz beep.
 
@@ -102,7 +102,7 @@ Each source can pick its tracks, chapters and attachments. External audio and su
 
 The **Filters** tab works with any video encoder but Copy: **Add filter** adds the ones you want. None is on by default, so interlaced video stays interlaced unless you add **Deinterlace**. They run in a fixed order, through the optional filter engine (rotate alone does not need it): **Install** sets up Python 3.14, VapourSynth and filter plugins in `<tools folder>/filters`, separate from the rest of the system (about 440 MB downloaded, 1 GB on disk). It needs Windows x64, the Microsoft Visual C++ x64 runtime and FFmpeg. **Load script...** runs your own VapourSynth script (`.vpy`) in place of the filters from denoise on: a script is a program, so only use ones you trust. **Preview...** shows one picture before and after the filters. Details: [Video filters](docs/GUIDE.md#video-filters), [Preview](docs/GUIDE.md#preview) and [Filter engine](docs/GUIDE.md#filter-engine).
 
-The settings are kept in `%APPDATA%\Synmux\settings.txt`, and the named profiles in `profiles.txt` beside it. Everything else, with exact limits, file names and environment variables: **[docs/GUIDE.md](docs/GUIDE.md)**.
+The settings are kept in `settings.txt` beside `synmux.exe`, and the named profiles in `profiles.txt` beside it, so copying the folder takes them along (`%APPDATA%\Synmux` if they cannot be put there in the first place). Everything else, with exact limits, file names and environment variables: **[docs/GUIDE.md](docs/GUIDE.md)**.
 
 ## How it works
 

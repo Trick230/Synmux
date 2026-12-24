@@ -1,8 +1,13 @@
-// The options as a `key=value` text file: %APPDATA%\Synmux\settings.txt, else
-// $XDG_CONFIG_HOME/synmux or ~/.config/synmux; $SYNMUX_SETTINGS names the file itself.
+// The options as a `key=value` text file: settings.txt beside the exe. Where it cannot be there (a
+// folder that cannot be written, an exe run from the temp folder): %APPDATA%\Synmux, else
+// $XDG_CONFIG_HOME/synmux or ~/.config/synmux, whose files are copied beside the exe the first time
+// that can be done; $SYNMUX_SETTINGS names the file itself.
 // Unknown keys and invalid values fall back to the defaults; presets are saved by name.
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use synmux::convert::run::move_noreplace;
 use synmux::media::model::{
     Aa, AudioCodec, Container, Content, Crop, Deband, Deint, Denoise, Field, Filters, Kernel, Mode, Options, RateMode, Rotate, Strength, VideoCodec, Volume,
     AAC_LEVELS, BITRATES, CROP_MAX, FLAC_BITS, FLAC_LEVELS, HEIGHTS,
@@ -110,16 +115,93 @@ fn check_strengths(f: &mut Filters) {
     }
 }
 
+/// Decided once, so that a run reads and saves in one place.
 fn path() -> Option<PathBuf> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(find).clone()
+}
+
+fn find() -> Option<PathBuf> {
     let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(p) = var("SYNMUX_SETTINGS") {
         return Some(p);
     }
-    if let Some(d) = var("APPDATA") {
-        return Some(d.join("Synmux").join("settings.txt"));
+    let appdata = var("APPDATA");
+    let usual = appdata.as_ref().map(|d| d.join("Synmux").join("settings.txt")).or_else(|| {
+        let dir = var("XDG_CONFIG_HOME").or_else(|| var("HOME").or_else(|| var("USERPROFILE")).map(|h| h.join(".config")))?;
+        Some(dir.join("synmux").join("settings.txt"))
+    });
+    match std::env::current_exe().ok().as_deref().and_then(Path::parent) {
+        Some(exe_dir) => choose(exe_dir, &std::env::temp_dir(), usual, appdata.as_deref(), move_noreplace),
+        None => usual,
     }
-    let dir = var("XDG_CONFIG_HOME").or_else(|| var("HOME").or_else(|| var("USERPROFILE")).map(|h| h.join(".config")))?;
-    Some(dir.join("synmux").join("settings.txt"))
+}
+
+/// The settings file for an exe in `exe_dir`: the one beside it, else `usual`. `holds` is the folder
+/// `usual` is under, when its absence means it cannot be reached rather than that nothing is there.
+fn choose(
+    exe_dir: &Path,
+    temp: &Path,
+    usual: Option<PathBuf>,
+    holds: Option<&Path>,
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> Option<PathBuf> {
+    // run from inside a zip: what is beside the exe is thrown away
+    if matches!((exe_dir.canonicalize(), temp.canonicalize()), (Ok(d), Ok(t)) if d.starts_with(&t)) {
+        return usual;
+    }
+    let here = exe_dir.join("settings.txt");
+    if here.try_exists().unwrap_or(true) || bring(exe_dir, usual.as_deref(), holds, rename).is_ok() {
+        Some(here)
+    } else {
+        usual
+    }
+}
+
+/// Copies the settings and profiles of `old` into `dir`. settings.txt is put there last: it marks
+/// the choice as made. The old files are only read; a file already in `dir` wins.
+fn bring(dir: &Path, old: Option<&Path>, holds: Option<&Path>, rename: impl Fn(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
+    let read = |p: &Path| match std::fs::read(p) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && holds.is_none_or(Path::is_dir) => Ok(None),
+        Err(e) => Err(e),
+    };
+    let settings = old.map(read).transpose()?.flatten().unwrap_or_default();
+    let profiles = old.and_then(beside).map(|p| read(&p)).transpose()?.flatten();
+    // true when this run put the file there
+    let put = |from: &Path, to: &Path| match rename(from, to) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    };
+    let tmp = |name: &str| dir.join(format!("{name}.{}.tmp", std::process::id()));
+    let (settings_tmp, profiles_tmp) = (tmp("settings.txt"), tmp("profiles.txt"));
+    let (settings_to, profiles_to) = (dir.join("settings.txt"), dir.join("profiles.txt"));
+    let mut staged = vec![];
+    let mut stage = |tmp: &Path, bytes: &[u8]| {
+        let mut f = std::fs::File::create_new(tmp)?;
+        staged.push(tmp.to_path_buf());
+        f.write_all(bytes).and_then(|()| f.sync_all())
+    };
+    let mut made_profiles = false;
+    let done = (|| {
+        if let Some(bytes) = &profiles {
+            stage(&profiles_tmp, bytes)?;
+        }
+        stage(&settings_tmp, &settings)?;
+        if profiles.is_some() {
+            made_profiles = put(&profiles_tmp, &profiles_to)?;
+        }
+        put(&settings_tmp, &settings_to).map(|_| ())
+    })();
+    // those renamed are no longer under these names
+    for t in staged {
+        let _ = std::fs::remove_file(t);
+    }
+    if done.is_err() && made_profiles && matches!(settings_to.try_exists(), Ok(false)) {
+        let _ = std::fs::remove_file(profiles_to);
+    }
+    done
 }
 
 /// profiles.txt beside the settings; none when there is no place for it, or when the settings
@@ -133,18 +215,42 @@ fn beside(settings: &Path) -> Option<PathBuf> {
     (!taken).then(|| settings.with_file_name("profiles.txt"))
 }
 
-pub fn load() -> Options {
-    path().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| parse(&t)).unwrap_or_default()
+/// The options and where they are saved.
+pub struct Loaded {
+    pub options: Options,
+    /// None when there is no place, or when the file cannot be read: defaults never go over it.
+    pub save_to: Option<PathBuf>,
+    pub off: Option<String>, // why it could not be read
 }
 
-pub fn save(o: &Options) {
-    let Some(p) = path() else { return };
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Err(e) = std::fs::write(&p, render(o)) {
-        eprintln!("cannot save the settings: {e}");
-    }
+pub fn load() -> Loaded {
+    open(path())
+}
+
+fn open(path: Option<PathBuf>) -> Loaded {
+    let (options, off) = match path.as_deref().map(std::fs::read_to_string) {
+        Some(Ok(t)) => (parse(&t), None),
+        Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => (Options::default(), Some(format!("Cannot read settings.txt: {e}"))),
+        _ => (Options::default(), None),
+    };
+    let save_to = path.filter(|_| off.is_none());
+    Loaded { options, save_to, off }
+}
+
+/// Written beside it and renamed over it: a failure leaves the old file.
+pub fn save(path: &Path, o: &Options) -> io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".new");
+    let tmp = PathBuf::from(tmp);
+    path.parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::File::create(&tmp))
+        // the file is closed at the end of this, before the rename
+        .and_then(|mut f| f.write_all(render(o).as_bytes()).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 fn codec_key(c: VideoCodec) -> &'static str {
@@ -707,5 +813,262 @@ mod tests {
         let dir = std::env::temp_dir();
         assert_eq!(beside(&dir.join("settings.txt")), Some(dir.join("profiles.txt")));
         assert_eq!(beside(&dir.join("profiles.txt")), None);
+    }
+
+    /// Empty folders of one test: the exe's, the old place's and one that stands for the temp folder.
+    struct Places {
+        root: PathBuf,
+        exe: PathBuf,
+        old: PathBuf,
+        temp: PathBuf,
+    }
+
+    impl Places {
+        fn new(test: &str) -> Places {
+            let root = std::env::temp_dir().join(format!("synmux-settings-{}-{test}", std::process::id()));
+            let p = Places { exe: root.join("app"), old: root.join("old"), temp: root.join("temp"), root };
+            for d in [&p.exe, &p.old, &p.temp] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            p
+        }
+
+        fn usual(&self) -> PathBuf {
+            self.old.join("settings.txt")
+        }
+
+        fn choose(&self) -> PathBuf {
+            choose(&self.exe, &self.temp, Some(self.usual()), Some(&self.root), move_noreplace).unwrap()
+        }
+
+        fn write_old(&self) {
+            std::fs::write(self.usual(), OLD).unwrap();
+            std::fs::write(self.old.join("profiles.txt"), OLD_PROFILES).unwrap();
+        }
+
+        fn assert_old_unchanged(&self) {
+            assert_eq!(std::fs::read(self.usual()).unwrap(), OLD);
+            assert_eq!(std::fs::read(self.old.join("profiles.txt")).unwrap(), OLD_PROFILES);
+        }
+    }
+
+    impl Drop for Places {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    const OLD: &[u8] = b"\xef\xbb\xbfvideo=x265\r\nunknown=kept\r\n";
+    const OLD_PROFILES: &[u8] = b"[Mine]\r\nvideo=x264\r\n";
+    const BOTH: [&str; 2] = ["profiles.txt", "settings.txt"];
+
+    /// The names in a folder, sorted.
+    fn files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    fn set_readonly(path: &Path, on: bool) {
+        let mut perm = std::fs::metadata(path).unwrap().permissions();
+        perm.set_readonly(on);
+        std::fs::set_permissions(path, perm).unwrap();
+    }
+
+    #[test]
+    fn with_nothing_old_an_empty_settings_file_is_made_beside_the_exe() {
+        let p = Places::new("nothing");
+        assert_eq!(p.choose(), p.exe.join("settings.txt"));
+        assert_eq!(files(&p.exe), ["settings.txt"]);
+        assert_eq!(std::fs::read(p.exe.join("settings.txt")).unwrap(), b"");
+        assert!(files(&p.old).is_empty());
+    }
+
+    #[test]
+    fn the_old_files_are_copied_as_they_are() {
+        let p = Places::new("copied");
+        p.write_old();
+        assert_eq!(p.choose(), p.exe.join("settings.txt"));
+        assert_eq!(files(&p.exe), BOTH);
+        assert_eq!(std::fs::read(p.exe.join("settings.txt")).unwrap(), OLD);
+        assert_eq!(std::fs::read(p.exe.join("profiles.txt")).unwrap(), OLD_PROFILES);
+        p.assert_old_unchanged();
+    }
+
+    #[test]
+    fn old_profiles_are_copied_without_old_settings() {
+        let p = Places::new("profiles");
+        std::fs::write(p.old.join("profiles.txt"), OLD_PROFILES).unwrap();
+        assert_eq!(p.choose(), p.exe.join("settings.txt"));
+        assert_eq!(files(&p.exe), BOTH);
+        assert_eq!(std::fs::read(p.exe.join("profiles.txt")).unwrap(), OLD_PROFILES);
+    }
+
+    #[test]
+    fn settings_beside_the_exe_win_and_nothing_is_written() {
+        let p = Places::new("wins");
+        p.write_old();
+        let here = p.exe.join("settings.txt");
+        std::fs::write(&here, "video=copy\n").unwrap();
+        set_readonly(&here, true);
+        // no rename is tried, so a folder that cannot be written makes no difference
+        let got = choose(&p.exe, &p.temp, Some(p.usual()), Some(&p.root), |_, _| panic!("nothing is moved"));
+        assert_eq!(got, Some(here.clone()));
+        assert_eq!(files(&p.exe), ["settings.txt"]);
+        // a save that fails leaves it, and no temporary file
+        #[cfg(windows)]
+        assert!(save(&here, &Options::default()).is_err());
+        assert_eq!(std::fs::read(&here).unwrap(), b"video=copy\n");
+        assert_eq!(files(&p.exe), ["settings.txt"]);
+        set_readonly(&here, false);
+    }
+
+    #[test]
+    fn a_folder_that_takes_no_files_leaves_the_old_place() {
+        let p = Places::new("nowhere");
+        p.write_old();
+        assert_eq!(choose(&p.exe.join("missing"), &p.temp, Some(p.usual()), Some(&p.root), move_noreplace), Some(p.usual()));
+        p.assert_old_unchanged();
+    }
+
+    #[test]
+    fn profiles_beside_the_exe_are_kept() {
+        let p = Places::new("kept");
+        p.write_old();
+        std::fs::write(p.exe.join("profiles.txt"), "[Here]\n").unwrap();
+        assert_eq!(p.choose(), p.exe.join("settings.txt"));
+        assert_eq!(files(&p.exe), BOTH);
+        assert_eq!(std::fs::read(p.exe.join("profiles.txt")).unwrap(), b"[Here]\n");
+    }
+
+    #[test]
+    fn an_interrupted_move_is_finished() {
+        let p = Places::new("resume");
+        p.write_old();
+        std::fs::write(p.exe.join("profiles.txt"), OLD_PROFILES).unwrap();
+        assert_eq!(p.choose(), p.exe.join("settings.txt"));
+        assert_eq!(files(&p.exe), BOTH);
+        assert_eq!(std::fs::read(p.exe.join("settings.txt")).unwrap(), OLD);
+    }
+
+    #[test]
+    fn a_file_that_turns_up_before_its_rename_wins() {
+        for first in BOTH {
+            let p = Places::new(&format!("turns-up-{first}"));
+            p.write_old();
+            let got = choose(&p.exe, &p.temp, Some(p.usual()), Some(&p.root), |from, to| {
+                if to.file_name().is_some_and(|n| n == first) {
+                    std::fs::write(to, "theirs").unwrap();
+                }
+                move_noreplace(from, to)
+            });
+            assert_eq!(got, Some(p.exe.join("settings.txt")));
+            assert_eq!(files(&p.exe), BOTH);
+            assert_eq!(std::fs::read(p.exe.join(first)).unwrap(), b"theirs");
+            p.assert_old_unchanged();
+        }
+    }
+
+    #[test]
+    fn a_read_only_old_file_gives_a_copy_that_can_be_saved() {
+        let p = Places::new("read-only");
+        p.write_old();
+        set_readonly(&p.usual(), true);
+        let here = p.choose();
+        assert_eq!(here, p.exe.join("settings.txt"));
+        save(&here, &Options::default()).unwrap();
+        assert_eq!(std::fs::read_to_string(&here).unwrap(), render(&Options::default()));
+        assert_eq!(files(&p.exe), BOTH);
+        p.assert_old_unchanged();
+        set_readonly(&p.usual(), false);
+    }
+
+    #[test]
+    fn a_failed_second_rename_leaves_nothing_behind() {
+        let p = Places::new("second");
+        p.write_old();
+        let got = choose(&p.exe, &p.temp, Some(p.usual()), Some(&p.root), |from, to| {
+            if to.ends_with("settings.txt") {
+                return Err(io::Error::other("no"));
+            }
+            move_noreplace(from, to)
+        });
+        assert_eq!(got, Some(p.usual()));
+        assert!(files(&p.exe).is_empty());
+        p.assert_old_unchanged();
+    }
+
+    #[test]
+    fn an_old_place_that_cannot_be_reached_is_not_taken_for_an_empty_one() {
+        let p = Places::new("unreachable");
+        let away = p.root.join("away");
+        let usual = away.join("Synmux").join("settings.txt");
+        assert_eq!(choose(&p.exe, &p.temp, Some(usual.clone()), Some(&away), move_noreplace), Some(usual.clone()));
+        assert!(files(&p.exe).is_empty());
+        // the XDG folders need not be there
+        assert_eq!(choose(&p.exe, &p.temp, Some(usual), None, move_noreplace), Some(p.exe.join("settings.txt")));
+        assert_eq!(files(&p.exe), ["settings.txt"]);
+    }
+
+    #[test]
+    fn old_profiles_that_cannot_be_read_keep_the_old_place() {
+        let p = Places::new("bad-profiles");
+        std::fs::write(p.usual(), OLD).unwrap();
+        std::fs::create_dir(p.old.join("profiles.txt")).unwrap();
+        assert_eq!(p.choose(), p.usual());
+        assert!(files(&p.exe).is_empty());
+    }
+
+    #[test]
+    fn a_failed_move_keeps_the_profiles_that_were_there() {
+        let p = Places::new("there");
+        p.write_old();
+        std::fs::write(p.exe.join("profiles.txt"), "[Here]\n").unwrap();
+        let got = choose(&p.exe, &p.temp, Some(p.usual()), Some(&p.root), |from, to| {
+            if to.ends_with("settings.txt") {
+                return Err(io::Error::other("no"));
+            }
+            move_noreplace(from, to)
+        });
+        assert_eq!(got, Some(p.usual()));
+        assert_eq!(files(&p.exe), ["profiles.txt"]);
+        assert_eq!(std::fs::read(p.exe.join("profiles.txt")).unwrap(), b"[Here]\n");
+    }
+
+    #[test]
+    fn the_settings_are_put_last() {
+        let p = Places::new("order");
+        p.write_old();
+        let order = std::cell::RefCell::new(vec![]);
+        choose(&p.exe, &p.temp, Some(p.usual()), Some(&p.root), |from, to| {
+            order.borrow_mut().push(to.file_name().unwrap().to_string_lossy().into_owned());
+            move_noreplace(from, to)
+        });
+        assert_eq!(order.into_inner(), BOTH);
+    }
+
+    #[test]
+    fn an_exe_under_the_temp_folder_keeps_the_old_place() {
+        let p = Places::new("temp");
+        p.write_old();
+        assert_eq!(choose(&p.exe, &p.root, Some(p.usual()), Some(&p.root), move_noreplace), Some(p.usual()));
+        assert!(files(&p.exe).is_empty());
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_are_not_saved_over() {
+        let p = Places::new("unreadable");
+        let bytes = b"video=x265\n\xff\n";
+        std::fs::write(p.usual(), bytes).unwrap();
+        let loaded = open(Some(p.usual()));
+        assert!(loaded.off.is_some_and(|e| e.starts_with("Cannot read settings.txt: ")));
+        if let Some(to) = loaded.save_to {
+            save(&to, &loaded.options).unwrap();
+        }
+        assert_eq!(std::fs::read(p.usual()).unwrap(), bytes);
+        // a file that is not there yet is saved
+        let missing = open(Some(p.exe.join("settings.txt")));
+        assert!(missing.off.is_none() && missing.save_to.is_some());
     }
 }
