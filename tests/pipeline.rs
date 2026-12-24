@@ -9,9 +9,9 @@ use std::sync::{Mutex, MutexGuard};
 
 use synmux::engine::Engine;
 use synmux::model::*;
-use synmux::preview::{Request, Shown};
+use synmux::preview::{Before, Picture, Request};
 use synmux::probe;
-use synmux::run::{encoder_works, hardware_encoders, nvenc_encoders, place, preview, read_script, run_job, write_script, Control};
+use synmux::run::{encoder_works, hardware_encoders, nvenc_encoders, place, preview, read_script, run_job, write_script, Control, Kept};
 use synmux::script::Host;
 use synmux::tools::Tools;
 
@@ -2669,20 +2669,43 @@ fn request(c: &Ctx, src: &Path, filters: Filters, frame: u64) -> Request {
     Request { path: src.to_path_buf(), index: t.index, video, duration, filters, ten_bit: false, frame, crop: None, before: true }
 }
 
-/// Runs a preview and checks that its temporary folder went with it.
-fn previewed(c: &Ctx, r: &Request, ctl: &Control) -> Result<Shown, synmux::preview::Error> {
-    let shown = preview(&c.t, r, ctl);
-    let ours = format!(".synmux-{}-", std::process::id());
-    let left: Vec<_> = std::fs::read_dir(std::env::temp_dir())
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().starts_with(&ours))
-        .collect();
+struct Both {
+    before: Option<Picture>,
+    after: Picture,
+    kept: [u32; 4],
+}
+
+fn with(c: &Ctx, r: &Request, kept: &Kept, ctl: &Control) -> Result<Both, synmux::preview::Error> {
+    let early = Mutex::new(None);
+    let shown = preview(&c.t, r, kept, &|b: Before| *early.lock().unwrap() = Some(b.picture), ctl)?;
+    Ok(Both { before: early.into_inner().unwrap(), after: shown.after, kept: shown.kept })
+}
+
+/// Runs a preview and checks that its temporary folders went with it.
+fn previewed(c: &Ctx, r: &Request, ctl: &Control) -> Result<Both, synmux::preview::Error> {
+    let shown = with(c, r, &Kept::default(), ctl);
+    let left = temp_folders();
     assert!(left.is_empty(), "temp folder left behind: {left:?}");
     shown
 }
 
-fn shown(c: &Ctx, r: &Request) -> Shown {
+fn temp_folders() -> Vec<String> {
+    let ours = format!(".synmux-{}-", std::process::id());
+    std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned()))
+        .filter(|n| n.starts_with(&ours))
+        .collect()
+}
+
+/// The folder of the one filter process that stays: the same folder is the same process.
+fn kept_folder() -> String {
+    let mut all = temp_folders();
+    assert_eq!(all.len(), 1, "{all:?}");
+    all.remove(0)
+}
+
+fn shown(c: &Ctx, r: &Request) -> Both {
     previewed(c, r, &Control::new()).unwrap_or_else(|e| panic!("preview: {e:?}"))
 }
 
@@ -2769,6 +2792,105 @@ fn a_preview_shows_what_the_filters_do() {
         assert_eq!((s.after.width, s.after.height), (320, 180));
         assert!(s.after.bgra != s.before.unwrap().bgra, "picture {frame} is not denoised");
     }
+}
+
+/// The same filters through a process of their own, as a script of the user's is.
+fn one_shot(c: &Ctx, f: &Filters) -> Filters {
+    let p = c.dir.join("rows.vpy");
+    write_script(&c.t, f, &p).unwrap();
+    Filters { script_text: Some(read_script(&p).unwrap()), script: Some(p), ..f.clone() }
+}
+
+#[test]
+fn a_preview_jump_in_the_kept_process_changes_nothing() {
+    let Some(c) = filter_ctx("preview_kept") else { return };
+    let film = filter_clip(&c, &format!("{PREVIEW_CLIP},noise=alls=4:allf=t"), &[]);
+    let tape = c.dir.join("tape.mkv");
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &"testsrc2=size=320x240:rate=24000/1001:duration=4,noise=alls=4:allf=t,telecine", &"-c:v", &"libx264", &"-crf", &"12",
+        &"-flags", &"+ilme+ildct", &"-pix_fmt", &"yuv420p", &tape]);
+    let dfttest = Filters { denoise: Denoise::Dfttest, denoise_strength: 80, ..Default::default() };
+    let nlmeans = Filters { denoise: Denoise::Nlmeans, denoise_strength: 20, ..Default::default() };
+    let sized = Filters { crop: Crop::Custom, crop_px: [2, 10, 4, 20], height: 120, ..dfttest.clone() };
+    let ivtc = Filters { deint: Deint::Ivtc, ..Default::default() };
+    let kept = Kept::default();
+    let mut folders = Vec::new();
+    for (src, f) in [(&film, dfttest), (&film, nlmeans), (&film, sized), (&tape, ivtc)] {
+        let single = one_shot(&c, &f);
+        let mut same = Vec::new();
+        for frame in [36, 12, 36, 47] {
+            let got = with(&c, &request(&c, src, f.clone(), frame), &kept, &Control::new()).unwrap();
+            same.push(kept_folder());
+            let want = shown_beside(&c, &request(&c, src, single.clone(), frame));
+            assert!(got.after.bgra == want.after.bgra, "{f:?}: picture {frame} differs");
+            assert!(got.before.unwrap().bgra == want.before.unwrap().bgra);
+        }
+        same.dedup();
+        assert_eq!(same.len(), 1, "a jump started another process");
+        folders.append(&mut same);
+    }
+    folders.dedup();
+    assert_eq!(folders.len(), 4, "other filters need another process");
+    drop(kept);
+    assert_eq!(temp_folders(), [""; 0]);
+    assert_eq!(processes_naming(&folders[3]), "");
+}
+
+/// A preview while another one's process stays.
+fn shown_beside(c: &Ctx, r: &Request) -> Both {
+    with(c, r, &Kept::default(), &Control::new()).unwrap_or_else(|e| panic!("preview: {e:?}"))
+}
+
+#[test]
+fn the_kept_process_outlives_a_cancel_and_the_end_and_is_replaced_when_it_breaks() {
+    let Some(c) = filter_ctx("preview_kept_ends") else { return };
+    let src = filter_clip(&c, &format!("{PREVIEW_CLIP},noise=alls=4:allf=t"), &[]);
+    let f = Filters { denoise: Denoise::Dfttest, denoise_strength: 80, ..Default::default() };
+    let mut r = request(&c, &src, f, 30);
+    let want = shown(&c, &r).after.bgra;
+    let kept = Kept::default();
+    let right = |r: &Request| with(&c, r, &kept, &Control::new()).unwrap().after.bgra == want;
+    assert!(right(&r));
+    let first = kept_folder();
+
+    // cancelled once the source's picture is there, while the filtered one is made
+    for frame in [10, 20, 40] {
+        let ctl = Control::new();
+        let there = Request { frame, ..r.clone() };
+        let e = preview(&c.t, &there, &kept, &|_| ctl.cancel(), &ctl).err();
+        assert_eq!(e, Some(synmux::preview::Error::Cancelled));
+        assert!(right(&r), "the picture after a cancel is wrong");
+    }
+    assert_eq!(kept_folder(), first, "a cancel ended the process");
+    // ended under a picture that nobody cancelled: it is made the one-shot way, or by a new process
+    assert!(preview(&c.t, &r, &kept, &|_| kept.end(), &Control::new()).unwrap().after.bgra == want);
+    assert!(right(&r));
+    let first = kept_folder();
+    r.duration = 10.0;
+    for before in [true, false] {
+        let e = with(&c, &Request { frame: 100, before, ..r.clone() }, &kept, &Control::new()).err();
+        assert_eq!(e, Some(synmux::preview::Error::Failed("No picture at this position".into())));
+        assert!(right(&r), "the picture after the end is wrong");
+    }
+    assert_eq!(kept_folder(), first, "the process did not stay");
+
+    let kill = format!("Get-CimInstance Win32_Process | Where-Object {{ $_.Name -eq 'python.exe' -and $_.CommandLine -like '*{first}*' }} | ForEach-Object {{ Stop-Process -Force -Id $_.ProcessId }}");
+    assert!(Command::new("powershell").args(["-NoProfile", "-Command", &kill]).status().unwrap().success());
+    assert!(right(&r), "no picture after the process broke");
+    assert_ne!(kept_folder(), first);
+    kept.end();
+    assert_eq!(temp_folders(), [""; 0]);
+}
+
+#[test]
+fn the_picture_before_the_filters_does_not_need_them() {
+    let Some(c) = filter_ctx("preview_early") else { return };
+    let src = filter_clip(&c, PREVIEW_CLIP, &[]);
+    let want = shown(&c, &request(&c, &src, Filters::default(), 30)).after.bgra;
+    let early = Mutex::new(None);
+    let f = Filters { crop: Crop::Custom, crop_px: [0, 80, 0, 80], ..Default::default() };
+    let e = preview(&c.t, &request(&c, &src, f, 30), &Kept::default(), &|b: Before| *early.lock().unwrap() = Some(b.picture.bgra), &Control::new()).err();
+    assert_eq!(e, Some(synmux::preview::Error::Failed("The crop leaves no picture".into())));
+    assert!(early.into_inner().unwrap() == Some(want));
 }
 
 // ------------------------------------------------------------------ script sources
