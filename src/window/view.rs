@@ -9,7 +9,7 @@ use synmux::engine;
 use synmux::updates::{cpu, Cpu, Kind as Updates, Status, Tool, NO_SVT};
 use synmux::model::{
     Aa, AudioCodec, AudioPick, Container, Content, Crop, Deband, Deint, Denoise, Field, Job, Kind, Kernel, Mode, Options, RateMode, State, Strength, Track, VideoCodec,
-    Volume, CROP_MAX, HEIGHTS,
+    Volume, CROP_MAX, FLAC_BITS, HEIGHTS,
 };
 
 use super::filters::{status_text, summary, Op};
@@ -401,17 +401,17 @@ fn track_row(i: usize, t: &Track, id: u64, locked: bool, o: &Options, c: Colors,
                             })),
                     )
                     .when_some(t.audio.filter(|own| !own.codec.choices(own.rate).is_empty()), |d, own| {
-                        let AudioPick { codec, rate, number, bits16 } = own;
+                        let AudioPick { codec, rate, number, bits } = own;
                         let modes = codec.rates();
                         let picks: Vec<AudioPick> = modes.iter().map(|r| o.pick(codec, Some(*r), Some(number))).collect();
                         let mode_labels: Vec<SharedString> = modes.iter().map(|r| SharedString::from(r.label())).collect();
                         let choices = codec.choices(rate);
                         let labels: Vec<SharedString> = choices.iter().map(|n| SharedString::from(codec.choice_label(rate, *n))).collect();
                         d.child(if codec == AudioCodec::Flac {
-                            Dropdown::new(format!("audio-bits-{id}-{i}"), "Bit depth", bit_depths(), bits16 as usize)
+                            Dropdown::new(format!("audio-bits-{id}-{i}"), "Bit depth", bit_depths(), bits_at(bits))
                                 .width(150.)
                                 .enabled(enabled)
-                                .on_select(act1(this, move |t, to: usize, _, _| t.set_audio(id, i, Some(AudioPick { bits16: to == 1, ..own }))))
+                                .on_select(act1(this, move |t, to: usize, _, _| t.set_audio(id, i, Some(AudioPick { bits: FLAC_BITS[to], ..own }))))
                         } else {
                             Dropdown::new(format!("audio-rate-{id}-{i}"), "Rate mode", mode_labels, modes.iter().position(|r| Some(*r) == rate).unwrap_or(0))
                                 .width(150.)
@@ -442,8 +442,13 @@ fn track_row(i: usize, t: &Track, id: u64, locked: bool, o: &Options, c: Colors,
         )
 }
 
+/// FLAC_BITS by name.
 fn bit_depths() -> Vec<SharedString> {
-    vec!["Same as source".into(), "16-bit".into()]
+    vec!["Same as source".into(), "16-bit".into(), "24-bit".into()]
+}
+
+fn bits_at(bits: u32) -> usize {
+    FLAC_BITS.iter().position(|b| *b == bits).unwrap_or(0)
 }
 
 /// What `AudioCodec::choices` are.
@@ -452,12 +457,12 @@ fn number_name(codec: AudioCodec) -> &'static str {
 }
 
 /// The Output tab's rate mode of an encoder, or FLAC's bit depth.
-fn rate_pick(codec: AudioCodec, rate: Option<RateMode>, bits16: bool, enabled: bool, this: &Me) -> Dropdown {
+fn rate_pick(codec: AudioCodec, rate: Option<RateMode>, bits: u32, enabled: bool, this: &Me) -> Dropdown {
     if codec == AudioCodec::Flac {
-        return Dropdown::new("flac-bits", "Bit depth", bit_depths(), bits16 as usize)
+        return Dropdown::new("flac-bits", "Bit depth", bit_depths(), bits_at(bits))
             .width(150.)
             .enabled(enabled)
-            .on_select(act1(this, |t, i: usize, _, _| t.options.flac_16 = i == 1));
+            .on_select(act1(this, |t, i: usize, _, _| t.options.flac_bits = FLAC_BITS[i]));
     }
     let rates = codec.rates();
     let labels: Vec<SharedString> = rates.iter().map(|r| SharedString::from(r.label())).collect();
@@ -800,7 +805,7 @@ impl MainWindow {
                             .on_select(act1(this, |t, i: usize, _, _| t.options.audio = AudioCodec::ALL[i])),
                     )
                     .when(!choices.is_empty(), |d| {
-                        d.child(rate_pick(codec, rate, o.flac_16, !running, this)).child(
+                        d.child(rate_pick(codec, rate, o.flac_bits, !running, this)).child(
                             Dropdown::new("bitrate", number_name(codec), numbers, choices.iter().position(|b| *b == o.number(codec, rate)).unwrap_or(0))
                                 .width(160.)
                                 .enabled(!running)

@@ -2097,8 +2097,8 @@ impl<'a> Runner<'a> {
             act[i] = match t.kind {
                 Kind::Video if enc_video => Act::Video,
                 Kind::Audio if encode::audio_reencodes(&t.codec, t.channels, o.audio_for(t).codec, o.stereo, o.volume) => Act::Audio,
-                // a FLAC deeper than the 16 bits asked for
-                Kind::Audio if o.audio_for(t).bits16 && !t.bits16 => Act::Audio,
+                // a FLAC of another depth than the one asked for
+                Kind::Audio if matches!((o.audio_for(t).bits, t.bits16), (16, false) | (24, true)) => Act::Audio,
                 _ => Act::Copy,
             };
             if mp4 && act[i] == Act::Copy {
@@ -2432,7 +2432,7 @@ impl<'a> Runner<'a> {
                 }
                 Act::Audio => {
                     an += 1;
-                    let AudioPick { codec, rate, number, bits16 } = o.audio_for(&t);
+                    let AudioPick { codec, rate, number, bits } = o.audio_for(&t);
                     let rate = rate.unwrap_or(RateMode::Vbr); // only Opus and AAC use it
                     let ext = encode::audio_ext(codec);
                     let name = format!("a{}.{ext}", an - 1);
@@ -2452,7 +2452,7 @@ impl<'a> Runner<'a> {
                     self.begin(&format!("Audio{count}"));
                     if codec == AudioCodec::Flac {
                         let exact16 = t.bits16 && gain.is_none() && channels == t.channels;
-                        let args = encode::flac_args(&src, t.index, &af, number, exact16, bits16, &name);
+                        let args = encode::flac_args(&src, t.index, &af, number, exact16, bits, &name);
                         let p = self.run_tool("ffmpeg", &tl.ffmpeg, &args, Flavor::Ffmpeg, dur)?;
                         if !p.ok() {
                             return Err(Fail::msg(p.error_line()));

@@ -717,7 +717,7 @@ fn flac_from_pcm_and_flac_keeps_samples_and_depth() {
 }
 
 #[test]
-fn flac_in_16_bits_and_at_each_level() {
+fn flac_in_16_and_24_bits_and_at_each_level() {
     let Some(c) = ctx("flac_options", &[]) else { return };
     let base = make(&c, "base.mkv", &Spec { subs: false, ..Default::default() });
     let md5 = ["-c:a", "pcm_s24le", "-f", "md5"];
@@ -731,12 +731,18 @@ fn flac_in_16_bits_and_at_each_level() {
         let src = with_audio(&c, &base, &format!("{name}.mkv"), args);
         let mut o = opts(VideoCodec::Copy, false, AudioCodec::Flac, Container::Mkv, &c.dir.join(format!("out-{name}")));
         // the sources have another level, which alone is no reason to encode again
-        (o.flac_16, o.flac_level) = (true, 10);
+        (o.flac_bits, o.flac_level) = (16, 10);
         let (out, _) = done(run(&c, &job(&c, &src), &o, &[]));
         assert!(probe::probe(&c.t, &out).unwrap().tracks[1].bits16, "{name}");
         let packets = ["-c:a", "copy", "-f", "md5"];
         assert_eq!(audio_bytes(&c, &out, &packets) == audio_bytes(&c, &src, &packets), name == "flac16", "{name}");
         assert_eq!(audio_bytes(&c, &out, &md5) == audio_bytes(&c, &src, &md5), name.ends_with("16"), "{name}");
+        // in 24 bits only the 16-bit FLAC changes, and no sound is lost
+        (o.flac_bits, o.out_dir) = (24, c.dir.join(format!("out24-{name}")).display().to_string());
+        let (out, _) = done(run(&c, &job(&c, &src), &o, &[]));
+        assert!(ff_text(&c.t, &out).contains("(24 bit)"), "{name}");
+        assert_eq!(audio_bytes(&c, &out, &packets) == audio_bytes(&c, &src, &packets), name == "flac24", "{name}");
+        assert_eq!(audio_bytes(&c, &out, &md5), audio_bytes(&c, &src, &md5), "{name}");
     }
     let src = with_audio(&c, &base, "levels.mkv", &["-c:a", "pcm_s24le"]);
     let sizes = FLAC_LEVELS.map(|level| {
@@ -1106,8 +1112,8 @@ fn each_audio_track_has_its_own_format() {
     let Some(c) = ctx("own_audio", &["opusenc", "qaac"]) else { return };
     let src = make(&c, "src.mkv", &Spec { second_audio: true, acodec: "ac3", subs: false, ..Default::default() });
     let mut j = job(&c, &src);
-    j.media.tracks[1].audio = Some(AudioPick { codec: AudioCodec::Opus, rate: Some(RateMode::Cbr), number: 128, bits16: false });
-    j.media.tracks[2].audio = Some(AudioPick { codec: AudioCodec::Aac, rate: Some(RateMode::Vbr), number: 91, bits16: false });
+    j.media.tracks[1].audio = Some(AudioPick { codec: AudioCodec::Opus, rate: Some(RateMode::Cbr), number: 128, bits: 0 });
+    j.media.tracks[2].audio = Some(AudioPick { codec: AudioCodec::Aac, rate: Some(RateMode::Vbr), number: 91, bits: 0 });
     for (cont, ext) in [(Container::Mkv, "mkv"), (Container::Mp4, "mp4")] {
         let d = c.dir.join(format!("out-{ext}"));
         let (out, _) = done(run(&c, &j, &opts(VideoCodec::Copy, false, AudioCodec::Copy, cont, &d), &[]));
@@ -1133,7 +1139,7 @@ fn an_audio_track_uses_its_own_rate_mode() {
     };
     let vbr = size("vbr", RateMode::Vbr, None);
     let cbr = size("cbr", RateMode::Cbr, None);
-    let pick = |rate, number| Some(AudioPick { codec: AudioCodec::Aac, rate: Some(rate), number, bits16: false });
+    let pick = |rate, number| Some(AudioPick { codec: AudioCodec::Aac, rate: Some(rate), number, bits: 0 });
     let own_cbr = size("own-cbr", RateMode::Vbr, pick(RateMode::Cbr, 192));
     let own_vbr = size("own-vbr", RateMode::Cbr, pick(RateMode::Vbr, 63));
     let near = |a: u64, b: u64| a.abs_diff(b) < (cbr - vbr) / 10;
@@ -1145,7 +1151,7 @@ fn an_audio_track_set_to_copy_keeps_its_codec_under_another_output_format() {
     let Some(c) = ctx("own_audio_copy", &["qaac"]) else { return };
     let src = make(&c, "src.mkv", &Spec { second_audio: true, acodec: "ac3", subs: false, ..Default::default() });
     let mut j = job(&c, &src);
-    j.media.tracks[2].audio = Some(AudioPick { codec: AudioCodec::Copy, rate: None, number: 160, bits16: false });
+    j.media.tracks[2].audio = Some(AudioPick { codec: AudioCodec::Copy, rate: None, number: 160, bits: 0 });
     let d = c.dir.join("out");
     let (out, _) = done(run(&c, &j, &opts(VideoCodec::Copy, false, AudioCodec::Aac, Container::Mkv, &d), &[]));
     let m = probe::probe(&c.t, &out).unwrap();

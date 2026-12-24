@@ -77,7 +77,7 @@ pub struct AudioPick {
     pub codec: AudioCodec,
     pub rate: Option<RateMode>, // None for Copy and FLAC
     pub number: u32,            // stereo kb/s, qaac's -V level for AAC in VBR, or FLAC's level
-    pub bits16: bool,           // FLAC only: deeper samples become 16-bit
+    pub bits: u32,              // one of FLAC_BITS, 0 for the others
 }
 
 /// A source as probed.
@@ -401,6 +401,8 @@ pub const AAC_LEVELS: [u32; 8] = [63, 73, 82, 91, 100, 109, 118, 127];
 const AAC_LEVEL_RATES: [u32; AAC_LEVELS.len()] = [128, 144, 160, 192, 224, 256, 288, 320];
 /// FFmpeg's FLAC levels offered. Those over 10 are much slower, save about 1% and leave the subset every player reads.
 pub const FLAC_LEVELS: [u32; 3] = [5, 8, 10];
+/// The bit depths of FLAC; 0 is the source's.
+pub const FLAC_BITS: [u32; 3] = [0, 16, 24];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VideoOptions {
@@ -683,8 +685,7 @@ pub struct Options {
     pub aac_rate: RateMode,
     pub aac_level: u32, // qaac's -V, for AAC in VBR
     pub flac_level: u32,
-    /// FLAC never has more than 16 bits.
-    pub flac_16: bool,
+    pub flac_bits: u32,
     /// More than two channels are mixed down to stereo.
     pub stereo: bool,
     pub volume: Volume,
@@ -710,7 +711,7 @@ impl Default for Options {
             aac_rate: RateMode::Vbr,
             aac_level: 91,
             flac_level: 8,
-            flac_16: false,
+            flac_bits: 0,
             stereo: false,
             volume: Volume::Original,
             opus_extra: String::new(),
@@ -754,7 +755,7 @@ impl Options {
         let kbps = |n: u32| AAC_LEVELS.iter().position(|l| *l == n).map_or(n, |i| AAC_LEVEL_RATES[i]);
         let same = number.and_then(|n| codec.choices(rate).iter().copied().find(|c| kbps(*c) == kbps(n)));
         let number = same.unwrap_or(self.number(codec, rate));
-        AudioPick { codec, rate, number, bits16: codec == AudioCodec::Flac && self.flac_16 }
+        AudioPick { codec, rate, number, bits: if codec == AudioCodec::Flac { self.flac_bits } else { 0 } }
     }
 
     /// What an audio track becomes: its own choice, else the Output tab's.
@@ -842,7 +843,7 @@ mod tests {
             audio: None,
             keep: true,
         };
-        let aac = |rate, number| AudioPick { codec: AudioCodec::Aac, rate: Some(rate), number, bits16: false };
+        let aac = |rate, number| AudioPick { codec: AudioCodec::Aac, rate: Some(rate), number, bits: 0 };
         assert_eq!(o.audio_for(&t), aac(RateMode::Cvbr, 192));
         // its own mode, whatever the Output tab's is
         t.audio = Some(aac(RateMode::Cbr, 96));
@@ -854,8 +855,8 @@ mod tests {
         assert_eq!(o.pick(AudioCodec::Aac, Some(RateMode::Vbr), Some(320)), aac(RateMode::Vbr, 127));
         assert_eq!(o.pick(AudioCodec::Aac, Some(RateMode::Cbr), Some(118)), aac(RateMode::Cbr, 192));
         // FLAC has a level and a depth instead, and gives neither to another format
-        (o.flac_level, o.flac_16) = (10, true);
-        assert_eq!(o.pick(AudioCodec::Flac, None, Some(96)), AudioPick { codec: AudioCodec::Flac, rate: None, number: 10, bits16: true });
+        (o.flac_level, o.flac_bits) = (10, 16);
+        assert_eq!(o.pick(AudioCodec::Flac, None, Some(96)), AudioPick { codec: AudioCodec::Flac, rate: None, number: 10, bits: 16 });
         assert_eq!(o.pick(AudioCodec::Aac, Some(RateMode::Cbr), Some(5)), aac(RateMode::Cbr, 192));
     }
 
