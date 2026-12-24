@@ -596,6 +596,7 @@ impl MainWindow {
         self.profile_row = None;
         if on {
             self.read_tools(cx);
+            self.read_tensorrt(cx);
         }
         window.focus(&self.focus, cx);
         cx.notify();

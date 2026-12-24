@@ -124,7 +124,7 @@ The settings are kept in `settings.txt` beside `synmux.exe`, and the named profi
 ## Security and data
 
 - The conversions make no network connection: every encoder runs locally.
-- Tool updates contact GitHub, mkvtoolnix.download and www.rarewares.org; the filter engine contacts python.org and PyPI. A tool or engine you do not have is installed only by a click; what is installed is updated automatically unless **Update automatically** in Settings is cleared (on by default). Behind a proxy, set `HTTPS_PROXY`. No video or file name is sent.
+- Tool updates contact GitHub, mkvtoolnix.download and www.rarewares.org; the filter engine contacts python.org and PyPI, and the optional TensorRT install also pypi.nvidia.com. A tool or engine you do not have is installed only by a click; what is installed is updated automatically unless **Update automatically** in Settings is cleared (on by default). Behind a proxy, set `HTTPS_PROXY`. No video or file name is sent.
 - Tools are never bundled: the app downloads them, checks each download against its published SHA-256 (MKVToolNix's signature too; opusenc has no published hash, see [Tool updates](docs/GUIDE.md#tool-updates)), and runs only the files it finds in the lookup order above. Filter engine packages are downloaded the same way.
 - `build/` (build output) and `runtime/` (your tools) are git-ignored and are never committed.
 
