@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use synmux::model::{
-    Aa, AudioCodec, Container, Content, Crop, Deband, Deint, Denoise, Field, Filters, Kernel, Mode, Options, RateMode, Strength, VideoCodec, Volume,
+    Aa, AudioCodec, Container, Content, Crop, Deband, Deint, Denoise, Field, Filters, Kernel, Mode, Options, RateMode, Rotate, Strength, VideoCodec, Volume,
     AAC_LEVELS, BITRATES, CROP_MAX, FLAC_BITS, FLAC_LEVELS, HEIGHTS,
 };
 
@@ -27,14 +27,27 @@ const CODECS: [(VideoCodec, &str); 13] = [
 const CONTENTS: [(Content, &str); 3] = [(Content::Anime, "anime"), (Content::Film, "film"), (Content::Grain, "grain")];
 
 const CROPS: [(Crop, &str); 3] = [(Crop::Off, "off"), (Crop::Auto, "auto"), (Crop::Custom, "custom")];
+const ROTATES: [(Rotate, &str); 6] = [
+    (Rotate::Off, "off"),
+    (Rotate::Right, "right"),
+    (Rotate::Half, "180"),
+    (Rotate::Left, "left"),
+    (Rotate::FlipH, "fliph"),
+    (Rotate::FlipV, "flipv"),
+];
 const DEINTS: [(Deint, &str); 5] =
     [(Deint::Auto, "auto"), (Deint::Off, "off"), (Deint::Bwdif, "bwdif"), (Deint::Qtgmc, "qtgmc"), (Deint::Ivtc, "ivtc")];
 const FIELDS: [(Field, &str); 3] = [(Field::Auto, "auto"), (Field::Top, "top"), (Field::Bottom, "bottom")];
-const DENOISES: [(Denoise, &str); 4] =
-    [(Denoise::Off, "off"), (Denoise::Dfttest, "dfttest"), (Denoise::Nlmeans, "nlmeans"), (Denoise::Bm3d, "bm3d")];
+const DENOISES: [(Denoise, &str); 5] = [
+    (Denoise::Off, "off"),
+    (Denoise::Dfttest, "dfttest"),
+    (Denoise::Nlmeans, "nlmeans"),
+    (Denoise::Bm3d, "bm3d"),
+    (Denoise::Degrain, "degrain"),
+];
 const AAS: [(Aa, &str); 3] = [(Aa::Off, "off"), (Aa::Nnedi3, "nnedi3"), (Aa::Eedi3, "eedi3")];
 const KERNELS: [(Kernel, &str); 3] = [(Kernel::Neutral, "neutral"), (Kernel::Soft, "soft"), (Kernel::Sharp, "sharp")];
-const DEBANDS: [(Deband, &str); 3] = [(Deband::Off, "off"), (Deband::F3k, "f3k"), (Deband::Placebo, "placebo")];
+const DEBANDS: [(Deband, &str); 2] = [(Deband::Off, "off"), (Deband::F3k, "f3k")];
 
 const RATES: [(RateMode, &str); 4] = [(RateMode::Vbr, "vbr"), (RateMode::Cvbr, "cvbr"), (RateMode::Abr, "abr"), (RateMode::Cbr, "cbr")];
 
@@ -71,12 +84,23 @@ fn set_rate(codec: AudioCodec, v: &str, to: &mut RateMode) {
     }
 }
 
+/// The f3kdb strength that stands for an old Placebo one (tenths), on straight lines between matching pairs.
+fn from_placebo(n: u32) -> u32 {
+    const POINTS: [(u32, u32); 6] = [(0, 0), (10, 96), (20, 160), (40, 300), (70, 400), (100, 512)];
+    POINTS.windows(2).find(|p| n <= p[1].0).map_or(Strength::F3K.profiles[1], |p| {
+        let ((x0, y0), (x1, y1)) = (p[0], p[1]);
+        (y0 + ((n - x0) * (y1 - y0) + (x1 - x0) / 2) / (x1 - x0)).max(1)
+    })
+}
+
 /// Strengths the chosen method does not take go back to the default.
 fn check_strengths(f: &mut Filters) {
     for (v, s) in [
+        (&mut f.deblock_strength, Strength::DEBLOCK),
         (&mut f.denoise_strength, f.denoise.strength()),
         (&mut f.dehalo_strength, Strength::DEHALO),
         (&mut f.aa_strength, Strength::AA),
+        (&mut f.sharpen_strength, Strength::SHARPEN),
         (&mut f.deband_strength, f.deband.strength()),
         (&mut f.grain_strength, Strength::GRAIN),
     ] {
@@ -168,8 +192,11 @@ pub fn render(o: &Options) -> String {
     let f = &o.filters;
     put("crop", name(&CROPS, f.crop));
     put("crop_px", &f.crop_px.map(|n| n.to_string()).join(","));
+    put("rotate", name(&ROTATES, f.rotate));
     put("deint", name(&DEINTS, f.deint));
     put("field", name(&FIELDS, f.field));
+    put("deblock", if f.deblock { "1" } else { "0" });
+    put("deblock_strength", &f.deblock_strength.to_string());
     put("denoise", name(&DENOISES, f.denoise));
     put("denoise_strength", &f.denoise_strength.to_string());
     put("dehalo", if f.dehalo { "1" } else { "0" });
@@ -178,6 +205,8 @@ pub fn render(o: &Options) -> String {
     put("aa_strength", &f.aa_strength.to_string());
     put("height", &f.height.to_string());
     put("kernel", name(&KERNELS, f.kernel));
+    put("sharpen", if f.sharpen { "1" } else { "0" });
+    put("sharpen_strength", &f.sharpen_strength.to_string());
     put("deband", name(&DEBANDS, f.deband));
     put("deband_strength", &f.deband_strength.to_string());
     put("grain", if f.grain { "1" } else { "0" });
@@ -218,6 +247,9 @@ pub fn apply_profile(text: &str, current: &Options) -> Options {
 fn comparable(mut o: Options) -> Options {
     let d = Filters::default();
     let f = &mut o.filters;
+    if !f.deblock {
+        f.deblock_strength = d.deblock_strength;
+    }
     if f.denoise == Denoise::Off {
         f.denoise_strength = d.denoise_strength;
     }
@@ -226,6 +258,9 @@ fn comparable(mut o: Options) -> Options {
     }
     if f.aa == Aa::Off {
         f.aa_strength = d.aa_strength;
+    }
+    if !f.sharpen {
+        f.sharpen_strength = d.sharpen_strength;
     }
     if f.deband == Deband::Off {
         f.deband_strength = d.deband_strength;
@@ -253,6 +288,7 @@ pub fn matches_profile(text: &str, current: &Options) -> bool {
 
 pub fn parse(text: &str) -> Options {
     let mut o = Options::default();
+    let mut placebo = false;
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
         let v = v.trim_end_matches('\r');
@@ -339,8 +375,11 @@ pub fn parse(text: &str) -> Options {
                     _ => {}
                 }
             }
+            "rotate" => set(&ROTATES, v, &mut o.filters.rotate),
             "deint" => set(&DEINTS, v, &mut o.filters.deint),
             "field" => set(&FIELDS, v, &mut o.filters.field),
+            "deblock" => flag(v, &mut o.filters.deblock),
+            "deblock_strength" => number(v, &mut o.filters.deblock_strength),
             "denoise" => set(&DENOISES, v, &mut o.filters.denoise),
             "denoise_strength" => number(v, &mut o.filters.denoise_strength),
             "dehalo" => flag(v, &mut o.filters.dehalo),
@@ -353,7 +392,12 @@ pub fn parse(text: &str) -> Options {
                 }
             }
             "kernel" => set(&KERNELS, v, &mut o.filters.kernel),
-            "deband" => set(&DEBANDS, v, &mut o.filters.deband),
+            "sharpen" => flag(v, &mut o.filters.sharpen),
+            "sharpen_strength" => number(v, &mut o.filters.sharpen_strength),
+            "deband" => {
+                placebo = v == "placebo";
+                set(&DEBANDS, if placebo { "f3k" } else { v }, &mut o.filters.deband);
+            }
             "deband_strength" => number(v, &mut o.filters.deband_strength),
             "grain" => flag(v, &mut o.filters.grain),
             "grain_strength" => number(v, &mut o.filters.grain_strength),
@@ -385,6 +429,10 @@ pub fn parse(text: &str) -> Options {
                 }
             }
         }
+    }
+    // only now: the strength may come before its method
+    if placebo {
+        o.filters.deband_strength = from_placebo(o.filters.deband_strength);
     }
     check_strengths(&mut o.filters);
     o
@@ -418,8 +466,11 @@ mod tests {
         o.filters = Filters {
             crop: Crop::Custom,
             crop_px: [2, 140, 0, 2000],
+            rotate: Rotate::Half,
             deint: Deint::Ivtc,
             field: Field::Bottom,
+            deblock: true,
+            deblock_strength: 58,
             denoise: Denoise::Bm3d,
             denoise_strength: 200,
             dehalo: true,
@@ -428,14 +479,20 @@ mod tests {
             aa_strength: 100,
             height: 576,
             kernel: Kernel::Sharp,
-            deband: Deband::Placebo,
-            deband_strength: 40,
+            sharpen: true,
+            sharpen_strength: 20,
+            deband: Deband::F3k,
+            deband_strength: 400,
             grain: true,
             grain_strength: 7,
             script: Some(std::env::temp_dir().join("my script.vpy")),
             script_text: None,
         };
         assert_eq!(parse(&render(&o)), o);
+        for (rotate, _) in ROTATES {
+            o.filters.rotate = rotate;
+            assert_eq!(parse(&render(&o)), o);
+        }
         for (audio, rate, volume) in [(AudioCodec::Aac, RateMode::Vbr, Volume::Normalize), (AudioCodec::Flac, RateMode::Cvbr, Volume::Gain(12))] {
             (o.audio, o.opus_rate, o.aac_rate, o.volume) = (audio, rate, rate, volume);
             assert_eq!(parse(&render(&o)), o);
@@ -448,14 +505,30 @@ mod tests {
     #[test]
     fn filter_values_out_of_range_fall_back_to_the_defaults() {
         let text = "crop=half\ncrop_px=2,3,4,6\ndeint=yadif\nfield=both\ndenoise=nlmeans\ndenoise_strength=101\ndehalo=yes\n\
-                    dehalo_strength=0\naa_strength=101\nheight=700\nkernel=x\ndeband_strength=513\ngrain_strength=-1\n";
+                    dehalo_strength=0\naa_strength=101\nheight=700\nkernel=x\ndeband_strength=513\ngrain_strength=-1\ndeblock_strength=59\nsharpen_strength=21\n";
         let expected = Filters { denoise: Denoise::Nlmeans, denoise_strength: 20, ..Filters::default() };
         assert_eq!(parse(text).filters, expected);
-        assert_eq!(parse("deband=placebo\ndeband_strength=101").filters.deband_strength, 20);
         assert_eq!(parse("crop_px=2,4,6").filters, Filters::default());
         assert_eq!(parse("crop_px=2,4,6,2002").filters, Filters::default());
         // the method may come after its strength
         assert_eq!(parse("denoise_strength=150\ndenoise=dfttest").filters.denoise_strength, 150);
+    }
+
+    #[test]
+    fn an_old_placebo_choice_loads_as_f3kdb() {
+        for (old, new) in [(10, 96), (20, 160), (25, 195), (40, 300), (55, 350), (100, 512)] {
+            for text in [format!("deband=placebo\ndeband_strength={old}"), format!("deband_strength={old}\ndeband=placebo")] {
+                let f = parse(&text).filters;
+                assert_eq!((f.deband, f.deband_strength), (Deband::F3k, new), "{text}");
+                assert_eq!(apply_profile(&text, &Options::default()).filters, f, "{text}");
+            }
+        }
+        for text in ["deband=placebo\ndeband_strength=101", "deband=placebo\ndeband_strength=x", "deband=placebo"] {
+            assert_eq!(parse(text).filters.deband_strength, 255, "{text}");
+        }
+        assert_eq!(parse("deband=f3k\ndeband_strength=96").filters.deband_strength, 96);
+        let saved = render(&parse("deband=placebo\ndeband_strength=40"));
+        assert!(saved.contains("deband=f3k\ndeband_strength=300\n") && !saved.contains("deband=placebo"), "{saved}");
     }
 
     #[test]
@@ -531,8 +604,11 @@ mod tests {
             o.filters = Filters {
                 crop: Crop::Custom,
                 crop_px: [2, 140, 0, 2000],
+                rotate: Rotate::Left,
                 deint: Deint::Ivtc,
                 field: Field::Bottom,
+                deblock: true,
+                deblock_strength: 58,
                 denoise: Denoise::Bm3d,
                 denoise_strength: 200,
                 dehalo: true,
@@ -541,8 +617,10 @@ mod tests {
                 aa_strength: 100,
                 height: 576,
                 kernel: Kernel::Sharp,
-                deband: Deband::Placebo,
-                deband_strength: 40,
+                sharpen: true,
+                sharpen_strength: 20,
+                deband: Deband::F3k,
+                deband_strength: 400,
                 grain: true,
                 grain_strength: 7,
                 script: Some(std::env::temp_dir().join("my script.vpy")),
@@ -585,6 +663,8 @@ mod tests {
         let text = render_profile(&o);
         let f = &mut o.filters;
         (f.denoise_strength, f.dehalo_strength, f.aa_strength, f.deband_strength, f.grain_strength) = (55, 55, 55, 55, 55);
+        f.deblock_strength = 55;
+        f.sharpen_strength = 15;
         (f.crop_px, f.kernel, f.field) = ([2; 4], Kernel::Sharp, Field::Top);
         f.script_text = Some(b"x".to_vec().into());
         assert!(matches_profile(&text, &o));
@@ -595,7 +675,9 @@ mod tests {
         o.filters.denoise_strength = 56;
         assert!(!matches_profile(&text, &o));
         // each of the others: turned on, then a value it uses changed
-        let cases: [(fn(&mut Filters), fn(&mut Filters)); 7] = [
+        let cases: [(fn(&mut Filters), fn(&mut Filters)); 9] = [
+            (|f| f.sharpen = true, |f| f.sharpen_strength = 16),
+            (|f| f.deblock = true, |f| f.deblock_strength = 56),
             (|f| f.dehalo = true, |f| f.dehalo_strength = 56),
             (|f| f.aa = Aa::Nnedi3, |f| f.aa_strength = 56),
             (|f| f.deband = Deband::F3k, |f| f.deband_strength = 56),

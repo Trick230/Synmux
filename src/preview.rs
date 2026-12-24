@@ -34,7 +34,7 @@ pub struct Request {
 pub struct Shown {
     pub before: Option<Picture>,
     pub after: Picture,
-    /// Left, top, right, bottom taken off by the crop, in source pixels.
+    /// Left, top, right, bottom taken off by the crop, in pixels of the turned source.
     pub kept: [u32; 4],
     /// The source's display aspect; None: square pixels.
     pub dar_before: Option<(u32, u32)>,

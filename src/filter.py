@@ -145,16 +145,38 @@ def graph(src, opt):
                 clip = clip.std.SelectEvery(2, 0)
         clip = clip.std.SetFrameProps(_FieldBased=0)
 
+    if opt("deblock"):  # before the crop and the turn: its 8x8 blocks are counted from the picture's corner
+        step = "deblock"
+        from vsdenoise import deblock_qed
+        n = int(opt("deblock"))
+        clip = deblock_qed(clip.resize.Point(format=vs.YUV420P16), quant=(n, n + 2))
+
     crop = opt("crop")
     if crop:
         step = "crop"
         left, top, right, bottom = map(int, crop.split(","))
         clip = clip.std.Crop(left, right, top, bottom)
 
+    turn = opt("rotate")
+    quarter = turn in ("right", "left")  # width and height change places
+    if turn:
+        step = "rotate"
+        if turn == "right":
+            clip = clip.std.Transpose().std.FlipHorizontal()
+        elif turn == "left":
+            clip = clip.std.Transpose().std.FlipVertical()
+        elif turn == "180":
+            clip = clip.std.Turn180()
+        else:
+            clip = clip.std.FlipHorizontal() if turn == "fliph" else clip.std.FlipVertical()
+
     clip = clip.resize.Point(format=vs.YUV420P16)
 
-    par = fraction(opt("par") or src.aspect)
-    space = {"vs": vs, "core": core, "clip": clip, "gpu": gpu, "vulkan": vulkan, "full_height": src.h, "par": par}
+    shape = opt("par") or src.aspect
+    if quarter:
+        shape = ":".join(reversed(shape.split(":")))
+    par = fraction(shape)
+    space = {"vs": vs, "core": core, "clip": clip, "gpu": gpu, "vulkan": vulkan, "full_height": src.w if quarter else src.h, "par": par}
     if opt("script"):
         step = "script"
         clip, aspect = script(opt("script"), opt("script_name") or opt("script"), space)
@@ -162,7 +184,7 @@ def graph(src, opt):
         for step, text in chain(opt):
             exec(text, space)
         clip = space["clip"]
-        aspect = "1:1" if opt("size") else opt("par") or src.aspect  # a resize squares the pixels
+        aspect = "1:1" if opt("size") else shape  # a resize squares the pixels
 
     step = "output"
     way = clip.resize.Point if (clip.format.subsampling_w, clip.format.subsampling_h) == (1, 1) else clip.resize.Bicubic
@@ -182,6 +204,10 @@ clip = DFTTest(backend=DFTTest.Backend.cuFFT if gpu else DFTTest.Backend.CPU).de
 clip = clip.resize.Point(format=vs.YUV420PS)
 clip = nl_means(clip, {amount}, tr=1, backend=nl_means.Backend.CUDA if gpu else nl_means.Backend.CPU)
 clip = clip.resize.Point(format=vs.YUV420P16)"""
+        elif way == "degrain":
+            text = f"""from vsdenoise import DFTTest, mc_degrain
+prefilter = DFTTest(backend=DFTTest.Backend.cuFFT if gpu else DFTTest.Backend.CPU).denoise(clip, 40)
+clip = mc_degrain(clip, prefilter=prefilter, tr=2, thsad={int(opt("denoise_strength"))}, thscd=(1200, 80))"""
         else:
             # Vulkan takes no subsampled YUV: plane by plane, and back from the card for what follows
             text = f"""from vsdenoise import bm3d
@@ -226,14 +252,13 @@ if full_height > {height}:
     clip = vskernels.{kernel}().scale(clip, w, h)
     par = 1"""))
 
+    if opt("sharpen"):
+        pieces.append(("sharpen", f"""from vsrgtools import fine_sharp
+clip = fine_sharp(clip, sstr={int(opt("sharpen")) / 10})"""))
+
     if opt("deband"):
-        if opt("deband") == "placebo":
-            text = f"""from vsdeband import placebo_deband
-clip = placebo_deband(clip, thr={int(opt("deband_strength")) / 10})"""
-        else:
-            text = f"""from vsdeband import f3k_deband
-clip = f3k_deband(clip, thr={int(opt("deband_strength"))})"""
-        pieces.append(("deband", text))
+        pieces.append(("deband", f"""from vsdeband import f3k_deband
+clip = f3k_deband(clip, thr={int(opt("deband_strength"))})"""))
 
     if opt("grain"):
         pieces.append(("grain", f"""from vsdeband import Grainer
@@ -243,9 +268,9 @@ clip = Grainer.GAUSS(clip, {int(opt("grain")) / 10})"""))
 
 def write(path, opt):
     """The rows as a script of the user's own."""
-    text = """# Synmux sets: vs, core, clip (YUV420P16, after deinterlace and crop), gpu (True with a usable NVIDIA GPU),
+    text = """# Synmux sets: vs, core, clip (YUV420P16, after deinterlace, deblock, crop and rotate), gpu (True with a usable NVIDIA GPU),
 # vulkan (without one, the filters that are faster with Vulkan: "bm3d", "nnedi3"),
-# full_height (the height before the crop), par (pixel aspect, a Fraction), __file__ (this script).
+# full_height (the height before the crop, once rotated), par (pixel aspect, a Fraction), __file__ (this script).
 # The result is output 0.
 """
     for name, piece in chain(opt):

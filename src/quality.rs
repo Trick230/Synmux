@@ -142,8 +142,8 @@ pub fn scale_name(codec: VideoCodec) -> &'static str {
 /// ffmpeg scoring `sample` (None: the source itself) against the source pictures on stdin. The log is a name
 /// in the working folder: a path would need escaping. `strict`: scores are not cut off at 100, which hides losses
 /// in motion, and banding is measured too.
-pub fn score_args(sample: Option<&str>, height: u32, fps: (u32, u32), threads: usize, strict: bool, log: &str) -> Vec<OsString> {
-    let model = if height > 1440 { "vmaf_4k_v0.6.1" } else { "vmaf_v0.6.1" };
+pub fn score_args(sample: Option<&str>, size: (u32, u32), fps: (u32, u32), threads: usize, strict: bool, log: &str) -> Vec<OsString> {
+    let model = if size.0.min(size.1) > 1440 { "vmaf_4k_v0.6.1" } else { "vmaf_v0.6.1" };
     // Pictures pair by number: the same clock on both sides, and not FRAME_RATE, which a raw stream may state
     // differently. The tags are made equal so that ffmpeg converts neither side.
     let same = format!("settb=AVTB,setpts=N*{}/{}/TB,setparams=range=tv:colorspace=bt709", fps.1, fps.0);
@@ -309,15 +309,18 @@ mod tests {
         assert_eq!(parse_score(j), Some((1, 95.5, Some(1.25))));
         assert_eq!(parse_score("{}"), None);
         assert_eq!(parse_score(""), None);
-        let line = |s, h| score_args(s, h, (25, 1), 8, false, "q.json").iter().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+        let line = |s, h| score_args(s, (h * 16 / 9, h), (25, 1), 8, false, "q.json").iter().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
         assert!(line(Some("s.264"), 1440).contains("-i s.264 -f yuv4mpegpipe -i pipe:0"));
         assert!(line(Some("s.264"), 1440).contains("model=version=vmaf_v0.6.1"));
         assert!(line(None, 1080).contains("libvmaf=shortest=1:") && !line(None, 1080).contains("cambi"));
         for (height, model) in [(1080, "vmaf_v0.6.1"), (2160, "vmaf_4k_v0.6.1")] {
-            let strict = score_args(None, height, (25, 1), 8, true, "q.json");
+            let strict = score_args(None, (height * 16 / 9, height), (25, 1), 8, true, "q.json");
             let end = format!(r":model='version={model}\:disable_clip=true':feature=name=cambi");
             assert!(strict.iter().any(|a| a.to_string_lossy().ends_with(&end)));
         }
         assert!(line(None, 2160).contains("split[d][r]") && line(None, 2160).contains("vmaf_4k_v0.6.1"));
+        // a turned picture: the smaller side picks the model
+        let turned = score_args(None, (1080, 1920), (25, 1), 8, false, "q.json");
+        assert!(turned.iter().any(|a| a.to_string_lossy().ends_with("model=version=vmaf_v0.6.1")));
     }
 }

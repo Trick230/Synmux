@@ -43,6 +43,8 @@ pub struct VideoInfo {
     pub interlaced: bool,
     pub color: Color,
     pub dovi_profile: Option<u8>,
+    /// The turn ffmpeg is still to give the pictures; `width`, `height` and `dar` already describe them turned.
+    pub turn: Rotate,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -425,9 +427,11 @@ impl Strength {
     pub const BM3D: Strength = Strength { profiles: [20, 40, 80], max: 200 };
     pub const DEHALO: Strength = Strength { profiles: [50, 80, 100], max: 100 };
     pub const AA: Strength = Strength { profiles: [35, 65, 100], max: 100 };
-    pub const F3K: Strength = Strength { profiles: [96, 160, 255], max: 512 };
-    pub const PLACEBO: Strength = Strength { profiles: [10, 20, 40], max: 100 };
+    pub const F3K: Strength = Strength { profiles: [160, 255, 400], max: 512 };
+    pub const DEGRAIN: Strength = Strength { profiles: [200, 400, 800], max: 1000 };
+    pub const DEBLOCK: Strength = Strength { profiles: [24, 32, 42], max: 58 };
     pub const GRAIN: Strength = Strength { profiles: [5, 10, 20], max: 100 };
+    pub const SHARPEN: Strength = Strength { profiles: [5, 10, 20], max: 20 };
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -506,10 +510,11 @@ pub enum Denoise {
     Dfttest,
     Nlmeans,
     Bm3d,
+    Degrain,
 }
 
 impl Denoise {
-    pub const ALL: [Denoise; 4] = [Denoise::Off, Denoise::Dfttest, Denoise::Nlmeans, Denoise::Bm3d];
+    pub const ALL: [Denoise; 5] = [Denoise::Off, Denoise::Dfttest, Denoise::Nlmeans, Denoise::Bm3d, Denoise::Degrain];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -517,6 +522,7 @@ impl Denoise {
             Denoise::Dfttest => "DFTTest",
             Denoise::Nlmeans => "NLMeans",
             Denoise::Bm3d => "BM3D",
+            Denoise::Degrain => "SMDegrain",
         }
     }
 
@@ -525,6 +531,7 @@ impl Denoise {
             Denoise::Off | Denoise::Dfttest => Strength::DFTTEST,
             Denoise::Nlmeans => Strength::NLMEANS,
             Denoise::Bm3d => Strength::BM3D,
+            Denoise::Degrain => Strength::DEGRAIN,
         }
     }
 }
@@ -574,25 +581,43 @@ pub enum Deband {
     #[default]
     Off,
     F3k,
-    Placebo,
 }
 
 impl Deband {
-    pub const ALL: [Deband; 3] = [Deband::Off, Deband::F3k, Deband::Placebo];
+    pub fn strength(self) -> Strength {
+        Strength::F3K
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Rotate {
+    #[default]
+    Off,
+    /// Clockwise, as `Left` is anticlockwise.
+    Right,
+    Half,
+    Left,
+    FlipH,
+    FlipV,
+}
+
+impl Rotate {
+    pub const ALL: [Rotate; 6] = [Rotate::Off, Rotate::Right, Rotate::Half, Rotate::Left, Rotate::FlipH, Rotate::FlipV];
 
     pub fn label(self) -> &'static str {
         match self {
-            Deband::Off => "Off",
-            Deband::F3k => "f3kdb",
-            Deband::Placebo => "Placebo",
+            Rotate::Off => "Off",
+            Rotate::Right => "90 right",
+            Rotate::Half => "180",
+            Rotate::Left => "90 left",
+            Rotate::FlipH => "Flip horizontally",
+            Rotate::FlipV => "Flip vertically",
         }
     }
 
-    pub fn strength(self) -> Strength {
-        match self {
-            Deband::Off | Deband::F3k => Strength::F3K,
-            Deband::Placebo => Strength::PLACEBO,
-        }
+    /// Width and height change places.
+    pub fn quarter(self) -> bool {
+        matches!(self, Rotate::Right | Rotate::Left)
     }
 }
 
@@ -607,8 +632,11 @@ pub const CROP_MAX: u32 = 2000;
 pub struct Filters {
     pub crop: Crop,
     pub crop_px: [u32; 4], // left, top, right, bottom of a custom crop, even
+    pub rotate: Rotate,
     pub deint: Deint,
     pub field: Field, // for QTGMC and inverse telecine
+    pub deblock: bool,
+    pub deblock_strength: u32,
     pub denoise: Denoise,
     pub denoise_strength: u32,
     pub dehalo: bool,
@@ -617,6 +645,8 @@ pub struct Filters {
     pub aa_strength: u32,
     pub height: u32, // one of HEIGHTS
     pub kernel: Kernel,
+    pub sharpen: bool,
+    pub sharpen_strength: u32,
     pub deband: Deband,
     pub deband_strength: u32,
     pub grain: bool,
@@ -632,8 +662,11 @@ impl Default for Filters {
         Filters {
             crop: Crop::Off,
             crop_px: [0; 4],
+            rotate: Rotate::Off,
             deint: Deint::Auto,
             field: Field::Auto,
+            deblock: false,
+            deblock_strength: Strength::DEBLOCK.profiles[1],
             denoise: Denoise::Off,
             denoise_strength: Strength::DFTTEST.profiles[1],
             dehalo: false,
@@ -642,6 +675,8 @@ impl Default for Filters {
             aa_strength: Strength::AA.profiles[1],
             height: 0,
             kernel: Kernel::Neutral,
+            sharpen: false,
+            sharpen_strength: Strength::SHARPEN.profiles[1],
             deband: Deband::Off,
             deband_strength: Strength::F3K.profiles[1],
             grain: false,
@@ -658,10 +693,12 @@ impl Filters {
         self.script.is_some()
             || self.crop != Crop::Off
             || self.deint.needs_engine()
+            || self.deblock
             || self.denoise != Denoise::Off
             || self.dehalo
             || self.aa != Aa::Off
             || self.height > 0
+            || self.sharpen
             || self.deband != Deband::Off
             || self.grain
     }

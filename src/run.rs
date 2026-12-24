@@ -15,7 +15,7 @@ use crate::encode::{self, EncodedVideo, MuxInput, MuxTrack, Program, Source};
 use crate::engine::{self, Engine};
 use crate::files;
 use crate::filter;
-use crate::model::{AudioCodec, AudioPick, Color, Container, Content, Crop, Filters, Job, Kind, Media, Mode, Options, RateMode, State, Track, VideoCodec, VideoInfo, VideoOptions, Volume};
+use crate::model::{AudioCodec, AudioPick, Color, Container, Content, Crop, Filters, Job, Kind, Media, Mode, Options, RateMode, Rotate, State, Track, VideoCodec, VideoInfo, VideoOptions, Volume};
 use crate::preview::{self, Picture, Request, Shown};
 use crate::probe::{self, MkAttachment};
 use crate::quality;
@@ -1385,6 +1385,7 @@ impl<'a> Runner<'a> {
                     width: s.info.width & !1,
                     height: s.info.height & !1,
                     interlaced: false,
+                    turn: Rotate::Off, // the sample is already turned
                     color: encode::effective_color(s.info),
                     ..s.info.clone()
                 };
@@ -1743,7 +1744,7 @@ impl<'a> Runner<'a> {
         let job = Pair {
             dec: dec.to_vec(),
             exe: self.tools.ffmpeg.clone(),
-            enc: quality::score_args(sample, s.info.height, s.fps, cores(), self.o.video.hardware(), LOG),
+            enc: quality::score_args(sample, (s.info.width, s.info.height), s.fps, cores(), self.o.video.hardware(), LOG),
             frames,
         };
         let sent = self.pairs(&[job], 1, span, &some_pictures)?;
@@ -2008,7 +2009,8 @@ impl<'a> Runner<'a> {
         // what the pipeline notes about a short window says nothing about the source
         let notes = self.notes.clone();
         let matrix = preview::matrix(v);
-        let even = (v.width & !1, v.height & !1);
+        let turned = filter::turned(v, req.filters.rotate);
+        let even = (turned.width & !1, turned.height & !1);
 
         let ratio = plan.as_ref().map_or((1, 1), |p| filter::reduced(p.fps.0 as u64 * fps.1 as u64, p.fps.1 as u64 * fps.0 as u64));
         let (first, count, offset) = preview::window(req.frame, ratio);
@@ -2023,7 +2025,7 @@ impl<'a> Runner<'a> {
         let after = self.picture(dec, script.as_ref(), (offset, matrix), "after.raw", size, count as f64 / rate)?;
 
         let before = if req.before {
-            let info = VideoInfo { interlaced: false, ..v.clone() };
+            let info = VideoInfo { interlaced: false, ..turned.clone() };
             let untouched = Source { path: &path, index: req.index, info: &info, ten_bit: req.ten_bit, fps };
             // from the same seek as "after": another one can land on another source picture (late or VFR video)
             let (count, at) = (req.frame - first + 1, req.frame - first);
@@ -2036,7 +2038,7 @@ impl<'a> Runner<'a> {
             before,
             after,
             kept: plan.as_ref().map_or([0; 4], |p| p.kept),
-            dar_before: v.dar,
+            dar_before: turned.dar,
             crop,
             notes,
         })
@@ -2302,7 +2304,7 @@ impl<'a> Runner<'a> {
                     let script = engine.as_ref().zip(plan.as_ref()).map(|(e, p)| Script { engine: e, args: p.args.clone(), rates: (fps, p.fps), start: 0 });
                     let dec = encode::decoder_args(&src, t.index, plan.as_ref().map_or(&seen, |p| &p.decoded), vo.ten_bit, fps);
                     // what the encoder gets
-                    let (out, out_fps) = plan.as_ref().map_or((&v, fps), |p| (&p.info, p.fps));
+                    let (out, out_fps) = plan.as_ref().map_or((&seen, fps), |p| (&p.info, p.fps));
                     let color = encode::effective_color(out);
                     let mut exe = match o.video {
                         VideoCodec::X264 => tl.x264.clone(),
@@ -2426,9 +2428,7 @@ impl<'a> Runner<'a> {
                     }
                     frames.push((i, p.frames));
                     enc_files.push((i, name, Some(out_fps)));
-                    if let Some(p) = plan {
-                        filtered.push((i, p.info));
-                    }
+                    filtered.push((i, plan.map_or(seen, |p| p.info)));
                 }
                 Act::Audio => {
                     an += 1;

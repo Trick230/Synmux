@@ -1,5 +1,5 @@
 // The texts the list and the track boxes show, made from the model: no GUI code in here.
-use synmux::model::{Aa, AudioCodec, Container, Crop, Deband, Deint, Denoise, Filters, Kind, Media, Mode, Options, State, Track, VideoCodec, Volume};
+use synmux::model::{Aa, AudioCodec, Container, Crop, Deband, Deint, Denoise, Filters, Kind, Media, Mode, Options, Rotate, State, Track, VideoCodec, Volume};
 
 /// What stands between the parts of one line: a wide space, no sign.
 pub const GAP: &str = "\u{2003}";
@@ -169,11 +169,14 @@ pub fn in_use(f: &Filters) -> Vec<&'static str> {
     let rows = f.script.is_none();
     [
         (f.crop != Crop::Off, "Crop"),
+        (f.rotate != Rotate::Off, "Rotate"),
         (f.deint != Deint::Auto, "Deinterlace"),
+        (f.deblock, "Deblock"),
         (rows && f.denoise != Denoise::Off, "Denoise"),
         (rows && f.dehalo, "Dehalo"),
         (rows && f.aa != Aa::Off, "Anti-aliasing"),
         (rows && f.height > 0, "Resize"),
+        (rows && f.sharpen, "Sharpen"),
         (rows && f.deband != Deband::Off, "Deband"),
         (rows && f.grain, "Grain"),
         (!rows, "Script"),

@@ -313,12 +313,12 @@ The **Filters** tab of Convert mode works with any video encoder but Copy. **Add
 for a filter, with its choices; the × at the end of the row takes it out. The tab shows how many are in
 use. None is by default, and interlaced video is then deinterlaced automatically, without the engine.
 
-The filters run in this order: deinterlace, crop, denoise, dehalo, anti-aliasing, resize, deband,
-grain. FFmpeg decodes the source, the VapourSynth script (`src/filter.py`) filters the pictures at 16
+The filters run in this order: deinterlace, deblock, crop, rotate, denoise, dehalo, anti-aliasing, resize,
+sharpen, deband, grain. FFmpeg decodes the source, the VapourSynth script (`src/filter.py`) filters the pictures at 16
 bits, and the encoder gets the result.
 
 The choices that need VapourSynth are offered only when the [filter engine](#filter-engine) is
-installed. Without it, only BWDIF deinterlacing, Off and a script of your own are offered. If the settings still
+installed. Without it, only Rotate, BWDIF deinterlacing, Off and a script of your own are offered. If the settings still
 ask for an engine choice, **Start** does not run.
 
 | Filter | Choices | Notes |
@@ -326,31 +326,39 @@ ask for an engine choice, **Start** does not run.
 | Deinterlace | Off, BWDIF, QTGMC, Inverse telecine; Automatic when not added | Automatic and BWDIF use FFmpeg's bwdif; Automatic only for sources flagged interlaced. QTGMC keeps the frame rate. |
 | Field order | Automatic, top first, bottom first | Only for QTGMC and inverse telecine |
 | Crop | Automatic, Custom | Custom takes left, top, right and bottom in pixels: even numbers, up to 2000 |
-| Denoise | DFTTest, NLMeans, BM3D | Strength below |
+| Rotate | 90 right, 180, 90 left, Flip horizontally, Flip vertically | 90 right is clockwise. Works without the engine |
+| Deblock | | For old or heavily compressed videos with visible squares. Strength below |
+| Denoise | DFTTest, NLMeans, BM3D, SMDegrain | SMDegrain cleans using neighbouring pictures: best for real footage with grain, and slow. Strength below |
 | Dehalo | | Strength below |
 | Anti-aliasing | NNEDI3, EEDI3 | Works on the luma only, along the edges |
 | Resize | A maximum height of 2160, 1440, 1080, 900, 720, 576, 540 or 480 | Never enlarges. Pixels become square. Kernel: Neutral (Spline36), Soft (Hermite) or Sharp (Lanczos) |
-| Deband | f3kdb, Placebo | Strength below |
+| Sharpen | | Makes edges and detail crisper; high values make coloured specks. Strength below |
+| Deband | | Strength below |
 | Grain | | Strength below |
 
 - **Automatic crop** looks at nine places over the video and crops only the border that all of them
   share. Black pictures are ignored. It is skipped, with a note, when the length is unknown. A result
   that leaves less than 64 pixels in width or height is not used.
+- **Rotate** works on the cropped picture. 90 right and 90 left swap width and height, so **Resize**
+  limits the height of the rotated picture. A video with a rotation flag is made upright first, and the
+  turn is added to that. Dolby Vision's layer is dropped, as in every re-encode.
 - **Inverse telecine** works on sources at 29.97 fps (29.9 to 30.1 accepted): 29.97 becomes 23.976
   and 30 becomes 24. Other rates are skipped, with a note.
-- **Strength:** denoise, dehalo, anti-aliasing, deband and grain each offer Light, Medium, Strong, or
+- **Strength:** deblock, denoise, dehalo, anti-aliasing, sharpen, deband and grain each offer Light, Medium, Strong, or
   Custom with a free number from 1 to the maximum below. A filter that is switched on starts at
   Medium.
 
 | Strength | Light | Medium | Strong | Custom range |
 | --- | --- | --- | --- | --- |
+| Deblock | 24 | 32 | 42 | 1 to 58 |
 | Denoise, DFTTest | 20 | 60 | 150 | 1 to 500 |
 | Denoise, NLMeans | 8 | 20 | 35 | 1 to 100 |
 | Denoise, BM3D | 20 | 40 | 80 | 1 to 200 |
+| Denoise, SMDegrain | 200 | 400 | 800 | 1 to 1000 |
 | Dehalo | 50 | 80 | 100 | 1 to 100 |
 | Anti-aliasing | 35 | 65 | 100 | 1 to 100 |
-| Deband, f3kdb | 96 | 160 | 255 | 1 to 512 |
-| Deband, Placebo | 10 | 20 | 40 | 1 to 100 |
+| Sharpen | 5 | 10 | 20 | 1 to 20 |
+| Deband | 160 | 255 | 400 | 1 to 512 |
 | Grain | 5 | 10 | 20 | 1 to 100 |
 
 **Auto quality** on a filtered video encodes its samples through the filters and compares them with
@@ -358,12 +366,12 @@ the filtered picture, not with the source. A video that uses the engine is encod
 [Parallel chunks](#parallel-chunks).
 
 Filters help sources with noise, banding or halos, and may take detail from clean ones. They can make
-a conversion much slower: BM3D is by far the slowest, and several filters together add up.
+a conversion much slower: BM3D and SMDegrain are the slowest, and several filters together add up.
 
 ### Your own script
 
 **Add filter**, **Script (.vpy)...** puts a VapourSynth script of your own in the place of the filters
-from Denoise to Grain. Deinterlace and Crop still run before it. The replaced rows are hidden and keep
+from Denoise to Grain. Deinterlace, Deblock, Crop and Rotate still run before it. The replaced rows are hidden and keep
 their values.
 
 | Button | What it does |
@@ -381,11 +389,11 @@ The script finds these names ready:
 
 | Name | Meaning |
 | --- | --- |
-| `clip` | The video: YUV 4:2:0 at 16 bits, after deinterlace and crop |
+| `clip` | The video: YUV 4:2:0 at 16 bits, after deinterlace, deblock, crop and rotate |
 | `vs`, `core` | VapourSynth |
 | `gpu` | True with a usable NVIDIA GPU (CUDA) |
 | `vulkan` | Without one, the filters that are faster with Vulkan: a set of `"bm3d"` and `"nnedi3"`, or empty |
-| `full_height` | The height before the crop |
+| `full_height` | The height before the crop, once rotated |
 | `par` | The pixel aspect, a `Fraction`; assign it if the script changes the shape of the pixels |
 | `__file__` | The script's own path. Its folder is the current folder, so it can import modules beside it |
 
@@ -444,8 +452,8 @@ after the last change. One picture typically takes about 0.4 to 1.4 s at 1080p o
 - **Reload** (with a script of your own): reads the script again after an edit.
 - **While converting:** the window says "Paused while converting". **Start** cancels a preview in
   progress.
-- **Scope:** it shows the effect of the filters only, not the encoder's loss. Grain and placebo
-  deband are random, so their exact pattern differs from the conversion. BM3D can differ by about 1
+- **Scope:** it shows the effect of the filters only, not the encoder's loss. Grain is
+  random, so its exact pattern differs from the conversion. BM3D can differ by about 1
   level in 1023. With inverse telecine, the after picture is the one nearest in time.
 - **Files:** temporary files go to the system temp folder and are always removed; nothing is written
   next to the source.

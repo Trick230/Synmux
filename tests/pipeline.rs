@@ -2106,6 +2106,77 @@ fn a_turned_clip_is_resized_as_it_is_seen() {
     assert_eq!(frames_of(&c, &out), 24);
 }
 
+/// A white box in the top left corner of a black picture.
+const CORNER_CLIP: &str = "color=c=black:size=320x180:rate=24:duration=1,drawbox=w=64:h=48:color=white:t=fill";
+
+/// Which corners of the first picture are lit: top left, top right, bottom left, bottom right.
+fn lit(c: &Ctx, p: &Path, (w, h): (usize, usize)) -> [bool; 4] {
+    let o = Command::new(&c.t.ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(p)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"])
+        .output()
+        .unwrap();
+    assert_eq!(o.stdout.len(), w * h, "{}", String::from_utf8_lossy(&o.stderr));
+    [(10, 10), (w - 11, 10), (10, h - 11), (w - 11, h - 11)].map(|(x, y)| o.stdout[y * w + x] > 128)
+}
+
+/// Converts and checks the output's size and lit corners.
+fn turned_to(c: &Ctx, src: &Path, out: &str, f: Filters, size: (usize, usize), corners: [bool; 4]) {
+    let d = c.dir.join(out);
+    let (made, _) = done(run(c, &job(c, src), &filter_opts(&d, f), &[]));
+    let v = video_of(c, &made);
+    assert_eq!((v.width as usize, v.height as usize), size, "{out}");
+    assert_eq!(lit(c, &made, size), corners, "{out}");
+    assert_eq!(frames_of(c, &made), 24);
+}
+
+#[test]
+fn rotate_alone_turns_without_the_engine() {
+    let Some(c) = ctx("rotate_plain", &["x264"]) else { return };
+    let src = filter_clip(&c, CORNER_CLIP, &[]);
+    let turn = |rotate| Filters { rotate, ..Default::default() };
+    turned_to(&c, &src, "right", turn(Rotate::Right), (180, 320), [false, true, false, false]);
+    turned_to(&c, &src, "left", turn(Rotate::Left), (180, 320), [false, false, true, false]);
+    turned_to(&c, &src, "half", turn(Rotate::Half), (320, 180), [false, false, false, true]);
+}
+
+#[test]
+fn the_engine_turns_as_ffmpeg_does() {
+    let Some(c) = filter_ctx("filter_rotate") else { return };
+    let src = filter_clip(&c, CORNER_CLIP, &[]);
+    let turn = |rotate| Filters { rotate, grain: true, grain_strength: 5, ..Default::default() };
+    turned_to(&c, &src, "right", turn(Rotate::Right), (180, 320), [false, true, false, false]);
+    turned_to(&c, &src, "left", turn(Rotate::Left), (180, 320), [false, false, true, false]);
+    turned_to(&c, &src, "half", turn(Rotate::Half), (320, 180), [false, false, false, true]);
+    turned_to(&c, &src, "fliph", turn(Rotate::FlipH), (320, 180), [false, true, false, false]);
+    turned_to(&c, &src, "flipv", turn(Rotate::FlipV), (320, 180), [false, false, true, false]);
+    // the crop comes first: the box loses its left half, and is turned with what is left
+    let f = Filters { rotate: Rotate::Right, crop: Crop::Custom, crop_px: [32, 0, 0, 0], ..Default::default() };
+    turned_to(&c, &src, "cropped", f, (180, 288), [false, true, false, false]);
+}
+
+#[test]
+fn a_turn_goes_on_top_of_the_rotation_flag() {
+    let Some(c) = ctx("rotate_flag", &["x264"]) else { return };
+    let flat = filter_clip(&c, CORNER_CLIP, &[]);
+    let src = c.dir.join("turned.mp4");
+    ff(&c.t, &[&"-display_rotation", &"90", &"-i", &flat, &"-c", &"copy", &src]);
+    // shown a quarter anticlockwise; turning it right gives the flat picture back
+    turned_to(&c, &src, "upright", Filters::default(), (180, 320), [false, false, true, false]);
+    turned_to(&c, &src, "back", Filters { rotate: Rotate::Right, ..Default::default() }, (320, 180), [true, false, false, false]);
+}
+
+#[test]
+fn a_preview_turns_both_pictures() {
+    let Some(c) = ctx("preview_rotate", &[]) else { return };
+    let src = filter_clip(&c, PREVIEW_CLIP, &[]);
+    let s = shown(&c, &request(&c, &src, Filters { rotate: Rotate::Right, ..Default::default() }, 30));
+    let before = s.before.unwrap();
+    assert_eq!((before.width, before.height, s.after.width, s.after.height), (180, 320, 180, 320));
+    assert!(before.bgra == s.after.bgra, "before and after differ");
+}
+
 // ------------------------------------------------------------------ filter.py with a script
 
 /// filter.py run by the engine's Python on a y4m file: exit code, standard output and standard error.
@@ -2288,7 +2359,7 @@ fn a_written_script_gives_what_the_rows_give() {
     let Some(c) = filter_ctx("filter_script_written") else { return };
     let src = y4m_clip(&c);
     let rows: Vec<String> = [
-        "denoise=dfttest", "denoise_strength=20", "dehalo=70", "aa=nnedi3", "aa_strength=60", "kernel=soft", "deband=f3k",
+        "deblock=32", "denoise=dfttest", "denoise_strength=20", "dehalo=70", "aa=nnedi3", "aa_strength=60", "kernel=soft", "sharpen=10", "deband=f3k",
         "deband_strength=48", "grain=10", "par=16:15",
     ]
     .map(String::from)
@@ -2302,10 +2373,75 @@ fn a_written_script_gives_what_the_rows_give() {
     args.push("size=256x180".into());
     let (code, by_rows, err) = filter_py(&c, &src, &args);
     assert_eq!(code, 0, "{err}");
-    let (code, by_script, err) = filter_py(&c, &src, &[format!("script={}", file.display()), "par=16:15".into()]);
+    // Deblock is not part of the written script: it runs before it, as with the rows
+    let (code, by_script, err) = filter_py(&c, &src, &[format!("script={}", file.display()), "par=16:15".into(), "deblock=32".into()]);
     assert_eq!(code, 0, "{err}");
     assert!(y4m(&by_rows).0.starts_with("YUV4MPEG2 W256 H180 "));
     assert!(by_rows == by_script, "the written script differs from the rows");
+}
+
+#[test]
+fn degrain_deblock_and_sharpen_filter_the_picture() {
+    let Some(c) = filter_ctx("filter_degrain_deblock_sharpen") else { return };
+    let src = y4m_clip(&c);
+    let (code, plain, err) = filter_py(&c, &src, &[]);
+    assert_eq!(code, 0, "{err}");
+    let cards: &[&str] = if Engine::find(&c.t).unwrap().gpu { &["gpu=0", "gpu=1"] } else { &["gpu=0"] };
+    let every = [
+        "deint=qtgmc", "crop=2,2,2,2", "deblock=32", "denoise=degrain", "denoise_strength=400", "dehalo=70", "aa=nnedi3",
+        "aa_strength=60", "size=256x180", "kernel=soft", "sharpen=10", "deband=f3k", "deband_strength=48", "grain=10",
+    ];
+    let cases: [(&[&str], &str); 4] = [
+        (&["sharpen=10"], "W320 H240 "),
+        (&["denoise=degrain", "denoise_strength=400"], "W320 H240 "),
+        (&["deblock=32"], "W320 H240 "),
+        (&every, "W256 H180 "),
+    ];
+    for card in cards {
+        for (rows, size) in cases {
+            let args: Vec<String> = rows.iter().chain([card]).map(|a| a.to_string()).collect();
+            let (code, out, err) = filter_py(&c, &src, &args);
+            assert_eq!(code, 0, "{args:?}: {err}");
+            let (head, pictures) = y4m(&out);
+            assert!(head.contains(size) && pictures.len() == 30, "{args:?}: {head}, {} pictures", pictures.len());
+            assert!(out != plain, "{args:?} changed nothing");
+        }
+    }
+}
+
+#[test]
+fn deblock_runs_before_the_crop() {
+    let Some(c) = filter_ctx("filter_deblock_crop") else { return };
+    // MPEG-2 at its lowest quality, every picture on its own: hard 8x8 edges
+    let coded = c.dir.join("blocks.m2v");
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &"testsrc2=size=320x240:rate=30000/1001:duration=1", &"-c:v", &"mpeg2video", &"-q:v", &"31", &"-g", &"1", &coded]);
+    let src = c.dir.join("blocks.y4m");
+    ff(&c.t, &[&"-i", &coded, &"-pix_fmt", &"yuv420p", &"-f", &"yuv4mpegpipe", &src]);
+    let run = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let (code, out, err) = filter_py(&c, &src, &args);
+        assert_eq!(code, 0, "{args:?}: {err}");
+        out
+    };
+    let (plain, whole, cut) = (run(&[]), run(&["deblock=32"]), run(&["deblock=32", "crop=4,4,4,4"]));
+    assert!(whole != plain, "deblock changed nothing");
+    let ((_, whole), (head, cut)) = (y4m(&whole), y4m(&cut));
+    assert!(head.contains("W312 H232 "), "{head}");
+    assert_eq!((whole.len(), cut.len()), (30, 30));
+    let mut worst = 0;
+    for (a, b) in whole.iter().zip(&cut) {
+        // each plane: where it starts in both pictures, its width and height, the cropped ones and the margin
+        let (mut from, mut to) = ("FRAME\n".len(), "FRAME\n".len());
+        for (w, h, cw, ch, m) in [(320, 240, 312, 232, 4), (160, 120, 156, 116, 2), (160, 120, 156, 116, 2)] {
+            for y in 0..ch {
+                for x in 0..cw {
+                    worst = worst.max(a[from + (y + m) * w + x + m].abs_diff(b[to + y * cw + x]));
+                }
+            }
+            (from, to) = (from + w * h, to + cw * ch);
+        }
+    }
+    assert!(worst <= 2, "the cropped picture differs by {worst}");
 }
 
 #[test]
