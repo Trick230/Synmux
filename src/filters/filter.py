@@ -1,6 +1,7 @@
 # Runs in the filter engine's Python, between the decoder and the encoder: y4m on stdin, the filters asked for as
 # key=value arguments, y4m on stdout, progress on stderr like ffmpeg's -progress. A failure ends with one line
-# that says why. Exit code: 1 the encoder left, 2 a filter failed, 3 the input is bad.
+# that says why. Exit code: 1 the encoder left, 2 a filter failed, 3 the input is bad, 4 (only with fit=) the
+# picture does not fit the graphics card's memory.
 # With keep=1 it stays, for the preview: keep() says what then goes in and out.
 import os
 import sys
@@ -11,6 +12,7 @@ from fractions import Fraction
 KEEP = 64  # pictures behind the newest one that a filter may still ask for
 LENGTH = 120120000  # the real length is only known when the input ends; 2^6*3*5^4*7*11*13 divides by the usual rate changes
 NOT_IMAGE = "Not an image model (3 colour channels in and out, any picture size)"
+NO_MEMORY = "Not enough graphics card memory for this model"
 step = "start"
 assumed = False  # a script changed the size without saying what shape its pixels are
 modelled = False  # an AI model is in the graph: it takes few pictures at a time
@@ -22,6 +24,10 @@ class BadInput(Exception):
 
 
 class EncoderLeft(Exception):
+    pass
+
+
+class NoFit(Exception):
     pass
 
 
@@ -118,18 +124,22 @@ class Shape(Input):
         return f
 
 
-def card():
-    """The number DirectML gives the graphics card with the most memory of its own."""
+def method(this, index, *types):
+    """The function at `index` of a COM object's table."""
+    import ctypes
+    table = ctypes.cast(this, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
+    call = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *types)(table[index])
+    return lambda *args: call(this, *args)
+
+
+def card(whole=False):
+    """The number DirectML gives the graphics card with the most memory of its own; `whole`: that memory, the number
+    and the adapter."""
     import ctypes
 
     class Desc(ctypes.Structure):  # DXGI_ADAPTER_DESC1
         _fields_ = [("name", ctypes.c_wchar * 128), ("ids", ctypes.c_uint * 4), ("video", ctypes.c_size_t),
                     ("system", ctypes.c_size_t), ("shared", ctypes.c_size_t), ("luid", ctypes.c_uint * 2), ("flags", ctypes.c_uint)]
-
-    def method(this, index, *types):
-        table = ctypes.cast(this, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
-        call = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *types)(table[index])
-        return lambda *args: call(this, *args)
 
     iid = bytes.fromhex("78ae0a776ff2ba4da829253c83d1b387")  # IDXGIFactory1
     factory = ctypes.c_void_p()
@@ -141,11 +151,39 @@ def card():
             desc = Desc()
             if method(adapter, 10, ctypes.POINTER(Desc))(ctypes.byref(desc)) >= 0 and not desc.flags & 2:  # 2: software
                 if best is None or desc.video > best[0]:
-                    best = desc.video, n
+                    best = desc.video, n, adapter.value
             n += 1
     if best is None:
         raise RuntimeError("No DirectX 12 graphics card")
-    return best[1]
+    return best if whole else best[1]
+
+
+def memory_full():
+    """A function that says whether over 90 % of card()'s memory budget is used; None when DXGI cannot tell, and for a
+    card with under 1 GB of its own."""
+    import ctypes
+
+    class Memory(ctypes.Structure):  # DXGI_QUERY_VIDEO_MEMORY_INFO
+        _fields_ = [(n, ctypes.c_uint64) for n in ("budget", "used", "available", "reserved")]
+
+    try:
+        own, _, value = card(True)
+        if own < 1 << 30:  # integrated graphics share the PC's memory: spilling costs little there
+            return None
+        adapter, three = ctypes.c_void_p(value), ctypes.c_void_p()
+        iid = bytes.fromhex("a467596492131043a7988053ce3e93fd")  # IDXGIAdapter3
+        if method(adapter, 0, ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p))(iid, ctypes.byref(three)) < 0:
+            return None
+        # QueryVideoMemoryInfo
+        ask = method(three, 14, ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(Memory))
+    except Exception:
+        return None
+
+    def full():
+        m = Memory()  # node 0, segment 0: the card's own memory
+        return ask(0, 0, ctypes.byref(m)) >= 0 and m.budget > 0 and m.used * 10 > m.budget * 9
+
+    return full
 
 
 def enlarge(rgb, path, half, tile):
@@ -160,7 +198,7 @@ def enlarge(rgb, path, half, tile):
     w, h = (max(n, tile) if tile else (n + 63) // 64 * 64 for n in (rgb.width, rgb.height))
     if (w, h) != (rgb.width, rgb.height):
         rgb = rgb.resize.Point(w, h, src_width=w, src_height=h)
-    tiles = {"tilesize": [tile, tile], "overlap": [16, 16]} if tile else {}
+    tiles = {"tilesize": [tile, tile], "overlap": [32 if tile == 512 else 16] * 2} if tile else {}
     return core.ort.Model([rgb], path, provider="DML", fp16=half, device_id=card(), **tiles), w, h
 
 
@@ -297,13 +335,52 @@ def check_model(path):
     return factor, half, tile
 
 
+def fit(path, size, run):
+    """Renders one picture of `size`, or one square, as `run` (factor:half:tile) says. Raises NoFit, or ends the process with 4 as soon
+    as the card's memory is nearly full: a full card does not fail, it crawls."""
+    global step
+    step = "AI model"
+    import vapoursynth as vs
+    from vapoursynth import core
+    w, h = map(int, size.split("x"))
+    _, half, tile = map(int, run.split(":"))
+    if tile:  # one square takes as much memory as all of them in turn
+        w = h = tile
+    full = memory_full()
+    lock, done = threading.Lock(), threading.Event()
+
+    def look():
+        with lock:
+            if full and not done.is_set() and full():
+                print(f"\nFilters: {step}: {NO_MEMORY}", file=ERR, flush=True)
+                os._exit(4)
+
+    def watch():
+        while not done.wait(0.02):
+            look()
+
+    if full:
+        threading.Thread(target=watch, daemon=True).start()
+    try:
+        out = enlarge(core.std.BlankClip(width=w, height=h, format=vs.RGBS, length=1), path, half == 1, tile)[0]
+        with out.get_frame(0):
+            look()
+    except Exception as e:
+        if model_error(str(e)) != NO_MEMORY:
+            raise
+        raise NoFit(NO_MEMORY)
+    finally:
+        with lock:
+            done.set()
+
+
 def model_error(text):
     """The plugin's and ONNX Runtime's long errors, as one of a few plain texts."""
     low = text.lower()
     if "external data" in low:
         return "The model keeps data in other files, which is not allowed"
     if any(s in low for s in ("out of memory", "not enough memory", "8007000e", "887a0005", "887a0006")):
-        return "Not enough graphics card memory for this model"
+        return NO_MEMORY
     if "887a0004" in low:
         return "No DirectX 12 graphics card"
     if "parse" in low:
@@ -680,6 +757,9 @@ def main():
         OUT.flush()
         return
     if opt("check"):
+        if opt("fit"):
+            fit(opt("check"), opt("fit"), opt("model_run"))
+            return
         factor, half, tile = check_model(opt("check"))
         OUT.write(f"{factor} {half:d} {tile}\n".encode())
         OUT.flush()
@@ -741,7 +821,7 @@ if __name__ == "__main__":  # multiprocessing in a script imports this file agai
     except EncoderLeft:
         code = 1  # the encoder is gone; it says why
     except BaseException as e:
-        code = 3 if isinstance(e, BadInput) else 2
+        code = 3 if isinstance(e, BadInput) else 4 if isinstance(e, NoFit) else 2
         text = str(e).strip()  # VapourSynth puts a newline before a traceback
         if step == "filters" and text.startswith("Traceback"):  # a script's own function, run for a picture
             text = text.splitlines()[-1]

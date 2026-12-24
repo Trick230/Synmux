@@ -3496,6 +3496,49 @@ fn ai_fixed_size_model_converts_without_seams() {
 }
 
 #[test]
+fn ai_fit_tries_a_picture_and_tiles_match_the_whole() {
+    let Some(c) = ai_ctx("ai_fit") else { return };
+    // the memory query answers in the engine's Python: a try would otherwise only count errors
+    let code = "import importlib.util as u, sys\ns = u.spec_from_file_location('f', sys.argv[1]); f = u.module_from_spec(s); s.loader.exec_module(f)\ntry: own = f.card(True)[0]\nexcept RuntimeError: own = 0\nprint('small' if own < 1 << 30 else f.memory_full() is not None)";
+    let e = Engine::find(&c.t).unwrap();
+    let o = synmux::tools::engine::engine_command(&e.dir, &e.python).args(["-B", "-c", code]).arg(root().join("src").join("filters").join("filter.py")).output().unwrap();
+    match String::from_utf8_lossy(&o.stdout).trim() {
+        "small" => eprintln!("SKIP ai_fit memory query: no card with 1 GB of its own"),
+        said => assert_eq!(said, "True", "{}", String::from_utf8_lossy(&o.stderr)),
+    }
+    let video = filter_clip(&c, "testsrc2=size=640x576:rate=24:duration=0.25", &[]);
+    let src = c.dir.join("src.y4m");
+    ff(&c.t, &[&"-i", &video, &"-f", &"yuv4mpegpipe", &src]);
+    let model = model_file(&c, "x2.onnx", &enlarging(2, 2, 3));
+    let check = format!("check={}", model.display());
+    for tile in [0, 512, 256] {
+        let (code, out, err) = filter_py(&c, &src, &[check.clone(), "fit=640x576".into(), format!("model_run=2:1:{tile}")]);
+        assert_eq!((code, out.len()), (0, 0), "{tile}: {err}");
+    }
+    let none = format!("check={}", c.dir.join("none.onnx").display());
+    let (code, _, err) = filter_py(&c, &src, &[none, "fit=640x576".into(), "model_run=2:1:0".into()]);
+    assert_eq!((code, err.lines().last().unwrap()), (2, "Filters: AI model: The model file is missing"), "{err}");
+    let of = |tile: u32| {
+        let (code, out, err) = filter_py(&c, &src, &[format!("model={}", model.display()), format!("model_run=2:1:{tile}")]);
+        assert_eq!(code, 0, "{err}");
+        out
+    };
+    let whole = of(0);
+    for tile in [512, 256] {
+        let tiled = of(tile);
+        let (tiled, whole) = (y4m(&tiled), y4m(&whole));
+        assert_eq!((&tiled.0, tiled.1.len()), (&whole.0, whole.1.len()));
+        let most = tiled.1.iter().zip(&whole.1).flat_map(|(a, b)| a.iter().zip(*b)).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(most <= 1, "{tile}: off by {most}");
+    }
+    // a model that fits takes the whole picture
+    let d = c.dir.join("out");
+    let (_, said) = done(run(&c, &job(&c, &video), &filter_opts(&d, Filters { model: Some(model), ..Default::default() }), &[]));
+    assert!(!said.contains("cut into squares"), "{said}");
+    no_temp(&d);
+}
+
+#[test]
 fn ai_model_tags_the_matrix_of_an_untagged_source() {
     let Some(c) = ai_ctx("ai_matrix") else { return };
     let src = filter_clip(&c, "testsrc2=size=640x480:rate=24:duration=1", &[]);
