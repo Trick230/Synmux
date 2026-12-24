@@ -71,7 +71,7 @@ impl<'a> Runner<'a> {
                 None => planned(r)?,
             };
             // what the pipeline notes about a short window says nothing about the source
-            let notes = r.notes.clone();
+            let mut notes = r.notes.clone();
             let decoded = Source { info: plan.as_ref().map_or(&seen, |p| &p.decoded), ..source };
             let dec = decoded.sample_args(chunk::seek_to(first, 0.0, rate), count);
             let mut script = engine.as_ref().zip(plan.as_ref()).map(|(e, p)| Script { engine: e, args: p.args.clone(), rates: (fps, p.fps), start: 0 });
@@ -88,6 +88,10 @@ impl<'a> Runner<'a> {
                 Some(p) => p,
                 None => r.picture(dec, script.as_ref(), (offset, matrix), "after.raw", size, count as f64 / rate)?,
             };
+            // but not that the processor had to make this picture
+            if r.processor && !notes.iter().any(|n| n == prepared::CARD_NOTE) {
+                notes.push(prepared::CARD_NOTE.into());
+            }
             Ok(Shown { after, kept: plan.as_ref().map_or([0; 4], |p| p.kept), crop, notes })
         };
 
@@ -103,7 +107,7 @@ impl<'a> Runner<'a> {
         std::thread::scope(|s| {
             let other = s.spawn(move || {
                 let mut report = |_: String, _: f32, _: f32| {};
-                let mut r = Runner { tools, job, o, ctl, report: &mut report, tmp, notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: None };
+                let mut r = Runner { tools, job, o, ctl, report: &mut report, tmp, notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false };
                 match make_before(&mut r) {
                     // without it the other one is no use
                     Err(Fail::Msg(m)) if !ctl.cancelled() => {
@@ -191,7 +195,7 @@ fn preview_inner(tools: &Tools, req: &Request, kept: &Kept, before: &(dyn Fn(Bef
     let job = Job { media, keep_chapters: false, keep_attachments: false };
     let o = Options::default();
     let mut report = |_: String, _: f32, _: f32| {};
-    let mut r = Runner { tools, job: &job, o: &o, ctl, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: None };
+    let mut r = Runner { tools, job: &job, o: &o, ctl, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false };
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.preview(req, kept, before)));
     remove_tmp(&tmp);
     res.unwrap_or_else(|_| Err(Fail::msg("Internal error")))
