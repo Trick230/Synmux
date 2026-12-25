@@ -1813,6 +1813,34 @@ pub fn run_job(
     }
 }
 
+/// Where the kept part of a trimmed job that copies its video really starts and ends: at key pictures. Runs only
+/// what the job does to find it, on the calling thread.
+pub fn real_range(tools: &Tools, job: &Job, o: &Options, control: &Control) -> Result<(f64, f64), String> {
+    let Some(asked) = job.trim else { return Err("Nothing is trimmed".into()) };
+    let video = job.media.tracks.iter().find(|t| t.keep && t.kind == Kind::Video);
+    if !job.media.path.is_file() {
+        return Err("Source file not found".into());
+    }
+    if files::script_format(&job.media.path).is_some() {
+        return Err("A script's video cannot be copied: choose a video codec".into());
+    }
+    let tools = tools.absolute();
+    if !tools.ffmpeg.exists() {
+        return Err("ffmpeg not found".into());
+    }
+    let tmp = make_tmp(&std::env::temp_dir()).map_err(|e| format!("Cannot make a temporary folder: {e}"))?;
+    let mut report = |_: String, _: f32, _: Speed| {};
+    let mut r = Runner { tools, job, o, ctl: control, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None };
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.find_range(asked, video, None, o.vo().ten_bit)));
+    remove_tmp(&tmp);
+    match res {
+        Ok(Ok(range)) => Ok((range.start, range.end)),
+        Ok(Err(Fail::Cancelled)) => Err("Cancelled".into()),
+        Ok(Err(Fail::Msg(m))) => Err(m),
+        Err(_) => Err("Internal error".into()),
+    }
+}
+
 fn run_inner(tools: &Tools, job: &Job, o: &Options, taken: &[PathBuf], ctl: &Control, report: &mut dyn FnMut(String, f32, Speed)) -> R<Outcome> {
     if !job.media.path.is_file() {
         return Err(Fail::msg("Source file not found"));

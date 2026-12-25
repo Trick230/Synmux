@@ -1,4 +1,5 @@
 // The texts the list and the track boxes show, made from the model: no GUI code in here.
+use synmux::convert::trim;
 use synmux::media::model::{Aa, AudioCodec, Container, Crop, Deband, Deint, Denoise, Filters, Job, Kind, Media, Mode, Options, Rotate, State, Track, VideoCodec, Volume};
 
 /// What stands between the parts of one line: a wide space, no sign.
@@ -12,6 +13,66 @@ pub fn clock(seconds: u64) -> String {
     } else {
         format!("{m}:{s:02}")
     }
+}
+
+/// 0:12:34.568.
+pub fn time(seconds: f64) -> String {
+    let ms = (seconds * 1000.).round() as u64;
+    format!("{}:{:02}:{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+}
+
+/// `83.4`, `1:23` or `0:01:23.456` in seconds; a part that follows a larger unit is under 60.
+pub fn parse_time(typed: &str) -> Option<f64> {
+    let parts: Vec<&str> = typed.split(':').collect();
+    if parts.len() > 3 {
+        return None;
+    }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let mut seconds = 0.;
+    for (i, &part) in parts.iter().enumerate() {
+        let number = if i + 1 < parts.len() { digits(part) } else { part.split_once('.').map_or_else(|| digits(part), |(a, b)| digits(a) && digits(b)) };
+        let n: f64 = part.parse().ok().filter(|&n: &f64| number && n.is_finite() && (i == 0 || n < 60.))?;
+        seconds = seconds * 60. + n;
+    }
+    Some(seconds)
+}
+
+/// A job's trim from the typed start and end: None with both empty; NaN for a text that cannot be read,
+/// which `trim::check` refuses.
+pub fn trim_of(typed: &[String; 2], duration: f64) -> Option<(f64, f64)> {
+    let [start, end] = typed.each_ref().map(|s| s.trim());
+    if start.is_empty() && end.is_empty() {
+        return None;
+    }
+    let at = |s: &str, empty: f64| if s.is_empty() { Some(empty) } else { parse_time(s) };
+    Some(at(start, 0.).zip(at(end, duration)).unwrap_or((f64::NAN, f64::NAN)))
+}
+
+/// What "Set" puts in the start or end box for picture `frame` of `frames`: an end keeps that picture,
+/// and is empty at the last one.
+pub fn set_at(frame: u64, frames: u64, fps: f64, end: bool) -> String {
+    match end {
+        false => time(frame as f64 / fps),
+        true if frame + 1 >= frames => String::new(),
+        true => time((frame + 1) as f64 / fps),
+    }
+}
+
+/// The length of the kept part, when a trim applies.
+pub fn trimmed(job: &Job, mode: Mode) -> Option<f64> {
+    let asked = job.trim.filter(|_| mode == Mode::Convert)?;
+    trim::check(asked, job.media.duration).ok().map(|(start, end, _)| end - start)
+}
+
+/// Why a job's trim cannot run; None: it can, or none applies.
+pub fn bad_trim(job: &Job, mode: Mode) -> Option<&'static str> {
+    trim::check(job.trim.filter(|_| mode == Mode::Convert)?, job.media.duration).err()
+}
+
+/// Where a copied video's kept part really starts and ends; the end is left out when it is the file's.
+pub fn cut_at(start: f64, end: f64, duration: f64) -> String {
+    let end = if end >= duration - 0.01 { String::new() } else { format!(", ends at {}", time(end)) };
+    format!("Starts at {}{end} (key pictures)", time(start))
 }
 
 /// A codec's usual name; ffmpeg's own short name in capitals when it has no better one.
@@ -93,7 +154,8 @@ pub fn track_label(t: &Track) -> Vec<String> {
 }
 
 /// `HEVC 1920x1080 23.976 HDR10`, `2 audio`, `3 subtitles`, `24:01`, with a gap between them.
-pub fn summary(m: &Media) -> String {
+/// `trimmed`: the kept length, shown instead of the file's.
+pub fn summary(m: &Media, trimmed: Option<f64>) -> String {
     let own = || m.tracks.iter().filter(|t| t.file.is_none());
     let mut parts: Vec<String> = vec![];
     if let Some(t) = own().find(|t| t.kind == Kind::Video) {
@@ -130,8 +192,10 @@ pub fn summary(m: &Media) -> String {
     if subs > 0 {
         parts.push(format!("{subs} subtitle{}", if subs == 1 { "" } else { "s" }));
     }
-    if m.duration > 0. {
-        parts.push(clock(m.duration as u64));
+    match trimmed {
+        Some(length) => parts.push(format!("{} trimmed", clock(length as u64))),
+        None if m.duration > 0. => parts.push(clock(m.duration as u64)),
+        None => {}
     }
     parts.join(GAP)
 }
@@ -172,10 +236,11 @@ pub fn status(state: &State) -> String {
 
 /// What a source weighs in the run's total time: its length times its picture's size; 0: not known, or
 /// no video is kept, which this measure says nothing about.
-pub fn cost(job: Option<&Job>) -> f64 {
-    let Some(m) = job.map(|j| &j.media) else { return 0. };
+pub fn cost(job: Option<&Job>, mode: Mode) -> f64 {
+    let Some(job) = job else { return 0. };
+    let m = &job.media;
     let video = m.tracks.iter().find(|t| t.keep && t.kind == Kind::Video).and_then(|t| t.video.as_ref());
-    m.duration * video.map_or(0., |v| v.width as f64 * v.height as f64)
+    trimmed(job, mode).unwrap_or(m.duration) * video.map_or(0., |v| v.width as f64 * v.height as f64)
 }
 
 /// Seconds until the whole run ends, from each of its sources' state and cost: the waiting ones are
@@ -373,9 +438,10 @@ mod tests {
             ext,
         ];
         let mut m = Media { path: PathBuf::from("a.mkv"), matroska: true, duration: 1441.2, start: 0., tracks, attachments: 0, chapters: 0 };
-        assert_eq!(summary(&m), "HEVC 1920x1080 23.976 HDR10\u{2003}2 audio\u{2003}1 subtitle\u{2003}24:01");
+        assert_eq!(summary(&m, Some(70.07)), "HEVC 1920x1080 23.976 HDR10\u{2003}2 audio\u{2003}1 subtitle\u{2003}1:10 trimmed");
+        assert_eq!(summary(&m, None), "HEVC 1920x1080 23.976 HDR10\u{2003}2 audio\u{2003}1 subtitle\u{2003}24:01");
         m.tracks[0].video.as_mut().unwrap().interlaced = true;
-        assert!(summary(&m).starts_with("HEVC 1920x1080 Interlaced 23.976 HDR10\u{2003}"));
+        assert!(summary(&m, None).starts_with("HEVC 1920x1080 Interlaced 23.976 HDR10\u{2003}"));
     }
 
     #[test]
@@ -447,14 +513,61 @@ mod tests {
         assert_eq!(total_left(&[(&done, 5.), (&State::Cancelled, 0.), (&waiting, 20.)]), Some(200));
         // no speed yet, a source still being read, nothing waiting
         assert_eq!(total_left(&[(&running(None), 10.), (&waiting, 5.)]), None);
-        assert_eq!(total_left(&[(&done, 5.), (&waiting, cost(None))]), None);
+        assert_eq!(total_left(&[(&done, 5.), (&waiting, cost(None, Mode::Convert))]), None);
         assert_eq!(total_left(&[(&running(Some(80.)), 10.)]), None);
         let mut v = track(Kind::Video, "hevc", "und");
         v.video = Some(VideoInfo { width: 20, height: 10, ..VideoInfo::default() });
         let media = Media { path: PathBuf::new(), matroska: true, duration: 3., start: 0., tracks: vec![v], attachments: 0, chapters: 0 };
         let mut job = Job { media, keep_chapters: true, keep_attachments: true, trim: None };
-        assert_eq!(cost(Some(&job)), 600.);
+        assert_eq!(cost(Some(&job), Mode::Convert), 600.);
+        job.trim = Some((1., 2.5));
+        assert_eq!((cost(Some(&job), Mode::Convert), cost(Some(&job), Mode::Extract)), (300., 600.));
         job.media.tracks[0].keep = false;
-        assert_eq!(cost(Some(&job)), 0.);
+        assert_eq!(cost(Some(&job), Mode::Convert), 0.);
+    }
+
+    #[test]
+    fn the_time_has_milliseconds() {
+        assert_eq!(time(0.), "0:00:00.000");
+        assert_eq!(time(754.5678), "0:12:34.568");
+        assert_eq!(time(3600.), "1:00:00.000");
+    }
+
+    #[test]
+    fn typed_times() {
+        for (typed, seconds) in [("83.4", 83.4), ("0", 0.), ("1:23", 83.), ("90:00", 5400.), ("0:01:23.456", 83.456)] {
+            assert_eq!(parse_time(typed), Some(seconds), "{typed}");
+        }
+        for typed in ["", "1:60", "1:60:00", "1:2:3:4", "-1", "+1", "1e3", "inf", "nan", ".5", "5.", "1.5:00", "1:", "a"] {
+            assert_eq!(parse_time(typed), None, "{typed}");
+        }
+        let of = |a: &str, b: &str| trim_of(&[a.into(), b.into()], 100.);
+        assert_eq!(of("", " "), None);
+        assert_eq!(of("", "1:00"), Some((0., 60.)));
+        assert_eq!(of(" 5 ", ""), Some((5., 100.)));
+        assert!(of("x", "9").is_some_and(|t| trim::check(t, 100.).is_err()));
+    }
+
+    /// "Set start" on picture N and "Set end" on picture M give N first and M last, in spite of the milliseconds.
+    #[test]
+    fn set_start_and_end_keep_their_pictures() {
+        for fps in [(24000, 1001), (25, 1), (30000, 1001), (60000, 1001), (60, 1)] {
+            let rate = fps.0 as f64 / fps.1 as f64;
+            let frames = 200_000u64;
+            let pictures: Vec<(f64, bool)> = (0..400).map(|n| (n as f64 / rate, n == 0)).collect();
+            let at = |frame, end| parse_time(&set_at(frame, frames, rate, end)).unwrap();
+            for n in 0..300 {
+                let placed = trim::place(&pictures, at(n, false), fps).unwrap();
+                assert_eq!((placed.0, placed.2), (pictures[n as usize].0, 0.), "{fps:?} {n}");
+            }
+            for n in (0..frames - 100).step_by(97) {
+                assert_eq!(trim::number(at(n, false), fps, 1), n, "{fps:?}");
+                for m in [n + 30, n + 31, n + 77] {
+                    let range = trim::Range { start: n as f64 / rate, end: at(m, true), to_end: false, gap: 0., held: 0., first: 0, origin: 0., seeks: true };
+                    assert_eq!(range.frames(fps), Some(m - n + 1), "{fps:?} {n} {m}");
+                }
+            }
+            assert_eq!(set_at(frames - 1, frames, rate, true), "");
+        }
     }
 }

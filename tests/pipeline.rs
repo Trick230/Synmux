@@ -11,7 +11,7 @@ use synmux::tools::engine::Engine;
 use synmux::media::model::*;
 use synmux::filters::preview::{Before, Picture, Request};
 use synmux::media::probe;
-use synmux::convert::run::{encoder_works, hardware_encoders, nvenc_encoders, place, preview, read_script, run_job, write_script, Control, Kept};
+use synmux::convert::run::{encoder_works, hardware_encoders, nvenc_encoders, place, preview, read_script, real_range, run_job, write_script, Control, Kept};
 use synmux::media::script::Host;
 use synmux::tools::Tools;
 
@@ -5514,6 +5514,19 @@ fn trim_copy_one_side() {
         assert!((at - frame(first)).abs() < 0.005 && n.abs_diff(count) <= 3, "{start}..{end}: {n} pictures from {at}");
         assert!(sound_lag(&c, &src, "0:a:0", &out, "0:a:0", at).abs() < 0.025);
     }
+}
+
+/// What the window says a copied, trimmed job keeps is where its output starts.
+#[test]
+fn trim_copy_real_range() {
+    let Some(c) = ctx("trim_copy_real", &["x264"]) else { return };
+    let src = keyed_source(&c, "src.mkv", &[]);
+    let o = copy_opts(AudioCodec::Copy, Container::Mkv, &c.dir.join("out"));
+    let (start, end) = real_range(&c.t, &trimmed(&c, &src, 5.0, 9.0), &o, &Control::new()).unwrap();
+    assert!((start - frame(96)).abs() < 0.005 && (end - frame(240)).abs() < 0.005, "{start}..{end}");
+    assert!(!c.dir.join("out").exists(), "nothing is written");
+    let (out, _) = done(run(&c, &trimmed(&c, &src, 5.0, 9.0), &o, &[]));
+    assert!((copied_pictures(&c, &src, &out).0 - start).abs() < 0.005);
 }
 
 #[test]
