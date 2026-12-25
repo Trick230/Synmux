@@ -588,7 +588,10 @@ def graph(src, opt):
     step = "VapourSynth"
     import vapoursynth as vs
     from vapoursynth import core
-    core.max_cache_size = 1024  # MB
+    seq = opt("order", "").split(",")
+    # a temporal denoise after the model re-reads several enlarged pictures: at 1024 MB the model runs again for them
+    late = opt("model") and opt("denoise") and "model" in seq and seq.index("denoise") > seq.index("model")
+    core.max_cache_size = 2048 if late else 1024  # MB
     gpu = opt("gpu") == "1"
     vulkan = set(filter(None, opt("vulkan", "").split(",")))
     cpu = set(filter(None, opt("cpu", "").split(",")))
@@ -740,6 +743,10 @@ if full_height > {height}:
     if opt("sharpen"):
         pieces.append(("sharpen", f"""from vsrgtools import fine_sharp
 clip = fine_sharp(clip, sstr={int(opt("sharpen")) / 10})"""))
+
+    if opt("order"):  # the pieces so far are the ones that can change places
+        order = opt("order").split(",")
+        pieces.sort(key=lambda p: order.index({"anti-aliasing": "aa", "AI model": "model"}.get(p[0], p[0])))
 
     if opt("deband"):
         pieces.append(("deband", f"""from vsdeband import f3k_deband

@@ -2,8 +2,8 @@
 use std::path::Path;
 
 use gpui::{
-    canvas, div, point, prelude::*, px, relative, App, Context, Div, ElementId, Entity, ExternalPaths, FontWeight, IntoElement, KeyDownEvent, LineCap, LineJoin, MouseButton,
-    PathBuilder, PathStyle, Render, Rgba, Role, SharedString, StrokeOptions, TextRun, Window,
+    canvas, div, fill, point, prelude::*, px, relative, size, App, Bounds, Context, Div, ElementId, Entity, ExternalPaths, FontWeight, IntoElement, KeyDownEvent, LineCap, LineJoin,
+    MouseButton, PathBuilder, PathStyle, Render, Rgba, Role, SharedString, StrokeOptions, TextRun, Window,
 };
 use synmux::convert::run;
 use synmux::tools::apple_dir;
@@ -12,7 +12,7 @@ use synmux::tools::tensorrt;
 use synmux::tools::updates::{cpu, Cpu, Kind as Updates, Status, Tool, NO_SVT};
 use synmux::media::model::{
     Aa, AudioCodec, AudioPick, Container, Content, Crop, Deband, Deint, Denoise, Field, Job, Kind, Kernel, Mode, Options, Rate, RateMode, Rotate, State, Strength, Track, VideoCodec,
-    Volume, CROP_MAX, FLAC_BITS, FRAME_RATES, HEIGHTS,
+    Row as FilterRow, Volume, CROP_MAX, FLAC_BITS, FRAME_RATES, HEIGHTS,
 };
 
 use super::filters::{status_text, summary, Op};
@@ -29,6 +29,7 @@ const LANGS: [&str; 9] = ["und", "eng", "por", "pt-BR", "jpn", "spa", "fre", "ge
 
 const LEAD: f32 = 72.; // the width of a row's caption
 const FILTER_LEAD: f32 = 84.; // the same in the filters' rows
+const GRIP: f32 = 16.; // the width of what a filter's row is dragged by
 /// The room for the text in the profiles' menu: its width less the padding, the gap and the arrow.
 const CAPTION: f32 = 120.;
 
@@ -81,6 +82,18 @@ fn act1<A: 'static>(
     move |a, window, cx| {
         t.update(cx, |t, cx| {
             f(t, a, window, cx);
+            cx.notify();
+        })
+        .ok();
+    }
+}
+
+/// A handler for a drop: the same as `act`, with what was dropped.
+fn act_on<A: 'static>(this: &Me, f: impl Fn(&mut MainWindow, &A) + 'static) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+    let t = this.downgrade();
+    move |a, _, cx| {
+        t.update(cx, |t, cx| {
+            f(t, a);
             cx.notify();
         })
         .ok();
@@ -1223,8 +1236,20 @@ impl MainWindow {
                             .enabled(free && !engine_busy && !saving)
                             .on_click(act(this, |t, w, cx| t.browse(Dialog::SaveScript, w, cx))),
                     )
+                })
+                .when(f.reordered(), |d| {
+                    d.child(Btn::new("order-reset", "Reset order").enabled(free).on_click(act(this, |t, w, cx| {
+                        t.options.filters.order = FilterRow::ALL;
+                        w.focus(&t.focus, cx);
+                    })))
                 }),
         );
+
+        // rows that can change places start with a grip, and the others leave its room free
+        let grips = free && f.rows().len() >= 2;
+        let led = |lead: Div, built: Div| line().child(lead.flex_none().w(px(GRIP))).child(built.flex_1().min_w(px(0.)));
+        let aligned = |built: Div| if grips { led(div(), built) } else { built };
+        let mut movable: Vec<(FilterRow, Div)> = Vec::new();
 
         if used.contains(&"Crop") {
             let items = allowed(&Crop::ALL[1..], f.crop, engine, |_| true, |v| v.label().into());
@@ -1243,14 +1268,14 @@ impl MainWindow {
                     );
                 }
             }
-            panel = panel.child(remove(crop, "filter-remove-crop", "Remove Crop", |t: &mut MainWindow| t.options.filters.crop = Crop::Off));
+            panel = panel.child(aligned(remove(crop, "filter-remove-crop", "Remove Crop", |t: &mut MainWindow| t.options.filters.crop = Crop::Off)));
         }
 
         if used.contains(&"Rotate") {
             let items: Vec<(Rotate, SharedString)> = Rotate::ALL[1..].iter().map(|v| (*v, v.label().into())).collect();
             let n = items.len();
             let rotate = row("Rotate").child(pick(choice("rotate", "Rotate", items, f.rotate, this, |f, v| f.rotate = v), n));
-            panel = panel.child(remove(rotate, "filter-remove-rotate", "Remove Rotate", |t: &mut MainWindow| t.options.filters.rotate = Rotate::Off));
+            panel = panel.child(aligned(remove(rotate, "filter-remove-rotate", "Remove Rotate", |t: &mut MainWindow| t.options.filters.rotate = Rotate::Off)));
         }
 
         if used.contains(&"Deinterlace") {
@@ -1261,13 +1286,13 @@ impl MainWindow {
                 let items = Field::ALL.iter().map(|v| (*v, v.label().into())).collect();
                 deint = deint.child(choice("field", "Field order", items, f.field, this, |f, v| f.field = v).width(150.).enabled(free && engine));
             }
-            panel = panel.child(remove(deint, "filter-remove-deint", "Remove Deinterlace", |t: &mut MainWindow| t.options.filters.deint = Deint::Off));
+            panel = panel.child(aligned(remove(deint, "filter-remove-deint", "Remove Deinterlace", |t: &mut MainWindow| t.options.filters.deint = Deint::Off)));
         }
 
         if used.contains(&"Deblock") {
             let ids = ("deblock-profile", "deblock-strength");
             let deblock = strength(method("Deblock", "Deblock QED"), ids, Strength::DEBLOCK, f.deblock_strength, free && engine, this, |f, v| f.deblock_strength = v);
-            panel = panel.child(remove(deblock, "filter-remove-deblock", "Remove Deblock", |t: &mut MainWindow| t.options.filters.deblock = false));
+            panel = panel.child(aligned(remove(deblock, "filter-remove-deblock", "Remove Deblock", |t: &mut MainWindow| t.options.filters.deblock = false)));
         }
 
         if used.contains(&"Denoise") {
@@ -1282,13 +1307,13 @@ impl MainWindow {
             ));
             let ids = ("denoise-profile", "denoise-strength");
             let denoise = strength(denoise, ids, f.denoise.strength(), f.denoise_strength, free && engine, this, |f, v| f.denoise_strength = v);
-            panel = panel.child(remove(denoise, "filter-remove-denoise", "Remove Denoise", |t: &mut MainWindow| t.options.filters.denoise = Denoise::Off));
+            movable.push((FilterRow::Denoise, remove(denoise, "filter-remove-denoise", "Remove Denoise", |t: &mut MainWindow| t.options.filters.denoise = Denoise::Off)));
         }
 
         if used.contains(&"Dehalo") {
             let ids = ("dehalo-profile", "dehalo-strength");
             let dehalo = strength(method("Dehalo", "FineDehalo"), ids, Strength::DEHALO, f.dehalo_strength, free && engine, this, |f, v| f.dehalo_strength = v);
-            panel = panel.child(remove(dehalo, "filter-remove-dehalo", "Remove Dehalo", |t: &mut MainWindow| t.options.filters.dehalo = false));
+            movable.push((FilterRow::Dehalo, remove(dehalo, "filter-remove-dehalo", "Remove Dehalo", |t: &mut MainWindow| t.options.filters.dehalo = false)));
         }
 
         if used.contains(&"Anti-aliasing") {
@@ -1302,7 +1327,7 @@ impl MainWindow {
                 n,
             ));
             let aa = strength(aa, ("aa-profile", "aa-strength"), Strength::AA, f.aa_strength, free && engine, this, |f, v| f.aa_strength = v);
-            panel = panel.child(remove(aa, "filter-remove-aa", "Remove Anti-aliasing", |t: &mut MainWindow| t.options.filters.aa = Aa::Off));
+            movable.push((FilterRow::Aa, remove(aa, "filter-remove-aa", "Remove Anti-aliasing", |t: &mut MainWindow| t.options.filters.aa = Aa::Off)));
         }
 
         if used.contains(&"AI model") {
@@ -1319,41 +1344,85 @@ impl MainWindow {
                     .enabled(free && engine)
                     .on_click(act(this, |t, w, cx| t.browse(Dialog::Model, w, cx))),
             );
-            panel = panel.child(remove(model, "filter-remove-model", "Remove AI model", |t: &mut MainWindow| {
+            movable.push((FilterRow::Model, remove(model, "filter-remove-model", "Remove AI model", |t: &mut MainWindow| {
                 t.options.filters.model = None;
                 t.forget_model_gone();
-            }));
+            })));
         }
 
         if used.contains(&"Resize") {
-            let items = allowed(&HEIGHTS[1..], f.height, engine, |_| true, |v| format!("{v}p at most").into());
+            let at = |row| f.order.iter().position(|r| *r == row);
+            let said = if f.model.is_some() && at(FilterRow::Resize) < at(FilterRow::Model) { "into the model" } else { "at most" };
+            let items = allowed(&HEIGHTS[1..], f.height, engine, |_| true, |v| format!("{v}p {said}").into());
             let n = items.len();
             let resize = row("Resize").child(pick(choice("height", "Resize", items, f.height, this, |f, v| f.height = v), n));
             let items = Kernel::ALL.iter().map(|v| (*v, v.label().into())).collect();
             let resize = resize.child(choice("kernel", "Kernel", items, f.kernel, this, |f, v| f.kernel = v).width(100.).enabled(free && engine));
-            panel = panel.child(remove(resize, "filter-remove-resize", "Remove Resize", |t: &mut MainWindow| t.options.filters.height = 0));
+            movable.push((FilterRow::Resize, remove(resize, "filter-remove-resize", "Remove Resize", |t: &mut MainWindow| t.options.filters.height = 0)));
         }
 
         if used.contains(&"Sharpen") {
             let ids = ("sharpen-profile", "sharpen-strength");
             let sharpen = strength(method("Sharpen", "FineSharp"), ids, Strength::SHARPEN, f.sharpen_strength, free && engine, this, |f, v| f.sharpen_strength = v);
-            panel = panel.child(remove(sharpen, "filter-remove-sharpen", "Remove Sharpen", |t: &mut MainWindow| t.options.filters.sharpen = false));
+            movable.push((FilterRow::Sharpen, remove(sharpen, "filter-remove-sharpen", "Remove Sharpen", |t: &mut MainWindow| t.options.filters.sharpen = false)));
+        }
+
+        movable.sort_by_key(|(row, _)| f.order.iter().position(|r| r == row));
+        for (row, built) in movable {
+            if !grips {
+                panel = panel.child(built);
+                continue;
+            }
+            let keys = this.downgrade();
+            let grip = IconButton::new(("grip", row as usize), format!("Move {}", row.label())).width(GRIP).glyph(dots(c.dim)).with(move |d| {
+                d.on_drag(row, |row, _, _, cx| cx.new(|_| DragLabel(*row))).on_key_down(move |e: &KeyDownEvent, _, cx| {
+                    let up = match e.keystroke.key.as_str() {
+                        "up" => true,
+                        "down" => false,
+                        _ => return,
+                    };
+                    cx.stop_propagation();
+                    keys.update(cx, |t, cx| {
+                        let f = &mut t.options.filters;
+                        if let Some(to) = text::neighbour(&f.rows(), row, up) {
+                            f.move_row(row, to);
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                })
+            });
+            let order = f.order;
+            let accent = c.accent;
+            panel = panel.child(
+                led(div().child(grip), built)
+                    // the line is on the side the dragged row will land
+                    .drag_over::<FilterRow>(move |s, from, _, _| {
+                        let at = |r: FilterRow| order.iter().position(|x| *x == r);
+                        match at(*from).cmp(&at(row)) {
+                            std::cmp::Ordering::Greater => s.border_t_2().border_color(accent),
+                            std::cmp::Ordering::Less => s.border_b_2().border_color(accent),
+                            std::cmp::Ordering::Equal => s,
+                        }
+                    })
+                    .on_drop(act_on(this, move |t, from: &FilterRow| t.options.filters.move_row(*from, row))),
+            );
         }
 
         if used.contains(&"Deband") {
             let ids = ("deband-profile", "deband-strength");
             let deband = strength(method("Deband", "f3kdb"), ids, f.deband.strength(), f.deband_strength, free && engine, this, |f, v| f.deband_strength = v);
-            panel = panel.child(remove(deband, "filter-remove-deband", "Remove Deband", |t: &mut MainWindow| t.options.filters.deband = Deband::Off));
+            panel = panel.child(aligned(remove(deband, "filter-remove-deband", "Remove Deband", |t: &mut MainWindow| t.options.filters.deband = Deband::Off)));
         }
 
         if used.contains(&"Grain") {
             let ids = ("grain-profile", "grain-strength");
             let grain = strength(method("Grain", "Gaussian"), ids, Strength::GRAIN, f.grain_strength, free && engine, this, |f, v| f.grain_strength = v);
-            panel = panel.child(remove(grain, "filter-remove-grain", "Remove Grain", |t: &mut MainWindow| t.options.filters.grain = false));
+            panel = panel.child(aligned(remove(grain, "filter-remove-grain", "Remove Grain", |t: &mut MainWindow| t.options.filters.grain = false)));
         }
 
         if used.contains(&"HDR to SDR") {
-            panel = panel.child(remove(row("HDR to SDR"), "filter-remove-sdr", "Remove HDR to SDR", |t: &mut MainWindow| t.options.filters.sdr = false));
+            panel = panel.child(aligned(remove(row("HDR to SDR"), "filter-remove-sdr", "Remove HDR to SDR", |t: &mut MainWindow| t.options.filters.sdr = false)));
         }
 
         // the user's own script, in place of the rows from denoise on
@@ -1390,6 +1459,30 @@ impl MainWindow {
         }
         panel
     }
+}
+
+/// What follows the pointer while a filter's row is dragged.
+struct DragLabel(FilterRow);
+
+impl Render for DragLabel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = theme::colors(cx);
+        div().px(px(8.)).py(px(4.)).rounded(px(theme::RADIUS)).border_1().border_color(c.accent).bg(c.ctl).text_color(c.text).text_size(px(13.)).child(self.0.label())
+    }
+}
+
+/// The six dots of a grip.
+fn dots(color: Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            for (x, y) in [(1., 1.), (5., 1.), (1., 5.), (5., 5.), (1., 9.), (5., 9.)] {
+                window.paint_quad(fill(Bounds::new(b.origin + point(px(x), px(y)), size(px(2.), px(2.))), color).corner_radii(px(1.)));
+            }
+        },
+    )
+    .w(px(8.))
+    .h(px(12.))
 }
 
 /// The mark of the buttons that remove a row.

@@ -1,6 +1,6 @@
 // The texts the list and the track boxes show, made from the model: no GUI code in here.
 use synmux::convert::{encode, trim};
-use synmux::media::model::{Aa, AudioCodec, Container, Crop, Deband, Deint, Denoise, Filters, Job, Kind, Media, Mode, Options, Rotate, State, Track, VideoCodec, Volume};
+use synmux::media::model::{AudioCodec, Container, Crop, Deband, Deint, Filters, Job, Kind, Media, Mode, Options, Rotate, Row, State, Track, VideoCodec, Volume};
 
 /// What stands between the parts of one line: a wide space, no sign.
 pub const GAP: &str = "\u{2003}";
@@ -290,25 +290,20 @@ pub fn total_left(run: &[(&State, f64)]) -> Option<u64> {
 /// The filters in use, in the rows' order. A script takes the place of those from denoise on.
 pub fn in_use(f: &Filters) -> Vec<&'static str> {
     let rows = f.script.is_none();
-    [
+    let before = [
         (f.crop != Crop::Off, "Crop"),
         (f.rotate != Rotate::Off, "Rotate"),
         (f.deint != Deint::Off, "Deinterlace"),
         (f.deblock, "Deblock"),
-        (rows && f.denoise != Denoise::Off, "Denoise"),
-        (rows && f.dehalo, "Dehalo"),
-        (rows && f.aa != Aa::Off, "Anti-aliasing"),
-        (rows && f.model.is_some(), "AI model"),
-        (rows && f.height > 0, "Resize"),
-        (rows && f.sharpen, "Sharpen"),
+    ];
+    let after = [
         (rows && f.deband != Deband::Off, "Deband"),
         (rows && f.grain, "Grain"),
         (!rows, "Script"),
         (f.sdr, "HDR to SDR"),
-    ]
-    .into_iter()
-    .filter_map(|(on, name)| on.then_some(name))
-    .collect()
+    ];
+    let on = |(on, name): (bool, &'static str)| on.then_some(name);
+    before.into_iter().filter_map(on).chain(f.rows().into_iter().map(Row::label)).chain(after.into_iter().filter_map(on)).collect()
 }
 
 /// What is set behind the closed "More options" button. `used`: the codecs some audio is re-encoded to.
@@ -372,12 +367,18 @@ pub fn ready(files: usize, o: &Options, own_audio: bool, burned: bool) -> String
     s
 }
 
+/// The row a key moves `row` past: the one above or below it among those in use.
+pub fn neighbour(rows: &[Row], row: Row, up: bool) -> Option<Row> {
+    let at = rows.iter().position(|r| *r == row)?;
+    rows.get(if up { at.checked_sub(1)? } else { at + 1 }).copied()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
-    use synmux::media::model::{Color, VideoInfo};
+    use synmux::media::model::{Color, Denoise, VideoInfo};
 
     fn track(kind: Kind, codec: &str, lang: &str) -> Track {
         Track {
@@ -476,6 +477,18 @@ mod tests {
         f.script = None;
         assert_eq!(in_use(&f), ["Deinterlace", "Denoise", "AI model", "Resize", "Grain", "HDR to SDR"]);
         assert!(!Filters { sdr: true, ..Filters::default() }.needs_engine());
+        f.move_row(Row::Resize, Row::Denoise);
+        assert_eq!(in_use(&f), ["Deinterlace", "Resize", "Denoise", "AI model", "Grain", "HDR to SDR"]);
+    }
+
+    #[test]
+    fn a_key_moves_a_row_past_the_next_one_in_use() {
+        let rows = [Row::Denoise, Row::Model, Row::Sharpen];
+        assert_eq!(neighbour(&rows, Row::Model, true), Some(Row::Denoise));
+        assert_eq!(neighbour(&rows, Row::Model, false), Some(Row::Sharpen));
+        assert_eq!(neighbour(&rows, Row::Denoise, true), None);
+        assert_eq!(neighbour(&rows, Row::Sharpen, false), None);
+        assert_eq!(neighbour(&rows, Row::Resize, true), None);
     }
 
     #[test]

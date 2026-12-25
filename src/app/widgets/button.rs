@@ -1,11 +1,12 @@
 use std::rc::Rc;
 
-use gpui::{div, prelude::*, px, AnyElement, App, ElementId, FontWeight, IntoElement, KeyDownEvent, MouseButton, Role, SharedString, Window};
+use gpui::{div, prelude::*, px, AnyElement, App, Div, ElementId, FontWeight, IntoElement, KeyDownEvent, MouseButton, Role, SharedString, Stateful, Window};
 
 use super::set_keyboard;
 use crate::app::theme;
 
 type OnClick = Rc<dyn Fn(&mut Window, &mut App)>;
+type With = Box<dyn FnOnce(Stateful<Div>) -> Stateful<Div>>;
 
 /// The control's focus handle, kept between frames; a disabled control hands the focus on.
 fn focus_of(id: &ElementId, own: Option<gpui::FocusHandle>, enabled: bool, window: &mut Window, cx: &mut App) -> gpui::FocusHandle {
@@ -147,11 +148,24 @@ pub struct IconButton {
     glyph: Option<AnyElement>,
     focus: Option<gpui::FocusHandle>,
     on_click: Option<OnClick>,
+    width: f32,
+    with: Option<With>,
 }
 
 impl IconButton {
     pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
-        IconButton { id: id.into(), label: label.into(), glyph: None, focus: None, on_click: None }
+        IconButton { id: id.into(), label: label.into(), glyph: None, focus: None, on_click: None, width: 32., with: None }
+    }
+
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = width;
+        self
+    }
+
+    /// Other things the button does, such as being dragged.
+    pub fn with(mut self, f: impl FnOnce(Stateful<Div>) -> Stateful<Div> + 'static) -> Self {
+        self.with = Some(Box::new(f));
+        self
     }
 
     pub fn glyph(mut self, glyph: impl IntoElement) -> Self {
@@ -168,7 +182,7 @@ impl IconButton {
 impl RenderOnce for IconButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = theme::colors(cx);
-        let IconButton { id, label, glyph, focus, on_click } = self;
+        let IconButton { id, label, glyph, focus, on_click, width, with } = self;
         let enabled = true;
         let focus = focus_of(&id, focus, enabled, window, cx);
         let ring = enabled && focus.is_focused(window) && super::keyboard(cx);
@@ -184,7 +198,7 @@ impl RenderOnce for IconButton {
             .group("icon-btn")
             .relative()
             .flex_none()
-            .w(px(32.))
+            .w(px(width))
             .h(px(theme::HEIGHT))
             .rounded(px(theme::RADIUS))
             .flex()
@@ -211,5 +225,9 @@ impl RenderOnce for IconButton {
             })
             .children(glyph)
             .when(ring, |d| d.child(div().absolute().inset_0().rounded(px(theme::RADIUS)).border_2().border_color(c.accent)))
+            .map(|d| match with {
+                Some(f) => f(d),
+                None => d,
+            })
     }
 }

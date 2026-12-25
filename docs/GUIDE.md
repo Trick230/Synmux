@@ -446,8 +446,22 @@ filter that needs the engine is on. The other encoders keep the lines but never 
 deinterlace it by itself. Add Deinterlace before you resize interlaced video or use other filters that change the picture.
 
 The filters run in this order: deinterlace, deblock, crop, rotate, denoise, dehalo, anti-aliasing, AI model,
-resize, sharpen, deband, grain. FFmpeg decodes the source, the VapourSynth script (`src/filters/filter.py`) filters the pictures at 16
+resize, sharpen, deband, grain. Deinterlace, deblock, crop and rotate always run first, deband and grain
+after. FFmpeg decodes the source, the VapourSynth script (`src/filters/filter.py`) filters the pictures at 16
 bits, and the encoder gets the result. [HDR to SDR](#hdr-to-sdr) runs after them, before the burned-in subtitles are drawn.
+
+With two or more of denoise, dehalo, anti-aliasing, AI model, resize and sharpen in use, each of their
+rows in the **Filters** tab starts with a grip (six dots). Drag it onto another row, or focus it and
+press Up or Down, to change the order; these rows are shown in the order they run. **Reset order**,
+beside **Add filter**, brings the default back. The order is kept in the settings and in profiles, and
+the preview and **Save as script...** follow it. A script of your own replaces those rows, so there is no
+order to change.
+
+Resize before the AI model makes the picture smaller before the model, which then enlarges that: a 1080p
+source with Resize 540p and a x2 model gives 1080p, with much less work for the model but some source
+detail lost. The final height is then the Resize height times the model's factor, so it can exceed the
+chosen height. A Resize that is not smaller than the source does nothing. Denoise after the AI model
+works on the enlarged picture: slower, and it uses more memory.
 
 The choices that need VapourSynth are offered only when the [filter engine](#filter-engine) is
 installed. Without it, only Rotate, BWDIF deinterlacing, HDR to SDR and a script of your own are offered. If the settings still
@@ -464,7 +478,7 @@ ask for an engine choice, **Start** does not run.
 | Dehalo | FineDehalo | Strength below |
 | Anti-aliasing | NNEDI3, EEDI3 | Works on the luma only, along the edges |
 | AI model | An `.onnx` file of your own | Enlarges or restores the picture. See [AI model](#ai-model) |
-| Resize | A maximum height of 2160, 1440, 1080, 900, 720, 576, 540 or 480 | Never enlarges. Pixels become square. Kernel: Neutral (Spline36), Soft (Hermite) or Sharp (Lanczos) |
+| Resize | A maximum height of 2160, 1440, 1080, 900, 720, 576, 540 or 480 | Never enlarges. Pixels become square. Kernel: Neutral (Spline36), Soft (Hermite) or Sharp (Lanczos). Before an AI model the final height can exceed the choice (see the order above) |
 | Sharpen | FineSharp | Makes edges and detail crisper; high values make coloured specks. Strength below |
 | Deband | f3kdb | Strength below |
 | Grain | Gaussian | Strength below |
@@ -534,8 +548,9 @@ malicious file.
   large as fit (at most 1024, 768, 512 or 256 pixels a side). Small ones are slower.
 - A picture that is exactly the one before it is not enlarged again, which helps with screen recordings and
   a variable frame rate. After lossy compression held drawings are rarely exactly equal.
-- With a model, **Resize** comes after it and only shrinks its picture to the chosen height, which may be
-  above the source's. Without **Resize** the picture is the model's size.
+- With a model, **Resize** comes after it by default and only shrinks its picture to the chosen height, which may be
+  above the source's. Moved before the model, it shrinks the source first and the model enlarges that.
+  Without **Resize** the picture is the model's size.
 - H.264 on a graphics card takes at most 4096 pixels on a side, HEVC and AV1 on a card 8192: a bigger
   picture fails the job.
 - Most models are made for SDR video; an HDR source gets a note.
@@ -627,7 +642,7 @@ clip.set_output()
 | Update the filter engine in Settings | The engine was installed without the ONNX plugin |
 | The graphics card failed in the filters. The processor was used. | The filters failed on the card and were run again on the processor. The job goes on, only slower |
 | TensorRT could not be used with this model: REASON. DirectML was used. | See [AI model](#ai-model). The job goes on, only slower |
-| The enlarged picture is too big for this encoder. Add Resize or choose another encoder. | Over the graphics card encoder's limit |
+| The enlarged picture is too big for this encoder. Add Resize after the AI model or choose another encoder. | Over the graphics card encoder's limit |
 | No filters on: both are the same | No filter is on, so the before and after pictures are identical (preview status line) |
 | No picture at this position | The position is past the last picture, or the decoder gave none there (preview) |
 

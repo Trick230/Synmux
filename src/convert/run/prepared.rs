@@ -144,6 +144,13 @@ fn failure(code: Option<i32>, said: Option<String>) -> String {
     }
 }
 
+/// What filter.py is asked about the plan's model, and on what size of picture.
+fn model_args(plan: &filter::Plan) -> Vec<String> {
+    let mut args: Vec<String> = plan.args.iter().filter(|a| a.starts_with("model=") || a.starts_with("model_run=")).cloned().collect();
+    args.push(format!("fit={}x{}", plan.model_input.0, plan.model_input.1));
+    args
+}
+
 impl<'a> Runner<'a> {
     /// The plan's AI model as TensorRT runs it; None: DirectML runs it, and a note says why, except where TensorRT is
     /// not installed or not usable here (another card, an old driver).
@@ -166,8 +173,7 @@ impl<'a> Runner<'a> {
 
     fn prepared(&mut self, e: &Engine, plan: &filter::Plan, s: &Source, dur: f64, install: TensorRt) -> R<Result<Prepared, String>> {
         let started = Instant::now();
-        let mut args: Vec<String> = plan.args.iter().filter(|a| a.starts_with("model=") || a.starts_with("model_run=")).cloned().collect();
-        args.push(format!("fit={}x{}", plan.input.0, plan.input.1));
+        let args = model_args(plan);
         let line = match self.ask(e, "key", &args, PROBE_LIMIT, None)? {
             (Some(0), line, _) => line,
             (code, _, said) => return Ok(Err(failure(code, said))),
@@ -346,6 +352,17 @@ impl<'a> Runner<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::model::Row;
+
+    #[test]
+    fn the_model_is_prepared_for_what_an_early_resize_gives_it() {
+        let v = VideoInfo { width: 1920, height: 1080, ..Default::default() };
+        let m = filter::parse_model("2 1 0", "1:1").unwrap();
+        let mut f = Filters { model: Some("m.onnx".into()), height: 540, ..Default::default() };
+        f.move_row(Row::Resize, Row::Model);
+        let plan = filter::plan(&v, (24, 1), &f, None, true, Some(&m), None, &mut Vec::new()).unwrap();
+        assert_eq!(model_args(&plan), ["model=m.onnx", "model_run=2:1:0", "fit=960x540"]);
+    }
 
     #[test]
     fn only_a_good_and_faster_model_is_used() {

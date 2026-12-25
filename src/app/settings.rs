@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use synmux::convert::run::move_noreplace;
 use synmux::media::model::{
-    Aa, AudioCodec, Container, Content, Crop, Deband, Deint, Denoise, Field, Filters, Kernel, Mode, Options, Rate, RateMode, Rotate, Strength, VideoCodec,
+    Aa, AudioCodec, Container, Content, Crop, Deband, Deint, Denoise, Field, Filters, Kernel, Mode, Options, Rate, RateMode, Rotate, Row, Strength, VideoCodec,
     Volume, AAC_LEVELS, BITRATES, CROP_MAX, FLAC_BITS, FLAC_LEVELS, FRAME_RATES, HEIGHTS,
 };
 
@@ -327,6 +327,7 @@ pub fn render(o: &Options) -> String {
     put("sdr", if f.sdr { "1" } else { "0" });
     put("model", &f.model.as_ref().map_or_else(String::new, |p| p.to_string_lossy().into_owned()));
     put("script", &f.script.as_ref().map_or_else(String::new, |p| p.to_string_lossy().into_owned()));
+    put("order", &f.order.map(Row::key).join(","));
     s
 }
 
@@ -368,6 +369,10 @@ fn comparable(mut o: Options) -> Options {
     }
     let d = Filters::default();
     let f = &mut o.filters;
+    // the place of a row that is off changes nothing
+    let mut order = f.rows();
+    order.extend(Row::ALL.into_iter().filter(|r| !f.rows().contains(r)));
+    f.order.copy_from_slice(&order);
     if !f.deblock {
         f.deblock_strength = d.deblock_strength;
     }
@@ -537,6 +542,13 @@ pub fn parse(text: &str) -> Options {
             "sdr" => flag(v, &mut o.filters.sdr),
             "model" => o.filters.model = Some(PathBuf::from(v)).filter(|p| p.is_absolute()),
             "script" => o.filters.script = Some(PathBuf::from(v)).filter(|p| p.is_absolute()),
+            "order" => {
+                let names: Vec<&str> = v.split(',').collect();
+                let rows: Vec<Row> = names.iter().filter_map(|n| Row::ALL.into_iter().find(|r| r.key() == *n)).collect();
+                if names.len() == 6 && Row::ALL.iter().all(|r| rows.contains(r)) {
+                    o.filters.order.copy_from_slice(&rows);
+                }
+            }
             key => {
                 let Some((name, field)) = key.split_once('.') else { continue };
                 let Some((c, _)) = CODECS.iter().find(|(c, n)| *n == name && *c != VideoCodec::Copy) else { continue };
@@ -625,6 +637,7 @@ mod tests {
             script: Some(std::env::temp_dir().join("my script.vpy")),
             script_text: None,
             sdr: true,
+            order: [Row::Sharpen, Row::Resize, Row::Model, Row::Aa, Row::Dehalo, Row::Denoise],
         };
         assert_eq!(parse(&render(&o)), o);
         for (rotate, _) in ROTATES {
@@ -659,6 +672,32 @@ mod tests {
         assert_eq!(parse("crop_px=2,4,6,2002").filters, Filters::default());
         // the method may come after its strength
         assert_eq!(parse("denoise_strength=150\ndenoise=dfttest").filters.denoise_strength, 150);
+    }
+
+    #[test]
+    fn an_order_that_is_not_the_six_rows_is_the_default() {
+        for text in [
+            "order=sharpen,resize,model,aa,dehalo",
+            "order=sharpen,resize,model,aa,dehalo,dehalo",
+            "order=sharpen,resize,model,aa,dehalo,denoise,denoise",
+            "order=sharpen,resize,model,aa,dehalo,grain",
+            "order=",
+            "height=720",
+        ] {
+            assert_eq!(parse(text).filters.order, Row::ALL, "{text}");
+        }
+        assert_eq!(parse("order=resize,denoise,dehalo,aa,model,sharpen\r").filters.order[..2], [Row::Resize, Row::Denoise]);
+    }
+
+    #[test]
+    fn a_profile_minds_the_order_of_the_rows_in_use_only() {
+        let mut o = Options { video: VideoCodec::X264, ..Options::default() };
+        (o.filters.height, o.filters.sharpen) = (720, true);
+        let text = render_profile(&o);
+        o.filters.move_row(Row::Denoise, Row::Sharpen);
+        assert!(matches_profile(&text, &o));
+        o.filters.move_row(Row::Sharpen, Row::Resize);
+        assert!(!matches_profile(&text, &o));
     }
 
     #[test]
@@ -774,6 +813,7 @@ mod tests {
                 script: Some(std::env::temp_dir().join("my script.vpy")),
                 script_text: None,
                 sdr: true,
+                order: [Row::Resize, Row::Denoise, Row::Dehalo, Row::Aa, Row::Model, Row::Sharpen],
             };
             if c != VideoCodec::Copy {
                 o.vo_mut().quality = c.quality_range().0;
