@@ -463,6 +463,11 @@ detail lost. The final height is then the Resize height times the model's factor
 chosen height. A Resize that is not smaller than the source does nothing. Denoise after the AI model
 works on the enlarged picture: slower, and it uses more memory.
 
+Resize after a model that enlarges gives the chosen height, and shrinks or enlarges the model's picture
+to get it: a 480p source with a x2 model and Resize 1080p gives 1080p. With no model, or a model of
+factor 1, Resize is a maximum height ("at most"). With a crop, the height is that of the picture before the
+crop, so the result is lower.
+
 The choices that need VapourSynth are offered only when the [filter engine](#filter-engine) is
 installed. Without it, only Rotate, BWDIF deinterlacing, HDR to SDR and a script of your own are offered. If the settings still
 ask for an engine choice, **Start** does not run.
@@ -478,7 +483,7 @@ ask for an engine choice, **Start** does not run.
 | Dehalo | FineDehalo | Strength below |
 | Anti-aliasing | NNEDI3, EEDI3 | Works on the luma only, along the edges |
 | AI model | An `.onnx` file of your own | Enlarges or restores the picture. See [AI model](#ai-model) |
-| Resize | A maximum height of 2160, 1440, 1080, 900, 720, 576, 540 or 480 | Never enlarges. Pixels become square. Kernel: Neutral (Spline36), Soft (Hermite) or Sharp (Lanczos). Before an AI model the final height can exceed the choice (see the order above) |
+| Resize | A height of 2160, 1440, 1080, 900, 720, 576, 540 or 480 | Enlarges only after an AI model that enlarges; else the height is a maximum. Pixels become square. Kernel: Neutral (Spline36), Soft (Hermite) or Sharp (Lanczos). Before an AI model the final height can exceed the choice (see the order above) |
 | Sharpen | FineSharp | Makes edges and detail crisper; high values make coloured specks. Strength below |
 | Deband | f3kdb | Strength below |
 | Grain | Gaussian | Strength below |
@@ -488,7 +493,7 @@ ask for an engine choice, **Start** does not run.
   share. Black pictures are ignored. It is skipped, with a note, when the length is unknown. A result
   that leaves less than 64 pixels in width or height is not used.
 - **Rotate** works on the cropped picture. 90 right and 90 left swap width and height, so **Resize**
-  limits the height of the rotated picture. A video with a rotation flag is made upright first, and the
+  applies to the height of the rotated picture. A video with a rotation flag is made upright first, and the
   turn is added to that.
 - **Inverse telecine** works on sources at 29.97 fps (29.9 to 30.1 accepted): 29.97 becomes 23.976
   and 30 becomes 24. Other rates are skipped, with a note.
@@ -548,8 +553,9 @@ malicious file.
   large as fit (at most 1024, 768, 512 or 256 pixels a side). Small ones are slower.
 - A picture that is exactly the one before it is not enlarged again, which helps with screen recordings and
   a variable frame rate. After lossy compression held drawings are rarely exactly equal.
-- With a model, **Resize** comes after it by default and only shrinks its picture to the chosen height, which may be
-  above the source's. Moved before the model, it shrinks the source first and the model enlarges that.
+- With a model, **Resize** comes after it by default. After a model that enlarges it gives the chosen height,
+  shrinking or enlarging the model's picture. After a model of factor 1 it is "at most", as without a model.
+  Moved before the model, it shrinks the source first and the model enlarges that.
   Without **Resize** the picture is the model's size.
 - H.264 on a graphics card takes at most 4096 pixels on a side, HEVC and AV1 on a card 8192: a bigger
   picture fails the job.
@@ -642,7 +648,7 @@ clip.set_output()
 | Update the filter engine in Settings | The engine was installed without the ONNX plugin |
 | The graphics card failed in the filters. The processor was used. | The filters failed on the card and were run again on the processor. The job goes on, only slower |
 | TensorRT could not be used with this model: REASON. DirectML was used. | See [AI model](#ai-model). The job goes on, only slower |
-| The enlarged picture is too big for this encoder. Add Resize after the AI model or choose another encoder. | Over the graphics card encoder's limit |
+| The enlarged picture is too big for this encoder. Choose a smaller Resize after the AI model or another encoder. | Over the graphics card encoder's limit |
 | No filters on: both are the same | No filter is on, so the before and after pictures are identical (preview status line) |
 | No picture at this position | The position is past the last picture, or the decoder gave none there (preview) |
 

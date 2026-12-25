@@ -3987,13 +3987,44 @@ fn ai_check_says_what_a_model_is() {
 }
 
 #[test]
+fn ai_resize_after_the_model_enlarges_to_its_height() {
+    let Some(c) = ai_ctx("ai_resize_enlarges") else { return };
+    // 240 lines, 480 out of the model, 720 asked for
+    let src = filter_clip(&c, "testsrc2=size=320x240:rate=24:duration=0.5", &[]);
+    let model = model_file(&c, "x2.onnx", &enlarging(2, 2, 3));
+    let d = c.dir.join("out");
+    let f = Filters { model: Some(model.clone()), height: 720, ..Default::default() };
+    let (out, _) = done(run(&c, &job(&c, &src), &filter_opts(&d, f), &[]));
+    let v = video_of(&c, &out);
+    assert_eq!((v.width, v.height, frames_of(&c, &out)), (960, 720, 12));
+    no_temp(&d);
+
+    let src = y4m_clip(&c);
+    let rows: Vec<String> = [format!("model={}", model.display()), "model_run=2:1:0".into()].to_vec();
+    let file = c.dir.join("written.vpy");
+    let mut args = rows.clone();
+    args.extend(["height=720".to_string(), format!("write={}", file.display())]);
+    let (code, out, err) = filter_py(&c, &src, &args);
+    assert_eq!((code, out.len()), (0, 0), "{err}");
+    let mut args = rows.clone();
+    args.push("size=960x720".into());
+    let (code, by_rows, err) = filter_py(&c, &src, &args);
+    assert_eq!(code, 0, "{err}");
+    let (code, by_script, err) = filter_py(&c, &src, &[format!("script={}", file.display())]);
+    assert_eq!(code, 0, "{err}");
+    assert!(y4m(&by_rows).0.starts_with("YUV4MPEG2 W960 H720 "), "{}", y4m(&by_rows).0);
+    assert_eq!(y4m(&by_rows).0, y4m(&by_script).0);
+    assert!(y4m(&by_rows).1 == y4m(&by_script).1, "the written script differs from the rows");
+}
+
+#[test]
 fn ai_written_script_gives_what_the_rows_give() {
     let Some(c) = ai_ctx("ai_script_written") else { return };
     let src = y4m_clip(&c);
     let model = model_file(&c, "x2 ã.onnx", &enlarging(2, 2, 3));
     let rows: Vec<String> = [format!("model={}", model.display()), "model_run=2:1:0".into(), "par=16:15".into(), "kernel=sharp".into(), "grain=10".into()].to_vec();
-    // 240 lines, 480 out of the model: resized to 360; and to nothing, past the model's own height
-    for (height, size, head) in [(360, Some("size=512x360"), "YUV4MPEG2 W512 H360 "), (720, None, "YUV4MPEG2 W640 H480 ")] {
+    // 240 lines, 480 out of the model: resized to 360; and to nothing, at the model's own height
+    for (height, size, head) in [(360, Some("size=512x360"), "YUV4MPEG2 W512 H360 "), (480, None, "YUV4MPEG2 W640 H480 ")] {
         let file = c.dir.join(format!("written{height}.vpy"));
         let mut args = rows.clone();
         args.extend([format!("height={height}"), format!("write={}", file.display())]);
@@ -4223,7 +4254,7 @@ fn ai_model_converts_an_anamorphic_video() {
     let mut o = filter_opts(&d, Filters { model: Some(model.clone()), ..Default::default() });
     o.video = VideoCodec::AmfH264;
     let e = failed(run(&c, &job(&c, &wide), &o, &[]));
-    assert_eq!(e, "The enlarged picture is too big for this encoder. Add Resize after the AI model or choose another encoder.");
+    assert_eq!(e, "The enlarged picture is too big for this encoder. Choose a smaller Resize after the AI model or another encoder.");
     // a model that wants to read another file
     std::fs::write(c.dir.join("secret.bin"), 0.5f32.to_le_bytes()).unwrap();
     f.model = Some(model_file(&c, "hostile.onnx", &outside_model(&c.dir.join("secret.bin").to_string_lossy())));
@@ -8227,6 +8258,15 @@ fn order_written_script_resizes_before_the_model() {
     assert_eq!((code, out.len()), (0, 0), "{err}");
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(text.find("# resize").unwrap() < text.find("# AI model").unwrap(), "{text}");
+    // only a Resize after a model that enlarges may enlarge
+    for (order, run, test) in [(RESIZE_FIRST, "2:1:0", ">"), ("matrix=1", "1:1:0", ">"), ("matrix=1", "2:1:0", "!=")] {
+        let file = c.dir.join("height.vpy");
+        let args = [order.to_string(), format!("model={}", model.display()), format!("model_run={run}"), "height=720".into(), format!("write={}", file.display())];
+        let (code, _, err) = filter_py(&c, &src, &args);
+        assert_eq!(code, 0, "{err}");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains(&format!("if full_height {test} 720:")), "{order} {run}: {text}");
+    }
     let mut args = rows.clone();
     args.push("size=256x180".into());
     let (code, by_rows, err) = filter_py(&c, &src, &args);

@@ -732,9 +732,11 @@ full_height *= {factor}"""))
 clip = vskernels.{kernel}().scale(clip, {w}, {h})"""))
     elif opt("height"):  # a written script: the size follows from the video it is used on
         height = int(opt("height"))
+        order = (opt("order") or "model,resize").split(",")
+        exact = opt("model") and int(opt("model_run").split(":")[0]) > 1 and order.index("model") < order.index("resize")
         pieces.append(("resize", f"""import math
 import vskernels
-if full_height > {height}:
+if full_height {"!=" if exact else ">"} {height}:
     s = {height} / full_height
     w, h = (math.floor(x / 2 + 0.5) * 2 for x in (clip.width * float(par) * s, clip.height * s))
     clip = vskernels.{kernel}().scale(clip, w, h)
