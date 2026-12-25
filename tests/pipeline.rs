@@ -5652,6 +5652,11 @@ fn pgs(shown: &[(f64, f64)]) -> Vec<u8> {
 
 /// The same made for a `canvas`, the box `size` (under 64 wide) put `at`.
 fn pgs_box(canvas: (u16, u16), at: (u16, u16), size: (u8, u16), shown: &[(f64, f64)]) -> Vec<u8> {
+    pgs_boxes(canvas, &[at], size, shown)
+}
+
+/// The same with a box in each place, all at once.
+fn pgs_boxes(canvas: (u16, u16), places: &[(u16, u16)], size: (u8, u16), shown: &[(f64, f64)]) -> Vec<u8> {
     fn segment(out: &mut Vec<u8>, at: f64, kind: u8, data: &[u8]) {
         out.extend(b"PG");
         out.extend(((at * 90000.0) as u32).to_be_bytes());
@@ -5662,19 +5667,22 @@ fn pgs_box(canvas: (u16, u16), at: (u16, u16), size: (u8, u16), shown: &[(f64, f
     }
     let words = |v: &[u16]| v.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>();
     let mut out = Vec::new();
-    let window = [vec![1, 0], words(&[at.0, at.1, size.0 as u16, size.1])].concat();
+    let each = |f: &dyn Fn(u8, (u16, u16)) -> Vec<u8>| places.iter().enumerate().flat_map(|(i, &at)| f(i as u8, at)).collect::<Vec<u8>>();
+    let window = [vec![places.len() as u8], each(&|i, at| [vec![i], words(&[at.0, at.1, size.0 as u16, size.1])].concat())].concat();
     let set = |n: u8, state: u8, objects: u8| [words(&[canvas.0, canvas.1]), vec![0x10, 0, n, state, 0, 0, objects]].concat();
     for (n, &(from, to)) in shown.iter().enumerate() {
         let n = n as u8 * 2;
-        segment(&mut out, from, 0x16, &[set(n, 0x80, 1), vec![0, 0, 0, 0], words(&[at.0, at.1])].concat());
+        segment(&mut out, from, 0x16, &[set(n, 0x80, places.len() as u8), each(&|i, at| [vec![0, i, i, 0], words(&[at.0, at.1])].concat())].concat());
         segment(&mut out, from, 0x17, &window);
         segment(&mut out, from, 0x14, &[0, 0, 1, 235, 128, 128, 255]);
         let lines = [0, 0x80 | size.0, 1, 0, 0].repeat(size.1 as usize);
-        let mut object = vec![0, 0, 0, 0xc0];
-        object.extend(&(lines.len() as u32 + 4).to_be_bytes()[1..]);
-        object.extend(words(&[size.0 as u16, size.1]));
-        object.extend(lines);
-        segment(&mut out, from, 0x15, &object);
+        for i in 0..places.len() as u8 {
+            let mut object = vec![0, i, 0, 0xc0];
+            object.extend(&(lines.len() as u32 + 4).to_be_bytes()[1..]);
+            object.extend(words(&[size.0 as u16, size.1]));
+            object.extend(&lines);
+            segment(&mut out, from, 0x15, &object);
+        }
         segment(&mut out, from, 0x80, &[]);
         segment(&mut out, to, 0x16, &set(n + 1, 0, 0));
         segment(&mut out, to, 0x17, &window);
@@ -7053,6 +7061,8 @@ fn burn_pictures_in_their_place() {
         ("640x360", (1920, 1080), (960, 900), (60, 39), [320, 300, 339, 312]),
         ("640x270", (1920, 1080), (960, 900), (60, 39), [320, 256, 339, 268]),
         ("640x360", (1280, 720), (640, 600), (40, 26), [320, 300, 339, 312]),
+        // over a video cropped before: the box was below the picture and is moved into it
+        ("640x270", (1920, 1080), (960, 1000), (60, 39), [320, 251, 339, 263]),
     ];
     for (n, (size, canvas, at, boxed, want)) in cases.into_iter().enumerate() {
         let video = c.dir.join(format!("v{n}.mkv"));
@@ -7318,4 +7328,180 @@ fn burn_text_keeps_its_milliseconds() {
     let (out, _) = done(run(&c, &burning(job(&c, &muxed(&c, "src.mkv", &[&video, &srt]))), &x264_opts(&d), &[]));
     on(&c, &out, &[(1000, 1024)]);
     no_temp(&d);
+}
+
+fn cropped() -> Filters {
+    Filters { crop: Crop::Custom, crop_px: [0, 20, 0, 20], ..Default::default() }
+}
+
+#[test]
+fn burn_pictures_into_a_cropped_picture() {
+    let Some(c) = filter_ctx("burn_picture_crop") else { return };
+    let video = dark(&c, "video.mkv", 6.0);
+    // one box in each black bar at once, then one that stays where it is
+    let sup = [pgs_boxes((320, 180), &[(10, 5), (10, 165)], (16, 8), &[(1.0, 2.0)]), pgs_box((320, 180), (10, 90), (16, 8), &[(3.0, 4.0)])].concat();
+    let src = pictured(&c, &video, "src", &sup, "copy");
+    for (trim, spans, first, second) in [(None, [(24, 48), (72, 96)], 30, 80), (Some((0.5, 3.5)), [(12, 36), (60, 72)], 18, 66)] {
+        let d = c.dir.join(if trim.is_some() { "trimmed" } else { "out" });
+        let mut j = burning(job(&c, &src));
+        j.trim = trim;
+        let (out, _) = done(run(&c, &j, &filter_opts(&d, cropped()), &[]));
+        assert_eq!(video_of(&c, &out).height, 140);
+        on(&c, &out, &spans);
+        for (n, want) in [(first, [10, 4, 25, 135]), (second, [10, 70, 25, 77])] {
+            let got = box_of(&c, &out, n);
+            assert!(got.iter().zip(want).all(|(&g, w)| g.abs_diff(w) <= 2), "{trim:?} picture {n}: {got:?}, not {want:?}");
+        }
+        no_temp(&d);
+    }
+}
+
+#[test]
+fn burn_pictures_into_a_cropped_and_resized_picture() {
+    let Some(c) = filter_ctx("burn_picture_crop_resize") else { return };
+    let video = dark(&c, "video.mkv", 6.0);
+    let sup = [pgs_box((320, 180), (20, 90), (60, 32), &[(1.0, 2.0)]), pgs_box((320, 180), (20, 140), (60, 32), &[(3.0, 4.0)])].concat();
+    let d = c.dir.join("out");
+    let j = burning(job(&c, &pictured(&c, &video, "src", &sup, "copy")));
+    let (out, _) = done(run(&c, &j, &filter_opts(&d, Filters { height: 90, ..cropped() }), &[]));
+    let v = video_of(&c, &out);
+    assert_eq!((v.width, v.height), (160, 70));
+    for (n, want) in [(30, [10, 35, 39, 50]), (80, [10, 53, 39, 68])] {
+        let got = box_of(&c, &out, n);
+        assert!(got.iter().zip(want).all(|(&g, w)| g.abs_diff(w) <= 2), "picture {n}: {got:?}, not {want:?}");
+    }
+    no_temp(&d);
+}
+
+#[test]
+fn burn_dvd_and_dvb_into_a_cropped_picture() {
+    let Some(c) = filter_ctx("burn_dvd_crop") else { return };
+    let video = dark(&c, "video.mkv", 6.0);
+    let sup = pgs_box((320, 180), (10, 165), (16, 8), &[(1.0, 2.0)]);
+    for codec in ["dvdsub", "dvbsub"] {
+        let d = c.dir.join(format!("out-{codec}"));
+        let j = burning(job(&c, &pictured(&c, &video, codec, &sup, codec)));
+        let (out, _) = done(run(&c, &j, &filter_opts(&d, cropped()), &[]));
+        on(&c, &out, &[(24, 48)]);
+        let got = box_of(&c, &out, 30);
+        assert!(got.iter().zip([10, 128, 25, 135]).all(|(&g, w)| g.abs_diff(w) <= 2), "{codec}: {got:?}");
+        no_temp(&d);
+    }
+}
+
+#[test]
+fn burn_ass_in_hdr_on_a_cropped_picture() {
+    let Some(c) = filter_ctx("burn_ass_hdr_crop") else { return };
+    let video = c.dir.join("pq.mkv");
+    let graph = "color=c=black:s=320x180:r=24:d=5,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv";
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &graph, &"-c:v", &"libx264", &"-preset", &"ultrafast", &"-pix_fmt", &"yuv420p10le", &video]);
+    let ass = ass_file(&c, "a.ass", "Arial", &[(1.0, 2.0, BOX), (3.0, 4.0, "████")]);
+    let d = c.dir.join("out");
+    let mut o = filter_opts(&d, cropped());
+    o.vo_mut().ten_bit = true;
+    let (out, _) = done(run(&c, &burning(job(&c, &muxed(&c, "src.mkv", &[&video, &ass]))), &o, &[]));
+    assert_eq!(video_of(&c, &out).height, 140);
+    // the sign on its place, the plain line at the bottom of what is left
+    for (n, area) in [(30, "100:40:110:50"), (80, "40:16:140:110")] {
+        let got = level(&c, &out, n, area, "YAVG");
+        assert!((got - 574.0).abs() <= 12.0, "picture {n}: {got}");
+    }
+    let beside = level(&c, &out, 30, "80:40:0:50", "YMAX");
+    assert!(beside < 100.0, "{beside}");
+    no_temp(&d);
+}
+
+#[test]
+fn burn_pictures_moved_in_chunks() {
+    let Some(c) = ctx("burn_picture_moved", &["x264"]) else { return };
+    let video = c.dir.join("video.mkv");
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &"color=c=0x303030:s=640x270:r=24:d=62.5", &"-c:v", &"libx264", &"-preset", &"ultrafast", &"-g", &"24", &"-pix_fmt", &"yuv420p", &video]);
+    let sup = [pgs_box((1920, 1080), (960, 1000), (60, 39), &[(1.0, 2.0)]), pgs_box((1920, 1080), (960, 600), (60, 39), &[(35.0, 36.0)])].concat();
+    let d = c.dir.join("out");
+    let j = burning(job(&c, &pictured(&c, &video, "src", &sup, "copy")));
+    let (out, note) = done(run(&c, &j, &x264_opts(&d), &[]));
+    assert!(!note.contains("Encoded in one piece"), "{note}");
+    assert!(std::fs::read(&out).unwrap().windows(12).any(|w| w == b"stitchable=1"), "encoded whole");
+    on(&c, &out, &[(24, 48), (840, 864)]);
+    for (n, y) in [(30, 251), (850, 156)] {
+        let got = box_of(&c, &out, n);
+        assert!(got[1].abs_diff(y) <= 2, "picture {n}: {got:?}");
+    }
+    no_temp(&d);
+}
+
+#[test]
+fn burn_ass_on_a_cropped_picture() {
+    let Some(c) = filter_ctx("burn_ass_crop") else { return };
+    let video = dark(&c, "video.mkv", 6.0);
+    // two lines placed in the bar below, the wider one higher
+    let (upper, lower) = (r"{\fs16\pos(160,164)}██████", r"{\fs16\pos(160,178)}██");
+    let ass = ass_file(&c, "a.ass", "Arial", &[(1.0, 2.0, BOX), (3.0, 4.0, "HHHH"), (5.0, 5.5, upper), (5.0, 5.5, lower)]);
+    let d = c.dir.join("out");
+    let (out, _) = done(run(&c, &burning(job(&c, &muxed(&c, "src.mkv", &[&video, &ass]))), &filter_opts(&d, cropped()), &[]));
+    on(&c, &out, &[(24, 48), (72, 96), (120, 132)]);
+    let band = |y: u32, value: &str| level(&c, &out, 125, &format!("320:6:0:{y}"), value);
+    assert!(band(113, "YMAX") > 160.0 && band(129, "YMAX") > 160.0);
+    assert!(band(113, "YAVG") > band(129, "YAVG") + 10.0);
+    // the sign stays on its place in the picture
+    let sign = box_of(&c, &out, 30);
+    assert!(sign.iter().zip([100, 40, 219, 99]).all(|(&g, w)| g.abs_diff(w) <= 2), "{sign:?}");
+    // the plain line sits at the bottom of what is left, its letters not shrunk
+    let line = box_of(&c, &out, 80);
+    assert!((118..=132).contains(&line[3]) && line[3] - line[1] >= 22, "{line:?}");
+    no_temp(&d);
+}
+
+/// The average or highest `value` (YAVG, YMAX, UAVG...) of a 10-bit picture `n` within `area` (w:h:x:y).
+fn level(c: &Ctx, p: &Path, n: u64, area: &str, value: &str) -> f64 {
+    let graph = format!("select=eq(n\\,{n}),crop={area},signalstats,metadata=print:key=lavfi.signalstats.{value}:file=-");
+    let o = Command::new(&c.t.ffmpeg).args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"]).arg(p).args(["-map", "0:v:0", "-vf", &graph, "-fps_mode", "passthrough", "-f", "null", "-"]).output().unwrap();
+    String::from_utf8_lossy(&o.stdout).lines().find_map(|l| l.split_once(&format!("{value}="))).unwrap_or_else(|| panic!("no {value}: {}", String::from_utf8_lossy(&o.stderr))).1.trim().parse().unwrap()
+}
+
+#[test]
+fn burn_white_in_hdr() {
+    let Some(c) = ctx("burn_hdr", &["x264"]) else { return };
+    let clip = |name: &str, transfer: &str| {
+        let out = c.dir.join(name);
+        let graph = format!("color=c=black:s=320x180:r=24:d=5,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc={transfer}:colorspace=bt2020nc:range=tv");
+        ff(&c.t, &[&"-f", &"lavfi", &"-i", &graph, &"-c:v", &"libx264", &"-preset", &"ultrafast", &"-pix_fmt", &"yuv420p10le", &out]);
+        out
+    };
+    let (pq, hlg) = (clip("pq.mkv", "smpte2084"), clip("hlg.mkv", "arib-std-b67"));
+    let srt = c.dir.join("a.srt");
+    std::fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\n<font size=\"80\">████</font>\n\n2\n00:00:03,000 --> 00:00:04,000\n<font size=\"80\" color=\"#ffffff\">████</font>\n").unwrap();
+    let red = r"{\an7\pos(100,60)\p1\c&H0000FF&}m 0 0 l 120 0 120 60 0 60{\p0}";
+    let ass = ass_file(&c, "a.ass", "Arial", &[(1.0, 2.0, BOX), (3.0, 4.0, red)]);
+    let sup = c.dir.join("a.sup");
+    std::fs::write(&sup, pgs_box((320, 180), (100, 60), (60, 40), &[(1.0, 2.0)])).unwrap();
+    let encode = |name: &str, video: &Path, lines: &Path| {
+        let d = c.dir.join(name);
+        let src = muxed(&c, &format!("{name}.mkv"), &[&video, &lines]);
+        let (out, note) = done(run(&c, &burning(job(&c, &src)), &opts(VideoCodec::X264, true, AudioCodec::Copy, Container::Mkv, &d), &[]));
+        assert!(!note.contains("lost"), "{note}");
+        no_temp(&d);
+        out
+    };
+    for (name, video, white) in [("pq", &pq, 574.0), ("hlg", &hlg, 722.0)] {
+        let out = encode(&format!("ass-{name}"), video, &ass);
+        let got = level(&c, &out, 30, "80:40:120:70", "YAVG");
+        assert!((got - white).abs() <= 3.0, "ASS {name}: {got}");
+        if name == "pq" {
+            for (value, want) in [("YAVG", 393.0), ("UAVG", 438.0), ("VAVG", 608.0)] {
+                let got = level(&c, &out, 80, "80:40:120:70", value);
+                assert!((got - want).abs() <= 8.0, "red {value}: {got}");
+            }
+        }
+    }
+    let out = encode("pgs", &pq, &sup);
+    let got = level(&c, &out, 30, "40:20:110:70", "YAVG");
+    assert!((got - 574.0).abs() <= 3.0, "PGS: {got}");
+    for (name, video, white) in [("srt-pq", &pq, 574.0), ("srt-hlg", &hlg, 722.0)] {
+        let out = encode(name, video, &srt);
+        for n in [30, 80] {
+            let got = level(&c, &out, n, "40:16:140:140", "YAVG");
+            assert!((got - white).abs() <= 12.0, "{name} picture {n}: {got}");
+        }
+    }
 }
