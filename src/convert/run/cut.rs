@@ -253,13 +253,19 @@ impl Runner<'_> {
         Ok(a(&self.tmp.join(name)))
     }
 
-    pub(super) fn extracted(&mut self, file: &Path, mode: &str, what: &str, name: &str) -> R<Vec<u8>> {
-        let args = [os("--ui-language"), os("en"), os("--gui-mode"), file.as_os_str().to_owned(), os(mode), os(what)];
+    pub(super) fn mkvextract(&mut self, file: &Path, mode: &str, what: &[OsString]) -> R<()> {
+        let mut args = vec![os("--ui-language"), os("en"), os("--gui-mode"), file.as_os_str().to_owned(), os(mode)];
+        args.extend_from_slice(what);
         let tool = self.tools.mkvextract.clone();
         let p = self.run_tool("mkvextract", &tool, &args, Flavor::Mkv, 0.0)?;
         if !matches!(p.code(), Some(0) | Some(1)) {
             return Err(Fail::msg(p.error_line()));
         }
+        Ok(())
+    }
+
+    pub(super) fn extracted(&mut self, file: &Path, mode: &str, what: &str, name: &str) -> R<Vec<u8>> {
+        self.mkvextract(file, mode, &[os(what)])?;
         std::fs::read(self.tmp.join(name)).map_err(|e| Fail::msg(format!("Cannot read what mkvextract wrote: {e}")))
     }
 

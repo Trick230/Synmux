@@ -31,6 +31,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 - **Hardware encoding.** H.264, HEVC and AV1 on NVIDIA, AMD and Intel graphics. They are listed only when your PC has them; the AMD and Intel ones are not tested on real hardware yet.
 - **HDR kept.** HDR10 mastering and light-level metadata go to x265, SVT-AV1 and the HEVC and AV1 hardware encoders. HDR10+ and Dolby Vision of an HEVC source are kept in 10-bit HEVC or AV1, or dropped with a note saying why. Dolby Vision profile 5 is refused, since re-encoding it gives wrong colours.
 - **Video filters.** Deinterlace, deblock, crop, rotate, denoise, dehalo, anti-aliasing, resize, sharpen, deband and grain, through the optional engine and off by default. Or a VapourSynth script of your own in their place.
+- **Burned-in subtitles.** Draw one subtitle track into the picture, from text or picture subtitles, with ASS styles and fonts kept.
 - **Scripts as sources.** Convert `.vpy` and `.avs` scripts like any video, with VapourSynth from the filter engine and optional AviSynth+.
 - **Tools kept current.** Updates FFmpeg, MKVToolNix and the encoders from their sources, each new version tested before use; your own files are never changed.
 
@@ -91,7 +92,7 @@ Open `synmux.exe` (`build/app/synmux.exe` after a build), add sources, choose th
 | Channels and volume | Original | Mix down to stereo; normalize the peak to -1 dB, or a gain from -6 to +12 dB |
 | Container | MKV | MKV or MP4 |
 
-Each source can pick its tracks, chapters and attachments. External audio and subtitle files whose names match the source are attached automatically, with the language taken from the file name.
+Each source can pick its tracks, chapters and attachments. External audio and subtitle files whose names match the source are attached automatically, with the language taken from the file name. A subtitle track can also be burned into the picture: [Burned-in subtitles](docs/GUIDE.md#burned-in-subtitles).
 
 In Convert, the **Tracks** tab also takes a **Start** and an **End** time for the selected source; the source file is not changed. Details: [Trim](docs/GUIDE.md#trim).
 
@@ -143,7 +144,7 @@ The settings are kept in `settings.txt` beside `synmux.exe`, and the named profi
 - Copied video is trimmed only at key pictures, and a few files cannot be trimmed without re-encoding: see [Trim](docs/GUIDE.md#trim).
 - H.264 with B pictures in a WMV file cannot be copied, only re-encoded.
 - Attachments of a source that mkvmerge cannot read (WMV, for example) are left out, with a note.
-- Picture subtitles (PGS, VobSub, DVB) and attachments are dropped for MP4.
+- Picture subtitles (PGS, VobSub, DVB) and attachments are dropped for MP4; picture subtitles can be burned in instead.
 - There is no detailed media info view (the equivalent of ffprobe output).
 
 ## Acknowledgements

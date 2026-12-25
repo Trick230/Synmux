@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use crate::convert::encode;
-use crate::media::model::{Filters, VideoInfo};
+use crate::media::model::{Filters, Media, VideoInfo};
 
 /// Why there is no picture for a position the source does not have.
 pub const NO_PICTURE: &str = "No picture at this position";
@@ -29,6 +29,8 @@ pub struct Request {
     pub crop: Option<Option<[u32; 4]>>,
     /// False: the caller still has it.
     pub before: bool,
+    /// The source as listed, when one of its subtitle tracks is burned in (`Track::burn`).
+    pub burn: Option<Media>,
 }
 
 /// The picture before the filters, which is ready first.

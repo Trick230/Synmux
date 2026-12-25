@@ -7,6 +7,10 @@ use std::collections::VecDeque;
 /// negative (Matroska would shift them all) and none so late that a .sup's times wrap.
 const OWN_ZERO: f64 = 10.0;
 
+/// What the preview reads of the source's own tracks before its picture and after it, in seconds.
+const BEFORE: f64 = 60.0;
+const AFTER: f64 = 10.0;
+
 /// Whether subtitles of `codec` are pictures that can be drawn.
 pub(super) fn of_pictures(codec: &str) -> bool {
     matches!(codec, "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle")
@@ -38,14 +42,15 @@ impl Runner<'_> {
     }
 
     /// Writes track `i` as burn.ass (styled), burn.text.mkv or burn.pic.mkv (pictures), with the source's own times,
-    /// and its fonts into `fonts`. None: it has no lines.
-    pub(super) fn prepare_burn(&mut self, i: usize) -> R<Option<encode::Burn>> {
-        let made = if of_pictures(&self.job.media.tracks[i].codec) { self.burn_pictures(i) } else { self.burn_file(i) };
+    /// and its fonts into `fonts`. None: it has no lines. `near`: only the lines around this time of the encode are
+    /// wanted (the preview).
+    pub(super) fn prepare_burn(&mut self, i: usize, near: Option<f64>) -> R<Option<encode::Burn>> {
+        let made = if of_pictures(&self.job.media.tracks[i].codec) { self.burn_pictures(i, near) } else { self.burn_file(i, near) };
         let made = made.map_err(|e| match e {
             Fail::Msg(why) => Fail::msg(format!("Track {} cannot be burned in: {why}", i + 1)),
             e => e,
         });
-        for name in ["burn.mkv", "burn.vtt", "burn.sup", "burn.pic.crc"] {
+        for name in ["burn.mkv", "burn.vtt", "burn.sup", "burn.pic.crc", "burn.list"] {
             let _ = std::fs::remove_file(self.tmp.join(name));
         }
         made
@@ -93,6 +98,18 @@ impl Runner<'_> {
         }
         self.burn = Some(b);
         Ok(())
+    }
+
+    /// The input arguments that read the source `src` only around `near`; its times then count from the file's start.
+    fn burn_window(&self, src: &Path, near: f64) -> R<Vec<OsString>> {
+        // `-ss` alone does not stop the reading; the concat demuxer does, at `outpoint` (in the file's own clock)
+        let path = src.to_string_lossy().replace('\'', r"'\''");
+        let to = self.job.media.start + near + AFTER;
+        self.burn_write("burn.list", &format!("ffconcat version 1.0\nfile '{path}'\nduration 1000000\noutpoint {to:.6}\n"))?;
+        // even `-ss 0` seeks to the first key picture and drops the lines before it
+        let from = format!("{:.6}", near - BEFORE);
+        let seek = (near > BEFORE).then_some(["-ss", &from]).into_iter().flatten();
+        Ok(seek.chain(["-f", "concat", "-safe", "0", "-i", "burn.list"]).map(os).collect())
     }
 
     fn burn_text(&self, name: &str) -> R<String> {
@@ -187,24 +204,32 @@ impl Runner<'_> {
         self.note(format!("Track {} not burned in: it has no lines{place}", i + 1));
     }
 
-    fn burn_pictures(&mut self, i: usize) -> R<Option<encode::Burn>> {
+    fn burn_pictures(&mut self, i: usize, near: Option<f64>) -> R<Option<encode::Burn>> {
         let media = &self.job.media;
         let t = &media.tracks[i];
         let src = self.track_src(t);
         self.begin_hold("Muxing");
         // the source's own tracks keep the container's start, which the copy moves to OWN_ZERO
-        let (zero, offset) = if t.file.is_none() { (OWN_ZERO, Some(format!("{:.6}", OWN_ZERO - media.start))) } else { (0.0, None) };
+        let near = near.filter(|_| t.file.is_none());
+        let start = if near.is_some() { 0.0 } else { media.start };
+        let (zero, offset) = if t.file.is_none() { (OWN_ZERO, Some(format!("{:.6}", OWN_ZERO - start))) } else { (0.0, None) };
         let map = format!("0:{}", t.index);
+        // the preview reads only a part: a line that waits for the next one lasts at least as long as that
+        let last = near.map_or(5.0, |_| BEFORE + AFTER);
+        let setts = format!(r"setts=duration=if(gt(DURATION\,0)\,DURATION\,if(gt(NEXT_PTS\,PTS)\,NEXT_PTS-PTS\,{last}/TB))");
         let mut output = vec!["-map", &map, "-c", "copy"];
         // a DVD's line without a stop command has no duration and would not be drawn: it lasts until the next one
         if t.codec == "dvd_subtitle" {
-            output.extend(["-bsf:s", r"setts=duration=if(gt(DURATION\,0)\,DURATION\,if(gt(NEXT_PTS\,PTS)\,NEXT_PTS-PTS\,5/TB))"]);
+            output.extend(["-bsf:s", &setts]);
         }
         if let Some(by) = &offset {
             output.extend(["-output_ts_offset", by]);
         }
-        let mut args: Vec<OsString> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-progress", "pipe:2", "-nostats", "-copyts", "-i"].iter().map(|s| os(s)).collect();
-        args.push(src.into_os_string());
+        let mut args: Vec<OsString> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-progress", "pipe:2", "-nostats", "-copyts"].iter().map(|s| os(s)).collect();
+        match near {
+            Some(near) => args.extend(self.burn_window(&src, near)?),
+            None => args.extend([os("-i"), src.into_os_string()]),
+        }
         args.extend(output.iter().chain(&["burn.pic.mkv"]).map(|s| os(s)));
         // the same packets listed: a file with none cannot be opened
         args.extend(output.iter().chain(&["-f", "framecrc", "burn.pic.crc"]).map(|s| os(s)));
@@ -248,7 +273,7 @@ impl Runner<'_> {
         Ok(Some(encode::Burn { file: "burn.pic.mkv".into(), zero, pictures: Some(pictures), ..Default::default() }))
     }
 
-    fn burn_file(&mut self, i: usize) -> R<Option<encode::Burn>> {
+    fn burn_file(&mut self, i: usize, near: Option<f64>) -> R<Option<encode::Burn>> {
         let job = self.job;
         let media = &job.media;
         let t = &media.tracks[i];
@@ -257,7 +282,9 @@ impl Runner<'_> {
         self.begin_hold("Muxing");
         let external = t.file.as_ref().and_then(|_| probe::mkv_info(&self.tools, &src));
         let matroska = if t.file.is_some() { external.as_ref().is_some_and(|m| m.matroska) } else { media.matroska };
-        let (input, index) = if self.mkv_webvtt(t) {
+        let webvtt = self.mkv_webvtt(t);
+        let near = near.filter(|_| t.file.is_none() && !webvtt);
+        let (input, index) = if webvtt {
             let id = t.mkv_id.unwrap_or(0);
             self.extracted(&src, "tracks", &format!("{id}:burn.vtt"), "burn.vtt")?;
             (a(&self.tmp.join("burn.vtt")), 0)
@@ -267,8 +294,11 @@ impl Runner<'_> {
         } else {
             (src.clone(), t.index)
         };
-        let mut args: Vec<OsString> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-progress", "pipe:2", "-nostats", "-copyts", "-i"].iter().map(|s| os(s)).collect();
-        args.push(input.into_os_string());
+        let mut args: Vec<OsString> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-progress", "pipe:2", "-nostats", "-copyts"].iter().map(|s| os(s)).collect();
+        match near {
+            Some(near) => args.extend(self.burn_window(&input, near)?),
+            None => args.extend([os("-i"), input.into_os_string()]),
+        }
         args.extend(["-map", &format!("0:{index}"), "-c:s", if styled { "copy" } else { "ass" }, "burn.ass"].iter().map(|s| os(s)));
         // burn.ass is then only read here: it rounds the times to 1/100 s
         if !styled {
@@ -285,7 +315,7 @@ impl Runner<'_> {
         let text = std::fs::read(self.tmp.join("burn.ass")).map_err(|e| Fail::msg(format!("Cannot read the subtitles: {e}")))?;
         let text = String::from_utf8(text).map_err(|_| Fail::msg("its text is not UTF-8"))?;
         // the source's own tracks keep the container's start
-        let zero = if t.file.is_none() { media.start } else { 0.0 };
+        let zero = if t.file.is_none() && near.is_none() { media.start } else { 0.0 };
         let (from, to) = self.burn_span(zero);
         if retime::ass(&text, from, to).1 == 0 {
             self.no_lines(i);
@@ -296,14 +326,19 @@ impl Runner<'_> {
             let own = if media.matroska { probe::mkv_info(&self.tools, &a(&media.path)).map(|m| (a(&media.path), m)) } else { None };
             let other = external.filter(|m| m.matroska).map(|m| (src.clone(), m));
             for (file, info) in own.into_iter().chain(other) {
+                // one call for all the file's fonts
+                let mut wanted = Vec::new();
                 for x in info.attachments {
                     // the attachment's own name is the file's data: not used
                     let name = x.name.to_lowercase();
                     let Some(ext) = ["ttf", "otf", "ttc"].into_iter().find(|e| name.ends_with(&format!(".{e}"))) else { continue };
                     std::fs::create_dir_all(self.tmp.join("fonts")).map_err(|e| Fail::msg(format!("Cannot write the fonts: {e}")))?;
                     let to = format!("fonts/{fonts}.{ext}");
-                    self.extracted(&file, "attachments", &format!("{}:{to}", x.id), &to)?;
+                    wanted.push(os(&format!("{}:{to}", x.id)));
                     fonts += 1;
+                }
+                if !wanted.is_empty() {
+                    self.mkvextract(&file, "attachments", &wanted)?;
                 }
             }
         }

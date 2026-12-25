@@ -194,16 +194,18 @@ struct Snap {
     overall: f32,
     total: Option<u64>, // seconds until a live run ends
     own_codecs: Vec<AudioCodec>, // the formats other than Copy that kept audio tracks have of their own
+    burned: bool,                // some kept subtitle track is burned in
 }
 
 impl MainWindow {
     fn snapshot(&self) -> Snap {
         let l = self.list.lock().unwrap();
-        let mut snap = Snap { rows: vec![], picked: None, runs: 0, done: 0, failed: 0, overall: 0., total: None, own_codecs: vec![] };
+        let mut snap = Snap { rows: vec![], picked: None, runs: 0, done: 0, failed: 0, overall: 0., total: None, own_codecs: vec![], burned: false };
         let mut sum = 0.;
         let mut timed = vec![];
         for e in l.iter() {
             if let Some(j) = &e.job {
+                snap.burned |= j.media.tracks.iter().any(|t| t.keep && t.kind == Kind::Subtitle && t.burn);
                 for c in j.media.tracks.iter().filter(|t| t.keep).filter_map(|t| t.audio).map(|a| a.codec) {
                     if c != AudioCodec::Copy && !snap.own_codecs.contains(&c) {
                         snap.own_codecs.push(c);
@@ -440,6 +442,14 @@ fn track_row(i: usize, t: &Track, id: u64, locked: bool, o: &Options, c: Colors,
                                 .on_select(act1(this, move |t, to: usize, _, _| t.set_audio(id, i, Some(AudioPick { number: choices[to], ..own })))),
                         )
                     })
+                })
+                .when(convert && t.kind == Kind::Subtitle, |d| {
+                    d.child(
+                        Dropdown::new(format!("burn-{id}-{i}"), "Subtitles", vec!["Copy".into(), "Burn in".into()], (t.burn && o.video != VideoCodec::Copy) as usize)
+                            .width(140.)
+                            .enabled(!locked && t.keep && o.video != VideoCodec::Copy)
+                            .on_select(act1(this, move |t, to: usize, _, _| t.set_burn(id, i, to == 1))),
+                    )
                 })
                 .when(t.file.is_some(), |d| {
                     d.child(
@@ -1044,7 +1054,7 @@ impl MainWindow {
         let f = &self.options.filters;
         let dim = |t: &'static str| div().min_w(px(0.)).text_color(c.dim).child(t);
         if self.options.video == VideoCodec::Copy {
-            let preview = Btn::new("preview", "Preview...").enabled(!self.running && self.preview_source().is_some()).on_click(act(this, |t, _, cx| t.open_preview(cx)));
+            let preview = Btn::new("preview", "Preview...").enabled(!self.running && self.has_preview_source()).on_click(act(this, |t, _, cx| t.open_preview(cx)));
             return panel.child(dim("Filters need a video encoder. With Copy the video stays as it is.")).child(div().flex().child(preview));
         }
         let engine = self.filters.installed.is_some();
@@ -1155,7 +1165,7 @@ impl MainWindow {
                         }
                     },
                 )))
-                .child(Btn::new("preview", "Preview...").enabled(!self.running && self.preview_source().is_some()).on_click(act(this, |t, _, cx| t.open_preview(cx))))
+                .child(Btn::new("preview", "Preview...").enabled(!self.running && self.has_preview_source()).on_click(act(this, |t, _, cx| t.open_preview(cx))))
                 .when(rows_free, |d| {
                     d.child(
                         Btn::new("script-load", "Load script...")
@@ -1556,7 +1566,7 @@ impl Render for MainWindow {
             let off: Vec<&str> = self.settings_off.iter().chain(&self.profiles_off).map(String::as_str).collect();
             (off.join("; "), true)
         } else if good > 0 {
-            (text::ready(good, o, !snap.own_codecs.is_empty()), false)
+            (text::ready(good, o, !snap.own_codecs.is_empty(), snap.burned), false)
         } else if sources == 0 && !self.missing.is_empty() {
             missing() // only the encoders: a job that needs one says so
         } else {

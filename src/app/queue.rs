@@ -50,18 +50,27 @@ fn keys(tracks: &[Track]) -> Vec<Option<Key>> {
         .collect()
 }
 
-/// "Apply to all": `to` keeps a track iff `from` keeps one with the same key; the flags and each audio track's own
-/// format are copied (a track with no match keeps its own format). External tracks of `to` are left alone.
+/// "Apply to all": `to` keeps a track iff `from` keeps one with the same key; the flags, each audio track's own
+/// format and each subtitle track's burn-in are copied (a track with no match keeps its own). External tracks of
+/// `to` are left alone, but for a burn-in that a matching track takes over: only one track is burned.
 pub fn apply_to_all(from: &Job, to: &mut Job) {
     let src = keys(&from.media.tracks);
     let kept: Vec<Key> = src.iter().zip(&from.media.tracks).filter(|(_, t)| t.keep).filter_map(|(k, _)| k.clone()).collect();
     let own = keys(&to.media.tracks);
-    for (k, t) in own.into_iter().zip(to.media.tracks.iter_mut()) {
+    let mut burned = None;
+    for (i, (k, t)) in own.into_iter().zip(to.media.tracks.iter_mut()).enumerate() {
         if let Some(k) = k {
             t.keep = kept.contains(&k);
             if let Some(f) = src.iter().position(|s| s.as_ref() == Some(&k)) {
                 t.audio = from.media.tracks[f].audio;
+                t.burn = from.media.tracks[f].burn;
+                burned = burned.or(t.burn.then_some(i));
             }
+        }
+    }
+    if let Some(n) = burned {
+        for (i, t) in to.media.tracks.iter_mut().enumerate() {
+            t.burn = i == n;
         }
     }
     to.keep_chapters = from.keep_chapters;
@@ -179,5 +188,39 @@ mod tests {
         let (opus, aac96) = (Some(own(AudioCodec::Opus, 128)), Some(own(AudioCodec::Aac, 96)));
         assert_eq!(got, vec![None, aac96, opus, Some(own(AudioCodec::Aac, 192)), aac96, None, None]);
         assert!(!to.keep_chapters && !to.keep_attachments);
+    }
+
+    #[test]
+    fn apply_to_all_carries_the_one_burned_track() {
+        let subs = |burned: &[usize]| {
+            let mut j = job(
+                vec![
+                    track(Kind::Subtitle, "eng", true, Some("x.srt")),
+                    track(Kind::Subtitle, "eng", true, None),
+                    track(Kind::Subtitle, "por", true, None),
+                ],
+                false,
+            );
+            burned.iter().for_each(|&i| j.media.tracks[i].burn = true);
+            j
+        };
+        let burned = |j: &Job| j.media.tracks.iter().map(|t| t.burn).collect::<Vec<_>>();
+        // the matching track is burned and the external one gives way
+        let mut to = subs(&[0]);
+        apply_to_all(&subs(&[2]), &mut to);
+        assert_eq!(burned(&to), [false, false, true]);
+        // nothing matching is burned: the matches follow, the external one keeps its own
+        let mut to = subs(&[0]);
+        apply_to_all(&subs(&[]), &mut to);
+        assert_eq!(burned(&to), [true, false, false]);
+        let mut to = subs(&[1]);
+        apply_to_all(&subs(&[0]), &mut to);
+        assert_eq!(burned(&to), [false, false, false]);
+        // a track with no match keeps its own
+        let mut from = subs(&[]);
+        from.media.tracks.truncate(2);
+        let mut to = subs(&[2]);
+        apply_to_all(&from, &mut to);
+        assert_eq!(burned(&to), [false, false, true]);
     }
 }

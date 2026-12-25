@@ -218,7 +218,7 @@ enum Drag {
 
 /// What the picture before the filters depends on.
 fn before_key(r: &Request) -> Request {
-    Request { filters: Filters { rotate: r.filters.rotate, ..Default::default() }, duration: 0., crop: None, before: false, ..r.clone() }
+    Request { filters: Filters { rotate: r.filters.rotate, ..Default::default() }, duration: 0., crop: None, before: false, burn: None, ..r.clone() }
 }
 
 /// The place and the way up of a picture: halves of two different ones are never shown side by side.
@@ -575,7 +575,7 @@ impl PreviewWindow {
                     kept: shown.kept,
                     dar_before: turned.dar,
                     notes: shown.notes,
-                    unfiltered: request.filters.rotate == Rotate::Off && !request.filters.needs_engine() && !filter::decoded(v, &request.filters).bwdif,
+                    unfiltered: request.filters.rotate == Rotate::Off && !request.filters.needs_engine() && !filter::decoded(v, &request.filters).bwdif && request.burn.is_none(),
                 });
                 if self.deint == Some(request.filters.deint) {
                     self.crop = shown.crop;
@@ -1141,6 +1141,13 @@ impl Render for PreviewWindow {
 impl MainWindow {
     /// What the preview shows of the selected source; None: nothing is converted or it has no video. A copied
     /// video is shown as it is, without filters.
+    /// Whether `preview_source` has one, without copying anything.
+    pub(super) fn has_preview_source(&self) -> bool {
+        let l = self.list.lock().unwrap();
+        let job = l.iter().find(|e| Some(e.id) == self.selected).and_then(|e| e.job.as_ref());
+        self.options.mode == Mode::Convert && job.is_some_and(|j| j.media.tracks.iter().any(|t| t.kind == Kind::Video && t.keep))
+    }
+
     pub(super) fn preview_source(&self) -> Option<Request> {
         if self.options.mode != Mode::Convert {
             return None;
@@ -1149,6 +1156,23 @@ impl MainWindow {
         let l = self.list.lock().unwrap();
         let job = l.iter().find(|e| Some(e.id) == self.selected)?.job.as_ref()?;
         let t = job.media.tracks.iter().find(|t| t.kind == Kind::Video && t.keep)?;
+        let burned = job.media.tracks.iter().position(|t| t.kind == Kind::Subtitle && t.keep && t.burn);
+        let burn = burned.filter(|_| !copy).map(|b| {
+            let mut media = job.media.clone();
+            // a change to another track is no reason for a new picture: the files added after the burned one are
+            // left out, and of the others before it only the places stay
+            let mut n = 0;
+            media.tracks.retain(|t| {
+                n += 1;
+                n <= b + 1 || t.file.is_none()
+            });
+            for (_, t) in media.tracks.iter_mut().enumerate().filter(|(n, _)| *n != b) {
+                (t.keep, t.burn, t.default, t.forced, t.audio) = (false, false, false, false, None);
+                (t.lang, t.title) = Default::default();
+                t.file = t.file.as_ref().map(|_| PathBuf::new());
+            }
+            media
+        });
         Some(Request {
             path: t.file.clone().unwrap_or_else(|| job.media.path.clone()),
             index: t.index,
@@ -1159,6 +1183,7 @@ impl MainWindow {
             frame: 0,
             crop: None,
             before: false,
+            burn,
         })
     }
 
@@ -1291,7 +1316,7 @@ mod tests {
 
     fn wanted(path: &str, frame: u64, height: u32) -> Wanted {
         let filters = Filters { height, ..Default::default() };
-        let request = Request { path: path.into(), index: 0, video: Default::default(), duration: 10., filters, ten_bit: false, frame, crop: None, before: false };
+        let request = Request { path: path.into(), index: 0, video: Default::default(), duration: 10., filters, ten_bit: false, frame, crop: None, before: false, burn: None };
         Wanted { request, engine: Some("82".into()) }
     }
 

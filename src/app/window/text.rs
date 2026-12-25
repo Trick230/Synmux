@@ -338,7 +338,7 @@ pub fn more_set(o: &Options, used: &[AudioCodec]) -> Vec<String> {
 }
 
 /// The footer's line when there are sources and nothing else to say: what Start would do.
-pub fn ready(files: usize, o: &Options, own_audio: bool) -> String {
+pub fn ready(files: usize, o: &Options, own_audio: bool, burned: bool) -> String {
     let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     let files = count(files, "file");
     if o.mode == Mode::Extract {
@@ -356,6 +356,10 @@ pub fn ready(files: usize, o: &Options, own_audio: bool) -> String {
     if own_audio && o.audio == AudioCodec::Copy {
         s.push_str(GAP);
         s.push_str("some audio re-encoded");
+    }
+    if burned && o.video != VideoCodec::Copy {
+        s.push_str(GAP);
+        s.push_str("subtitles burned in");
     }
     s
 }
@@ -464,15 +468,18 @@ mod tests {
     fn the_footer_says_what_start_would_do() {
         let mut o = Options::default();
         o.filters.grain = true;
-        assert_eq!(ready(1, &o, false), "1 file\u{2003}Copies the tracks without re-encoding");
-        assert_eq!(ready(2, &o, true), "2 files\u{2003}Copy, Copy, MKV\u{2003}some audio re-encoded");
+        assert_eq!(ready(1, &o, false, false), "1 file\u{2003}Copies the tracks without re-encoding");
+        assert_eq!(ready(2, &o, true, false), "2 files\u{2003}Copy, Copy, MKV\u{2003}some audio re-encoded");
         o.video = VideoCodec::X265;
         o.container = Container::Mp4;
-        assert_eq!(ready(2, &o, false), "2 files\u{2003}HEVC (x265), Copy, MP4\u{2003}1 filter");
+        assert_eq!(ready(2, &o, false, false), "2 files\u{2003}HEVC (x265), Copy, MP4\u{2003}1 filter");
         o.filters.dehalo = true;
-        assert_eq!(ready(1, &o, false), "1 file\u{2003}HEVC (x265), Copy, MP4\u{2003}2 filters");
+        assert_eq!(ready(1, &o, false, false), "1 file\u{2003}HEVC (x265), Copy, MP4\u{2003}2 filters");
+        assert_eq!(ready(1, &o, false, true), "1 file\u{2003}HEVC (x265), Copy, MP4\u{2003}2 filters\u{2003}subtitles burned in");
+        o.video = VideoCodec::Copy;
+        assert_eq!(ready(1, &o, false, true), "1 file\u{2003}Copies the tracks without re-encoding");
         o.mode = Mode::Extract;
-        assert_eq!(ready(3, &o, false), "3 files\u{2003}Extracts the chosen tracks");
+        assert_eq!(ready(3, &o, false, true), "3 files\u{2003}Extracts the chosen tracks");
     }
 
     #[test]
