@@ -101,8 +101,22 @@ pub fn seeks_exactly(said: &str) -> bool {
     matches!(name, Some("matroska" | "mov" | "flv" | "asf" | "avi"))
 }
 
-/// ffmpeg's framecrc of copied packets: each picture's time (seconds) and whether it is a key one.
-pub fn parse_times(text: impl BufRead) -> Vec<(f64, bool)> {
+/// One copied packet as ffmpeg's framecrc lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Packet {
+    /// Seconds, when it is shown and for how long.
+    pub time: f64,
+    pub duration: f64,
+    pub key: bool,
+    pub size: u64,
+    pub crc: String,
+    /// Decoded, then thrown away: an encoder's delay.
+    pub discard: bool,
+    /// No presentation time; `time` is the decoding one (MPEG-4 with B pictures in AVI).
+    pub untimed: bool,
+}
+
+pub fn parse_packets(text: impl BufRead) -> Vec<Packet> {
     let (mut tb, mut out) = (None, Vec::new());
     for l in text.lines().map_while(Result::ok) {
         if let Some(t) = l.strip_prefix("#tb 0:") {
@@ -111,13 +125,34 @@ pub fn parse_times(text: impl BufRead) -> Vec<(f64, bool)> {
             let f: Vec<&str> = l.split(',').map(str::trim).collect();
             let (Some(tb), Some(pts)) = (tb, f.get(2).and_then(|p| p.parse::<i64>().ok())) else { continue };
             let flags = f.iter().find_map(|x| x.strip_prefix("F=0x")).and_then(|x| u32::from_str_radix(x, 16).ok()).unwrap_or(1);
-            // no time, or a picture that is not shown
-            if pts != i64::MIN && flags & 4 == 0 {
-                out.push((pts as f64 * tb, flags & 1 != 0));
+            let untimed = pts == i64::MIN;
+            let time = if untimed { f.get(1).and_then(|d| d.parse::<i64>().ok()).filter(|&d| d != i64::MIN) } else { Some(pts) };
+            if let Some(time) = time {
+                let number = |k: usize| f.get(k).and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+                out.push(Packet { time: time as f64 * tb, duration: number(3) as f64 * tb, key: flags & 1 != 0, size: number(4), crc: f.get(5).unwrap_or(&"").to_string(), discard: flags & 4 != 0, untimed });
             }
         }
     }
     out
+}
+
+/// ffmpeg's framecrc of copied packets: each picture's time (seconds) and whether it is a key one.
+pub fn parse_times(text: impl BufRead) -> Vec<(f64, bool)> {
+    // no time, or a picture that is not shown
+    parse_packets(text).into_iter().filter(|p| !p.discard && !p.untimed).map(|p| (p.time, p.key)).collect()
+}
+
+/// The bitstream filter that leaves only the picture's own data, the same in every container; None: it already is.
+pub fn bare(codec: &str) -> Option<&'static str> {
+    match codec {
+        "h264" => Some("h264_mp4toannexb,filter_units=remove_types=6|7|8|9|12"),
+        "hevc" => Some("hevc_mp4toannexb,filter_units=remove_types=32|33|34|35|38|39|40"),
+        "av1" => Some("filter_units=remove_types=1|2|5"),
+        "mpeg2video" => Some("filter_units=remove_types=178|179|181|184"),
+        // mkvmerge puts the headers in the first packet
+        "mpeg4" => Some("remove_extra"),
+        _ => None,
+    }
 }
 
 /// Whether the packets start early enough to judge the time `asked`: a key picture at or before it.
