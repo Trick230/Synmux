@@ -446,11 +446,11 @@ filter that needs the engine is on. The other encoders keep the lines but never 
 deinterlace it by itself. Add Deinterlace before you resize interlaced video or use other filters that change the picture.
 
 The filters run in this order: deinterlace, deblock, crop, rotate, denoise, dehalo, anti-aliasing, AI model,
-resize, sharpen, deband, grain. Deinterlace, deblock, crop and rotate always run first, deband and grain
+AI model 2, resize, sharpen, deband, grain. Deinterlace, deblock, crop and rotate always run first, deband and grain
 after. FFmpeg decodes the source, the VapourSynth script (`src/filters/filter.py`) filters the pictures at 16
 bits, and the encoder gets the result. [HDR to SDR](#hdr-to-sdr) runs after them, before the burned-in subtitles are drawn.
 
-With two or more of denoise, dehalo, anti-aliasing, AI model, resize and sharpen in use, each of their
+With two or more of denoise, dehalo, anti-aliasing, AI model, AI model 2, resize and sharpen in use, each of their
 rows in the **Filters** tab starts with a grip (six dots). Drag it onto another row, or focus it and
 press Up or Down, to change the order; these rows are shown in the order they run. **Reset order**,
 beside **Add filter**, brings the default back. The order is kept in the settings and in profiles, and
@@ -482,7 +482,7 @@ ask for an engine choice, **Start** does not run.
 | Denoise | DFTTest, NLMeans, BM3D, SMDegrain | SMDegrain cleans using neighbouring pictures: best for real footage with grain, and slow. Strength below |
 | Dehalo | FineDehalo | Strength below |
 | Anti-aliasing | NNEDI3, EEDI3 | Works on the luma only, along the edges |
-| AI model | An `.onnx` file of your own | Enlarges or restores the picture. See [AI model](#ai-model) |
+| AI model | An `.onnx` file of your own, or two | Enlarges or restores the picture. See [AI model](#ai-model) |
 | Resize | A height of 2160, 1440, 1080, 900, 720, 576, 540 or 480 | Enlarges only after an AI model that enlarges; else the height is a maximum. Pixels become square. Kernel: Neutral (Spline36), Soft (Hermite) or Sharp (Lanczos). Before an AI model the final height can exceed the choice (see the order above) |
 | Sharpen | FineSharp | Makes edges and detail crisper; high values make coloured specks. Strength below |
 | Deband | f3kdb | Strength below |
@@ -539,6 +539,12 @@ note says so. The video is encoded again, so with **Copy** it has no effect.
 **Add filter**, **AI model** asks for an `.onnx` file and adds its row once one is picked; **Choose...** picks
 another. No model comes with Synmux, and no other format is taken.
 
+With one model in use, **Add filter** also offers **AI model 2**, which runs after it. Two models can restore
+a picture at its size and then enlarge it, or enlarge it twice. Put **Resize** between them to shrink the
+first one's picture before the second enlarges it. Both must fit in the graphics card's memory at the same
+time. When they do not, Synmux cuts the pictures into smaller pieces, and warns when even that is not
+enough. Removing the first leaves the second as the only model, in its own place in the order.
+
 **Only use models you trust.** The model runs in a separate process, which does not protect you from a
 malicious file.
 
@@ -557,6 +563,8 @@ malicious file.
   shrinking or enlarging the model's picture. After a model of factor 1 it is "at most", as without a model.
   Moved before the model, it shrinks the source first and the model enlarges that.
   Without **Resize** the picture is the model's size.
+- With two models, the height is exact when a model before **Resize** enlarges; else it is "at most". The
+  models after **Resize** enlarge what it gives.
 - H.264 on a graphics card takes at most 4096 pixels on a side, HEVC and AV1 on a card 8192: a bigger
   picture fails the job.
 - Most models are made for SDR video; an HDR source gets a note.
@@ -609,7 +617,7 @@ The script finds these names ready:
 | `full_height` | The height before the crop, once rotated |
 | `par` | The pixel aspect, a `Fraction`; assign it if the script changes the shape of the pixels |
 | `__file__` | The script's own path. Its folder is the current folder, so it can import modules beside it |
-| `ai_model(clip, path, factor, half, tile, matrix)` | Runs an ONNX model; **Save as script...** fills it in |
+| `ai_model(clip, path, factor, half, tile, matrix)` | Runs an ONNX model; **Save as script...** fills it in, with `'model2'` last for a second model |
 | `matrix` | The video's colour matrix, for `ai_model` |
 
 The result is output 0 (`clip.set_output()`), or the `clip` variable without one. For example:
@@ -648,6 +656,7 @@ clip.set_output()
 | Update the filter engine in Settings | The engine was installed without the ONNX plugin |
 | The graphics card failed in the filters. The processor was used. | The filters failed on the card and were run again on the processor. The job goes on, only slower |
 | TensorRT could not be used with this model: REASON. DirectML was used. | See [AI model](#ai-model). The job goes on, only slower |
+| The picture after the AI model would be over 16384 pixels a side. Put Resize before the model or choose one that enlarges less. | A model would give a picture that large. The job or preview fails |
 | The enlarged picture is too big for this encoder. Choose a smaller Resize after the AI model or another encoder. | Over the graphics card encoder's limit |
 | No filters on: both are the same | No filter is on, so the before and after pictures are identical (preview status line) |
 | No picture at this position | The position is past the last picture, or the decoder gave none there (preview) |

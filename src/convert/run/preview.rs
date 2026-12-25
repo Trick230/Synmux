@@ -45,7 +45,7 @@ impl<'a> Runner<'a> {
         let mut ready = None;
         let ratio = match &engine {
             Some(_) if req.filters.script.is_some() => ready.insert(planned(self)?).0.as_ref().map_or((1, 1), ratio_of),
-            Some(e) => filter::plan(v, fps, &req.filters, None, e.gpu, None, None, &mut Vec::new()).map_or((1, 1), |p| ratio_of(&p)),
+            Some(e) => filter::plan(v, fps, &req.filters, None, e.gpu, &[], None, &mut Vec::new()).map_or((1, 1), |p| ratio_of(&p)),
             None => (1, 1),
         };
         let matrix = preview::matrix(v);
@@ -153,7 +153,7 @@ impl<'a> Runner<'a> {
         std::thread::scope(|s| {
             let other = s.spawn(move || {
                 let mut report = |_: String, _: f32, _: Speed| {};
-                let mut r = Runner { tools, job, o, ctl, report: &mut report, tmp, notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
+                let mut r = Runner { tools, job, o, ctl, report: &mut report, tmp, notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
                 match make_before(&mut r) {
                     // without it the other one is no use
                     Err(Fail::Msg(m)) if !ctl.cancelled() => {
@@ -262,7 +262,7 @@ fn preview_inner(tools: &Tools, req: &Request, kept: &Kept, before: &(dyn Fn(Bef
     let mut o = Options::default();
     o.filters = req.filters.clone();
     let mut report = |_: String, _: f32, _: Speed| {};
-    let mut r = Runner { tools, job: &job, o: &o, ctl, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
+    let mut r = Runner { tools, job: &job, o: &o, ctl, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.preview(req, kept, before)));
     remove_tmp(&tmp);
     res.unwrap_or_else(|_| Err(Fail::msg("Internal error")))

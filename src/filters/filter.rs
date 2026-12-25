@@ -2,6 +2,7 @@
 // Pure logic: no process is started here.
 use crate::convert::encode;
 use crate::media::model::{Aa, Crop, Deband, Deint, Denoise, Field, Filters, Kernel, Rotate, Row, VideoInfo};
+use std::path::Path;
 
 pub struct Plan {
     /// What comes out of the filters.
@@ -17,8 +18,9 @@ pub struct Plan {
     pub enlarged: bool,
     /// The source after the crop and the turn.
     pub input: (u32, u32),
-    /// What an AI model is given: `input`, or the size a resize before it gives.
-    pub model_input: (u32, u32),
+    /// What each AI model is given, in the order they run: `input`, or the size a resize before it gives, times
+    /// the factors of the models since.
+    pub model_inputs: Vec<(u32, u32)>,
 }
 
 /// What a script makes of the decoder's pictures, as filter.py's probe says it.
@@ -124,10 +126,26 @@ fn nearest_even(x: f64) -> u32 {
     ((x / 2.0).round() as u32 * 2).max(2)
 }
 
+/// Each model in use with its row and file, the first one's before the second's. `models`: one for each of
+/// `f.models()`, in that order.
+fn in_fields<'a>(f: &'a Filters, models: &'a [Model]) -> Vec<(Row, &'a Path, &'a Model)> {
+    let mut used: Vec<_> = f.models().into_iter().zip(models).map(|((row, path), m)| (row, path, m)).collect();
+    used.sort_by_key(|u| u.0 != Row::Model);
+    used
+}
+
+/// The product of the models' factors.
+fn times(models: &[Model]) -> u32 {
+    models.iter().fold(1, |n, m| n.saturating_mul(m.factor))
+}
+
 /// The rows after the crop as filter.py's arguments; `resize`: its key and value.
-fn rows(f: &Filters, model: Option<&Model>, resize: Option<(&str, String)>, arg: &mut dyn FnMut(&str, String)) {
+fn rows(f: &Filters, models: &[Model], resize: Option<(&str, String)>, arg: &mut dyn FnMut(&str, String)) {
     if f.reordered() {
-        arg("order", f.order.map(Row::key).join(","));
+        // a second model that does not run is not named
+        let two = f.models().len() > 1;
+        let order: Vec<&str> = f.order.iter().filter(|&&r| two || r != Row::Model2).map(|r| r.key()).collect();
+        arg("order", order.join(","));
     }
     let denoise = match f.denoise {
         Denoise::Off => None,
@@ -147,9 +165,9 @@ fn rows(f: &Filters, model: Option<&Model>, resize: Option<(&str, String)>, arg:
         arg("aa", if f.aa == Aa::Eedi3 { "eedi3" } else { "nnedi3" }.into());
         arg("aa_strength", f.aa_strength.to_string());
     }
-    if let Some((path, m)) = f.model.as_ref().zip(model) {
-        arg("model", path.to_string_lossy().into_owned());
-        arg("model_run", format!("{}:{}:{}", m.factor, u8::from(m.half), m.tile));
+    for (row, path, m) in in_fields(f, models) {
+        arg(row.key(), path.to_string_lossy().into_owned());
+        arg(&format!("{}_run", row.key()), format!("{}:{}:{}", m.factor, u8::from(m.half), m.tile));
     }
     if let Some((key, value)) = resize {
         arg(key, value);
@@ -172,15 +190,15 @@ fn rows(f: &Filters, model: Option<&Model>, resize: Option<(&str, String)>, arg:
 }
 
 /// filter.py's arguments that describe the rows for a script of the user's own.
-pub fn row_args(f: &Filters, model: Option<&Model>) -> Vec<String> {
+pub fn row_args(f: &Filters, models: &[Model]) -> Vec<String> {
     let mut args = Vec::new();
     let resize = (f.height > 0).then(|| ("height", f.height.to_string()));
-    rows(f, model, resize, &mut |k, value| args.push(format!("{k}={value}")));
+    rows(f, models, resize, &mut |k, value| args.push(format!("{k}={value}")));
     args
 }
 
 /// `crop`: what the detection found, used when the crop is automatic. `answer`: the probe's, with a script; None
-/// gives the arguments the probe is asked with. `model`: the check's, with an AI model and no script.
+/// gives the arguments the probe is asked with. `models`: the checks', one for each of `f.models()`.
 #[allow(clippy::too_many_arguments)]
 pub fn plan(
     v: &VideoInfo,
@@ -188,7 +206,7 @@ pub fn plan(
     f: &Filters,
     crop: Option<[u32; 4]>,
     gpu: bool,
-    model: Option<&Model>,
+    models: &[Model],
     answer: Option<&Answer>,
     notes: &mut Vec<String>,
 ) -> Result<Plan, String> {
@@ -224,20 +242,27 @@ pub fn plan(
     if f.rotate.quarter() {
         (cw, ch) = (ch, cw);
     }
-    let model = model.filter(|_| !script && f.model.is_some());
-    let factor = model.map_or(1, |m| m.factor);
-    // a resize before the model is given the source, and the model enlarges what it gives
+    let run = f.models();
+    let models = &models[..models.len().min(run.len())];
+    let factor = times(models);
+    // a resize is given what the models before it give, and the ones after it enlarge what it gives
     let place = |row| f.order.iter().position(|r| *r == row);
-    let early = model.is_some() && place(Row::Resize) < place(Row::Model);
-    let after = if early { factor } else { 1 };
+    let first = run.iter().take(models.len()).take_while(|&&(m, _)| place(m) < place(Row::Resize)).count();
+    let (before, after) = (times(&models[..first]), times(&models[first..]));
     // after a model that enlarges, the height is exact; else it is a maximum
-    let resizes = if factor > 1 && !early { th.saturating_mul(factor) != f.height } else { th > f.height };
+    let resizes = if before > 1 { th.saturating_mul(before) != f.height } else { th > f.height };
     let size = (!script && f.height > 0 && resizes).then(|| {
         let s = f.height as f64 / th as f64;
         let aspect = t.dar.map_or(1.0, |(n, d)| (n as f64 * th as f64) / (d as f64 * tw as f64));
         (nearest_even(cw as f64 * aspect * s), nearest_even(ch as f64 * s))
     });
-    let model_input = size.filter(|_| early).unwrap_or((cw, ch));
+    let model_inputs = (0..models.len())
+        .map(|i| {
+            let ((w, h), from) = size.filter(|_| i >= first).map_or(((cw, ch), 0), |s| (s, first));
+            let n = times(&models[from..i]);
+            (w.saturating_mul(n), h.saturating_mul(n))
+        })
+        .collect();
     let resized = size.map(|(w, h)| (w.saturating_mul(after), h.saturating_mul(after)));
     let (width, height) = answer.map(|a| a.size).or(resized).unwrap_or((cw.saturating_mul(factor), ch.saturating_mul(factor)));
     let out_fps = answer.map_or(out_fps, |a| a.fps);
@@ -302,9 +327,9 @@ pub fn plan(
         let (n, d) = if f.rotate.quarter() { (par.1, par.0) } else { par };
         arg("par", format!("{n}:{d}"));
     } else {
-        rows(f, model, size.map(|(w, h)| ("size", format!("{w}x{h}"))), &mut arg);
-        if let Some(m) = model {
-            arg("model_stamp", m.stamp.clone());
+        rows(f, models, size.map(|(w, h)| ("size", format!("{w}x{h}"))), &mut arg);
+        for (row, _, m) in in_fields(f, models) {
+            arg(&format!("{}_stamp", row.key()), m.stamp.clone());
         }
     }
     if !script || answer.is_some() {
@@ -313,7 +338,7 @@ pub fn plan(
         arg("expect", format!("{width}x{height}@{}:{}{aspect}", out_fps.0, out_fps.1));
     }
     let kept = if cropped { turned_sides([left, top, right, bottom], f.rotate) } else { [0; 4] };
-    Ok(Plan { info, fps: out_fps, args, decoded: decoded(v, f), kept, enlarged, input: (cw, ch), model_input })
+    Ok(Plan { info, fps: out_fps, args, decoded: decoded(v, f), kept, enlarged, input: (cw, ch), model_inputs })
 }
 
 /// The last x, y, w, h that cropdetect wrote.
@@ -359,7 +384,7 @@ mod tests {
     }
 
     fn planned(v: &VideoInfo, fps: (u32, u32), f: &Filters) -> Plan {
-        plan(v, fps, f, None, false, None, None, &mut Vec::new()).unwrap()
+        plan(v, fps, f, None, false, &[], None, &mut Vec::new()).unwrap()
     }
 
     fn size(p: &Plan) -> (u32, u32) {
@@ -396,13 +421,13 @@ mod tests {
         assert_eq!(probe.args, ["crop=0,72,0,72", "par=64:45"]);
         let answer = parse_answer("640x360@12000:1001 par=1:1 assumed\r\n").unwrap();
         let mut notes = Vec::new();
-        let p = plan(&v, FILM, &f, None, false, None, Some(&answer), &mut notes).unwrap();
+        let p = plan(&v, FILM, &f, None, false, &[], Some(&answer), &mut notes).unwrap();
         assert_eq!((size(&p), p.fps, p.info.dar), ((640, 360), (12000, 1001), None));
         assert_eq!(p.args, ["crop=0,72,0,72", "par=64:45", "source=720x576", "expect=640x360@12000:1001 par=1:1"]);
         assert_eq!(notes, ["The script changed the size: square pixels assumed"]);
         // the source's own shape, kept
         let same = parse_answer("720x432@24000:1001 par=64:45").unwrap();
-        let p = plan(&v, FILM, &f, None, false, None, Some(&same), &mut Vec::new()).unwrap();
+        let p = plan(&v, FILM, &f, None, false, &[], Some(&same), &mut Vec::new()).unwrap();
         assert_eq!(p.info.dar, Some((64, 27)));
         assert!(parse_answer("").is_none() && parse_answer("640x360 par=1:1").is_none());
     }
@@ -412,7 +437,7 @@ mod tests {
         let v = video(720, 576, Some((16, 9)));
         let mut f = Filters { model: Some("D:\\m.onnx".into()), ..crop([0, 72, 0, 72]) };
         let m = parse_model("2 1 0\r\n", "9:7").unwrap();
-        let run = |f: &Filters| plan(&v, FILM, f, None, false, Some(&m), None, &mut Vec::new()).unwrap();
+        let run = |f: &Filters| plan(&v, FILM, f, None, false, std::slice::from_ref(&m), None, &mut Vec::new()).unwrap();
         // no resize: the crop, times the factor, in the source's shape
         let p = run(&f);
         assert_eq!(size(&p), (1440, 864));
@@ -431,12 +456,12 @@ mod tests {
         let turned = Filters { rotate: Rotate::Right, ..f.clone() };
         assert_eq!(run(&turned).input, (432, 720));
         let tiled = Model { tile: 512, ..m.clone() };
-        let p = plan(&v, FILM, &f, None, false, Some(&tiled), None, &mut Vec::new()).unwrap();
+        let p = plan(&v, FILM, &f, None, false, std::slice::from_ref(&tiled), None, &mut Vec::new()).unwrap();
         assert!(p.args.contains(&"model_run=2:1:512".into()), "{:?}", p.args);
-        assert_eq!(row_args(&f, Some(&m)), ["model=D:\\m.onnx", "model_run=2:1:0", "height=2160"]);
+        assert_eq!(row_args(&f, std::slice::from_ref(&m)), ["model=D:\\m.onnx", "model_run=2:1:0", "height=2160"]);
         // a script replaces the model
         f.script = Some("D:\\s.vpy".into());
-        assert!(plan(&v, FILM, &f, None, false, Some(&m), None, &mut Vec::new()).unwrap().args.iter().all(|a| !a.starts_with("model")));
+        assert!(plan(&v, FILM, &f, None, false, std::slice::from_ref(&m), None, &mut Vec::new()).unwrap().args.iter().all(|a| !a.starts_with("model")));
         assert!(parse_model("", "1:1").is_none() && parse_model("0 0 0", "1:1").is_none() && parse_model("2 1", "1:1").is_none());
     }
 
@@ -444,7 +469,7 @@ mod tests {
     fn a_resize_after_a_model_that_enlarges_gives_exactly_its_height() {
         let run = |v: &VideoInfo, f: &Filters, said: &str| {
             let m = parse_model(said, "9:7").unwrap();
-            plan(v, FILM, f, None, false, Some(&m), None, &mut Vec::new()).unwrap()
+            plan(v, FILM, f, None, false, std::slice::from_ref(&m), None, &mut Vec::new()).unwrap()
         };
         let no_size = |p: &Plan| p.args.iter().all(|a| !a.starts_with("size="));
         let mut f = Filters { model: Some("D:\\m.onnx".into()), height: 1080, ..Default::default() };
@@ -474,32 +499,70 @@ mod tests {
     #[test]
     fn a_resize_before_the_model_gives_it_a_smaller_picture() {
         let m = parse_model("2 1 0", "9:7").unwrap();
-        let run = |v: &VideoInfo, f: &Filters| plan(v, FILM, f, None, false, Some(&m), None, &mut Vec::new()).unwrap();
+        let run = |v: &VideoInfo, f: &Filters| plan(v, FILM, f, None, false, std::slice::from_ref(&m), None, &mut Vec::new()).unwrap();
         let v = video(1920, 1080, None);
         let mut f = Filters { model: Some("D:\\m.onnx".into()), height: 540, ..Default::default() };
         // the default order: after the model, and no `order=`
         let p = run(&v, &f);
-        assert_eq!((size(&p), p.model_input), ((960, 540), (1920, 1080)));
+        assert_eq!((size(&p), p.model_inputs[0]), ((960, 540), (1920, 1080)));
         assert!(p.args.iter().all(|a| !a.starts_with("order=")), "{:?}", p.args);
         f.move_row(Row::Resize, Row::Model);
         let p = run(&v, &f);
-        assert_eq!((size(&p), p.model_input, p.input), ((1920, 1080), (960, 540), (1920, 1080)));
+        assert_eq!((size(&p), p.model_inputs[0], p.input), ((1920, 1080), (960, 540), (1920, 1080)));
         assert!(p.args.contains(&"order=denoise,dehalo,aa,resize,model,sharpen".into()) && p.args.contains(&"size=960x540".into()), "{:?}", p.args);
-        assert_eq!(row_args(&f, Some(&m))[0], "order=denoise,dehalo,aa,resize,model,sharpen");
+        assert_eq!(row_args(&f, std::slice::from_ref(&m))[0], "order=denoise,dehalo,aa,resize,model,sharpen");
         // not smaller than the source: no size, whatever the factor
         for height in [1080, 2160] {
             let p = run(&v, &Filters { height, ..f.clone() });
-            assert_eq!((size(&p), p.model_input), ((3840, 2160), (1920, 1080)));
+            assert_eq!((size(&p), p.model_inputs[0]), ((3840, 2160), (1920, 1080)));
             assert!(p.args.iter().all(|a| !a.starts_with("size=")), "{:?}", p.args);
         }
         // anamorphic: the resize squares the pixels
         let p = run(&video(720, 576, Some((16, 9))), &Filters { height: 480, ..f.clone() });
-        assert_eq!((size(&p), p.info.dar, p.model_input), ((1708, 960), None, (854, 480)));
+        assert_eq!((size(&p), p.info.dar, p.model_inputs[0]), ((1708, 960), None, (854, 480)));
         // a quarter turn and a crop
         let p = run(&v, &Filters { rotate: Rotate::Right, ..f.clone() });
-        assert_eq!((size(&p), p.model_input, p.input), ((608, 1080), (304, 540), (1080, 1920)));
+        assert_eq!((size(&p), p.model_inputs[0], p.input), ((608, 1080), (304, 540), (1080, 1920)));
         let p = run(&v, &Filters { crop: Crop::Custom, crop_px: [0, 140, 0, 140], ..f.clone() });
-        assert_eq!((size(&p), p.model_input, p.input), ((1920, 800), (960, 400), (1920, 800)));
+        assert_eq!((size(&p), p.model_inputs[0], p.input), ((1920, 800), (960, 400), (1920, 800)));
+    }
+
+    #[test]
+    fn two_models_run_one_after_the_other_around_the_resize() {
+        let (one, two) = (parse_model("1 1 0", "1:1").unwrap(), parse_model("2 1 0", "2:2").unwrap());
+        let v = video(1920, 1080, None);
+        let run = |f: &Filters, m: [&Model; 2]| plan(&v, FILM, f, None, false, &m.map(Clone::clone), None, &mut Vec::new()).unwrap();
+        let mut f = Filters { model: Some("D:\\a.onnx".into()), model2: Some("D:\\b.onnx".into()), ..Default::default() };
+        let p = run(&f, [&one, &two]);
+        assert_eq!((size(&p), p.model_inputs, p.enlarged), ((3840, 2160), vec![(1920, 1080), (1920, 1080)], true));
+        assert_eq!(p.args, ["matrix=1", "model=D:\\a.onnx", "model_run=1:1:0", "model2=D:\\b.onnx", "model2_run=2:1:0", "model_stamp=1:1", "model2_stamp=2:2", "source=1920x1080", "expect=3840x2160@24000:1001"]);
+        let p = run(&f, [&two, &two]);
+        assert_eq!((size(&p), p.model_inputs), ((7680, 4320), vec![(1920, 1080), (3840, 2160)]));
+        // after both: the height is exact
+        f.height = 2160;
+        let p = run(&f, [&two, &two]);
+        assert_eq!((size(&p), p.model_inputs), ((3840, 2160), vec![(1920, 1080), (3840, 2160)]));
+        assert!(p.args.contains(&"size=3840x2160".into()), "{:?}", p.args);
+        // between them: exact after the first, and the second enlarges it
+        f.move_row(Row::Resize, Row::Model2);
+        f.height = 1440;
+        let p = run(&f, [&two, &two]);
+        assert_eq!((size(&p), p.model_inputs), ((5120, 2880), vec![(1920, 1080), (2560, 1440)]));
+        assert!(p.args.contains(&"order=denoise,dehalo,aa,model,resize,model2,sharpen".into()) && p.args.contains(&"size=2560x1440".into()), "{:?}", p.args);
+        // before both: a maximum
+        f.move_row(Row::Resize, Row::Model);
+        f.height = 540;
+        let p = run(&f, [&two, &two]);
+        assert_eq!((size(&p), p.model_inputs), ((3840, 2160), vec![(960, 540), (1920, 1080)]));
+        // the second moved to run first: the arguments keep their names, the sizes follow the order
+        f.height = 0;
+        f.move_row(Row::Model2, Row::Model);
+        let p = run(&f, [&two, &one]);
+        assert_eq!(p.model_inputs, [(1920, 1080), (3840, 2160)]);
+        assert!(p.args.contains(&"model_run=1:1:0".into()) && p.args.contains(&"model2_run=2:1:0".into()), "{:?}", p.args);
+        let huge = parse_model("65536 0 0", "3:3").unwrap();
+        let p = run(&f, [&huge, &huge]);
+        assert_eq!(size(&p), (u32::MAX, u32::MAX));
     }
 
     #[test]
@@ -508,7 +571,7 @@ mod tests {
         let matrix = |height, tagged, run: &str| {
             let v = VideoInfo { color: Color { matrix: tagged, ..Default::default() }, ..video(720, height, None) };
             let m = parse_model(run, "9:7").unwrap();
-            let p = plan(&v, FILM, &f, None, false, Some(&m), None, &mut Vec::new()).unwrap();
+            let p = plan(&v, FILM, &f, None, false, std::slice::from_ref(&m), None, &mut Vec::new()).unwrap();
             assert_eq!(p.args.contains(&format!("matrix={}", p.info.color.matrix.unwrap_or(0))), p.info.color.matrix.is_some());
             p.info.color.matrix
         };
@@ -522,7 +585,7 @@ mod tests {
         let v = video(720, 480, None);
         for (said, expected) in [("1440x960@24000:1001 par=1:1 enlarged", Some(6)), ("1440x960@24000:1001 par=1:1 assumed", None)] {
             let answer = parse_answer(said).unwrap();
-            let p = plan(&v, FILM, &f, None, false, None, Some(&answer), &mut Vec::new()).unwrap();
+            let p = plan(&v, FILM, &f, None, false, &[], Some(&answer), &mut Vec::new()).unwrap();
             assert_eq!(p.info.color.matrix, expected, "{said}");
         }
     }
@@ -531,7 +594,7 @@ mod tests {
     fn a_crop_that_leaves_nothing_is_an_error() {
         let v = video(320, 180, None);
         for px in [[128, 0, 130, 0], [0, 60, 0, 60], [2000, 2000, 2000, 2000]] {
-            assert_eq!(plan(&v, FILM, &crop(px), None, false, None, None, &mut Vec::new()).err().unwrap(), "The crop leaves no picture");
+            assert_eq!(plan(&v, FILM, &crop(px), None, false, &[], None, &mut Vec::new()).err().unwrap(), "The crop leaves no picture");
         }
         assert_eq!(size(&planned(&v, FILM, &crop([128, 58, 128, 58]))), (64, 64));
     }
@@ -542,13 +605,13 @@ mod tests {
         let f = Filters { crop: Crop::Auto, ..Default::default() };
         for px in [[130, 0, 128, 0], [0, 60, 0, 60]] {
             let mut notes = Vec::new();
-            let p = plan(&v, FILM, &f, Some(px), false, None, None, &mut notes).unwrap();
+            let p = plan(&v, FILM, &f, Some(px), false, &[], None, &mut notes).unwrap();
             assert_eq!(size(&p), (320, 180));
             assert!(!p.args.iter().any(|a| a.starts_with("crop=")));
             assert!(notes.is_empty(), "{notes:?}");
         }
         let mut notes = Vec::new();
-        plan(&v, FILM, &f, Some([0, 24, 0, 24]), false, None, None, &mut notes).unwrap();
+        plan(&v, FILM, &f, Some([0, 24, 0, 24]), false, &[], None, &mut notes).unwrap();
         assert_eq!(notes, ["Cropped to 320x132"]);
     }
 
@@ -562,7 +625,7 @@ mod tests {
         assert!(!p.decoded.bwdif);
         assert_eq!(p.args, ["deint=ivtc", "field=bff", "source=720x480", "expect=720x480@24000:1001"]);
         let mut notes = Vec::new();
-        let p = plan(&v, (25, 1), &f, None, false, None, None, &mut notes).unwrap();
+        let p = plan(&v, (25, 1), &f, None, false, &[], None, &mut notes).unwrap();
         assert_eq!((p.fps, p.decoded.bwdif), ((25, 1), false));
         assert_eq!(p.args, ["source=720x480", "expect=720x480@25:1"]);
         assert_eq!(notes, ["Inverse telecine skipped: the source is not 29.97 fps"]);
@@ -643,7 +706,7 @@ mod tests {
             grain_strength: 5,
             ..Default::default()
         };
-        let p = plan(&v, NTSC, &f, Some([0, 140, 0, 140]), true, None, None, &mut Vec::new()).unwrap();
+        let p = plan(&v, NTSC, &f, Some([0, 140, 0, 140]), true, &[], None, &mut Vec::new()).unwrap();
         let expected = "gpu=1 matrix=1 primaries=1 deint=qtgmc field=tff deblock=32 crop=0,140,0,140 denoise=nlmeans \
                         denoise_strength=20 dehalo=50 aa=eedi3 aa_strength=35 size=1280x534 kernel=soft sharpen=10 deband=f3k deband_strength=32 grain=5 \
                         source=1920x1080 expect=1280x534@30000:1001";

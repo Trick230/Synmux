@@ -662,12 +662,13 @@ pub enum Row {
     Dehalo,
     Aa,
     Model,
+    Model2,
     Resize,
     Sharpen,
 }
 
 impl Row {
-    pub const ALL: [Row; 6] = [Row::Denoise, Row::Dehalo, Row::Aa, Row::Model, Row::Resize, Row::Sharpen];
+    pub const ALL: [Row; 7] = [Row::Denoise, Row::Dehalo, Row::Aa, Row::Model, Row::Model2, Row::Resize, Row::Sharpen];
 
     /// Its name in the settings and in filter.py's `order`.
     pub fn key(self) -> &'static str {
@@ -676,6 +677,7 @@ impl Row {
             Row::Dehalo => "dehalo",
             Row::Aa => "aa",
             Row::Model => "model",
+            Row::Model2 => "model2",
             Row::Resize => "resize",
             Row::Sharpen => "sharpen",
         }
@@ -687,9 +689,21 @@ impl Row {
             Row::Dehalo => "Dehalo",
             Row::Aa => "Anti-aliasing",
             Row::Model => "AI model",
+            Row::Model2 => "AI model 2",
             Row::Resize => "Resize",
             Row::Sharpen => "Sharpen",
         }
+    }
+}
+
+/// Model2 goes right after Model.
+pub fn follow_model(order: &mut [Row; 7]) {
+    let at = |row| order.iter().position(|r| *r == row).unwrap_or(0);
+    let (i, j) = (at(Row::Model2), at(Row::Model));
+    if i > j {
+        order[j + 1..=i].rotate_right(1);
+    } else {
+        order[i..=j].rotate_left(1);
     }
 }
 
@@ -719,6 +733,8 @@ pub struct Filters {
     pub grain_strength: u32,
     /// An ONNX model (absolute) that enlarges the picture, run before the resize.
     pub model: Option<PathBuf>,
+    /// A second one; it never counts without `model`.
+    pub model2: Option<PathBuf>,
     /// The user's own script (absolute), in place of the rows from denoise on.
     pub script: Option<PathBuf>,
     /// Its text as read at Start or for the preview; not saved.
@@ -726,7 +742,7 @@ pub struct Filters {
     /// HDR is made SDR, after all the others.
     pub sdr: bool,
     /// Every movable row, in use or not, in the order they run.
-    pub order: [Row; 6],
+    pub order: [Row; 7],
 }
 
 impl Default for Filters {
@@ -754,6 +770,7 @@ impl Default for Filters {
             grain: false,
             grain_strength: Strength::GRAIN.profiles[1],
             model: None,
+            model2: None,
             script: None,
             script_text: None,
             sdr: false,
@@ -786,10 +803,47 @@ impl Filters {
             Row::Dehalo => self.dehalo,
             Row::Aa => self.aa != Aa::Off,
             Row::Model => self.model.is_some(),
+            Row::Model2 => self.model.is_some() && self.model2.is_some(),
             Row::Resize => self.height > 0,
             Row::Sharpen => self.sharpen,
         };
         self.order.into_iter().filter(|row| self.script.is_none() && used(row)).collect()
+    }
+
+    /// The models in the order they run; none with a script.
+    pub fn models(&self) -> Vec<(Row, &Path)> {
+        let of = |row| match row {
+            Row::Model => self.model.as_deref().map(|p| (row, p)),
+            Row::Model2 => self.model2.as_deref().map(|p| (row, p)),
+            _ => None,
+        };
+        self.rows().into_iter().filter_map(of).collect()
+    }
+
+    /// Puts a model in `row`'s place. A second one that is added runs right after the first.
+    pub fn set_model(&mut self, row: Row, path: PathBuf) {
+        if row != Row::Model2 || self.model.is_none() {
+            self.model = Some(path);
+            return;
+        }
+        if self.model2.is_none() {
+            follow_model(&mut self.order);
+        }
+        self.model2 = Some(path);
+    }
+
+    /// Without the first model the second takes its field, and keeps its own place in the order.
+    pub fn remove_model(&mut self, row: Row) {
+        if row == Row::Model2 {
+            self.model2 = None;
+            return;
+        }
+        self.model = self.model2.take();
+        if self.model.is_some() {
+            let at = |row| self.order.iter().position(|r| *r == row).unwrap_or(0);
+            let (i, j) = (at(Row::Model), at(Row::Model2));
+            self.order.swap(i, j);
+        }
     }
 
     /// The rows in use are not in the default order.
@@ -1025,7 +1079,7 @@ mod tests {
         assert_eq!((f.rows(), f.reordered()), (vec![Denoise, Resize, Sharpen], false));
         // down lands after the target, across the rows off
         f.move_row(Denoise, Resize);
-        assert_eq!(f.order, [Dehalo, Aa, Model, Resize, Denoise, Sharpen]);
+        assert_eq!(f.order, [Dehalo, Aa, Model, Model2, Resize, Denoise, Sharpen]);
         assert_eq!((f.rows(), f.reordered()), (vec![Resize, Denoise, Sharpen], true));
         // up lands before it
         f.move_row(Denoise, Resize);
@@ -1036,7 +1090,7 @@ mod tests {
         f.dehalo = false;
         // to the ends
         f.move_row(Sharpen, Denoise);
-        assert_eq!(f.order, [Sharpen, Denoise, Dehalo, Aa, Model, Resize]);
+        assert_eq!(f.order, [Sharpen, Denoise, Dehalo, Aa, Model, Model2, Resize]);
         f.move_row(Sharpen, Resize);
         assert_eq!(f.order, Row::ALL);
         let before = f.order;
@@ -1044,6 +1098,42 @@ mod tests {
         assert_eq!(f.order, before);
         f.script = Some("a.vpy".into());
         assert!(f.rows().is_empty() && !f.reordered());
+    }
+
+    #[test]
+    fn a_second_model_runs_after_the_first_and_takes_its_field_when_it_goes() {
+        use Row::*;
+        let of = |f: &Filters| f.models().into_iter().map(|(row, path)| (row, path.to_string_lossy().into_owned())).collect::<Vec<_>>();
+        let said = |list: &[(Row, &str)]| list.iter().map(|(row, path)| (*row, path.to_string())).collect::<Vec<_>>();
+        // alone it does not count
+        let mut f = Filters { model2: Some("b".into()), ..Filters::default() };
+        assert!(f.models().is_empty() && f.rows().is_empty() && !f.needs_engine());
+        // the first one was moved after the resize: the second follows it
+        (f.model2, f.model, f.height) = (None, Some("a".into()), 720);
+        f.move_row(Resize, Model);
+        f.move_row(Model, Sharpen);
+        f.set_model(Model2, "b".into());
+        assert_eq!(f.rows(), [Resize, Model, Model2]);
+        assert_eq!(of(&f), said(&[(Model, "a"), (Model2, "b")]));
+        // the two change places, then one is picked again in its place
+        f.move_row(Model2, Model);
+        f.move_row(Resize, Model2);
+        f.set_model(Model2, "c".into());
+        assert_eq!(of(&f), said(&[(Model2, "c"), (Model, "a")]));
+        assert_eq!(f.rows(), [Model2, Resize, Model]);
+        // the one left keeps its place
+        let mut first = f.clone();
+        first.remove_model(Model);
+        assert_eq!((first.rows(), of(&first)), (vec![Model, Resize], said(&[(Model, "c")])));
+        f.remove_model(Model2);
+        assert_eq!((f.rows(), of(&f)), (vec![Resize, Model], said(&[(Model, "a")])));
+        f.remove_model(Model);
+        assert!(f.model.is_none() && f.model2.is_none());
+        f.set_model(Model2, "d".into());
+        assert_eq!((f.model.as_deref(), f.model2), (Some(Path::new("d")), None));
+        f.model2 = Some("e".into());
+        f.script = Some("s.vpy".into());
+        assert!(f.models().is_empty());
     }
 
     #[test]

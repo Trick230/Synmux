@@ -17,7 +17,7 @@ step = "start"
 assumed = False  # a script changed the size without saying what shape its pixels are
 modelled = False  # an AI model is in the graph: it takes few pictures at a time
 enlarged = False  # an AI model made the picture bigger
-trt = None  # the prepared model that TensorRT runs in place of the ONNX one, and the CUDA device
+trt = {}  # (ONNX path, row): the prepared model that TensorRT runs in its place, and the CUDA device
 windows = False  # pictures come in windows (keep), whose numbers may come back with other pictures
 
 
@@ -214,7 +214,7 @@ def layout(path, w, h, tile):
     return w, h, list(sides), [overlap if own or s < n else 0 for s, n in zip(sides, (w, h))]
 
 
-def enlarge(rgb, path, half, tile):
+def enlarge(rgb, path, half, tile, row="model"):
     """The model's output for an RGBS clip, and the size the clip was padded to (mirrored) before it."""
     from vapoursynth import core
     global modelled
@@ -227,8 +227,8 @@ def enlarge(rgb, path, half, tile):
     if (w, h) != (rgb.width, rgb.height):
         rgb = rgb.resize.Point(w, h, src_width=w, src_height=h)
     tiles = {"tilesize": sides, "overlap": overlap} if tile else {}
-    if trt:
-        engine, device = trt
+    if (path, row) in trt:
+        engine, device = trt[path, row]
         libraries(engine)
         return core.trt.Model([rgb], engine, num_streams=1, device_id=device, **tiles), w, h
     return core.ort.Model([rgb], path, provider="DML", fp16=half, device_id=card(), **tiles), w, h
@@ -266,16 +266,17 @@ def unrepeated(clip, out):
     return out.std.FrameEval(pick, prop_src=stats, clip_src=[out])
 
 
-def ai_model(clip, path, factor, half, tile, matrix):
+def ai_model(clip, path, factor, half, tile, matrix, row="model"):
     """`clip` (YUV420P16) enlarged `factor` times by the ONNX model at `path`. `half`: in half precision; `tile`: the side
-    of the squares the picture is cut into, or the most a piece's side may be, 0 for the whole picture; `matrix`: the clip's."""
+    of the squares the picture is cut into, or the most a piece's side may be, 0 for the whole picture; `matrix`: the clip's;
+    `row`: "model2" for the second model."""
     global enlarged
     enlarged |= factor > 1
     import vapoursynth as vs
     if matrix == 14:
         raise RuntimeError("AI models cannot take ICtCp video")
     rgb = clip.resize.Bicubic(format=vs.RGBS, matrix_in=matrix).std.Expr("x 0 max 1 min")
-    out, w, h = enlarge(rgb, path, half, tile)
+    out, w, h = enlarge(rgb, path, half, tile, row)
     if (out.width, out.height) != (w * factor, h * factor):
         raise RuntimeError(f"The model does not enlarge {factor} times")
     out = out.std.Crop(right=out.width - clip.width * factor, bottom=out.height - clip.height * factor)
@@ -403,17 +404,23 @@ def check_model(path):
     return factor, half, tile
 
 
-def fit(path, size, run):
+def fit(path, size, run, held=None):
     """Renders one picture of `size`, or one piece of it, as `run` (factor:half:tile) says. Raises NoFit, or ends the process with 4 as soon
-    as the card's memory is nearly full: a full card does not fail, it crawls."""
+    as the card's memory is nearly full: a full card does not fail, it crawls. `held`: (path, size, run) of the model that runs
+    before it, which gives its picture first and stays loaded."""
     global step
     step = "AI model"
     import vapoursynth as vs
     from vapoursynth import core
-    w, h = map(int, size.split("x"))
-    _, half, tile = map(int, run.split(":"))
-    if tile:  # one piece takes as much memory as all of them in turn
-        w, h = (tile, tile) if input_side(path) == tile else piece((w + 63) // 64 * 64, (h + 63) // 64 * 64, tile, 32 if tile >= 512 else 16)
+
+    def tried(path, size, run):
+        w, h = map(int, size.split("x"))
+        _, half, tile = map(int, run.split(":"))
+        if tile:  # one piece takes as much memory as all of them in turn
+            w, h = (tile, tile) if input_side(path) == tile else piece((w + 63) // 64 * 64, (h + 63) // 64 * 64, tile, 32 if tile >= 512 else 16)
+        return path, w, h, half == 1
+
+    models = [tried(*m) for m in (held, (path, size, run)) if m]
     full = memory_full()
     lock, done = threading.Lock(), threading.Event()
 
@@ -430,9 +437,11 @@ def fit(path, size, run):
     if full:
         threading.Thread(target=watch, daemon=True).start()
     try:
-        out = enlarge(core.std.BlankClip(width=w, height=h, format=vs.RGBS, length=1), path, half == 1, 0)[0]
-        with out.get_frame(0):
-            look()
+        loaded = []  # alive until the last one gave its picture
+        for path, w, h, half in models:
+            loaded.append(enlarge(core.std.BlankClip(width=w, height=h, format=vs.RGBS, length=1), path, half, 0)[0])
+            with loaded[-1].get_frame(0):
+                look()
     except Exception as e:
         if model_error(str(e)) != NO_MEMORY:
             raise
@@ -460,7 +469,7 @@ def prepare(path, w, h, half, digest):
     """Compiles the model whose sha256 is `digest` for the CUDA device and pieces of `w`x`h`, into the file of model_trt=."""
     import ctypes
     import hashlib
-    engine, device = trt
+    engine, device = trt[path, "model"]
     with open(path, "rb") as f:
         data = f.read()
     if hashlib.sha256(data).hexdigest() != digest:
@@ -590,7 +599,7 @@ def graph(src, opt):
     from vapoursynth import core
     seq = opt("order", "").split(",")
     # a temporal denoise after the model re-reads several enlarged pictures: at 1024 MB the model runs again for them
-    late = opt("model") and opt("denoise") and "model" in seq and seq.index("denoise") > seq.index("model")
+    late = opt("denoise") and "denoise" in seq and any(opt(m) and m in seq and seq.index("denoise") > seq.index(m) for m in ("model", "model2"))
     core.max_cache_size = 2048 if late else 1024  # MB
     gpu = opt("gpu") == "1"
     vulkan = set(filter(None, opt("vulkan", "").split(",")))
@@ -658,11 +667,12 @@ def graph(src, opt):
         step = "script"
         clip, aspect = script(opt("script"), opt("script_name") or opt("script"), space)
     else:
-        if opt("model_stamp"):
-            step = "AI model"
-            found = os.stat(opt("model")) if os.path.isfile(opt("model")) else None
-            if found and f"{found.st_size}:{found.st_mtime_ns}" != opt("model_stamp"):
-                raise RuntimeError("The model changed")
+        for row, name in (("model", "AI model"), ("model2", "AI model 2")):
+            if opt(row + "_stamp"):
+                step = name
+                found = os.stat(opt(row)) if os.path.isfile(opt(row)) else None
+                if found and f"{found.st_size}:{found.st_mtime_ns}" != opt(row + "_stamp"):
+                    raise RuntimeError("The model changed")
         for step, text in chain(opt):
             exec(text, space)
         clip = space["clip"]
@@ -719,9 +729,11 @@ done = core.std.Merge(luma, way.antialias(luma), {int(opt("aa_strength")) / 100}
 edges = Prewitt.edgemask(luma).std.Maximum().std.Maximum()
 clip = join(core.std.MaskedMerge(luma, done, edges.std.Binarize(60 << 8)), clip)"""))
 
-    if opt("model"):  # par * 1: a written script says the pixel aspect, which a change of size would lose
-        factor, half, tile = map(int, opt("model_run").split(":"))
-        pieces.append(("AI model", f"""clip = ai_model(clip, {opt("model")!r}, {factor}, {bool(half)}, {tile}, matrix)
+    for row, name in (("model", "AI model"), ("model2", "AI model 2")):
+        if opt(row):  # par * 1: a written script says the pixel aspect, which a change of size would lose
+            factor, half, tile = map(int, opt(row + "_run").split(":"))
+            which = "" if row == "model" else f", {row!r}"
+            pieces.append((name, f"""clip = ai_model(clip, {opt(row)!r}, {factor}, {bool(half)}, {tile}, matrix{which})
 par = par * 1
 full_height *= {factor}"""))
 
@@ -732,8 +744,8 @@ full_height *= {factor}"""))
 clip = vskernels.{kernel}().scale(clip, {w}, {h})"""))
     elif opt("height"):  # a written script: the size follows from the video it is used on
         height = int(opt("height"))
-        order = (opt("order") or "model,resize").split(",")
-        exact = opt("model") and int(opt("model_run").split(":")[0]) > 1 and order.index("model") < order.index("resize")
+        order = (opt("order") or "model,model2,resize").split(",")
+        exact = any(opt(m) and int(opt(m + "_run").split(":")[0]) > 1 and order.index(m) < order.index("resize") for m in ("model", "model2"))
         pieces.append(("resize", f"""import math
 import vskernels
 if full_height {"!=" if exact else ">"} {height}:
@@ -748,7 +760,7 @@ clip = fine_sharp(clip, sstr={int(opt("sharpen")) / 10})"""))
 
     if opt("order"):  # the pieces so far are the ones that can change places
         order = opt("order").split(",")
-        pieces.sort(key=lambda p: order.index({"anti-aliasing": "aa", "AI model": "model"}.get(p[0], p[0])))
+        pieces.sort(key=lambda p: order.index({"anti-aliasing": "aa", "AI model": "model", "AI model 2": "model2"}.get(p[0], p[0])))
 
     if opt("deband"):
         pieces.append(("deband", f"""from vsdeband import f3k_deband
@@ -883,7 +895,7 @@ def checked(src, opt, offset=0):
             ratio = clip.fps / src.num * src.den
             clip.get_frame(-(-src.first * ratio.numerator // ratio.denominator) + offset)
         except Exception as e:
-            if step == "AI model" or "ortapi->" in str(e):
+            if step.startswith("AI model") or "ortapi->" in str(e):
                 raise  # the model's own failure
             way = "CUDA" if opt("gpu") == "1" else "the processor"
             print(f"Filters: Vulkan failed, using {way}: {' '.join(str(e).split())}", file=ERR, flush=True)
@@ -952,7 +964,7 @@ def keep(opt):
 
 
 def main():
-    global step, trt
+    global step
     opt = options(sys.argv[1:])
     if opt("write"):
         step = "write"
@@ -966,7 +978,7 @@ def main():
         return
     if opt("check"):
         if opt("fit"):
-            fit(opt("check"), opt("fit"), opt("model_run"))
+            fit(opt("check"), opt("fit"), opt("model_run"), opt("held") and (opt("held"), opt("held_fit"), opt("held_run")))
             return
         factor, half, tile = check_model(opt("check"))
         OUT.write(f"{factor} {half:d} {tile}\n".encode())
@@ -975,9 +987,10 @@ def main():
     if opt("keep"):
         keep(opt)
         return
-    if opt("model_trt"):
-        engine, device = opt("model_trt").rsplit(":", 1)
-        trt = engine, int(device)
+    for row in ("model", "model2"):
+        if opt(row + "_trt"):
+            engine, device = opt(row + "_trt").rsplit(":", 1)
+            trt[opt(row), row] = engine, int(device)
     if opt("tensorrt"):
         OUT.write(f"{tensorrt(opt('tensorrt'), opt)}\n".encode())
         OUT.flush()
@@ -1041,7 +1054,7 @@ if __name__ == "__main__":  # multiprocessing in a script imports this file agai
         if step == "filters" and text.startswith("Traceback"):  # a script's own function, run for a picture
             text = text.splitlines()[-1]
         text = " ".join(text.split()) or type(e).__name__
-        if modelled and not trt and ("operator ()" in text or "ortapi->" in text):
+        if modelled and ("ortapi->" in text or not trt and "operator ()" in text):
             step, text = "AI model", model_error(text)
         failure = f"\nFilters: {step}: {text}"
     for stream in (sys.__stdout__, sys.__stderr__, sys.stdout, sys.stderr):
