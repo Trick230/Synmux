@@ -229,8 +229,10 @@ pub fn plan(
     // a resize before the model is given the source, and the model enlarges what it gives
     let place = |row| f.order.iter().position(|r| *r == row);
     let early = model.is_some() && place(Row::Resize) < place(Row::Model);
-    let (before, after) = if early { (1, factor) } else { (factor, 1) };
-    let size = (!script && f.height > 0 && th.saturating_mul(before) > f.height).then(|| {
+    let after = if early { factor } else { 1 };
+    // after a model that enlarges, the height is exact; else it is a maximum
+    let resizes = if factor > 1 && !early { th.saturating_mul(factor) != f.height } else { th > f.height };
+    let size = (!script && f.height > 0 && resizes).then(|| {
         let s = f.height as f64 / th as f64;
         let aspect = t.dar.map_or(1.0, |(n, d)| (n as f64 * th as f64) / (d as f64 * tw as f64));
         (nearest_even(cw as f64 * aspect * s), nearest_even(ch as f64 * s))
@@ -421,8 +423,9 @@ mod tests {
         let p = run(&f);
         assert_eq!((size(&p), p.info.dar), ((1280, 540), None));
         assert!(p.args.contains(&"size=1280x540".into()), "{:?}", p.args);
+        // above the model's height too
         f.height = 2160;
-        assert_eq!(size(&run(&f)), (1440, 864));
+        assert_eq!(size(&run(&f)), (3840, 1620));
         // the model's input: after the crop and the turn, before the resize
         assert_eq!(run(&f).input, (720, 432));
         let turned = Filters { rotate: Rotate::Right, ..f.clone() };
@@ -435,6 +438,37 @@ mod tests {
         f.script = Some("D:\\s.vpy".into());
         assert!(plan(&v, FILM, &f, None, false, Some(&m), None, &mut Vec::new()).unwrap().args.iter().all(|a| !a.starts_with("model")));
         assert!(parse_model("", "1:1").is_none() && parse_model("0 0 0", "1:1").is_none() && parse_model("2 1", "1:1").is_none());
+    }
+
+    #[test]
+    fn a_resize_after_a_model_that_enlarges_gives_exactly_its_height() {
+        let run = |v: &VideoInfo, f: &Filters, said: &str| {
+            let m = parse_model(said, "9:7").unwrap();
+            plan(v, FILM, f, None, false, Some(&m), None, &mut Vec::new()).unwrap()
+        };
+        let no_size = |p: &Plan| p.args.iter().all(|a| !a.starts_with("size="));
+        let mut f = Filters { model: Some("D:\\m.onnx".into()), height: 1080, ..Default::default() };
+        for (w, h, expected) in [(720, 480, (1620, 1080)), (1920, 1080, (1920, 1080))] {
+            let p = run(&video(w, h, None), &f, "2 1 0");
+            assert_eq!(size(&p), expected);
+            assert!(p.args.contains(&format!("size={}x{}", expected.0, expected.1)), "{:?}", p.args);
+        }
+        let p = run(&video(960, 540, None), &f, "2 1 0");
+        assert_eq!(size(&p), (1920, 1080));
+        assert!(no_size(&p), "{:?}", p.args);
+        let p = run(&video(720, 480, None), &f, "1 1 0");
+        assert_eq!(size(&p), (720, 480));
+        assert!(no_size(&p), "{:?}", p.args);
+        // cropped: 704x360 by 1080/480
+        let cropped = Filters { crop: Crop::Custom, crop_px: [8, 60, 8, 60], ..f.clone() };
+        assert_eq!(size(&run(&video(720, 480, None), &cropped, "2 1 0")), (1584, 810));
+        // anamorphic
+        let p = run(&video(720, 480, Some((16, 9))), &f, "2 1 0");
+        assert_eq!((size(&p), p.info.dar), ((1920, 1080), None));
+        f.move_row(Row::Resize, Row::Model);
+        let p = run(&video(720, 480, None), &f, "2 1 0");
+        assert_eq!(size(&p), (1440, 960));
+        assert!(no_size(&p), "{:?}", p.args);
     }
 
     #[test]

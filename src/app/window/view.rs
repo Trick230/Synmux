@@ -1352,7 +1352,11 @@ impl MainWindow {
 
         if used.contains(&"Resize") {
             let at = |row| f.order.iter().position(|r| *r == row);
-            let said = if f.model.is_some() && at(FilterRow::Resize) < at(FilterRow::Model) { "into the model" } else { "at most" };
+            let said = match &f.model {
+                None => "at most",
+                Some(_) if at(FilterRow::Resize) < at(FilterRow::Model) => "into the model",
+                Some(_) => "after the model",
+            };
             let items = allowed(&HEIGHTS[1..], f.height, engine, |_| true, |v| format!("{v}p {said}").into());
             let n = items.len();
             let resize = row("Resize").child(pick(choice("height", "Resize", items, f.height, this, |f, v| f.height = v), n));
