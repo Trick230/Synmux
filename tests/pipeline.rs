@@ -4223,7 +4223,7 @@ fn ai_model_converts_an_anamorphic_video() {
     let mut o = filter_opts(&d, Filters { model: Some(model.clone()), ..Default::default() });
     o.video = VideoCodec::AmfH264;
     let e = failed(run(&c, &job(&c, &wide), &o, &[]));
-    assert_eq!(e, "The enlarged picture is too big for this encoder. Add Resize or choose another encoder.");
+    assert_eq!(e, "The enlarged picture is too big for this encoder. Add Resize after the AI model or choose another encoder.");
     // a model that wants to read another file
     std::fs::write(c.dir.join("secret.bin"), 0.5f32.to_le_bytes()).unwrap();
     f.model = Some(model_file(&c, "hostile.onnx", &outside_model(&c.dir.join("secret.bin").to_string_lossy())));
@@ -8124,4 +8124,116 @@ fn rate_without_video_or_known_rate() {
     assert_eq!(note, "Frame rate not converted: the video is copied");
     assert_eq!((frames_of(&c, &out), video_of(&c, &out).fps), (100, Some((25, 1))));
     no_temp(&d);
+}
+
+/// Every movable row, the resize before the model.
+const RESIZE_FIRST: &str = "order=denoise,dehalo,aa,resize,model,sharpen";
+
+/// A x2 model and a resize to 480 lines on a 960x720 clip; `early` puts the resize first.
+fn order_resize_and_model(c: &Ctx, early: bool) -> Filters {
+    let model = model_file(c, "x2.onnx", &enlarging(2, 2, 3));
+    let mut f = Filters { model: Some(model), height: 480, ..Default::default() };
+    if early {
+        f.move_row(Row::Resize, Row::Model);
+    }
+    f
+}
+
+#[test]
+fn order_resize_before_or_after_the_model_gives_its_size() {
+    let Some(c) = ai_ctx("order_resize_model") else { return };
+    let src = filter_clip(&c, "testsrc2=size=960x720:rate=24:duration=0.5", &[]);
+    for (early, size) in [(false, (640, 480)), (true, (1280, 960))] {
+        let d = c.dir.join(format!("out{early}"));
+        let (out, _) = done(run(&c, &job(&c, &src), &filter_opts(&d, order_resize_and_model(&c, early)), &[]));
+        let v = video_of(&c, &out);
+        assert_eq!(((v.width, v.height), frames_of(&c, &out)), (size, 12), "early: {early}");
+        no_temp(&d);
+    }
+}
+
+#[test]
+fn order_of_sharpen_and_resize_is_that_of_the_written_script() {
+    let Some(c) = filter_ctx("order_script_sharpen") else { return };
+    let src = y4m_clip(&c);
+    let run = |args: &[String]| {
+        let (code, out, err) = filter_py(&c, &src, args);
+        assert_eq!(code, 0, "{args:?}: {err}");
+        out
+    };
+    let rows: Vec<String> = ["sharpen=20", "kernel=soft"].map(String::from).to_vec();
+    let mut outputs = Vec::new();
+    for (name, order) in [("after", None), ("before", Some("order=denoise,dehalo,aa,model,sharpen,resize"))] {
+        let mut args = rows.clone();
+        args.extend(order.map(String::from));
+        let file = c.dir.join(format!("{name}.vpy"));
+        let mut written = args.clone();
+        written.extend(["height=180".to_string(), format!("write={}", file.display())]);
+        assert!(run(&written).is_empty());
+        args.push("size=240x180".into());
+        let by_rows = run(&args);
+        let by_script = run(&[format!("script={}", file.display())]);
+        assert!(y4m(&by_rows).0.starts_with("YUV4MPEG2 W240 H180 "), "{}", y4m(&by_rows).0);
+        assert!(y4m(&by_rows).1 == y4m(&by_script).1, "{name}: the written script differs from the rows");
+        outputs.push(by_rows);
+    }
+    assert!(outputs[0] != outputs[1], "the order changed nothing");
+}
+
+#[test]
+fn order_reversed_converts_with_every_movable_row() {
+    let Some(c) = ai_ctx("order_reversed") else { return };
+    let src = filter_clip(&c, "testsrc2=size=768x576:rate=24:duration=0.5", &[]);
+    let mut order = Row::ALL;
+    order.reverse();
+    let f = Filters {
+        denoise: Denoise::Bm3d,
+        denoise_strength: Denoise::Bm3d.strength().profiles[1],
+        dehalo: true,
+        aa: Aa::Nnedi3,
+        model: Some(model_file(&c, "x2.onnx", &enlarging(2, 2, 3))),
+        height: 480,
+        sharpen: true,
+        order,
+        ..Default::default()
+    };
+    let d = c.dir.join("out");
+    let (out, _) = done(run(&c, &job(&c, &src), &filter_opts(&d, f), &[]));
+    let v = video_of(&c, &out);
+    assert_eq!((v.width, v.height, frames_of(&c, &out)), (1280, 960, 12));
+    no_temp(&d);
+}
+
+#[test]
+fn order_shows_in_the_preview() {
+    let Some(c) = ai_ctx("order_preview") else { return };
+    let src = filter_clip(&c, "testsrc2=size=960x720:rate=24:duration=0.5", &[]);
+    for (early, size) in [(false, (640, 480)), (true, (1280, 960))] {
+        let s = shown(&c, &request(&c, &src, order_resize_and_model(&c, early), 5));
+        assert_eq!((s.after.width, s.after.height), size, "early: {early}");
+    }
+}
+
+#[test]
+fn order_written_script_resizes_before_the_model() {
+    let Some(c) = ai_ctx("order_script_model") else { return };
+    let src = y4m_clip(&c);
+    let model = model_file(&c, "x2.onnx", &enlarging(2, 2, 3));
+    let rows: Vec<String> = [RESIZE_FIRST.to_string(), format!("model={}", model.display()), "model_run=2:1:0".into(), "par=16:15".into()].to_vec();
+    let file = c.dir.join("written.vpy");
+    let mut args = rows.clone();
+    args.extend(["height=180".to_string(), format!("write={}", file.display())]);
+    let (code, out, err) = filter_py(&c, &src, &args);
+    assert_eq!((code, out.len()), (0, 0), "{err}");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.find("# resize").unwrap() < text.find("# AI model").unwrap(), "{text}");
+    let mut args = rows.clone();
+    args.push("size=256x180".into());
+    let (code, by_rows, err) = filter_py(&c, &src, &args);
+    assert_eq!(code, 0, "{err}");
+    let (code, by_script, err) = filter_py(&c, &src, &[format!("script={}", file.display()), "par=16:15".into()]);
+    assert_eq!(code, 0, "{err}");
+    assert!(y4m(&by_rows).0.starts_with("YUV4MPEG2 W512 H360 "), "{}", y4m(&by_rows).0);
+    assert_eq!(y4m(&by_rows).0, y4m(&by_script).0);
+    assert!(y4m(&by_rows).1 == y4m(&by_script).1, "the written script differs from the rows");
 }

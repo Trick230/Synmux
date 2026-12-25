@@ -655,6 +655,44 @@ pub const HEIGHTS: [u32; 9] = [0, 2160, 1440, 1080, 900, 720, 576, 540, 480];
 /// The largest crop of one side.
 pub const CROP_MAX: u32 = 2000;
 
+/// The filters that can change places, declared in the default order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Row {
+    Denoise,
+    Dehalo,
+    Aa,
+    Model,
+    Resize,
+    Sharpen,
+}
+
+impl Row {
+    pub const ALL: [Row; 6] = [Row::Denoise, Row::Dehalo, Row::Aa, Row::Model, Row::Resize, Row::Sharpen];
+
+    /// Its name in the settings and in filter.py's `order`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Row::Denoise => "denoise",
+            Row::Dehalo => "dehalo",
+            Row::Aa => "aa",
+            Row::Model => "model",
+            Row::Resize => "resize",
+            Row::Sharpen => "sharpen",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Row::Denoise => "Denoise",
+            Row::Dehalo => "Dehalo",
+            Row::Aa => "Anti-aliasing",
+            Row::Model => "AI model",
+            Row::Resize => "Resize",
+            Row::Sharpen => "Sharpen",
+        }
+    }
+}
+
 /// The video filters; the default is all off.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Filters {
@@ -687,6 +725,8 @@ pub struct Filters {
     pub script_text: Option<Arc<[u8]>>,
     /// HDR is made SDR, after all the others.
     pub sdr: bool,
+    /// Every movable row, in use or not, in the order they run.
+    pub order: [Row; 6],
 }
 
 impl Default for Filters {
@@ -717,6 +757,7 @@ impl Default for Filters {
             script: None,
             script_text: None,
             sdr: false,
+            order: Row::ALL,
         }
     }
 }
@@ -736,6 +777,39 @@ impl Filters {
             || self.sharpen
             || self.deband != Deband::Off
             || self.grain
+    }
+
+    /// The movable rows in use, in their order; none with a script.
+    pub fn rows(&self) -> Vec<Row> {
+        let used = |row: &Row| match row {
+            Row::Denoise => self.denoise != Denoise::Off,
+            Row::Dehalo => self.dehalo,
+            Row::Aa => self.aa != Aa::Off,
+            Row::Model => self.model.is_some(),
+            Row::Resize => self.height > 0,
+            Row::Sharpen => self.sharpen,
+        };
+        self.order.into_iter().filter(|row| self.script.is_none() && used(row)).collect()
+    }
+
+    /// The rows in use are not in the default order.
+    pub fn reordered(&self) -> bool {
+        !self.rows().is_sorted()
+    }
+
+    /// Takes `from` to the place `to` had: after it when it goes down, before it when it goes up.
+    /// Rows in use that end up in the default order put all back, so one added later goes to its own place.
+    pub fn move_row(&mut self, from: Row, to: Row) {
+        let at = |row| self.order.iter().position(|r| *r == row).unwrap_or(0);
+        let (i, j) = (at(from), at(to));
+        if i < j {
+            self.order[i..=j].rotate_left(1);
+        } else {
+            self.order[j..=i].rotate_right(1);
+        }
+        if !self.reordered() {
+            self.order = Row::ALL;
+        }
     }
 }
 
@@ -942,6 +1016,34 @@ mod tests {
         (o.flac_level, o.flac_bits) = (10, 16);
         assert_eq!(o.pick(AudioCodec::Flac, None, Some(96)), AudioPick { codec: AudioCodec::Flac, rate: None, number: 10, bits: 16 });
         assert_eq!(o.pick(AudioCodec::Aac, Some(RateMode::Cbr), Some(5)), aac(RateMode::Cbr, 192));
+    }
+
+    #[test]
+    fn rows_move_past_each_other_and_past_those_off() {
+        use Row::*;
+        let mut f = Filters { denoise: super::Denoise::Dfttest, height: 720, sharpen: true, ..Filters::default() };
+        assert_eq!((f.rows(), f.reordered()), (vec![Denoise, Resize, Sharpen], false));
+        // down lands after the target, across the rows off
+        f.move_row(Denoise, Resize);
+        assert_eq!(f.order, [Dehalo, Aa, Model, Resize, Denoise, Sharpen]);
+        assert_eq!((f.rows(), f.reordered()), (vec![Resize, Denoise, Sharpen], true));
+        // up lands before it
+        f.move_row(Denoise, Resize);
+        // the rows in use are in the default order again: so are the rows off
+        assert_eq!(f.order, Row::ALL);
+        f.dehalo = true;
+        assert_eq!(f.rows(), [Denoise, Dehalo, Resize, Sharpen]);
+        f.dehalo = false;
+        // to the ends
+        f.move_row(Sharpen, Denoise);
+        assert_eq!(f.order, [Sharpen, Denoise, Dehalo, Aa, Model, Resize]);
+        f.move_row(Sharpen, Resize);
+        assert_eq!(f.order, Row::ALL);
+        let before = f.order;
+        f.move_row(Model, Model);
+        assert_eq!(f.order, before);
+        f.script = Some("a.vpy".into());
+        assert!(f.rows().is_empty() && !f.reordered());
     }
 
     #[test]

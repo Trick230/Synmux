@@ -1,7 +1,7 @@
 // The video filters: what comes out of them, what filter.py is asked for and what the crop detection says.
 // Pure logic: no process is started here.
 use crate::convert::encode;
-use crate::media::model::{Aa, Crop, Deband, Deint, Denoise, Field, Filters, Kernel, Rotate, VideoInfo};
+use crate::media::model::{Aa, Crop, Deband, Deint, Denoise, Field, Filters, Kernel, Rotate, Row, VideoInfo};
 
 pub struct Plan {
     /// What comes out of the filters.
@@ -15,8 +15,10 @@ pub struct Plan {
     pub kept: [u32; 4],
     /// An AI model makes the picture bigger.
     pub enlarged: bool,
-    /// What an AI model is given: the source after the crop and the turn.
+    /// The source after the crop and the turn.
     pub input: (u32, u32),
+    /// What an AI model is given: `input`, or the size a resize before it gives.
+    pub model_input: (u32, u32),
 }
 
 /// What a script makes of the decoder's pictures, as filter.py's probe says it.
@@ -124,6 +126,9 @@ fn nearest_even(x: f64) -> u32 {
 
 /// The rows after the crop as filter.py's arguments; `resize`: its key and value.
 fn rows(f: &Filters, model: Option<&Model>, resize: Option<(&str, String)>, arg: &mut dyn FnMut(&str, String)) {
+    if f.reordered() {
+        arg("order", f.order.map(Row::key).join(","));
+    }
     let denoise = match f.denoise {
         Denoise::Off => None,
         Denoise::Dfttest => Some("dfttest"),
@@ -221,12 +226,18 @@ pub fn plan(
     }
     let model = model.filter(|_| !script && f.model.is_some());
     let factor = model.map_or(1, |m| m.factor);
-    let size = (!script && f.height > 0 && th.saturating_mul(factor) > f.height).then(|| {
+    // a resize before the model is given the source, and the model enlarges what it gives
+    let place = |row| f.order.iter().position(|r| *r == row);
+    let early = model.is_some() && place(Row::Resize) < place(Row::Model);
+    let (before, after) = if early { (1, factor) } else { (factor, 1) };
+    let size = (!script && f.height > 0 && th.saturating_mul(before) > f.height).then(|| {
         let s = f.height as f64 / th as f64;
         let aspect = t.dar.map_or(1.0, |(n, d)| (n as f64 * th as f64) / (d as f64 * tw as f64));
         (nearest_even(cw as f64 * aspect * s), nearest_even(ch as f64 * s))
     });
-    let (width, height) = answer.map(|a| a.size).or(size).unwrap_or((cw.saturating_mul(factor), ch.saturating_mul(factor)));
+    let model_input = size.filter(|_| early).unwrap_or((cw, ch));
+    let resized = size.map(|(w, h)| (w.saturating_mul(after), h.saturating_mul(after)));
+    let (width, height) = answer.map(|a| a.size).or(resized).unwrap_or((cw.saturating_mul(factor), ch.saturating_mul(factor)));
     let out_fps = answer.map_or(out_fps, |a| a.fps);
     let par = t.dar.map_or((1, 1), |(n, d)| reduced(n as u64 * th as u64, d as u64 * tw as u64));
     let dar = match answer {
@@ -300,7 +311,7 @@ pub fn plan(
         arg("expect", format!("{width}x{height}@{}:{}{aspect}", out_fps.0, out_fps.1));
     }
     let kept = if cropped { turned_sides([left, top, right, bottom], f.rotate) } else { [0; 4] };
-    Ok(Plan { info, fps: out_fps, args, decoded: decoded(v, f), kept, enlarged, input: (cw, ch) })
+    Ok(Plan { info, fps: out_fps, args, decoded: decoded(v, f), kept, enlarged, input: (cw, ch), model_input })
 }
 
 /// The last x, y, w, h that cropdetect wrote.
@@ -424,6 +435,37 @@ mod tests {
         f.script = Some("D:\\s.vpy".into());
         assert!(plan(&v, FILM, &f, None, false, Some(&m), None, &mut Vec::new()).unwrap().args.iter().all(|a| !a.starts_with("model")));
         assert!(parse_model("", "1:1").is_none() && parse_model("0 0 0", "1:1").is_none() && parse_model("2 1", "1:1").is_none());
+    }
+
+    #[test]
+    fn a_resize_before_the_model_gives_it_a_smaller_picture() {
+        let m = parse_model("2 1 0", "9:7").unwrap();
+        let run = |v: &VideoInfo, f: &Filters| plan(v, FILM, f, None, false, Some(&m), None, &mut Vec::new()).unwrap();
+        let v = video(1920, 1080, None);
+        let mut f = Filters { model: Some("D:\\m.onnx".into()), height: 540, ..Default::default() };
+        // the default order: after the model, and no `order=`
+        let p = run(&v, &f);
+        assert_eq!((size(&p), p.model_input), ((960, 540), (1920, 1080)));
+        assert!(p.args.iter().all(|a| !a.starts_with("order=")), "{:?}", p.args);
+        f.move_row(Row::Resize, Row::Model);
+        let p = run(&v, &f);
+        assert_eq!((size(&p), p.model_input, p.input), ((1920, 1080), (960, 540), (1920, 1080)));
+        assert!(p.args.contains(&"order=denoise,dehalo,aa,resize,model,sharpen".into()) && p.args.contains(&"size=960x540".into()), "{:?}", p.args);
+        assert_eq!(row_args(&f, Some(&m))[0], "order=denoise,dehalo,aa,resize,model,sharpen");
+        // not smaller than the source: no size, whatever the factor
+        for height in [1080, 2160] {
+            let p = run(&v, &Filters { height, ..f.clone() });
+            assert_eq!((size(&p), p.model_input), ((3840, 2160), (1920, 1080)));
+            assert!(p.args.iter().all(|a| !a.starts_with("size=")), "{:?}", p.args);
+        }
+        // anamorphic: the resize squares the pixels
+        let p = run(&video(720, 576, Some((16, 9))), &Filters { height: 480, ..f.clone() });
+        assert_eq!((size(&p), p.info.dar, p.model_input), ((1708, 960), None, (854, 480)));
+        // a quarter turn and a crop
+        let p = run(&v, &Filters { rotate: Rotate::Right, ..f.clone() });
+        assert_eq!((size(&p), p.model_input, p.input), ((608, 1080), (304, 540), (1080, 1920)));
+        let p = run(&v, &Filters { crop: Crop::Custom, crop_px: [0, 140, 0, 140], ..f.clone() });
+        assert_eq!((size(&p), p.model_input, p.input), ((1920, 800), (960, 400), (1920, 800)));
     }
 
     #[test]

@@ -196,6 +196,11 @@ fn fitted(key: FitFor, find: impl FnOnce() -> R<u32>) -> R<u32> {
     Ok(tile)
 }
 
+/// The size of the picture the model is given.
+fn fit_size(v: &VideoInfo, fps: (u32, u32), f: &Filters, crop: Option<[u32; 4]>, gpu: bool, m: &filter::Model) -> Result<(u32, u32), String> {
+    Ok(filter::plan(v, fps, f, crop, gpu, Some(m), None, &mut Vec::new())?.model_input)
+}
+
 /// Tries the checked model in filter.py, which must be in `tmp`, on a picture of `size`: the tile to run it with.
 /// `kept`: the preview's process, ended before a try: the model it holds takes from the card's memory.
 fn fit_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path, m: &filter::Model, size: (u32, u32), kept: Option<&Kept>) -> R<u32> {
@@ -229,7 +234,7 @@ impl<'a> Runner<'a> {
                     self.check()?;
                     self.begin_hold("Analysing");
                     let mut m = check_model(e, &self.tmp, self.ctl, path)?;
-                    let size = filter::plan(v, fps, f, crop, e.gpu, Some(&m), None, &mut Vec::new())?.input;
+                    let size = fit_size(v, fps, f, crop, e.gpu, &m)?;
                     let tile = fit_model(e, &self.tmp, self.ctl, path, &m, size, kept)?;
                     if tile != m.tile {
                         self.notes.push(format!("AI model: cut into pieces of at most {tile} pixels a side to fit the graphics card's memory"));
@@ -288,6 +293,17 @@ impl<'a> Runner<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::model::Row;
+
+    #[test]
+    fn the_model_is_tried_on_what_an_early_resize_gives_it() {
+        let v = VideoInfo { width: 1920, height: 1080, ..Default::default() };
+        let m = filter::parse_model("2 1 0", "1:1").unwrap();
+        let mut f = Filters { model: Some("m.onnx".into()), height: 540, ..Default::default() };
+        assert_eq!(fit_size(&v, (24, 1), &f, None, false, &m), Ok((1920, 1080)));
+        f.move_row(Row::Resize, Row::Model);
+        assert_eq!(fit_size(&v, (24, 1), &f, None, false, &m), Ok((960, 540)));
+    }
 
     /// The tiles tried and what came of them, when each try ends with the next of `codes`.
     fn tried(own: u32, size: (u32, u32), codes: &[i32]) -> (Vec<u32>, Result<u32, String>) {
