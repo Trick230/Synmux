@@ -1164,6 +1164,7 @@ impl MainWindow {
             ("Dehalo", engine && rows_free),
             ("Anti-aliasing", engine && rows_free),
             ("AI model", engine && rows_free),
+            ("AI model 2", engine && rows_free && f.model.is_some()),
             ("Resize", engine && rows_free),
             ("Sharpen", engine && rows_free),
             ("Deband", engine && rows_free),
@@ -1181,8 +1182,8 @@ impl MainWindow {
                     this,
                     move |t, i: usize, w, cx| {
                         // added once a file is picked
-                        if add[i] == "AI model" {
-                            return t.browse(Dialog::Model, w, cx);
+                        if let Some(of) = [FilterRow::Model, FilterRow::Model2].into_iter().find(|r| r.label() == add[i]) {
+                            return t.browse(Dialog::Model(of), w, cx);
                         }
                         let f = &mut t.options.filters;
                         match add[i] {
@@ -1330,31 +1331,44 @@ impl MainWindow {
             movable.push((FilterRow::Aa, remove(aa, "filter-remove-aa", "Remove Anti-aliasing", |t: &mut MainWindow| t.options.filters.aa = Aa::Off)));
         }
 
-        if used.contains(&"AI model") {
-            let name = f.model.as_ref().map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).unwrap_or_default();
+        for (of, path) in [(FilterRow::Model, &f.model), (FilterRow::Model2, &f.model2)] {
+            if !used.contains(&of.label()) {
+                continue;
+            }
+            let second = of == FilterRow::Model2;
+            let name = path.as_ref().map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).unwrap_or_default();
             let (said, warn) = if self.filters.installed.as_ref().is_some_and(|e| !e.ort) {
                 (run::NO_ORT.to_string(), true)
-            } else if self.filters.model_gone {
+            } else if path.as_ref().is_some_and(|p| self.filters.model_gone.contains(p)) {
                 (format!("The model is gone: {name}"), true)
             } else {
                 (name, false)
             };
-            let model = row("AI model").child(named("model-name", said, warn)).child(
-                Btn::new("model-choose", "Choose...")
+            let model = row(of.label()).child(named(if second { "model2-name" } else { "model-name" }, said, warn)).child(
+                Btn::new(if second { "model2-choose" } else { "model-choose" }, "Choose...")
                     .enabled(free && engine)
-                    .on_click(act(this, |t, w, cx| t.browse(Dialog::Model, w, cx))),
+                    .on_click(act(this, move |t, w, cx| t.browse(Dialog::Model(of), w, cx))),
             );
-            movable.push((FilterRow::Model, remove(model, "filter-remove-model", "Remove AI model", |t: &mut MainWindow| {
-                t.options.filters.model = None;
-                t.forget_model_gone();
-            })));
+            let off: fn(&mut MainWindow) = if second {
+                |t| {
+                    t.options.filters.remove_model(FilterRow::Model2);
+                    t.forget_model_gone();
+                }
+            } else {
+                |t| {
+                    t.options.filters.remove_model(FilterRow::Model);
+                    t.forget_model_gone();
+                }
+            };
+            let (id, label) = if second { ("filter-remove-model2", "Remove AI model 2") } else { ("filter-remove-model", "Remove AI model") };
+            movable.push((of, remove(model, id, label, off)));
         }
 
         if used.contains(&"Resize") {
             let at = |row| f.order.iter().position(|r| *r == row);
-            let said = match &f.model {
+            let said = match f.models().first() {
                 None => "at most",
-                Some(_) if at(FilterRow::Resize) < at(FilterRow::Model) => "into the model",
+                Some(&(first, _)) if at(FilterRow::Resize) < at(first) => "into the model",
                 Some(_) => "after the model",
             };
             let items = allowed(&HEIGHTS[1..], f.height, engine, |_| true, |v| format!("{v}p {said}").into());

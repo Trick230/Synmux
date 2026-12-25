@@ -80,12 +80,12 @@ pub fn write_script(tools: &Tools, filters: &Filters, path: &Path) -> Result<(),
     let res = (|| {
         let engine = Engine::find(&tools).ok_or_else(|| Fail::msg(NO_ENGINE))?;
         std::fs::write(tmp.join(SCRIPT), include_str!("../filters/filter.py")).map_err(|e| Fail::msg(format!("Cannot write the filter script: {e}")))?;
-        let model = match filters.model.as_ref().filter(|_| filters.script.is_none()) {
-            Some(path) => Some(check_model(&engine, &tmp, &Control::new(), path)?),
-            None => None,
-        };
+        let mut models = Vec::new();
+        for (_, path) in filters.models() {
+            models.push(check_model(&engine, &tmp, &Control::new(), path)?);
+        }
         let mut cmd = engine::engine_command(&engine.dir, &engine.python);
-        cmd.arg(tmp.join(SCRIPT)).args(filter::row_args(filters, model.as_ref())).arg(format!("write={}", a(path).display()));
+        cmd.arg(tmp.join(SCRIPT)).args(filter::row_args(filters, &models)).arg(format!("write={}", a(path).display()));
         match run_task(&Control::new(), cmd, &tmp.join("answer.txt"), PROBE_LIMIT)? {
             (Some(0), ..) => Ok(()),
             (code, _, said) => Err(Fail::Msg(said.unwrap_or_else(|| format!("Filters: exit code {}", code.unwrap_or(-1))))),
@@ -227,8 +227,8 @@ struct Runner<'a> {
     program: Program,
     /// The last video encode, for the track's tags.
     seen: Seen,
-    /// The current video track's AI model as TensorRT runs it; None: DirectML does.
-    trt: Option<Prepared>,
+    /// The current video track's AI models that TensorRT runs; DirectML runs the others.
+    trt: Vec<Prepared>,
     /// The filters failed on the graphics card: the rest of the job filters on the processor.
     processor: bool,
     /// The kept part of a trimmed job.
@@ -581,8 +581,10 @@ impl<'a> Runner<'a> {
                 Err(Fail::Msg(why)) if script_failed => {
                     self.check()?;
                     let to_processor = !self.processor && self.script_on_card(m);
-                    if let Some(p) = self.trt.take_if(|_| drops_trt(true, to_processor, &why)) {
-                        p.refuse(&why);
+                    if drops_trt(!self.trt.is_empty(), to_processor, &why) {
+                        for p in std::mem::take(&mut self.trt) {
+                            p.refuse(&why);
+                        }
                         self.notes.push(prepared::note(&why));
                     } else if to_processor {
                         self.processor = true;
@@ -639,7 +641,7 @@ impl<'a> Runner<'a> {
             (Some(m), Some((input, output))) => {
                 let mut cmd = engine::engine_command(&m.engine.dir, &m.engine.python);
                 cmd.arg(self.tmp.join(SCRIPT)).args(final_args(m.engine, &m.args, self.processor));
-                if let Some(p) = &self.trt {
+                for p in &self.trt {
                     p.apply(&mut cmd);
                 }
                 Some(self.launch("Filters", cmd, Flavor::Ffmpeg, input, Some(output))?)
@@ -1381,7 +1383,7 @@ impl<'a> Runner<'a> {
                     }
                     self.trt = match engine.as_ref().zip(plan.as_ref()) {
                         Some((e, p)) => self.tensorrt(e, p, &source, dur)?,
-                        None => None,
+                        None => Vec::new(),
                     };
                     self.finish_burn(plan.as_ref(), &v, out).map_err(|e| match (e, burned) {
                         (Fail::Msg(why), Some(i)) => Fail::msg(format!("Track {} cannot be burned in: {why}", i + 1)),
@@ -2116,7 +2118,7 @@ pub fn real_range(tools: &Tools, job: &Job, o: &Options, control: &Control) -> R
     }
     let tmp = make_tmp(&std::env::temp_dir()).map_err(|e| format!("Cannot make a temporary folder: {e}"))?;
     let mut report = |_: String, _: f32, _: Speed| {};
-    let mut r = Runner { tools, job, o, ctl: control, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
+    let mut r = Runner { tools, job, o, ctl: control, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.find_range(asked, video, None, o.vo().ten_bit)));
     remove_tmp(&tmp);
     match res {
@@ -2154,7 +2156,7 @@ fn run_inner(tools: &Tools, job: &Job, o: &Options, taken: &[PathBuf], ctl: &Con
             return Err(if ctl.cancelled() { Fail::Cancelled } else { Fail::Msg(e) });
         }
     };
-    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
+    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
     let res = match o.mode {
         Mode::Convert => r.convert(taken),
         Mode::Extract => r.extract(),

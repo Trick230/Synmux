@@ -11,7 +11,7 @@ use gpui::{
 };
 use gpui_platform::application;
 use synmux::media::files;
-use synmux::media::model::{AudioPick, Job, Kind, Mode, Options, State, Track, VideoCodec};
+use synmux::media::model::{AudioPick, Job, Kind, Mode, Options, Row, State, Track, VideoCodec};
 use synmux::media::probe;
 use synmux::convert::run::{self, Control, Kept, NO_ENGINE};
 use synmux::convert::trim;
@@ -97,7 +97,8 @@ enum Dialog {
     Track(u64),
     Script,
     SaveScript,
-    Model,
+    /// Whose model is asked for.
+    Model(Row),
 }
 
 /// The tabs under the list, in their order.
@@ -565,10 +566,10 @@ impl MainWindow {
         }
         // scripted UI runs answer the script and model dialogs themselves (`pick:PATH`)
         #[cfg(feature = "drive")]
-        if matches!(what, Dialog::Script | Dialog::SaveScript | Dialog::Model) {
+        if matches!(what, Dialog::Script | Dialog::SaveScript | Dialog::Model(_)) {
             if let Some(path) = crate::app::drive::PICK.lock().unwrap().take() {
                 return match what {
-                    Dialog::Model => self.picked_model(path, cx),
+                    Dialog::Model(row) => self.picked_model(row, path, cx),
                     _ => self.picked_script(what, path, cx),
                 };
             }
@@ -588,7 +589,7 @@ impl MainWindow {
                 Dialog::Folder | Dialog::Output => dialog.pick_folder().await.map(|f| vec![f]),
                 Dialog::Script => dialog.add_filter("VapourSynth script", &["vpy"]).pick_file().await.map(|f| vec![f]),
                 Dialog::SaveScript => dialog.add_filter("VapourSynth script", &["vpy"]).save_file().await.map(|f| vec![f]),
-                Dialog::Model => dialog
+                Dialog::Model(_) => dialog
                     .set_title("Choose an AI model. Only use models you trust.")
                     .add_filter("ONNX model", &["onnx"])
                     .pick_file()
@@ -617,9 +618,9 @@ impl MainWindow {
                             t.picked_script(what, p, cx);
                         }
                     }
-                    Dialog::Model => {
+                    Dialog::Model(row) => {
                         if let Some(p) = picked.into_iter().next() {
-                            t.picked_model(p, cx);
+                            t.picked_model(row, p, cx);
                         }
                     }
                 }
@@ -959,7 +960,7 @@ impl MainWindow {
         // the script's text is read once, for the whole batch
         let mut options = self.options.clone();
         if options.mode == Mode::Convert && options.video != VideoCodec::Copy {
-            if let Some(path) = options.filters.model.as_ref().filter(|_| options.filters.script.is_none()) {
+            for (_, path) in options.filters.models() {
                 self.check_model_file(cx);
                 let ort = self.filters.installed.as_ref().is_some_and(|e| e.ort);
                 if let Err(e) = run::model_stamp(path).and_then(|_| ort.then_some(()).ok_or_else(|| run::NO_ORT.into())) {

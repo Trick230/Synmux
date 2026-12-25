@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use synmux::convert::run::move_noreplace;
 use synmux::media::model::{
     Aa, AudioCodec, Container, Content, Crop, Deband, Deint, Denoise, Field, Filters, Kernel, Mode, Options, Rate, RateMode, Rotate, Row, Strength, VideoCodec,
-    Volume, AAC_LEVELS, BITRATES, CROP_MAX, FLAC_BITS, FLAC_LEVELS, FRAME_RATES, HEIGHTS,
+    Volume, follow_model, AAC_LEVELS, BITRATES, CROP_MAX, FLAC_BITS, FLAC_LEVELS, FRAME_RATES, HEIGHTS,
 };
 
 const CODECS: [(VideoCodec, &str); 13] = [
@@ -326,6 +326,7 @@ pub fn render(o: &Options) -> String {
     put("grain_strength", &f.grain_strength.to_string());
     put("sdr", if f.sdr { "1" } else { "0" });
     put("model", &f.model.as_ref().map_or_else(String::new, |p| p.to_string_lossy().into_owned()));
+    put("model2", &f.model2.as_ref().map_or_else(String::new, |p| p.to_string_lossy().into_owned()));
     put("script", &f.script.as_ref().map_or_else(String::new, |p| p.to_string_lossy().into_owned()));
     put("order", &f.order.map(Row::key).join(","));
     s
@@ -541,12 +542,21 @@ pub fn parse(text: &str) -> Options {
             "grain_strength" => number(v, &mut o.filters.grain_strength),
             "sdr" => flag(v, &mut o.filters.sdr),
             "model" => o.filters.model = Some(PathBuf::from(v)).filter(|p| p.is_absolute()),
+            "model2" => o.filters.model2 = Some(PathBuf::from(v)).filter(|p| p.is_absolute()),
             "script" => o.filters.script = Some(PathBuf::from(v)).filter(|p| p.is_absolute()),
             "order" => {
                 let names: Vec<&str> = v.split(',').collect();
-                let rows: Vec<Row> = names.iter().filter_map(|n| Row::ALL.into_iter().find(|r| r.key() == *n)).collect();
-                if names.len() == 6 && Row::ALL.iter().all(|r| rows.contains(r)) {
+                let mut rows: Vec<Row> = names.iter().filter_map(|n| Row::ALL.into_iter().find(|r| r.key() == *n)).collect();
+                // from before the second model: it goes right after the first
+                let old = names.len() == 6 && !rows.contains(&Row::Model2);
+                if old {
+                    rows.push(Row::Model2);
+                }
+                if (old || names.len() == 7) && Row::ALL.iter().all(|r| rows.contains(r)) {
                     o.filters.order.copy_from_slice(&rows);
+                    if old {
+                        follow_model(&mut o.filters.order);
+                    }
                 }
             }
             key => {
@@ -582,6 +592,9 @@ pub fn parse(text: &str) -> Options {
         o.filters.deband_strength = from_placebo(o.filters.deband_strength);
     }
     check_strengths(&mut o.filters);
+    if o.filters.model.is_none() {
+        o.filters.model = o.filters.model2.take();
+    }
     o
 }
 
@@ -634,10 +647,11 @@ mod tests {
             grain: true,
             grain_strength: 7,
             model: Some(std::env::temp_dir().join("my model.onnx")),
+            model2: Some(std::env::temp_dir().join("my second model.onnx")),
             script: Some(std::env::temp_dir().join("my script.vpy")),
             script_text: None,
             sdr: true,
-            order: [Row::Sharpen, Row::Resize, Row::Model, Row::Aa, Row::Dehalo, Row::Denoise],
+            order: [Row::Sharpen, Row::Resize, Row::Model2, Row::Model, Row::Aa, Row::Dehalo, Row::Denoise],
         };
         assert_eq!(parse(&render(&o)), o);
         for (rotate, _) in ROTATES {
@@ -681,12 +695,24 @@ mod tests {
             "order=sharpen,resize,model,aa,dehalo,dehalo",
             "order=sharpen,resize,model,aa,dehalo,denoise,denoise",
             "order=sharpen,resize,model,aa,dehalo,grain",
+            "order=sharpen,resize,model2,aa,dehalo,denoise",
+            "order=sharpen,resize,model,aa,dehalo,denoise,denoise,model2",
             "order=",
             "height=720",
         ] {
             assert_eq!(parse(text).filters.order, Row::ALL, "{text}");
         }
         assert_eq!(parse("order=resize,denoise,dehalo,aa,model,sharpen\r").filters.order[..2], [Row::Resize, Row::Denoise]);
+        // from before the second model: it is right after the first
+        assert_eq!(parse("order=model,sharpen,resize,denoise,dehalo,aa").filters.order, [Row::Model, Row::Model2, Row::Sharpen, Row::Resize, Row::Denoise, Row::Dehalo, Row::Aa]);
+        assert_eq!(parse("order=model2,denoise,dehalo,aa,model,resize,sharpen").filters.order[0], Row::Model2);
+    }
+
+    #[test]
+    fn a_second_model_alone_is_the_first() {
+        let path = std::env::temp_dir().join("b.onnx");
+        let o = parse(&format!("model2={}", path.display()));
+        assert_eq!((o.filters.model, o.filters.model2), (Some(path), None));
     }
 
     #[test]
@@ -810,10 +836,11 @@ mod tests {
                 grain: true,
                 grain_strength: 7,
                 model: Some(std::env::temp_dir().join("my model.onnx")),
+                model2: Some(std::env::temp_dir().join("my second model.onnx")),
                 script: Some(std::env::temp_dir().join("my script.vpy")),
                 script_text: None,
                 sdr: true,
-                order: [Row::Resize, Row::Denoise, Row::Dehalo, Row::Aa, Row::Model, Row::Sharpen],
+                order: [Row::Resize, Row::Denoise, Row::Dehalo, Row::Aa, Row::Model, Row::Model2, Row::Sharpen],
             };
             if c != VideoCodec::Copy {
                 o.vo_mut().quality = c.quality_range().0;

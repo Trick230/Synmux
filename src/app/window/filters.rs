@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{Context, Task};
+use synmux::media::model::Row;
 use synmux::tools::engine::{self, Engine, Error, Outcome};
 use synmux::convert::run::{self, Control};
 use synmux::tools::tensorrt;
@@ -88,8 +89,8 @@ pub struct Filters {
     pub script_error: Option<String>,
     /// The chosen script's file was not there when last looked for.
     pub script_gone: bool,
-    /// The same for the AI model's file.
-    pub model_gone: bool,
+    /// The AI models' files that were not there.
+    pub model_gone: Vec<PathBuf>,
     /// What there is of TensorRT; None: not offered, or not looked at yet.
     pub tensorrt: Option<tensorrt::State>,
     /// Like `note`, for TensorRT.
@@ -111,7 +112,7 @@ impl Filters {
             script_saving: false,
             script_error: None,
             script_gone: false,
-            model_gone: false,
+            model_gone: Vec::new(),
             tensorrt: None,
             tensorrt_note: None,
         }
@@ -337,34 +338,41 @@ impl MainWindow {
         }
     }
 
-    /// Looks whether the chosen AI model is still there, like `check_script`.
+    /// Looks whether the chosen AI models are still there, like `check_script`.
     pub(super) fn check_model_file(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.options.filters.model.clone() else { return };
-        cx.spawn(async move |this, cx| {
-            let at = path.clone();
-            let gone = cx.background_executor().spawn(async move { !at.is_file() }).await;
-            this.update(cx, |t, cx| {
-                if t.options.filters.model.as_ref() == Some(&path) {
-                    t.filters.model_gone = gone;
-                    cx.notify();
-                }
+        let f = &self.options.filters;
+        for path in [&f.model, &f.model2].into_iter().flatten().cloned().collect::<Vec<_>>() {
+            cx.spawn(async move |this, cx| {
+                let at = path.clone();
+                let gone = cx.background_executor().spawn(async move { !at.is_file() }).await;
+                this.update(cx, |t, cx| {
+                    let f = &t.options.filters;
+                    if [&f.model, &f.model2].into_iter().flatten().any(|p| *p == path) {
+                        t.filters.model_gone.retain(|p| *p != path);
+                        if gone {
+                            t.filters.model_gone.push(path);
+                        }
+                        cx.notify();
+                    }
+                })
+                .ok();
             })
-            .ok();
-        })
-        .detach();
+            .detach();
+        }
     }
 
     pub(super) fn forget_model_gone(&mut self) {
-        self.filters.model_gone = false;
+        let f = &self.options.filters;
+        self.filters.model_gone.retain(|p| [&f.model, &f.model2].into_iter().flatten().any(|m| m == p));
         if self.message.starts_with("The model is gone") {
             self.message.clear();
         }
     }
 
-    /// What the model dialog answered.
-    pub(super) fn picked_model(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    /// What the model dialog of `row` answered.
+    pub(super) fn picked_model(&mut self, row: Row, path: PathBuf, cx: &mut Context<Self>) {
         self.forget_model_gone();
-        self.options.filters.model = Some(path);
+        self.options.filters.set_model(row, path);
         self.check_model_file(cx);
         cx.notify();
     }

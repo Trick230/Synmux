@@ -1,6 +1,7 @@
 // Moving files without overwriting, the work folder and the filter script.
 use super::*;
 use crate::media::files;
+use crate::media::model::Row;
 
 pub(super) use crate::media::files::{attachment_names, clean_name, out_folder, output_path, script_format};
 
@@ -117,13 +118,23 @@ pub(super) fn remove_tmp(p: &Path) {
     }
 }
 
-/// The last model check, and the file and engine it was for.
-static CHECKED: Mutex<Option<((PathBuf, PathBuf), filter::Model)>> = Mutex::new(None);
+/// The last model checks, and the file and engine each was for.
+static CHECKED: Mutex<Vec<((PathBuf, PathBuf), filter::Model)>> = Mutex::new(Vec::new());
 
-/// A model file, its stamp, the engine and the size of the picture it is given.
-type FitFor = (PathBuf, String, PathBuf, (u32, u32));
-/// The tile the last fit chose, and what it was for.
-static FITTED: Mutex<Option<(FitFor, u32)>> = Mutex::new(None);
+/// A model file, its stamp, the engine and the size of the picture it is given; with a model held while it is tried,
+/// that one's file, stamp, size and tile.
+type FitFor = (PathBuf, String, PathBuf, (u32, u32), Option<(PathBuf, String, (u32, u32), u32)>);
+/// The tiles the last fits chose, and what each was for.
+static FITTED: Mutex<Vec<(FitFor, (u32, bool))>> = Mutex::new(Vec::new());
+
+/// Keeps the last 4 answers: two models, over two kinds of picture.
+fn remember<K: PartialEq, V>(kept: &mut Vec<(K, V)>, key: K, value: V) {
+    kept.retain(|k| k.0 != key);
+    if kept.len() == 4 {
+        kept.remove(0);
+    }
+    kept.push((key, value));
+}
 
 /// What tells a model file from another one under the same name: its length and time. An error when it is not there.
 pub fn model_stamp(path: &Path) -> Result<String, String> {
@@ -140,7 +151,7 @@ pub(super) fn check_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path) ->
     }
     let stamp = model_stamp(path)?;
     let key = (path.to_path_buf(), e.dir.clone());
-    if let Some((_, m)) = lock(&CHECKED).as_ref().filter(|c| c.0 == key && c.1.stamp == stamp) {
+    if let Some((_, m)) = lock(&CHECKED).iter().find(|c| c.0 == key && c.1.stamp == stamp) {
         return Ok(m.clone());
     }
     let mut cmd = engine::engine_command(&e.dir, &e.python);
@@ -152,7 +163,7 @@ pub(super) fn check_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path) ->
     })?;
     match (code, filter::parse_model(&out, &stamp), said) {
         (Some(0), Some(m), _) => {
-            *lock(&CHECKED) = Some((key, m.clone()));
+            remember(&mut lock(&CHECKED), key, m.clone());
             Ok(m)
         }
         (Some(2), _, Some(line)) => Err(Fail::Msg(line)),
@@ -160,61 +171,107 @@ pub(super) fn check_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path) ->
     }
 }
 
-/// The tile for a model on a `size` picture: its `own` when it has one, else the first that fits of the whole picture,
-/// pieces of at most 1024, 768, 512 and 256, else the last one tried. `run` tries one and gives the exit code (4: does not fit) and the
-/// last line.
-fn fitting_tile(own: u32, size: (u32, u32), mut run: impl FnMut(u32) -> R<(Option<i32>, Option<String>)>) -> R<u32> {
-    if own != 0 {
-        return Ok(own);
+/// Whether pieces of at most `tile` are no smaller than a `size` picture.
+fn saves_nothing(tile: u32, size: (u32, u32)) -> bool {
+    tile != 0 && tile >= size.0.div_ceil(64) * 64 && tile >= size.1.div_ceil(64) * 64
+}
+
+/// The tile for a model on a `size` picture and whether it fits: its `own` when it has one, else the first that fits of the
+/// whole picture, pieces of at most 1024, 768, 512 and 256, else the last one tried. `held`: another model is loaded with it,
+/// so its `own` is tried too. `run` tries one and gives the exit code (4: does not fit) and the last line.
+fn fitting_tile(own: u32, held: bool, size: (u32, u32), mut run: impl FnMut(u32) -> R<(Option<i32>, Option<String>)>) -> R<(u32, bool)> {
+    if own != 0 && !held {
+        return Ok((own, true));
     }
-    let (w, h) = (size.0.div_ceil(64) * 64, size.1.div_ceil(64) * 64);
+    let tiles = if own != 0 { vec![own] } else { vec![0, 1024, 768, 512, 256] };
     let mut last = 0;
-    for tile in [0, 1024, 768, 512, 256] {
+    for tile in tiles {
         // pieces that are no smaller than the picture save nothing
-        if tile != 0 && tile >= w && tile >= h {
+        if own == 0 && saves_nothing(tile, size) {
             continue;
         }
         last = tile;
         match run(tile)? {
-            (Some(0), _) => return Ok(tile),
+            (Some(0), _) => return Ok((tile, true)),
             (Some(4), _) => {}
             (Some(2), Some(line)) => return Err(Fail::Msg(line)),
             (code, _) => return Err(Fail::msg(format!("Filters: crashed with exit code {}", code.unwrap_or(-1)))),
         }
     }
     // a real lack of memory is for the encode to say
-    Ok(last)
+    Ok((last, false))
+}
+
+/// The tiles for two models, the first's and the second's, and whether they fit together. `own`: the first's own tile; `alone`:
+/// the one it got by itself, on its `size` picture. `run` gives the second's tile with the first cut at the given one.
+fn fitting_pair(own: u32, alone: u32, size: (u32, u32), mut run: impl FnMut(u32) -> R<(u32, bool)>) -> R<((u32, u32), bool)> {
+    let mut first = alone;
+    let (mut second, mut fits) = run(first)?;
+    for tile in [512, 256] {
+        if fits || own != 0 {
+            break;
+        }
+        if (first != 0 && tile >= first) || saves_nothing(tile, size) {
+            continue;
+        }
+        first = tile;
+        (second, fits) = run(first)?;
+    }
+    Ok(((first, second), fits))
+}
+
+/// Whether a model's picture would be over 16384 pixels on a side. `sizes`: what each is given.
+fn too_big(sizes: &[(u32, u32)], models: &[filter::Model]) -> bool {
+    sizes.iter().zip(models).any(|(s, m)| s.0.max(s.1).saturating_mul(m.factor) > 16384)
+}
+
+/// filter.py calls either model "AI model".
+fn named<T>(row: Row, done: R<T>) -> R<T> {
+    done.map_err(|e| match e {
+        Fail::Msg(m) if row == Row::Model2 => Fail::Msg(match m.strip_prefix("Filters: AI model: ") {
+            Some(said) => format!("Filters: AI model 2: {said}"),
+            None => m,
+        }),
+        e => e,
+    })
 }
 
 /// The tile `find` chooses, kept for the same model, engine and size.
-fn fitted(key: FitFor, find: impl FnOnce() -> R<u32>) -> R<u32> {
-    if let Some((_, tile)) = lock(&FITTED).as_ref().filter(|f| f.0 == key) {
+fn fitted(key: FitFor, find: impl FnOnce() -> R<(u32, bool)>) -> R<(u32, bool)> {
+    if let Some((_, tile)) = lock(&FITTED).iter().find(|f| f.0 == key) {
         return Ok(*tile);
     }
     let tile = find()?;
-    *lock(&FITTED) = Some((key, tile));
+    remember(&mut lock(&FITTED), key, tile);
     Ok(tile)
 }
 
-/// The size of the picture the model is given.
-fn fit_size(v: &VideoInfo, fps: (u32, u32), f: &Filters, crop: Option<[u32; 4]>, gpu: bool, m: &filter::Model) -> Result<(u32, u32), String> {
-    Ok(filter::plan(v, fps, f, crop, gpu, Some(m), None, &mut Vec::new())?.model_input)
+/// The size of the picture each model is given.
+fn fit_sizes(v: &VideoInfo, fps: (u32, u32), f: &Filters, crop: Option<[u32; 4]>, gpu: bool, models: &[filter::Model]) -> Result<Vec<(u32, u32)>, String> {
+    Ok(filter::plan(v, fps, f, crop, gpu, models, None, &mut Vec::new())?.model_inputs)
 }
 
 /// Tries the checked model in filter.py, which must be in `tmp`, on a picture of `size`: the tile to run it with.
+/// `held`: the model that runs before it (file, model, size), loaded while this one is tried.
 /// `kept`: the preview's process, ended before a try: the model it holds takes from the card's memory.
-fn fit_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path, m: &filter::Model, size: (u32, u32), kept: Option<&Kept>) -> R<u32> {
-    fitted((path.to_path_buf(), m.stamp.clone(), e.dir.clone(), size), || {
-        if let Some(k) = kept.filter(|_| m.tile == 0) {
+#[allow(clippy::too_many_arguments)]
+fn fit_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path, m: &filter::Model, size: (u32, u32), held: Option<(&Path, &filter::Model, (u32, u32))>, kept: Option<&Kept>) -> R<(u32, bool)> {
+    let with = held.map(|(p, h, s)| (p.to_path_buf(), h.stamp.clone(), s, h.tile));
+    fitted((path.to_path_buf(), m.stamp.clone(), e.dir.clone(), size, with), || {
+        if let Some(k) = kept.filter(|_| m.tile == 0 || held.is_some()) {
             k.end();
         }
-        fitting_tile(m.tile, size, |tile| {
+        fitting_tile(m.tile, held.is_some(), size, |tile| {
             if ctl.cancelled() {
                 return Err(Fail::Cancelled);
             }
             let mut cmd = engine::engine_command(&e.dir, &e.python);
             cmd.arg(tmp.join(SCRIPT)).arg(format!("check={}", path.display()));
             cmd.arg(format!("fit={}x{}", size.0, size.1)).arg(format!("model_run={}:{}:{tile}", m.factor, u8::from(m.half)));
+            if let Some((p, h, s)) = held {
+                cmd.arg(format!("held={}", p.display())).arg(format!("held_fit={}x{}", s.0, s.1));
+                cmd.arg(format!("held_run={}:{}:{}", h.factor, u8::from(h.half), h.tile));
+            }
             match run_task(ctl, cmd, &tmp.join("fit.txt"), PROBE_LIMIT) {
                 // slow is not an error
                 Err(Fail::Msg(m)) if m.contains("took longer than") => Ok((Some(0), None)),
@@ -229,30 +286,47 @@ impl<'a> Runner<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn plan(&mut self, e: &Engine, v: &VideoInfo, fps: (u32, u32), f: &Filters, crop: Option<[u32; 4]>, ten_bit: bool, kept: Option<&Kept>) -> R<filter::Plan> {
         let Some(path) = &f.script else {
-            let model = match &f.model {
-                Some(path) => {
-                    self.check()?;
-                    self.begin_hold("Analysing");
-                    let mut m = check_model(e, &self.tmp, self.ctl, path)?;
-                    let size = fit_size(v, fps, f, crop, e.gpu, &m)?;
-                    let tile = fit_model(e, &self.tmp, self.ctl, path, &m, size, kept)?;
-                    if tile != m.tile {
-                        self.notes.push(format!("AI model: cut into pieces of at most {tile} pixels a side to fit the graphics card's memory"));
-                        m.tile = tile;
-                    }
-                    Some(m)
+            let run = f.models();
+            let mut models = Vec::new();
+            if !run.is_empty() {
+                self.check()?;
+                self.begin_hold("Analysing");
+                for &(row, path) in &run {
+                    models.push(named(row, check_model(e, &self.tmp, self.ctl, path))?);
                 }
-                None => None,
-            };
-            if model.is_some() && matches!(v.color.transfer, Some(16) | Some(18)) {
+                let sizes = fit_sizes(v, fps, f, crop, e.gpu, &models)?;
+                if too_big(&sizes, &models) {
+                    return Err(Fail::msg("The picture after the AI model would be over 16384 pixels a side. Put Resize before the model or choose one that enlarges less."));
+                }
+                let (row, path) = run[0];
+                let (alone, _) = named(row, fit_model(e, &self.tmp, self.ctl, path, &models[0], sizes[0], None, kept))?;
+                let (mut tiles, mut fits) = (vec![alone], true);
+                if let Some(&(row, second)) = run.get(1) {
+                    let pair = fitting_pair(models[0].tile, alone, sizes[0], |tile| {
+                        let held = filter::Model { tile, ..models[0].clone() };
+                        named(row, fit_model(e, &self.tmp, self.ctl, second, &models[1], sizes[1], Some((path, &held, sizes[0])), kept))
+                    })?;
+                    (tiles, fits) = (vec![pair.0 .0, pair.0 .1], pair.1);
+                }
+                for (i, tile) in tiles.into_iter().enumerate() {
+                    if fits && tile != models[i].tile {
+                        self.notes.push(format!("{}: cut into pieces of at most {tile} pixels a side to fit the graphics card's memory", run[i].0.label()));
+                    }
+                    models[i].tile = tile;
+                }
+                if !fits {
+                    self.notes.push("The two AI models do not fit in the graphics card's memory together: the conversion may be very slow or fail".into());
+                }
+            }
+            if !models.is_empty() && matches!(v.color.transfer, Some(16) | Some(18)) {
                 self.notes.push("HDR source: most AI models are made for SDR video".into());
             }
-            return Ok(filter::plan(v, fps, f, crop, e.gpu, model.as_ref(), None, &mut self.notes)?);
+            return Ok(filter::plan(v, fps, f, crop, e.gpu, &models, None, &mut self.notes)?);
         };
-        let mut args = filter::plan(v, fps, f, crop, e.gpu, None, None, &mut Vec::new())?.args;
+        let mut args = filter::plan(v, fps, f, crop, e.gpu, &[], None, &mut Vec::new())?.args;
         args.push(format!("probe={}x{}@{}:{}:{}", v.width & !1, v.height & !1, fps.0, fps.1, if ten_bit { 10 } else { 8 }));
         let answer = self.probe(e, f.script_text.clone().unwrap_or_default(), path, args)?;
-        let mut plan = filter::plan(v, fps, f, crop, e.gpu, None, Some(&answer), &mut self.notes)?;
+        let mut plan = filter::plan(v, fps, f, crop, e.gpu, &[], Some(&answer), &mut self.notes)?;
         plan.args.push(format!("script={}", self.tmp.join(OWN_SCRIPT).display()));
         plan.args.push(format!("script_name={}", path.display()));
         Ok(plan)
@@ -293,27 +367,27 @@ impl<'a> Runner<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::model::Row;
 
     #[test]
     fn the_model_is_tried_on_what_an_early_resize_gives_it() {
         let v = VideoInfo { width: 1920, height: 1080, ..Default::default() };
         let m = filter::parse_model("2 1 0", "1:1").unwrap();
         let mut f = Filters { model: Some("m.onnx".into()), height: 540, ..Default::default() };
-        assert_eq!(fit_size(&v, (24, 1), &f, None, false, &m), Ok((1920, 1080)));
+        let m = std::slice::from_ref(&m);
+        assert_eq!(fit_sizes(&v, (24, 1), &f, None, false, m), Ok(vec![(1920, 1080)]));
         f.move_row(Row::Resize, Row::Model);
-        assert_eq!(fit_size(&v, (24, 1), &f, None, false, &m), Ok((960, 540)));
+        assert_eq!(fit_sizes(&v, (24, 1), &f, None, false, m), Ok(vec![(960, 540)]));
     }
 
     /// The tiles tried and what came of them, when each try ends with the next of `codes`.
     fn tried(own: u32, size: (u32, u32), codes: &[i32]) -> (Vec<u32>, Result<u32, String>) {
         let mut tiles = Vec::new();
-        let chosen = fitting_tile(own, size, |tile| {
+        let chosen = fitting_tile(own, false, size, |tile| {
             let code = codes[tiles.len()];
             tiles.push(tile);
             Ok((Some(code), Some("why".into())))
         });
-        let chosen = chosen.map_err(|e| match e {
+        let chosen = chosen.map(|c| c.0).map_err(|e| match e {
             Fail::Msg(m) => m,
             Fail::Cancelled => "cancelled".into(),
         });
@@ -338,10 +412,47 @@ mod tests {
         assert_eq!(tried(64, hd, &[]), (vec![], Ok(64)));
     }
 
+    /// The first's tiles the second was tried with, and the pair chosen, when the first fits it at `room` or less.
+    fn paired(own: u32, alone: u32, room: Option<u32>) -> (Vec<u32>, Option<((u32, u32), bool)>) {
+        let mut tiles = Vec::new();
+        let chosen = fitting_pair(own, alone, (1920, 1080), |tile| {
+            tiles.push(tile);
+            let fits = room.is_some_and(|r| r == 0 || (tile != 0 && tile <= r));
+            Ok((if fits { 0 } else { 256 }, fits))
+        });
+        (tiles, chosen.ok())
+    }
+
+    #[test]
+    fn the_first_model_is_cut_smaller_until_both_fit() {
+        assert_eq!(paired(0, 0, Some(0)), (vec![0], Some(((0, 0), true))));
+        assert_eq!(paired(0, 0, Some(512)), (vec![0, 512], Some(((512, 0), true))));
+        assert_eq!(paired(0, 1024, Some(256)), (vec![1024, 512, 256], Some(((256, 0), true))));
+        assert_eq!(paired(0, 512, None), (vec![512, 256], Some(((256, 256), false))));
+        // a first model with its own tile
+        assert_eq!(paired(64, 64, None), (vec![64], Some(((64, 256), false))));
+        // a second one with its own tile
+        let chosen = fitting_pair(0, 0, (1920, 1080), |first| fitting_tile(128, true, (1920, 1080), |tile| {
+            assert_eq!((tile, [0, 512, 256].contains(&first)), (128, true));
+            Ok((Some(4), None))
+        }));
+        assert_eq!(chosen.ok(), Some(((256, 128), false)));
+    }
+
+    #[test]
+    fn a_model_picture_over_16384_a_side_is_too_big() {
+        let x4 = filter::parse_model("4 1 0", "1:1").unwrap();
+        let two = [x4.clone(), x4];
+        assert!(!too_big(&[(4096, 2160)], &two[..1]));
+        assert!(too_big(&[(4098, 2160)], &two[..1]));
+        assert!(too_big(&[(1920, 4098)], &two[..1]));
+        assert!(too_big(&[(1920, 1080), (7680, 4320)], &two));
+    }
+
     #[test]
     fn a_cancel_stops_the_tries() {
         let mut runs = 0;
-        let chosen = fitting_tile(0, (1920, 1080), |_| {
+        let chosen = fitting_tile(0, false, (1920, 1080), |_| {
             runs += 1;
             Err(Fail::Cancelled)
         });
@@ -350,13 +461,22 @@ mod tests {
 
     #[test]
     fn a_fit_is_kept_for_its_size_only() {
-        let key = |w| (PathBuf::from("m.onnx"), "1:1".to_string(), PathBuf::from("engine"), (w, 1080));
-        let asked = |w, tile| fitted(key(w), || Ok(tile)).ok();
+        let key = |w| (PathBuf::from("m.onnx"), "1:1".to_string(), PathBuf::from("engine"), (w, 1080), None);
+        let asked = |w, tile| fitted(key(w), || Ok((tile, true))).ok().map(|f| f.0);
         assert_eq!(asked(1920, 512), Some(512));
         assert_eq!(asked(1920, 0), Some(512));
         assert_eq!(asked(1280, 0), Some(0));
         // a failure is not kept
         assert!(fitted(key(640), || Err(Fail::Cancelled)).is_err());
         assert_eq!(asked(640, 256), Some(256));
+        // the last four are kept, whichever is asked for in turn
+        for w in [100, 200, 300, 400] {
+            assert_eq!(asked(w, w / 100), Some(w / 100));
+        }
+        for w in [100, 300, 200, 400, 100] {
+            assert_eq!(asked(w, 9), Some(w / 100));
+        }
+        assert_eq!(asked(500, 5), Some(5));
+        assert_eq!(asked(100, 9), Some(9));
     }
 }

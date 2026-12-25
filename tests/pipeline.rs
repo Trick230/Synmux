@@ -4284,6 +4284,90 @@ fn ai_model_in_the_preview_and_the_quality_samples() {
 }
 
 #[test]
+fn ai_two_models_convert_one_after_the_other() {
+    let Some(c) = ai_ctx("ai_two") else { return };
+    let src = filter_clip(&c, "testsrc2=size=320x240:rate=24:duration=0.5", &[]);
+    let x2 = model_file(&c, "x2.onnx", &enlarging(2, 2, 3));
+    let x4 = model_file(&c, "x4.onnx", &enlarging(4, 4, 3));
+    let of = |first: &Path, second: &Path| Filters { model: Some(first.to_path_buf()), model2: Some(second.to_path_buf()), ..Default::default() };
+    // the same file twice; a Resize between the two, where the order of the models matters
+    let between = |first: &Path, second: &Path| {
+        let mut f = Filters { height: 180, ..of(first, second) };
+        f.move_row(Row::Resize, Row::Model2);
+        f
+    };
+    for (i, (f, size)) in [(of(&x2, &x2), (1280, 960)), (between(&x2, &x4), (960, 720)), (between(&x4, &x2), (480, 360))].into_iter().enumerate() {
+        let d = c.dir.join(format!("out{i}"));
+        let (out, _) = done(run(&c, &job(&c, &src), &filter_opts(&d, f), &[]));
+        let v = video_of(&c, &out);
+        assert_eq!(((v.width, v.height), frames_of(&c, &out)), (size, 12), "{i}");
+        no_temp(&d);
+    }
+    let bad = of(&x2, &model_file(&c, "bad.onnx", b"not a model"));
+    let said = failed(run(&c, &job(&c, &src), &filter_opts(&c.dir.join("bad"), bad), &[]));
+    assert!(said.starts_with("Filters: AI model 2: "), "{said}");
+}
+
+#[test]
+fn ai_two_models_written_script_gives_what_the_rows_give() {
+    let Some(c) = ai_ctx("ai_two_script") else { return };
+    let src = y4m_clip(&c);
+    let x2 = format!("model={}", model_file(&c, "x2.onnx", &enlarging(2, 2, 3)).display());
+    let x4 = format!("model2={}", model_file(&c, "x4.onnx", &enlarging(4, 4, 3)).display());
+    let models = [x2, "model_run=2:1:0".into(), x4, "model2_run=4:1:0".into()];
+    let mut outputs = Vec::new();
+    for (name, order, size, head) in [
+        ("x2 first", "order=denoise,dehalo,aa,model,resize,model2,sharpen", "size=240x180", "YUV4MPEG2 W960 H720 "),
+        ("x4 first", "order=denoise,dehalo,aa,model2,resize,model,sharpen", "size=240x180", "YUV4MPEG2 W480 H360 "),
+    ] {
+        let mut rows = models.to_vec();
+        rows.push(order.into());
+        let file = c.dir.join(format!("{name}.vpy"));
+        let mut args = rows.clone();
+        args.extend(["height=180".to_string(), format!("write={}", file.display())]);
+        let (code, out, err) = filter_py(&c, &src, &args);
+        assert_eq!((code, out.len()), (0, 0), "{err}");
+        let mut args = rows.clone();
+        args.push(size.into());
+        let (code, by_rows, err) = filter_py(&c, &src, &args);
+        assert_eq!(code, 0, "{err}");
+        let (code, by_script, err) = filter_py(&c, &src, &[format!("script={}", file.display())]);
+        assert_eq!(code, 0, "{err}");
+        assert!(y4m(&by_rows).0.starts_with(head), "{name}: {}", y4m(&by_rows).0);
+        assert_eq!(y4m(&by_rows).0, y4m(&by_script).0);
+        assert!(y4m(&by_rows).1 == y4m(&by_script).1, "{name}: the written script differs from the rows");
+        outputs.push(by_rows);
+    }
+    assert!(outputs[0] != outputs[1], "the order changed nothing");
+    let mut args = models.to_vec();
+    args.push("model2_stamp=1:1".into());
+    let (code, _, err) = filter_py(&c, &src, &args);
+    assert_eq!((code, err.lines().last().unwrap()), (2, "Filters: AI model 2: The model changed"));
+}
+
+#[test]
+fn ai_two_models_in_the_preview() {
+    let Some(c) = ai_ctx("ai_two_preview") else { return };
+    let src = filter_clip(&c, PREVIEW_CLIP, &[]);
+    let x2 = model_file(&c, "x2.onnx", &enlarging(2, 2, 3));
+    let one = Filters { model: Some(x2.clone()), ..Default::default() };
+    let two = Filters { model2: Some(x2), ..one.clone() };
+    // the kept process is not used for other models
+    let kept = Kept::default();
+    let size = |f: &Filters| {
+        let got = with(&c, &request(&c, &src, f.clone(), 5), &kept, &Control::new()).unwrap();
+        (got.after.width, got.after.height)
+    };
+    assert_eq!([size(&one), size(&two), size(&one)], [(640, 360), (1280, 720), (640, 360)]);
+    drop(kept);
+    // the script written from the two rows, through write_script
+    let want = shown(&c, &request(&c, &src, two.clone(), 5)).after;
+    let got = shown(&c, &request(&c, &src, one_shot(&c, &two), 5)).after;
+    assert_eq!((got.width, got.height), (want.width, want.height));
+    assert!(got.bgra == want.bgra, "the written script differs from the rows");
+}
+
+#[test]
 fn ai_cancel_leaves_nothing() {
     let Some(c) = ai_ctx("ai_cancel") else { return };
     let src = filter_clip(&c, "testsrc2=size=640x360:rate=24:duration=60", &[]);
@@ -4572,6 +4656,16 @@ fn ai_tensorrt_is_prepared_once_and_gives_way_to_directml() {
     assert!(matches!(st, State::Cancelled), "{st:?}");
     assert_eq!((files("tmp").len(), files("bad").len(), files("engine").len()), (0, 1, 2));
     assert_eq!(processes_naming(&c.dir.file_name().unwrap().to_string_lossy()), "");
+
+    // two models, both prepared
+    model_file(&c, "fourth.onnx", &working_model("fourth"));
+    model_file(&c, "fifth.onnx", &working_model("fifth"));
+    let mut two = of("fourth.onnx");
+    two.filters.model2 = Some(c.dir.join("fifth.onnx"));
+    let (out, note, stages) = staged(&c, &src, &two);
+    assert!(!note.contains("TensorRT") && prepares(&stages), "{note} {stages:?}");
+    assert_eq!((video_of(&c, &out).width, frames_of(&c, &out)), (1280, 360));
+    assert_eq!((files("engine").len(), files("ok").len()), (4, 3));
     no_temp(&d);
     assert_eq!(tensorrt::remove(&c.t), Ok(synmux::tools::engine::Outcome::UpToDate));
 }

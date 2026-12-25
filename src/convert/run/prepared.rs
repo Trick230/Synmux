@@ -1,6 +1,7 @@
 // AI models prepared for the graphics card with TensorRT, where it is installed: made once, kept in the install's
 // models folder, and used in a conversion only when they gave the same picture as DirectML, and faster.
 use super::*;
+use crate::media::model::Row;
 use crate::tools::engine::hold;
 use crate::tools::tensorrt::{self, TensorRt};
 
@@ -25,6 +26,8 @@ pub fn forget_refused() {
 
 /// A prepared model that this conversion uses: while it lives, neither the file nor the install can be removed.
 pub(super) struct Prepared {
+    /// Whose model it is.
+    row: Row,
     engine: PathBuf,
     device: u32,
     _file: std::fs::File,
@@ -34,7 +37,7 @@ pub(super) struct Prepared {
 impl Prepared {
     /// Makes a run of filter.py use it.
     pub(super) fn apply(&self, cmd: &mut Command) {
-        cmd.arg(model_trt(&self.engine, self.device));
+        cmd.arg(model_trt(self.row.key(), &self.engine, self.device));
         tensorrt::plain_devices(cmd);
     }
 
@@ -45,8 +48,8 @@ impl Prepared {
     }
 }
 
-fn model_trt(engine: &Path, device: u32) -> String {
-    format!("model_trt={}:{device}", engine.display())
+fn model_trt(key: &str, engine: &Path, device: u32) -> String {
+    format!("{key}_trt={}:{device}", engine.display())
 }
 
 const NOTE: &str = "TensorRT could not be used with this model: ";
@@ -144,37 +147,51 @@ fn failure(code: Option<i32>, said: Option<String>) -> String {
     }
 }
 
-/// What filter.py is asked about the plan's model, and on what size of picture.
-fn model_args(plan: &filter::Plan) -> Vec<String> {
-    let mut args: Vec<String> = plan.args.iter().filter(|a| a.starts_with("model=") || a.starts_with("model_run=")).cloned().collect();
-    args.push(format!("fit={}x{}", plan.model_input.0, plan.model_input.1));
+/// What filter.py is asked about the model of `row`, the `at`th of the plan's to run, and on what size of picture: as
+/// the only model of a run.
+fn model_args(plan: &filter::Plan, at: usize, row: Row) -> Vec<String> {
+    let own = |a: &String| a.strip_prefix(row.key()).filter(|r| r.starts_with('=') || r.starts_with("_run=")).map(|r| format!("model{r}"));
+    let mut args: Vec<String> = plan.args.iter().filter_map(own).collect();
+    args.push(format!("fit={}x{}", plan.model_inputs[at].0, plan.model_inputs[at].1));
     args
 }
 
 impl<'a> Runner<'a> {
-    /// The plan's AI model as TensorRT runs it; None: DirectML runs it, and a note says why, except where TensorRT is
-    /// not installed or not usable here (another card, an old driver).
-    pub(super) fn tensorrt(&mut self, e: &Engine, plan: &filter::Plan, s: &Source, dur: f64) -> R<Option<Prepared>> {
-        if self.o.filters.model.is_none() || self.o.filters.script.is_some() {
-            return Ok(None);
+    /// The plan's AI models as TensorRT runs them; DirectML runs one that is not here, and a note says why, except where
+    /// TensorRT is not installed or not usable here (another card, an old driver).
+    pub(super) fn tensorrt(&mut self, e: &Engine, plan: &filter::Plan, s: &Source, dur: f64) -> R<Vec<Prepared>> {
+        let o = self.o;
+        let models = o.filters.models();
+        if models.is_empty() {
+            return Ok(Vec::new());
         }
         let found = tensorrt::find(&self.tools, self.ctl);
         self.check()?;
-        let Some(install) = found else { return Ok(None) };
-        let why = match self.prepared(e, plan, s, dur, install) {
-            Ok(Ok(p)) => return Ok(Some(p)),
-            Err(Fail::Cancelled) => return Err(Fail::Cancelled),
-            Ok(Err(why)) | Err(Fail::Msg(why)) => why,
-        };
-        self.check()?;
-        self.notes.push(note(&why));
-        Ok(None)
+        let Some(install) = found else { return Ok(Vec::new()) };
+        // the ones prepared are held: preparing the next cannot trim them away
+        let mut used = Vec::new();
+        for (at, (row, model)) in models.into_iter().enumerate() {
+            let why = match self.prepared(e, row, model, &model_args(plan, at, row), s, dur, install.clone()) {
+                Ok(Ok(p)) => {
+                    used.push(p);
+                    continue;
+                }
+                Err(Fail::Cancelled) => return Err(Fail::Cancelled),
+                Ok(Err(why)) | Err(Fail::Msg(why)) => why,
+            };
+            self.check()?;
+            let why = note(&why);
+            if !self.notes.contains(&why) {
+                self.notes.push(why);
+            }
+        }
+        Ok(used)
     }
 
-    fn prepared(&mut self, e: &Engine, plan: &filter::Plan, s: &Source, dur: f64, install: TensorRt) -> R<Result<Prepared, String>> {
+    #[allow(clippy::too_many_arguments)]
+    fn prepared(&mut self, e: &Engine, row: Row, model: &Path, args: &[String], s: &Source, dur: f64, install: TensorRt) -> R<Result<Prepared, String>> {
         let started = Instant::now();
-        let args = model_args(plan);
-        let line = match self.ask(e, "key", &args, PROBE_LIMIT, None)? {
+        let line = match self.ask(e, "key", args, PROBE_LIMIT, None)? {
             (Some(0), line, _) => line,
             (code, _, said) => return Ok(Err(failure(code, said))),
         };
@@ -200,7 +217,7 @@ impl<'a> Runner<'a> {
                 break file;
             }
             if lease.is_some() {
-                match self.make(e, &args, sha256, &path, device, s, dur, started)? {
+                match self.make(e, model, args, sha256, &path, device, s, dur, started)? {
                     Ok(file) => break file,
                     Err(No::Once(why)) => return Ok(Err(why)),
                     Err(No::Now(why) | No::Broken(why)) => {
@@ -225,12 +242,12 @@ impl<'a> Runner<'a> {
                 std::thread::sleep(Duration::from_millis(250));
             }
         };
-        Ok(Ok(Prepared { engine: path, device, _file: file, _install: install }))
+        Ok(Ok(Prepared { row, engine: path, device, _file: file, _install: install }))
     }
 
     /// Under the install's lock: compiles the model, unless that was done, and tries it.
     #[allow(clippy::too_many_arguments)]
-    fn make(&mut self, e: &Engine, args: &[String], sha256: &str, path: &Path, device: u32, s: &Source, dur: f64, started: Instant) -> R<Result<std::fs::File, No>> {
+    fn make(&mut self, e: &Engine, model: &Path, args: &[String], sha256: &str, path: &Path, device: u32, s: &Source, dur: f64, started: Instant) -> R<Result<std::fs::File, No>> {
         self.elapsed(started);
         let models = path.parent().unwrap_or(path);
         let failed = |e: std::io::Error| Fail::msg(format!("Cannot write the prepared model: {e}"));
@@ -238,14 +255,14 @@ impl<'a> Runner<'a> {
         sweep(models).map_err(failed)?;
         let there = path.is_file();
         if !there {
-            let size = self.o.filters.model.as_ref().and_then(|m| std::fs::metadata(m).ok()).map_or(0, |m| m.len());
+            let size = std::fs::metadata(model).map_or(0, |m| m.len());
             if engine::free_space(models).is_some_and(|n| n < (2 * size).max(1 << 30) + (256 << 20)) {
                 return Err(Fail::msg("there is not enough free disk space for it"));
             }
             let tmp = path.with_extension("tmp");
             std::fs::write(self.tmp.join("half.py"), include_str!("../../filters/half.py")).map_err(failed)?;
             let mut args = args.to_vec();
-            args.extend([format!("sha256={sha256}"), model_trt(&tmp, device)]);
+            args.extend([format!("sha256={sha256}"), model_trt("model", &tmp, device)]);
             match self.ask(e, "prepare", &args, LIMIT, Some(started)) {
                 Ok((Some(0), ..)) => std::fs::rename(&tmp, path).map_err(failed)?,
                 other => {
@@ -302,7 +319,7 @@ impl<'a> Runner<'a> {
             Err(No::Now(why)) => Err(No::Once(why)),
             r => r,
         };
-        args.push(model_trt(path, device));
+        args.push(model_trt("model", path, device));
         let tensorrt = match directml {
             Ok(_) => match run(self, &args) {
                 Ok(Err(No::Now(why))) | Err(Fail::Msg(why)) => Err(No::Broken(why)),
@@ -360,8 +377,12 @@ mod tests {
         let m = filter::parse_model("2 1 0", "1:1").unwrap();
         let mut f = Filters { model: Some("m.onnx".into()), height: 540, ..Default::default() };
         f.move_row(Row::Resize, Row::Model);
-        let plan = filter::plan(&v, (24, 1), &f, None, true, Some(&m), None, &mut Vec::new()).unwrap();
-        assert_eq!(model_args(&plan), ["model=m.onnx", "model_run=2:1:0", "fit=960x540"]);
+        let plan = filter::plan(&v, (24, 1), &f, None, true, std::slice::from_ref(&m), None, &mut Vec::new()).unwrap();
+        assert_eq!(model_args(&plan, 0, Row::Model), ["model=m.onnx", "model_run=2:1:0", "fit=960x540"]);
+        // the second model is asked about as the only one, on what the first gives it
+        f.model2 = Some("n.onnx".into());
+        let plan = filter::plan(&v, (24, 1), &f, None, true, &[m.clone(), m], None, &mut Vec::new()).unwrap();
+        assert_eq!(model_args(&plan, 1, Row::Model2), ["model=n.onnx", "model_run=2:1:0", "fit=1920x1080"]);
     }
 
     #[test]
