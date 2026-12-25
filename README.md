@@ -25,6 +25,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 - **One file or a batch.** Add sources to a list, set the options once and apply them to all.
 - **Named profiles.** Save the encoder, quality, audio, container and filter options under a name and bring them back from a menu.
 - **Convert or Extract.** Encode and mux into one file, or write each kept track to its own file, with chapters XML and attachments.
+- **Trim.** Keep only the part between a start and an end time: exact to the picture when the video is encoded, at key pictures when it is copied.
 - **Safe output.** Never overwrites: a taken name becomes `name (2).mkv`. Work happens in a temporary folder that is always removed.
 - **Checked results.** The output is verified after muxing (tracks present, frame count), so a damaged source is not reported as done.
 - **Hardware encoding.** H.264, HEVC and AV1 on NVIDIA, AMD and Intel graphics. They are listed only when your PC has them; the AMD and Intel ones are not tested on real hardware yet.
@@ -39,7 +40,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 | --- | --- |
 | NVENC AV1, 1500-frame 1080p test pattern, RTX 4060, 24 threads | ~400 fps end to end (decode alone ~2390 fps); measured at 36a5baa with the older, lighter settings, not re-measured with the average cap |
 | A/V onset of a test beep, Opus and AAC, MKV and MP4, audio starting 0.5 s late | within 0.1 ms of the source (measured at 36a5baa) |
-| Tests passing | lib 119, bin 88, updates 62, engine 20, pipeline 140 (6 more are ignored by default: they need an NVIDIA GPU or large downloads) |
+| Tests passing | lib 159, bin 91, updates 83, engine 26, tensorrt 9, pipeline 235 (8 more are ignored by default: they need an NVIDIA GPU, a long run or large downloads) |
 
 Method: the NVENC job is the ignored `nvenc_throughput_over_the_pipe` test in `tests/pipeline.rs`, two interleaved runs; the onset cases are the `late_audio_*` tests, using generated clips with a 1 kHz beep.
 
@@ -60,29 +61,7 @@ $env:SYNMUX_TOOLCHAIN = 'C:\path\to\toolchain'
 
 ### Tools layout
 
-Synmux looks for the tools in the first of these: `$SYNMUX_TOOLS`, a `tools` folder next to the exe, or `runtime/tools` in any parent folder of the exe.
-
-```text
-tools/
-├── ffmpeg/ffmpeg.exe
-├── mkvtoolnix/mkvmerge.exe, mkvextract.exe
-├── x264/x264.exe
-├── x265/x265.exe
-├── svtav1/SvtAv1EncApp.exe
-├── nvencc/NVEncC64.exe          optional, for NVIDIA graphics
-├── vceencc/VCEEncC64.exe        optional, for AMD graphics
-├── qsvencc/QSVEncC64.exe        optional, for Intel graphics
-├── qaac/qaac64.exe, QTfiles64/  QTfiles64 holds Apple's files
-├── opus/opusenc.exe
-├── dovi_tool/dovi_tool.exe      optional, to keep Dolby Vision
-├── hdr10plus_tool/hdr10plus_tool.exe  optional, to keep HDR10+
-├── avisynth/AviSynth.dll        optional, for .avs scripts
-├── bestsource/BestSource.dll    optional, so that .avs scripts can open videos
-├── scripts/                 made by the app while it reads a .avs script
-└── filters/                 the optional filter engine, installed from Settings
-```
-
-Tools installed or updated from Settings go into the same folders, beside your own files. The older layout (`mkvtools`, `Video`, `Audio`, `updates`) still works.
+Synmux looks for the tools in the first of these: `$SYNMUX_TOOLS`, a `tools` folder next to the exe, or `runtime/tools` in any parent folder of the exe. Tools installed from Settings go there too, beside your own files; the folder names are in the [guide](docs/GUIDE.md#tools-layout).
 
 An encoder that is missing only disables its own choice. ffprobe is not needed. AAC also needs [Apple's files](#apples-files-for-aac).
 
@@ -113,6 +92,8 @@ Open `synmux.exe` (`build/app/synmux.exe` after a build), add sources, choose th
 | Container | MKV | MKV or MP4 |
 
 Each source can pick its tracks, chapters and attachments. External audio and subtitle files whose names match the source are attached automatically, with the language taken from the file name.
+
+In Convert, the **Tracks** tab also takes a **Start** and an **End** time for the selected source; the source file is not changed. Details: [Trim](docs/GUIDE.md#trim).
 
 The **Filters** tab works with any video encoder but Copy: **Add filter** adds the ones you want. None is on by default, so interlaced video stays interlaced unless you add **Deinterlace**. They run in a fixed order, through the optional filter engine (rotate alone does not need it): **Install** sets up Python 3.14, VapourSynth and filter plugins in `<tools folder>/filters`, separate from the rest of the system (about 440 MB downloaded, 1 GB on disk). It needs Windows x64 and FFmpeg. **Load script...** runs your own VapourSynth script (`.vpy`) in place of the filters from denoise on: a script is a program, so only use ones you trust. **Preview...** shows one picture before and after the filters. Details: [Video filters](docs/GUIDE.md#video-filters), [Preview](docs/GUIDE.md#preview) and [Filter engine](docs/GUIDE.md#filter-engine).
 
@@ -159,6 +140,8 @@ The settings are kept in `settings.txt` beside `synmux.exe`, and the named profi
 - The filter engine and the tool updates are Windows only.
 - Every source is decoded to 4:2:0 before the filters, so 4:2:2 colour is reduced first; in interlaced video whose height is not divisible by 4 this can blur colour between fields.
 - A video that uses the engine is encoded in one piece, never in chunks.
+- Copied video is trimmed only at key pictures, and a few files cannot be trimmed without re-encoding: see [Trim](docs/GUIDE.md#trim).
+- H.264 with B pictures in a WMV file cannot be copied, only re-encoded.
 - Attachments of a source that mkvmerge cannot read (WMV, for example) are left out, with a note.
 - Picture subtitles (PGS, VobSub, DVB) and attachments are dropped for MP4.
 - There is no detailed media info view (the equivalent of ffprobe output).
