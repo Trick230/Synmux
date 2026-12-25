@@ -171,6 +171,9 @@ fn json_file(n: usize) -> String {
     format!("plus{n}.json")
 }
 
+/// The times of the packets a trimmed job's data was read from.
+const LIST: &str = "hdr.crc";
+
 impl Keep {
     pub(super) fn any(&self) -> bool {
         self.dv.is_some() || self.plus
@@ -205,10 +208,12 @@ impl Runner<'_> {
 
     /// Reads what `keep` names from the source into the temporary folder, for video `n`; what cannot be used is
     /// taken out of `keep`, with a note. `zero`: the borders Dolby Vision describes are no longer there.
-    /// Returns the source's pictures.
+    /// Returns the source's pictures the data is for: all, or with `cut` (a trimmed job's range and rate) the kept ones.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn read_dynamic(&mut self, src: &Path, index: u32, dur: f64, keep: &mut Keep, zero: bool, n: usize) -> R<u64> {
+    pub(super) fn read_dynamic(&mut self, src: &Path, index: u32, dur: f64, keep: &mut Keep, zero: bool, n: usize, cut: Option<(trim::Range, (u32, u32))>) -> R<u64> {
         let mut pictures = 0;
+        // a trimmed job: (the first kept picture, how many)
+        let mut part = None;
         let both = keep.dv.is_some() && keep.plus;
         for (k, dv) in [true, false].into_iter().enumerate() {
             if !(if dv { keep.dv.is_some() } else { keep.plus }) {
@@ -232,16 +237,21 @@ impl Runner<'_> {
             if both {
                 self.span = (k as f32 * 0.5, 0.5);
             }
-            let read = self.extract_data(src, index, dur, (tool, &exe, &args), &out, dv);
+            let list = cut.is_some() && part.is_none();
+            let read = self.extract_data(src, index, dur, (tool, &exe, &args), &out, dv, list);
             self.span = (0.0, 1.0);
             let why = match read {
                 Ok((0, ..)) => Some("the pictures carry none".to_string()),
                 Ok((found, all, _)) if found != all => Some(format!("the source has it on {found} of {all} pictures")),
-                Ok((_, all, filled)) => {
-                    keep.filled |= filled;
-                    pictures = all;
-                    None
-                }
+                Ok((_, all, filled)) => match self.cut_data(cut, &mut part, all, (tool, &exe), &out, dv) {
+                    Ok(kept) => {
+                        keep.filled |= filled;
+                        pictures = kept;
+                        None
+                    }
+                    Err(Fail::Cancelled) => return Err(Fail::Cancelled),
+                    Err(Fail::Msg(m)) => Some(m),
+                },
                 Err(Fail::Cancelled) => return Err(Fail::Cancelled),
                 Err(Fail::Msg(m)) => Some(format!("it could not be read ({m})")),
             };
@@ -258,12 +268,72 @@ impl Runner<'_> {
         Ok(pictures)
     }
 
+    /// Cuts the data in `out`, which is for `all` pictures in display order, to the kept ones; returns how many.
+    fn cut_data(&mut self, cut: Option<(trim::Range, (u32, u32))>, part: &mut Option<(u64, u64)>, all: u64, (tool, exe): (&str, &Path), out: &str, dv: bool) -> R<u64> {
+        let Some((r, fps)) = cut else { return Ok(all) };
+        let (first, count) = match *part {
+            Some(x) => x,
+            None => {
+                let list = std::fs::File::open(self.tmp.join(LIST)).map(|f| trim::parse_packets(BufReader::new(f))).unwrap_or_default();
+                if list.len() as u64 != all || list.iter().any(|p| p.untimed) {
+                    return Err(Fail::msg("the pictures' times cannot be read"));
+                }
+                let before = r.start - r.held - 0.0005;
+                let first = list.iter().filter(|p| p.time - self.job.media.start < before).count() as u64;
+                let count = r.frames(fps).unwrap_or(u64::MAX).min(all - first);
+                *part.insert((first, count))
+            }
+        };
+        if count == 0 {
+            return Err(Fail::msg("no picture is kept"));
+        }
+        if count == all {
+            return Ok(all);
+        }
+        // the end first: hdr10plus_tool numbers each range after the ones before it
+        let mut remove = Vec::new();
+        if first + count < all {
+            remove.push(format!("\"{}-{}\"", first + count, all - 1));
+        }
+        if first > 0 {
+            remove.push(format!("\"0-{}\"", first - 1));
+        }
+        // the kept part starts a scene; dovi_tool numbers it as before the removal
+        let scene = if dv && first > 0 { format!(",\"scene_cuts\":{{\"{first}-{first}\":true}}") } else { String::new() };
+        const EDIT: &str = "edit.json";
+        std::fs::write(self.tmp.join(EDIT), format!("{{\"remove\":[{}]{scene}}}", remove.join(","))).map_err(|e| Fail::msg(e.to_string()))?;
+        let new = format!("cut-{out}");
+        let args: [OsString; 7] = ["editor".into(), "-i".into(), out.into(), "-j".into(), EDIT.into(), "-o".into(), new.clone().into()];
+        let p = self.run_tool(tool, exe, &args, Flavor::Plain, 0.0)?;
+        if !p.ok() {
+            return Err(Fail::msg(format!("{tool} failed: {}", p.error_line())));
+        }
+        let new = self.tmp.join(new);
+        let file = std::fs::File::open(&new).map_err(|e| Fail::msg(e.to_string()))?;
+        let found = if dv { count_rpus(file) } else { count_scenes(file) }.map_err(|e| Fail::msg(e.to_string()))?;
+        if found != count {
+            return Err(Fail::msg(format!("{tool} kept {found} pictures instead of {count}")));
+        }
+        std::fs::rename(&new, self.tmp.join(out)).map_err(|e| Fail::msg(e.to_string()))?;
+        Ok(count)
+    }
+
     /// The track's packets through one tool: (pictures with data, pictures, whether the tool filled gaps).
-    fn extract_data(&mut self, src: &Path, index: u32, dur: f64, (tool, exe, args): (&str, &Path, &[OsString]), out: &str, dv: bool) -> R<(u64, u64, bool)> {
-        let mut read: Vec<OsString> = ["-v", "error", "-nostdin", "-progress", "pipe:2", "-nostats", "-i"].map(Into::into).into();
+    /// `list`: their times go to the file `LIST`, from the same reading.
+    #[allow(clippy::too_many_arguments)]
+    fn extract_data(&mut self, src: &Path, index: u32, dur: f64, (tool, exe, args): (&str, &Path, &[OsString]), out: &str, dv: bool, list: bool) -> R<(u64, u64, bool)> {
+        let mut read: Vec<OsString> = ["-v", "error", "-nostdin", "-progress", "pipe:2", "-nostats"].map(Into::into).into();
+        if list {
+            read.extend(["-y".into(), "-copyts".into()]);
+        }
+        read.push("-i".into());
         read.push(src.into());
         read.extend(["-map".into(), format!("0:{index}").into()]);
         read.extend(["-c", "copy", "-f", "hevc", "-"].map(Into::into));
+        if list {
+            read.extend(["-map".into(), format!("0:{index}").into()]);
+            read.extend(["-c", "copy", "-f", "framecrc", LIST].map(Into::into));
+        }
         let (r, w) = make_pipe().map_err(|e| Fail::msg(format!("Cannot make a pipe: {e}")))?;
         let mut taker = self.start(tool, exe, args, Flavor::Plain, r, None)?;
         let ff = self.tools.ffmpeg.clone();
