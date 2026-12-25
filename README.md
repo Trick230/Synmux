@@ -26,6 +26,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 - **Named profiles.** Save the encoder, quality, audio, container and filter options under a name and bring them back from a menu.
 - **Convert or Extract.** Encode and mux into one file, or write each kept track to its own file, with chapters XML and attachments.
 - **Trim.** Keep only the part between a start and an end time: exact to the picture when the video is encoded, at key pictures when it is copied.
+- **Frame rate.** Convert to a fixed rate at the same length, or change the speed with sound, subtitles and chapters following it. Off by default.
 - **Safe output.** Never overwrites: a taken name becomes `name (2).mkv`. Work happens in a temporary folder that is always removed.
 - **Checked results.** The output is verified after muxing (tracks present, frame count), so a damaged source is not reported as done.
 - **Hardware encoding.** H.264, HEVC and AV1 on NVIDIA, AMD and Intel graphics. They are listed only when your PC has them; the AMD and Intel ones are not tested on real hardware yet.

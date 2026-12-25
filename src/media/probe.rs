@@ -22,6 +22,7 @@ pub struct FfStream {
     pub forced: bool,
     pub attached_pic: bool,
     pub channels: u32,
+    pub hz: u32,
     pub bits16: bool,
     pub video: Option<VideoInfo>,
     pub tbr: Option<(u32, u32)>,
@@ -421,6 +422,7 @@ fn parse_stream_line(rest: &str) -> Option<FfStream> {
             s.kind = Some(Kind::Audio);
             if let Some(h) = fields.iter().position(|f| f.ends_with(" Hz")) {
                 s.channels = fields.get(h + 1).map(|l| channels_of(l)).unwrap_or(0);
+                s.hz = fields[h].strip_suffix(" Hz").and_then(|x| x.trim().parse().ok()).unwrap_or(0);
                 // "s16", "s16p", "u8", "s16 (default)"; 24 bits are "s32 (24 bit)"
                 let depth = fields.get(h + 2).and_then(|f| f.split_whitespace().next()).unwrap_or("");
                 s.bits16 = matches!(depth.trim_end_matches('p'), "s16" | "u8");
@@ -695,6 +697,7 @@ fn build_track(s: &FfStream, id: Option<u32>, mk: &Option<MkInfo>, file: Option<
         lang: clean_lang(&lang_raw),
         title: s.title.clone(),
         channels: if s.kind == Some(Kind::Audio) { s.channels } else { 0 },
+        hz: s.hz,
         bits16: s.bits16,
         default: s.default,
         forced: s.forced,

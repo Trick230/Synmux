@@ -5,7 +5,8 @@ use std::path::Path;
 use crate::convert::burned;
 use crate::convert::chunk;
 use crate::convert::trim::{Cut, Range};
-use crate::media::model::{AudioCodec, Color, Content, Kind, Mastering, RateMode, Rotate, Track, VideoCodec, VideoInfo, VideoOptions, Volume};
+use crate::filters::filter;
+use crate::media::model::{AudioCodec, Color, Content, Deint, Kind, Mastering, Mode, Options, Rate, RateMode, Rotate, Track, VideoCodec, VideoInfo, VideoOptions, Volume};
 use crate::convert::quality;
 
 fn os(s: &str) -> OsString {
@@ -1321,6 +1322,100 @@ pub fn mux_args(out: &str, inputs: &[MuxInput], order: &[(usize, u32)], timestam
     a
 }
 
+/// How many times as long everything lasts with Change speed, as a fraction; None: nothing changes.
+/// `fps`: the first kept video track's rate.
+pub fn stretch(o: &Options, fps: (u32, u32)) -> Option<(u32, u32)> {
+    if o.mode != Mode::Convert || o.rate != Rate::Speed {
+        return None;
+    }
+    let ivtc = o.video != VideoCodec::Copy && o.filters.deint == Deint::Ivtc && filter::telecined(fps);
+    let (n, d) = if ivtc { (4, 5) } else { (1, 1) };
+    let r = filter::reduced(fps.0 as u64 * n * o.rate_to.1 as u64, fps.1 as u64 * d * o.rate_to.0 as u64);
+    (r.0 != r.1).then_some(r)
+}
+
+/// The rate of a track of `fps` once it lasts `r` times as long.
+pub fn retimed(fps: (u32, u32), r: (u32, u32)) -> (u32, u32) {
+    filter::reduced(fps.0 as u64 * r.1 as u64, fps.1 as u64 * r.0 as u64)
+}
+
+/// The end of an encoded track's chain with Change speed; `hz`: the track's sample rate.
+pub fn speed_filter(r: (u32, u32), hz: u32, keeps_pitch: bool) -> String {
+    let (n, d) = (r.0 as f64, r.1 as f64);
+    let hz = if hz == 0 { 48000 } else { hz };
+    if keeps_pitch {
+        // one atempo takes no less than 0.5
+        let tempo = d / n;
+        let mut k = 1;
+        while !(0.5..=2.0).contains(&tempo.powf(1.0 / k as f64)) {
+            k += 1;
+        }
+        // atempo starts half its window (a power of two, at least 1/24 s) early: silence of that length first
+        let half = (hz / 24).next_power_of_two() / 2;
+        return vec![format!("adelay={half}S:all=1,atempo={}", tempo.powf(1.0 / k as f64)); k].join(",");
+    }
+    // a rate that holds r exactly; a rounded asetrate drifts by tens of milliseconds over hours
+    let k = (hz as u64).div_ceil(r.0.min(r.1) as u64);
+    let (from, to) = if r.0.max(r.1) as u64 * k <= 384000 {
+        (r.0 as u64 * k, r.1 as u64 * k)
+    } else {
+        (hz as u64, (hz as f64 * d / n).round() as u64)
+    };
+    format!("aresample={from},asetrate={to},aresample={hz}")
+}
+
+/// What Change speed has mkvmerge do to one track of the muxed file.
+#[derive(Clone, Copy)]
+pub enum Retime {
+    /// An encoded video track: its new rate.
+    Rate((u32, u32)),
+    /// Copied packets and subtitles: new times.
+    Times,
+    /// Encoded sound, stretched already.
+    Kept,
+}
+
+/// The mkvmerge options of the pass that changes the speed of `src`, whose track ids are `tracks`' positions.
+pub fn speed_args(out: &str, src: &str, tracks: &[Retime], chapters: bool, r: (u32, u32), timestamp_scale: Option<u32>) -> Vec<String> {
+    let mut a: Vec<String> = ["--gui-mode", "--ui-language", "en", "-o", out].iter().map(|s| s.to_string()).collect();
+    if let Some(s) = timestamp_scale {
+        a.push("--timestamp-scale".into());
+        a.push(s.to_string());
+    }
+    let times = format!("0,{}/{}", r.0, r.1);
+    for (id, t) in tracks.iter().enumerate() {
+        let (option, value) = match t {
+            Retime::Rate(f) => ("--default-duration", format!("{}/{}p", f.0, f.1)),
+            Retime::Times => ("--sync", times.clone()),
+            Retime::Kept => continue,
+        };
+        a.push(option.into());
+        a.push(format!("{id}:{value}"));
+    }
+    // without chapters mkvmerge warns about the option
+    if chapters {
+        a.push("--chapter-sync".into());
+        a.push(times);
+    }
+    a.push(src.into());
+    a
+}
+
+/// Has a decode's pictures made `fps` by ffmpeg's filter as well: -r alone writes a picture or two past the end.
+pub fn end_exactly(args: &mut Vec<OsString>, fps: (u32, u32)) {
+    let rate = format!("fps={}/{}", fps.0, fps.1);
+    match args.iter().position(|a| a == "-vf") {
+        Some(i) => {
+            args[i + 1].push(",");
+            args[i + 1].push(rate);
+        }
+        None => {
+            let i = args.iter().position(|a| a == "-pix_fmt").unwrap_or(0);
+            args.splice(i..i, [os("-vf"), os(&rate)]);
+        }
+    }
+}
+
 /// Codecs a track may keep when the container is MP4 (copied, not re-encoded).
 pub fn mp4_can_carry(kind: Kind, codec: &str) -> bool {
     match kind {
@@ -1400,6 +1495,25 @@ pub fn extract_name(stem: &str, t: &Track) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_speed_change_is_built_from_the_first_video_s_rate() {
+        let mut o = Options { rate: Rate::Speed, ..Options::default() };
+        let r = stretch(&o, (25, 1)).unwrap();
+        assert_eq!((r, retimed((25, 1), r)), ((1001, 960), (24000, 1001)));
+        assert_eq!(stretch(&o, (24000, 1001)), None);
+        (o.video, o.filters.deint) = (VideoCodec::X264, Deint::Ivtc);
+        assert_eq!(stretch(&o, (30000, 1001)), None, "film once telecine is inverted");
+        assert_eq!(speed_filter(r, 44100, false), "aresample=46046,asetrate=44160,aresample=44100");
+        assert_eq!(44160 * r.0 as u64, 46046 * r.1 as u64, "exactly 1/r");
+        assert_eq!(speed_filter((10, 1), 44100, false), "aresample=44100,asetrate=4410,aresample=44100", "too high a rate: rounded");
+        assert_eq!(speed_filter((2, 1), 0, true), "adelay=1024S:all=1,atempo=0.5");
+        assert_eq!(speed_filter((5, 2), 0, true).matches("atempo=0.632").count(), 2);
+        let args = speed_args("fast.mkv", "out.mkv", &[Retime::Rate((24000, 1001)), Retime::Kept, Retime::Times], true, r, Some(10000));
+        let want = "--gui-mode --ui-language en -o fast.mkv --timestamp-scale 10000 --default-duration 0:24000/1001p \
+                    --sync 2:0,1001/960 --chapter-sync 0,1001/960 out.mkv";
+        assert_eq!(args.join(" "), want);
+    }
 
     fn decode(path: &Path, index: u32, info: &VideoInfo, ten_bit: bool, fps: (u32, u32)) -> Vec<OsString> {
         Source { path, index, info, ten_bit, fps, range: None, delay: 0.0 }.decode_args()
@@ -2076,6 +2190,7 @@ mod tests {
             lang: "pt-BR".into(),
             title: String::new(),
             channels: 0,
+            hz: 0,
             bits16: false,
             default: false,
             forced: false,

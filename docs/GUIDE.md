@@ -14,6 +14,7 @@ encoder is driven, the notes a job can show, and the test suite.
 - [Parallel chunks](#parallel-chunks)
 - [Audio](#audio)
 - [Burned-in subtitles](#burned-in-subtitles)
+- [Frame rate](#frame-rate)
 - [MKV and MP4](#mkv-and-mp4)
 - [Notes and errors](#notes-and-errors)
 - [Keyboard](#keyboard)
@@ -348,6 +349,33 @@ Limits:
 - Attached fonts are found only as `.ttf`, `.otf` or `.ttc` files.
 - The Preview does not show a line that began more than 60 s earlier; the encode does.
 
+## Frame rate
+
+In Convert mode, the **Output** tab has a **Frame rate** row: **Keep** (the default), **Convert**
+or **Change speed**. With either of the last two, **New rate** picks 23.976, 24, 25, 29.97, 30, 50,
+59.94 or 60 fps. The rates are exact fractions, so 23.976 is 24000/1001.
+
+**Convert** keeps the same length and sound: pictures are repeated or dropped, never blended. It
+needs an encoder: with Video on Copy nothing changes, and a note says so. It runs before the filters,
+after BWDIF. The video is encoded in one piece, and HDR10+ and Dolby Vision data are not kept. With
+Inverse telecine in use the rate is not converted, since that sets it.
+
+**Change speed** plays the same pictures at new times, so the result gets longer or shorter; the list
+shows the new length. Subtitles and chapters move with it. Video on Copy works too, in MKV and MP4,
+and is not encoded again. The rate is taken from the first kept video track; other
+video tracks change by the same ratio. The job stops with an error when that rate is unknown. With
+Inverse telecine the starting rate is the one after it.
+
+With Change speed, the sound has its own choice: **Follows the speed** (the default; the pitch
+changes with it, as in PAL speed-up) or **Keeps its pitch**. The sound is always encoded, even if it
+is already in the chosen codec, unless Audio is Copy. Then only its packets get new times, and it may
+click or drift; a note says so.
+
+Trim times are those of the source, before the speed change. The preview shows the source's rate.
+
+Limit: with Change speed, H.264 and HEVC, copied or encoded, may still state the old rate inside the
+stream; players use the file's times.
+
 ## MKV and MP4
 
 An MP4 is made from a finished MKV, by FFmpeg, without encoding again.
@@ -380,6 +408,11 @@ A finished job can carry a note about what was changed or left out.
 | Source damaged or incomplete | The source could not be read in full; check the result |
 | Frame rate converted: ... | Variable frame rate made constant; frames repeated and dropped |
 | Frame rate unknown, 25 fps assumed | The source does not say its rate |
+| Frame rate not converted: the video is copied | Convert was asked, but the video is copied, so its rate is kept |
+| Frame rate not converted: inverse telecine sets it | Convert was asked, but inverse telecine sets the rate |
+| Speed not changed: no video track is kept | Change speed was asked, but no video track is in the output |
+| Change speed: the video's frame rate is unknown | The job stops with this error; the rate is needed to change the speed |
+| Copied sound was not resampled: it may click or drift at the new speed | Change speed with Audio on Copy; only the packets got new times |
 | Dolby Vision kept (profile ...), HDR10+ kept | The output carries the source's data |
 | HDR10+ kept (the source lacks it on some pictures; hdr10plus_tool filled them in) | Those pictures carry data the tool made up from their neighbours |
 | Dolby Vision dropped: ..., HDR10+ dropped: ... | The video was re-encoded without it, for the reason given |

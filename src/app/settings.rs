@@ -9,8 +9,8 @@ use std::sync::OnceLock;
 
 use synmux::convert::run::move_noreplace;
 use synmux::media::model::{
-    Aa, AudioCodec, Container, Content, Crop, Deband, Deint, Denoise, Field, Filters, Kernel, Mode, Options, RateMode, Rotate, Strength, VideoCodec, Volume,
-    AAC_LEVELS, BITRATES, CROP_MAX, FLAC_BITS, FLAC_LEVELS, HEIGHTS,
+    Aa, AudioCodec, Container, Content, Crop, Deband, Deint, Denoise, Field, Filters, Kernel, Mode, Options, Rate, RateMode, Rotate, Strength, VideoCodec,
+    Volume, AAC_LEVELS, BITRATES, CROP_MAX, FLAC_BITS, FLAC_LEVELS, FRAME_RATES, HEIGHTS,
 };
 
 const CODECS: [(VideoCodec, &str); 13] = [
@@ -283,6 +283,13 @@ pub fn render(o: &Options) -> String {
     put("opus.extra", &o.opus_extra);
     put("qaac.extra", &o.qaac_extra);
     put("container", if o.container == Container::Mp4 { "mp4" } else { "mkv" });
+    put("rate", match o.rate {
+        Rate::Keep => "keep",
+        Rate::Convert => "convert",
+        Rate::Speed => "speed",
+    });
+    put("rate_to", &format!("{}/{}", o.rate_to.0, o.rate_to.1));
+    put("rate_pitch", if o.rate_pitch { "1" } else { "0" });
     put("out_dir", &o.out_dir);
     put("content", CONTENTS.iter().find(|(c, _)| *c == o.content).map_or("anime", |(_, k)| *k));
     put("auto_quality", if o.auto_quality { "1" } else { "0" });
@@ -353,6 +360,12 @@ pub fn apply_profile(text: &str, current: &Options) -> Options {
 
 /// Without what a filter that is off leaves behind: it changes nothing.
 fn comparable(mut o: Options) -> Options {
+    if o.rate == Rate::Keep {
+        o.rate_to = FRAME_RATES[0];
+    }
+    if o.rate != Rate::Speed {
+        o.rate_pitch = false;
+    }
     let d = Filters::default();
     let f = &mut o.filters;
     if !f.deblock {
@@ -459,6 +472,18 @@ pub fn parse(text: &str) -> Options {
                 "mp4" => o.container = Container::Mp4,
                 _ => {}
             },
+            "rate" => match v {
+                "keep" => o.rate = Rate::Keep,
+                "convert" => o.rate = Rate::Convert,
+                "speed" => o.rate = Rate::Speed,
+                _ => {}
+            },
+            "rate_to" => {
+                if let Some(r) = FRAME_RATES.into_iter().find(|r| v == format!("{}/{}", r.0, r.1)) {
+                    o.rate_to = r;
+                }
+            }
+            "rate_pitch" => flag(v, &mut o.rate_pitch),
             "out_dir" => o.out_dir = v.to_string(),
             "content" => {
                 if let Some((c, _)) = CONTENTS.iter().find(|(_, k)| *k == v) {
@@ -565,6 +590,7 @@ mod tests {
         o.opus_extra = "--framesize 40".into();
         o.qaac_extra = "--tvbr=91".into();
         o.container = Container::Mp4;
+        (o.rate, o.rate_to, o.rate_pitch) = (Rate::Speed, (25, 1), true);
         o.out_dir = "D:\\Out dir".into();
         o.content = Content::Grain;
         o.auto_quality = true;
@@ -612,6 +638,13 @@ mod tests {
         // opusenc has no ABR
         assert_eq!(parse("opus.rate=abr\naac.rate=x\naac_level=110\nflac_level=12\nflac_bits=20\nflac_16=x\nvolume=+4\naudio_stereo=yes"), Options::default());
         assert_eq!((parse("flac_16=1").flac_bits, parse("flac_16=0").flac_bits), (16, 0));
+    }
+
+    #[test]
+    fn unknown_frame_rate_values_are_refused() {
+        for text in ["rate=double", "rate_to=12/1", "rate_to=25", "rate_to=25/1/1", "rate_to=a/b", "rate_to="] {
+            assert_eq!(parse(text), Options::default(), "{text}");
+        }
     }
 
     #[test]

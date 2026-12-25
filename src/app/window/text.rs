@@ -1,5 +1,5 @@
 // The texts the list and the track boxes show, made from the model: no GUI code in here.
-use synmux::convert::trim;
+use synmux::convert::{encode, trim};
 use synmux::media::model::{Aa, AudioCodec, Container, Crop, Deband, Deint, Denoise, Filters, Job, Kind, Media, Mode, Options, Rotate, State, Track, VideoCodec, Volume};
 
 /// What stands between the parts of one line: a wide space, no sign.
@@ -64,6 +64,13 @@ pub fn trimmed(job: &Job, mode: Mode) -> Option<f64> {
     trim::check(asked, job.media.duration).ok().map(|(start, end, _)| end - start)
 }
 
+/// How many times as long Change speed makes a job's result.
+pub fn stretch(job: &Job, o: &Options) -> f64 {
+    let video = job.media.tracks.iter().find(|t| t.keep && t.kind == Kind::Video);
+    let fps = video.and_then(|t| t.video.as_ref()).and_then(|v| v.fps);
+    fps.and_then(|f| encode::stretch(o, f)).map_or(1.0, |(n, d)| n as f64 / d as f64)
+}
+
 /// Why a job's trim cannot run; None: it can, or none applies.
 pub fn bad_trim(job: &Job, mode: Mode) -> Option<&'static str> {
     trim::check(job.trim.filter(|_| mode == Mode::Convert)?, job.media.duration).err()
@@ -119,7 +126,7 @@ fn layout(channels: u32) -> String {
 }
 
 /// 24000/1001 as 23.976, 25 as 25.
-fn rate(fps: (u32, u32)) -> String {
+pub fn rate(fps: (u32, u32)) -> String {
     if fps.1 == 0 {
         return String::new();
     }
@@ -154,8 +161,8 @@ pub fn track_label(t: &Track) -> Vec<String> {
 }
 
 /// `HEVC 1920x1080 23.976 HDR10`, `2 audio`, `3 subtitles`, `24:01`, with a gap between them.
-/// `trimmed`: the kept length, shown instead of the file's.
-pub fn summary(m: &Media, trimmed: Option<f64>) -> String {
+/// `trimmed`: the kept length, shown instead of the file's. `stretch`: how many times as long the result lasts.
+pub fn summary(m: &Media, trimmed: Option<f64>, stretch: f64) -> String {
     let own = || m.tracks.iter().filter(|t| t.file.is_none());
     let mut parts: Vec<String> = vec![];
     if let Some(t) = own().find(|t| t.kind == Kind::Video) {
@@ -193,8 +200,8 @@ pub fn summary(m: &Media, trimmed: Option<f64>) -> String {
         parts.push(format!("{subs} subtitle{}", if subs == 1 { "" } else { "s" }));
     }
     match trimmed {
-        Some(length) => parts.push(format!("{} trimmed", clock(length as u64))),
-        None if m.duration > 0. => parts.push(clock(m.duration as u64)),
+        Some(length) => parts.push(format!("{} trimmed", clock((length * stretch) as u64))),
+        None if m.duration > 0. => parts.push(clock((m.duration * stretch) as u64)),
         None => {}
     }
     parts.join(GAP)
@@ -382,6 +389,7 @@ mod tests {
             lang: lang.into(),
             title: String::new(),
             channels: 0,
+            hz: 0,
             bits16: false,
             default: false,
             forced: false,
@@ -444,10 +452,10 @@ mod tests {
             ext,
         ];
         let mut m = Media { path: PathBuf::from("a.mkv"), matroska: true, duration: 1441.2, start: 0., tracks, attachments: 0, chapters: 0 };
-        assert_eq!(summary(&m, Some(70.07)), "HEVC 1920x1080 23.976 HDR10\u{2003}2 audio\u{2003}1 subtitle\u{2003}1:10 trimmed");
-        assert_eq!(summary(&m, None), "HEVC 1920x1080 23.976 HDR10\u{2003}2 audio\u{2003}1 subtitle\u{2003}24:01");
+        assert_eq!(summary(&m, Some(70.07), 1.0), "HEVC 1920x1080 23.976 HDR10\u{2003}2 audio\u{2003}1 subtitle\u{2003}1:10 trimmed");
+        assert_eq!(summary(&m, None, 1.0), "HEVC 1920x1080 23.976 HDR10\u{2003}2 audio\u{2003}1 subtitle\u{2003}24:01");
         m.tracks[0].video.as_mut().unwrap().interlaced = true;
-        assert!(summary(&m, None).starts_with("HEVC 1920x1080 Interlaced 23.976 HDR10\u{2003}"));
+        assert!(summary(&m, None, 1.0).starts_with("HEVC 1920x1080 Interlaced 23.976 HDR10\u{2003}"));
     }
 
     #[test]
