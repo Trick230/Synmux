@@ -7,7 +7,7 @@ pub(super) mod winjob {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        QueryInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
     /// The handle is not inheritable (no security attributes): a child never holds the job open.
@@ -22,10 +22,23 @@ pub(super) mod winjob {
                     return Err(std::io::Error::last_os_error());
                 }
                 let job = Job(OwnedHandle::from_raw_handle(h as _));
+                job.limit(0)?;
+                Ok(job)
+            }
+        }
+
+        /// Kill on close, and at most `memory` bytes committed by all its processes; 0: no limit.
+        pub fn limit(&self, memory: usize) -> Result<(), std::io::Error> {
+            // SAFETY: the job's own handle; the struct is zeroed, as the API wants.
+            unsafe {
                 let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
                 info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if memory > 0 {
+                    info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+                    info.JobMemoryLimit = memory;
+                }
                 let ok = SetInformationJobObject(
-                    h,
+                    self.0.as_raw_handle() as _,
                     JobObjectExtendedLimitInformation,
                     &info as *const _ as *const _,
                     std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
@@ -33,7 +46,23 @@ pub(super) mod winjob {
                 if ok == 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                Ok(job)
+                Ok(())
+            }
+        }
+
+        /// The most memory its processes had committed at once.
+        pub fn peak_memory(&self) -> usize {
+            // SAFETY: the job's own handle, and a zeroed struct of the size given.
+            unsafe {
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                let ok = QueryInformationJobObject(
+                    self.0.as_raw_handle() as _,
+                    JobObjectExtendedLimitInformation,
+                    &mut info as *mut _ as *mut _,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    std::ptr::null_mut(),
+                );
+                if ok == 0 { 0 } else { info.PeakJobMemoryUsed }
             }
         }
 
@@ -619,16 +648,26 @@ pub(super) fn run_task(ctl: &Control, cmd: Command, answer: &Path, limit: Durati
 }
 
 /// `run_task` that calls `tick` while it waits.
-pub(super) fn run_task_with(ctl: &Control, mut cmd: Command, answer: &Path, limit: Duration, tick: &mut dyn FnMut()) -> R<(Option<i32>, String, Option<String>)> {
+pub(super) fn run_task_with(ctl: &Control, cmd: Command, answer: &Path, limit: Duration, tick: &mut dyn FnMut()) -> R<(Option<i32>, String, Option<String>)> {
+    run_task_limited(ctl, cmd, answer, limit, 0, tick).map(|(code, out, said, _)| (code, out, said))
+}
+
+/// `run_task_with` whose processes get at most `memory` bytes (0: no limit, and Windows only); also whether they
+/// came close to it.
+pub(super) fn run_task_limited(ctl: &Control, mut cmd: Command, answer: &Path, limit: Duration, memory: usize, tick: &mut dyn FnMut()) -> R<(Option<i32>, String, Option<String>, bool)> {
     let out = std::fs::File::create(answer).map_err(|e| Fail::msg(format!("Filters: {e}")))?;
     cmd.stdin(Stdio::null()).stdout(out).stderr(Stdio::piped());
     let mut child = ctl.spawn(cmd, "Filters")?;
     // a kill scope of its own, inside the job's
     #[cfg(windows)]
-    let scope = match winjob::Job::new().and_then(|j| j.assign(&child).map(|()| j)) {
+    let scope = match winjob::Job::new().and_then(|j| j.limit(memory).and_then(|()| j.assign(&child)).map(|()| j)) {
         Ok(j) => j,
         Err(e) => {
             ctl.kill_wait(&mut child);
+            // cancelled as it started: it was gone before it could be supervised
+            if ctl.cancelled() {
+                return Err(Fail::Cancelled);
+            }
             return Err(Fail::msg(format!("Cannot supervise Filters: {e}")));
         }
     };
@@ -648,6 +687,10 @@ pub(super) fn run_task_with(ctl: &Control, mut cmd: Command, answer: &Path, limi
         }
     };
     #[cfg(windows)]
+    let full = memory > 0 && scope.peak_memory() >= memory / 10 * 9;
+    #[cfg(not(windows))]
+    let full = false;
+    #[cfg(windows)]
     drop(scope);
     if status.is_err() {
         ctl.kill_wait(&mut child);
@@ -658,7 +701,7 @@ pub(super) fn run_task_with(ctl: &Control, mut cmd: Command, answer: &Path, limi
         return Err(Fail::Cancelled);
     }
     let said = lock(&tail).back().map(|l| l.chars().take(240).collect());
-    Ok((status.code(), std::fs::read_to_string(answer).unwrap_or_default(), said))
+    Ok((status.code(), std::fs::read_to_string(answer).unwrap_or_default(), said, full))
 }
 
 /// Runs what reads a script to its end, in a kill scope of its own, keeping what it wrote.

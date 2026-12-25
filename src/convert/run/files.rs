@@ -145,7 +145,8 @@ pub fn model_stamp(path: &Path) -> Result<String, String> {
 }
 
 /// Tries the model in filter.py, which must be in `tmp`; the answer is kept until the file or the engine changes.
-pub(super) fn check_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path) -> R<filter::Model> {
+/// `converted`: the folder of the converted PyTorch models, whose picture the card must draw as PyTorch did.
+pub(super) fn check_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path, converted: &Path) -> R<filter::Model> {
     if !e.ort {
         return Err(Fail::msg(NO_ORT));
     }
@@ -156,6 +157,10 @@ pub(super) fn check_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path) ->
     }
     let mut cmd = engine::engine_command(&e.dir, &e.python);
     cmd.arg(tmp.join(SCRIPT)).arg(format!("check={}", path.display()));
+    let want = path.with_extension("check");
+    if path.parent() == Some(converted) && want.is_file() {
+        cmd.arg(format!("want={}", want.display()));
+    }
     let (code, out, said) = run_task(ctl, cmd, &tmp.join("check.txt"), PROBE_LIMIT).map_err(|e| match e {
         // run_task speaks of a script
         Fail::Msg(m) if m.contains("took longer than") => Fail::msg(format!("The model took longer than {} s to load", PROBE_LIMIT.as_secs())),
@@ -285,16 +290,24 @@ impl<'a> Runner<'a> {
     /// What the filters make of a track. With a script, filter.py is asked first, without any picture.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn plan(&mut self, e: &Engine, v: &VideoInfo, fps: (u32, u32), f: &Filters, crop: Option<[u32; 4]>, ten_bit: bool, kept: Option<&Kept>) -> R<filter::Plan> {
+        // the rest sees the .onnx made of a PyTorch file
+        let f = if f.script.is_none() {
+            let (tools, ctl) = (self.tools.clone(), self.ctl);
+            torch(&tools, e, ctl, f, &mut |stage| self.begin_hold(stage))?
+        } else {
+            std::borrow::Cow::Borrowed(f)
+        };
         let Some(path) = &f.script else {
             let run = f.models();
+            let kept_models = models_dir(&self.tools);
             let mut models = Vec::new();
             if !run.is_empty() {
                 self.check()?;
                 self.begin_hold("Analysing");
                 for &(row, path) in &run {
-                    models.push(named(row, check_model(e, &self.tmp, self.ctl, path))?);
+                    models.push(named(row, check_model(e, &self.tmp, self.ctl, path, &kept_models))?);
                 }
-                let sizes = fit_sizes(v, fps, f, crop, e.gpu, &models)?;
+                let sizes = fit_sizes(v, fps, &f, crop, e.gpu, &models)?;
                 if too_big(&sizes, &models) {
                     return Err(Fail::msg("The picture after the AI model would be over 16384 pixels a side. Put Resize before the model or choose one that enlarges less."));
                 }
@@ -321,12 +334,12 @@ impl<'a> Runner<'a> {
             if !models.is_empty() && matches!(v.color.transfer, Some(16) | Some(18)) {
                 self.notes.push("HDR source: most AI models are made for SDR video".into());
             }
-            return Ok(filter::plan(v, fps, f, crop, e.gpu, &models, None, &mut self.notes)?);
+            return Ok(filter::plan(v, fps, &f, crop, e.gpu, &models, None, &mut self.notes)?);
         };
-        let mut args = filter::plan(v, fps, f, crop, e.gpu, &[], None, &mut Vec::new())?.args;
+        let mut args = filter::plan(v, fps, &f, crop, e.gpu, &[], None, &mut Vec::new())?.args;
         args.push(format!("probe={}x{}@{}:{}:{}", v.width & !1, v.height & !1, fps.0, fps.1, if ten_bit { 10 } else { 8 }));
         let answer = self.probe(e, f.script_text.clone().unwrap_or_default(), path, args)?;
-        let mut plan = filter::plan(v, fps, f, crop, e.gpu, &[], Some(&answer), &mut self.notes)?;
+        let mut plan = filter::plan(v, fps, &f, crop, e.gpu, &[], Some(&answer), &mut self.notes)?;
         plan.args.push(format!("script={}", self.tmp.join(OWN_SCRIPT).display()));
         plan.args.push(format!("script_name={}", path.display()));
         Ok(plan)

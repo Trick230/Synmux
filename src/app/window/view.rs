@@ -1372,6 +1372,8 @@ impl MainWindow {
                 (run::NO_ORT.to_string(), true)
             } else if path.as_ref().is_some_and(|p| self.filters.model_gone.contains(p)) {
                 (format!("The model is gone: {name}"), true)
+            } else if path.as_ref().is_some_and(|p| self.filters.model_no_pytorch.contains(p)) {
+                (format!("Install PyTorch models in Settings to use {name}"), true)
             } else {
                 (name, false)
             };

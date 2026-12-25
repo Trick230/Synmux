@@ -591,7 +591,7 @@ impl MainWindow {
                 Dialog::SaveScript => dialog.add_filter("VapourSynth script", &["vpy"]).save_file().await.map(|f| vec![f]),
                 Dialog::Model(_) => dialog
                     .set_title("Choose an AI model. Only use models you trust.")
-                    .add_filter("ONNX model", &["onnx"])
+                    .add_filter("AI model", &["onnx", "pth", "pt", "safetensors"])
                     .pick_file()
                     .await
                     .map(|f| vec![f]),
@@ -963,7 +963,8 @@ impl MainWindow {
             for (_, path) in options.filters.models() {
                 self.check_model_file(cx);
                 let ort = self.filters.installed.as_ref().is_some_and(|e| e.ort);
-                if let Err(e) = run::model_stamp(path).and_then(|_| ort.then_some(()).ok_or_else(|| run::NO_ORT.into())) {
+                let usable = run::model_stamp(path).and_then(|_| ort.then_some(()).ok_or_else(|| run::NO_ORT.into()));
+                if let Err(e) = usable.and_then(|()| run::pytorch_ready(&self.tools, path)) {
                     self.message = e.into();
                     return;
                 }

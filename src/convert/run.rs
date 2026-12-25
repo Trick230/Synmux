@@ -34,6 +34,7 @@ mod left;
 mod prepared;
 mod preview;
 mod process;
+mod pth;
 mod search;
 mod tone;
 
@@ -41,8 +42,10 @@ pub(crate) use cards::encoder_trial;
 pub(crate) use dynamic::{count_rpus, count_scenes};
 pub use cards::{encoder_works, hardware_encoders, nvenc_encoders};
 pub use files::{model_stamp, move_noreplace, place, read_script};
+pub use pth::pytorch_ready;
+use pth::{converted as torch, models_dir};
 use files::{check_model, make_tmp, remove_tmp, script_gone, OWN_SCRIPT, PROBE_LIMIT, SCRIPT};
-use process::{capture_within, lock, make_pipe, reader, run_task, run_task_with, winjob, Flavor, Proc, Prog, BAD_CPU, NO_AMF, NO_QSV, R, UPDATE_CPU};
+use process::{capture_within, lock, make_pipe, reader, run_task, run_task_limited, run_task_with, winjob, Flavor, Proc, Prog, BAD_CPU, NO_AMF, NO_QSV, R, UPDATE_CPU};
 pub use kept::Kept;
 #[doc(hidden)]
 pub use prepared::forget_refused;
@@ -80,12 +83,13 @@ pub fn write_script(tools: &Tools, filters: &Filters, path: &Path) -> Result<(),
     let res = (|| {
         let engine = Engine::find(&tools).ok_or_else(|| Fail::msg(NO_ENGINE))?;
         std::fs::write(tmp.join(SCRIPT), include_str!("../filters/filter.py")).map_err(|e| Fail::msg(format!("Cannot write the filter script: {e}")))?;
+        let filters = torch(&tools, &engine, &Control::new(), filters, &mut |_| {})?;
         let mut models = Vec::new();
         for (_, path) in filters.models() {
-            models.push(check_model(&engine, &tmp, &Control::new(), path)?);
+            models.push(check_model(&engine, &tmp, &Control::new(), path, &models_dir(&tools))?);
         }
         let mut cmd = engine::engine_command(&engine.dir, &engine.python);
-        cmd.arg(tmp.join(SCRIPT)).args(filter::row_args(filters, &models)).arg(format!("write={}", a(path).display()));
+        cmd.arg(tmp.join(SCRIPT)).args(filter::row_args(&filters, &models)).arg(format!("write={}", a(path).display()));
         match run_task(&Control::new(), cmd, &tmp.join("answer.txt"), PROBE_LIMIT)? {
             (Some(0), ..) => Ok(()),
             (code, _, said) => Err(Fail::Msg(said.unwrap_or_else(|| format!("Filters: exit code {}", code.unwrap_or(-1))))),

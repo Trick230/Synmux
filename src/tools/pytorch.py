@@ -1,9 +1,12 @@
-# PyTorch models in the filter engine's Python. "test": in an install's folder, saves a tiny Compact model, reads it
-# back and converts it to ONNX. Ends with one result line.
+# PyTorch models in the filter engine's Python, run in an install's folder. "test": saves a tiny Compact model, reads it
+# back and converts it to ONNX. "convert source target check": the model in `source` as ONNX, and a picture with
+# PyTorch's answer. Ends with one result line; a failed conversion's is "fail <code word> <why>".
+import itertools
 import os
 import struct
 import sys
 import warnings
+import zipfile
 
 sys.path.insert(0, os.getcwd())  # the install; the engine's ._pth leaves it off
 for name in ("onnxscript", "onnx_ir", "setuptools"):
@@ -11,6 +14,13 @@ for name in ("onnxscript", "onnx_ir", "setuptools"):
 warnings.filterwarnings("ignore")
 
 step = "start"
+
+
+MAX_MODEL = 1 << 30  # filter.py takes no larger ONNX file
+
+
+class Refused(Exception):
+    """A code word for the app."""
 
 
 def legacy(path):
@@ -72,17 +82,57 @@ def read(path):
         return torch.load(path, map_location="cpu", weights_only=True)
     if head.startswith(b"\x80"):
         return legacy(path)
-    raise ValueError("not a model file")
+    raise Refused("unknown")
+
+
+def torchscript(path):
+    with open(path, "rb") as f:
+        if f.read(4) != b"PK\x03\x04":
+            return False
+    with zipfile.ZipFile(path) as z:
+        return any(n.endswith("/constants.pkl") for n in z.namelist())
+
+
+def load(source):
+    """spandrel's model for the weights in `source`, a picture model Synmux can feed."""
+    from spandrel import ImageModelDescriptor, ModelLoader
+
+    try:
+        if torchscript(source):
+            raise Refused("torchscript")
+        weights = read(source)
+    except (Refused, MemoryError):
+        raise
+    except Exception as e:  # code in it, damaged, cut short
+        raise Refused("memory" if out_of_memory(e) else "code", str(e))
+    try:
+        model = ModelLoader(device="cpu").load_from_state_dict(weights)
+        if not isinstance(model, ImageModelDescriptor) or model.input_channels != 3 or model.output_channels != 3 or model.scale < 1:
+            raise ValueError("not a picture model")
+    except MemoryError:
+        raise
+    except Exception as e:
+        raise Refused("memory" if out_of_memory(e) else "unknown", str(e))
+    needs = model.size_requirements
+    if needs.square or needs.minimum > 64 or 64 % needs.multiple_of:
+        raise Refused("sizes")
+    return model
+
+
+def out_of_memory(e):
+    text = str(e).lower()
+    return isinstance(e, MemoryError) or any(s in text for s in ("not enough memory", "bad allocation", "bad_alloc"))
 
 
 def convert(source, target):
-    """The model in `source` as ONNX in `target`, for any batch and picture size."""
+    """The model in `source` as ONNX in `target`, for any batch and picture size; the module and its factor."""
     import torch
-    from spandrel import ImageModelDescriptor, ModelLoader
 
-    model = ModelLoader(device="cpu").load_from_state_dict(read(source))
-    if not isinstance(model, ImageModelDescriptor) or model.input_channels != 3 or model.output_channels != 3 or model.scale < 1:
-        raise ValueError("not a picture model")
+    model = load(source)
+    weights = itertools.chain(model.model.parameters(), model.model.buffers())
+    if sum(t.numel() * 4 for t in weights) > MAX_MODEL:  # as float32: a tiny file may hold views of a huge model
+        raise Refused("large")
+    call = model._call_fn  # what spandrel does around the module's forward
 
     class One(torch.nn.Module):  # one argument, whatever the model's forward takes
         def __init__(self, m):
@@ -90,12 +140,32 @@ def convert(source, target):
             self.m = m
 
         def forward(self, x):
-            return self.m(x)
+            return call(self.m, x)
 
+    one = One(model.model).eval()
     with torch.inference_mode(False), torch.no_grad():
-        torch.onnx.export(One(model.model).eval(), (torch.rand(1, 3, 64, 128),), target, input_names=["input"],
+        torch.onnx.export(one, (torch.rand(1, 3, 64, 128),), target, input_names=["input"],
                           output_names=["output"], opset_version=17, dynamo=False,
                           dynamic_axes={"input": {0: "b", 2: "h", 3: "w"}, "output": {0: "b", 2: "H", 3: "W"}})
+    if os.path.getsize(target) > MAX_MODEL:
+        raise Refused("large")
+    return one, model.scale
+
+
+def make(source, target, check):
+    """`target` and, in `check`, a 128x192 picture and the model's answer, both float32 as filter.py reads them."""
+    import torch
+
+    model, factor = convert(source, target)
+    torch.manual_seed(1)
+    picture = torch.rand(1, 3, 128, 192)
+    with torch.inference_mode(False), torch.no_grad():
+        answer = model(picture)
+    if answer.shape != (1, 3, 128 * factor, 192 * factor):
+        raise ValueError(f"the model gives {tuple(answer.shape)}")
+    with open(check, "wb") as f:
+        for t in (picture, answer):
+            f.write(t[0].float().contiguous().numpy().astype("<f4").tobytes())
 
 
 def test():
@@ -134,11 +204,21 @@ def test():
 
 if __name__ == "__main__":
     try:
-        if sys.argv[1] != "test":
+        if sys.argv[1] == "convert":
+            step = "convert"
+            make(*sys.argv[2:5])
+        elif sys.argv[1] == "test":
+            test()
+        else:
             raise ValueError("unknown command")
-        test()
         line = "ok"
     except Exception as e:
-        line = f"fail {step}: {type(e).__name__}: {' '.join(str(e).split())}"
+        why = f"{type(e).__name__}: {' '.join(str(e).split())}"
+        if step == "convert":
+            word = e.args[0] if isinstance(e, Refused) else "memory" if out_of_memory(e) else "failed"
+            why = "".join(c if c.isprintable() else " " for c in why)[:500]  # it may quote the file
+            line = f"fail {word} {why}"
+        else:
+            line = f"fail {step}: {why}"
     print("\nSYNMUX-RESULT " + line, flush=True)
     os._exit(0)  # nothing is left to save
