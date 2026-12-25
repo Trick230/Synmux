@@ -143,7 +143,7 @@ impl<'a> Runner<'a> {
         let found = match made {
             Ok(()) => {
                 let files: Vec<PathBuf> = (0..starts.len()).map(|i| self.tmp.join(name(i))).collect();
-                let sample = |i: usize| Source { path: &files[i], index: 0, info: &plan.info, ten_bit: s.ten_bit, fps: plan.fps, range: None };
+                let sample = |i: usize| Source { path: &files[i], index: 0, info: &plan.info, ten_bit: s.ten_bit, fps: plan.fps, range: None, delay: 0.0 };
                 let decs = (0..files.len()).map(|i| sample(i).sample_args(None, frames)).collect();
                 let r = self.search_quality(&sample(0), decs, vo, exe);
                 self.measured(r)
@@ -189,7 +189,7 @@ impl<'a> Runner<'a> {
                     ..s.info.clone()
                 };
                 let files: Vec<PathBuf> = (0..starts.len()).map(|i| self.tmp.join(name(i))).collect();
-                let sample = |i: usize| Source { path: &files[i], index: 0, info: &info, ten_bit: s.ten_bit, fps: s.fps, range: None };
+                let sample = |i: usize| Source { path: &files[i], index: 0, info: &info, ten_bit: s.ten_bit, fps: s.fps, range: None, delay: 0.0 };
                 let decs = (0..files.len()).map(|i| sample(i).sample_args(None, frames)).collect();
                 let r = self.search_quality(&sample(0), decs, vo, exe);
                 self.measured(r)
