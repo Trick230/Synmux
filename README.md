@@ -29,8 +29,8 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 - **Safe output.** Never overwrites: a taken name becomes `name (2).mkv`. Work happens in a temporary folder that is always removed.
 - **Checked results.** The output is verified after muxing (tracks present, frame count), so a damaged source is not reported as done.
 - **Hardware encoding.** H.264, HEVC and AV1 on NVIDIA, AMD and Intel graphics. They are listed only when your PC has them; the AMD and Intel ones are not tested on real hardware yet.
-- **HDR kept.** HDR10 mastering and light-level metadata go to x265, SVT-AV1 and the HEVC and AV1 hardware encoders. HDR10+ and Dolby Vision of an HEVC source are kept in 10-bit HEVC or AV1, or dropped with a note saying why. Dolby Vision profile 5 is refused, since re-encoding it gives wrong colours.
-- **Video filters.** Deinterlace, deblock, crop, rotate, denoise, dehalo, anti-aliasing, resize, sharpen, deband and grain, through the optional engine and off by default. Or a VapourSynth script of your own in their place.
+- **HDR kept.** HDR10 mastering and light-level metadata go to x265, SVT-AV1 and the HEVC and AV1 hardware encoders. HDR10+ and Dolby Vision of an HEVC source are kept in 10-bit HEVC or AV1, or dropped with a note saying why; with HDR to SDR on they are dropped. Dolby Vision profile 5 is refused, since re-encoding it gives wrong colours.
+- **Video filters.** Deinterlace, deblock, crop, rotate, denoise, dehalo, anti-aliasing, resize, sharpen, deband and grain, through the optional engine and off by default. Or a VapourSynth script of your own in their place. **HDR to SDR** turns HDR video into SDR without the engine, and can be used beside a script.
 - **Burned-in subtitles.** Draw one subtitle track into the picture, from text or picture subtitles, with ASS styles and fonts kept.
 - **Scripts as sources.** Convert `.vpy` and `.avs` scripts like any video, with VapourSynth from the filter engine and optional AviSynth+.
 - **Tools kept current.** Updates FFmpeg, MKVToolNix and the encoders from their sources, each new version tested before use; your own files are never changed.

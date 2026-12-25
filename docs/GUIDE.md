@@ -186,7 +186,8 @@ choose from. With x264 and x265, a `--tune` in the extra arguments replaces most
 and a backslash is plain, so Windows paths work.
 
 HDR10 mastering and light-level data are passed on to x265, SVT-AV1 and the HEVC and AV1 hardware
-encoders.
+encoders. With [HDR to SDR](#hdr-to-sdr) on, the video is SDR, so this data and the HDR10+ and Dolby
+Vision data are not kept; a note says the dynamic data was dropped.
 
 ### HDR10+ and Dolby Vision
 
@@ -239,7 +240,7 @@ lowest of the range when none does.
 | NVENC H.264 | 21 to 28 | 21 to 29 | 21 to 27 |
 | AMD, Intel | 16 to 28 | 16 to 29 | 16 to 27 |
 
-It is skipped, with a note saying why, for HDR, an unknown length, files under 10 seconds, and
+It is skipped, with a note saying why, for HDR (not with [HDR to SDR](#hdr-to-sdr) on, as the samples are SDR then), an unknown length, files under 10 seconds, and
 extra arguments that set the rate (`--crf`, `--qp`, `--bitrate`, `--vbr` and similar).
 
 **x264, x265, SVT-AV1, AMD and Intel** use five samples of 3 seconds spread over the file. There is no
@@ -382,6 +383,8 @@ A finished job can carry a note about what was changed or left out.
 | Dolby Vision kept (profile ...), HDR10+ kept | The output carries the source's data |
 | HDR10+ kept (the source lacks it on some pictures; hdr10plus_tool filled them in) | Those pictures carry data the tool made up from their neighbours |
 | Dolby Vision dropped: ..., HDR10+ dropped: ... | The video was re-encoded without it, for the reason given |
+| HDR to SDR: made by the processor (the graphics card could not be used) | [HDR to SDR](#hdr-to-sdr) ran on the processor, which is slower |
+| HDR to SDR not used: the video is not HDR | HDR to SDR is on, but this video is not PQ or HLG; nothing was changed |
 | Font ... not found, Arial used | A font the burned-in subtitles ask for is not found; Arial is drawn instead |
 | Subtitles copied, not burned in: the video is copied | The track was set to Burn in, but the video is copied, so it is copied too |
 | Track ... not burned in: it has no lines (in the range) | Nothing to draw, or nothing in the trimmed part |
@@ -411,10 +414,10 @@ deinterlace it by itself. Add Deinterlace before you resize interlaced video or 
 
 The filters run in this order: deinterlace, deblock, crop, rotate, denoise, dehalo, anti-aliasing, AI model,
 resize, sharpen, deband, grain. FFmpeg decodes the source, the VapourSynth script (`src/filters/filter.py`) filters the pictures at 16
-bits, and the encoder gets the result.
+bits, and the encoder gets the result. [HDR to SDR](#hdr-to-sdr) runs after them, before the burned-in subtitles are drawn.
 
 The choices that need VapourSynth are offered only when the [filter engine](#filter-engine) is
-installed. Without it, only Rotate, BWDIF deinterlacing and a script of your own are offered. If the settings still
+installed. Without it, only Rotate, BWDIF deinterlacing, HDR to SDR and a script of your own are offered. If the settings still
 ask for an engine choice, **Start** does not run.
 
 | Filter | Choices | Notes |
@@ -432,6 +435,7 @@ ask for an engine choice, **Start** does not run.
 | Sharpen | FineSharp | Makes edges and detail crisper; high values make coloured specks. Strength below |
 | Deband | f3kdb | Strength below |
 | Grain | Gaussian | Strength below |
+| HDR to SDR | No settings | Off by default. See [HDR to SDR](#hdr-to-sdr). Works without the engine |
 
 - **Automatic crop** looks at nine places over the video and crops only the border that all of them
   share. Black pictures are ignored. It is skipped, with a note, when the length is unknown. A result
@@ -464,6 +468,19 @@ the filtered picture, not with the source. A video that uses the engine is encod
 
 Filters help sources with noise, banding or halos, and may take detail from clean ones. They can make
 a conversion much slower: BM3D and SMDegrain are the slowest, and several filters together add up.
+
+### HDR to SDR
+
+**Add filter**, **HDR to SDR** turns PQ (HDR10, HDR10+, Dolby Vision with an HDR10 base) and HLG video into
+BT.709 SDR, with reference white at 203 nits. It has no settings; **Remove** takes it out. It runs after the
+other filters and before the burned-in subtitles are drawn, and it can be used beside a script of your own.
+
+It runs on the graphics card, or on the processor when the card cannot be used, which is slower; a note says
+so. The two give close, not identical, results: the card follows the brightness of the picture, while the
+processor clips what is brighter than 1000 nits.
+
+With it on, HDR10, HDR10+ and Dolby Vision data are not kept. On video that is not HDR nothing changes, and a
+note says so. The video is encoded again, so with **Copy** it has no effect.
 
 ### AI model
 
@@ -586,7 +603,7 @@ clip.set_output()
 In the **Filters** tab, with a video encoder other than Copy, **Preview...** opens a
 second window with one picture of the selected source, before and after the filters. It is disabled
 while a job runs. Without a selected video that is re-encoded, the window says so. Dolby Vision
-profile 5 is refused, as in a conversion. The "after" picture also shows the burned-in subtitles.
+profile 5 is refused, as in a conversion. The "after" picture also shows [HDR to SDR](#hdr-to-sdr) and the burned-in subtitles.
 
 The window follows the options of the main window: after a change, the picture is made again 0.25 s
 after the last change. A move to another position starts at once, and the source's picture shows

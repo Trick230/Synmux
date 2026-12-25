@@ -317,6 +317,7 @@ pub fn render(o: &Options) -> String {
     put("deband_strength", &f.deband_strength.to_string());
     put("grain", if f.grain { "1" } else { "0" });
     put("grain_strength", &f.grain_strength.to_string());
+    put("sdr", if f.sdr { "1" } else { "0" });
     put("model", &f.model.as_ref().map_or_else(String::new, |p| p.to_string_lossy().into_owned()));
     put("script", &f.script.as_ref().map_or_else(String::new, |p| p.to_string_lossy().into_owned()));
     s
@@ -508,6 +509,7 @@ pub fn parse(text: &str) -> Options {
             "deband_strength" => number(v, &mut o.filters.deband_strength),
             "grain" => flag(v, &mut o.filters.grain),
             "grain_strength" => number(v, &mut o.filters.grain_strength),
+            "sdr" => flag(v, &mut o.filters.sdr),
             "model" => o.filters.model = Some(PathBuf::from(v)).filter(|p| p.is_absolute()),
             "script" => o.filters.script = Some(PathBuf::from(v)).filter(|p| p.is_absolute()),
             key => {
@@ -596,6 +598,7 @@ mod tests {
             model: Some(std::env::temp_dir().join("my model.onnx")),
             script: Some(std::env::temp_dir().join("my script.vpy")),
             script_text: None,
+            sdr: true,
         };
         assert_eq!(parse(&render(&o)), o);
         for (rotate, _) in ROTATES {
@@ -737,6 +740,7 @@ mod tests {
                 model: Some(std::env::temp_dir().join("my model.onnx")),
                 script: Some(std::env::temp_dir().join("my script.vpy")),
                 script_text: None,
+                sdr: true,
             };
             if c != VideoCodec::Copy {
                 o.vo_mut().quality = c.quality_range().0;

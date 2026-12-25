@@ -55,7 +55,7 @@ pub fn cpu() -> Cpu {
 /// What the app asks of an ffmpeg.
 pub(super) const FILTERS: &[&str] = &[
     "bwdif", "crop", "scale", "setpts", "scdet", "metadata", "cropdetect", "aresample", "aformat", "select", "zscale",
-    "format", "settb", "setparams", "split", "libvmaf", "showinfo", "testsrc2", "anullsrc",
+    "format", "settb", "setparams", "split", "libvmaf", "showinfo", "testsrc2", "anullsrc", "tonemap",
 ];
 pub(super) const ENCODERS: &[&str] = &[
     "ffv1", "rawvideo", "pcm_f32le", "srt", "mov_text", "h264_amf", "hevc_amf", "av1_amf", "h264_qsv", "hevc_qsv", "av1_qsv",

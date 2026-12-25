@@ -19,6 +19,7 @@ pub(super) struct Case<'a> {
     pub(super) ten_bit: bool,
     pub(super) source_codec: &'a str,
     pub(super) video: &'a VideoInfo,
+    pub(super) sdr: bool,
     pub(super) script: bool,
     pub(super) extra: &'a str,
     pub(super) rate_changes: bool,
@@ -57,7 +58,9 @@ fn changes(codec: VideoCodec, extra: &str) -> bool {
 pub(super) fn choose(c: &Case) -> (Keep, Vec<String>) {
     let v = c.video;
     let (mut keep, mut notes) = (Keep::default(), Vec::new());
-    let why = if !av1(c.codec) && !hevc(c.codec) {
+    let why = if c.sdr {
+        Some("converted to SDR")
+    } else if !av1(c.codec) && !hevc(c.codec) {
         Some("the output is not HEVC or AV1")
     } else if !c.ten_bit {
         Some("the output is 8-bit")
@@ -491,6 +494,7 @@ mod tests {
             ten_bit: true,
             source_codec: "hevc",
             video,
+            sdr: false,
             script: false,
             extra: "",
             rate_changes: false,
@@ -510,6 +514,7 @@ mod tests {
         let v = video(Some(8), 1, true, 16);
         assert_eq!(choose(&case(&v)), (Keep { dv: Some(1), plus: true, ..Keep::default() }, vec![]));
         dropped(&Case { codec: VideoCodec::X264, ..case(&v) }, "the output is not HEVC or AV1");
+        dropped(&Case { sdr: true, script: true, ..case(&v) }, "converted to SDR");
         dropped(&Case { ten_bit: false, ..case(&v) }, "the output is 8-bit");
         dropped(&Case { source_codec: "av1", ..case(&v) }, "the source is not HEVC");
         dropped(&Case { script: true, ..case(&v) }, "a script is in use");

@@ -23,7 +23,7 @@ impl<'a> Runner<'a> {
         }
         let engine = if req.filters.needs_engine() { Some(self.load_engine(&req.filters)?) } else { None };
         let seen = filter::decoded(v, &req.filters);
-        let source = Source { path: &path, index: req.index, info: &seen, ten_bit: req.ten_bit, fps, range: None, delay: 0.0 };
+        let source = Source { path: &path, index: req.index, info: &seen, ten_bit: req.ten_bit || self.tones(v), fps, range: None, delay: 0.0 };
         let planned = |r: &mut Runner| -> R<(Option<filter::Plan>, Option<Option<[u32; 4]>>)> {
             let mut crop = req.crop;
             let Some(e) = &engine else { return Ok((None, crop)) };
@@ -38,7 +38,7 @@ impl<'a> Runner<'a> {
                 }
                 found = crop.flatten();
             }
-            Ok((Some(r.plan(e, v, fps, &req.filters, found, req.ten_bit, Some(kept))?), crop))
+            Ok((Some(r.plan(e, v, fps, &req.filters, found, source.ten_bit, Some(kept))?), crop))
         };
         let ratio_of = |p: &filter::Plan| filter::reduced(p.fps.0 as u64 * fps.1 as u64, p.fps.1 as u64 * fps.0 as u64);
         // only a script's rate waits for the crop to be found
@@ -71,6 +71,8 @@ impl<'a> Runner<'a> {
                 Some(p) => p,
                 None => planned(r)?,
             };
+            let out = plan.as_ref().map_or(&seen, |p| &p.info);
+            r.find_tone_kept(out, req.ten_bit)?;
             // what the pipeline notes about a short window says nothing about the source
             let mut notes = r.notes.clone();
             let decoded = Source { info: plan.as_ref().map_or(&seen, |p| &p.decoded), ..source };
@@ -85,8 +87,8 @@ impl<'a> Runner<'a> {
             let from = (first * ratio.0 as u64).div_ceil(ratio.1 as u64);
             let said = r.notes.len();
             let mut subtitles = None;
-            if req.burn.is_some() {
-                let out = plan.as_ref().map_or(&seen, |p| &p.info);
+            if req.burn.is_some() || r.tone.is_some() {
+                let out = &r.toned(out);
                 let out_fps = plan.as_ref().map_or(fps, |p| p.fps);
                 let near = (from + offset) as f64 * out_fps.1 as f64 / out_fps.0 as f64;
                 match r.subtitles(plan.as_ref(), v, out, near) {
@@ -112,7 +114,7 @@ impl<'a> Runner<'a> {
                     let dur = count as f64 / rate;
                     let mut drawn = None;
                     if let Some(all) = draw(r, from) {
-                        match r.picture(dec.clone(), script.as_ref(), Some(&all), (offset, matrix), "after.raw", size, dur) {
+                        match r.picture(dec.clone(), script.as_ref(), Some(&all), (offset, r.matrix(matrix)), "after.raw", size, dur) {
                             Ok(p) => drawn = Some(Ok(p)),
                             Err(Fail::Msg(why)) => drawn = Some(Err(why)),
                             Err(e) => return Err(e),
@@ -124,14 +126,14 @@ impl<'a> Runner<'a> {
                             // the picture is not lost with the subtitles
                             let p = r.picture(dec, script.as_ref(), None, (offset, matrix), "after.raw", size, dur)?;
                             if let Some(Err(why)) = failed {
-                                notes.push(format!("Subtitles not drawn: {why}"));
+                                notes.push(format!("{} not drawn: {why}", r.drawer().0));
                             }
                             p
                         }
                     }
                 }
             };
-            notes.extend(r.notes[said..].iter().filter(|n| n.starts_with("Font ") || n.starts_with("Subtitles not drawn")).cloned());
+            notes.extend(r.notes[said..].iter().filter(|n| n.starts_with("Font ") || n.contains(" not drawn: ")).cloned());
             // but not that the processor had to make this picture
             if r.processor && !notes.iter().any(|n| n == prepared::CARD_NOTE) {
                 notes.push(prepared::CARD_NOTE.into());
@@ -151,7 +153,7 @@ impl<'a> Runner<'a> {
         std::thread::scope(|s| {
             let other = s.spawn(move || {
                 let mut report = |_: String, _: f32, _: Speed| {};
-                let mut r = Runner { tools, job, o, ctl, report: &mut report, tmp, notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None };
+                let mut r = Runner { tools, job, o, ctl, report: &mut report, tmp, notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
                 match make_before(&mut r) {
                     // without it the other one is no use
                     Err(Fail::Msg(m)) if !ctl.cancelled() => {
@@ -260,7 +262,7 @@ fn preview_inner(tools: &Tools, req: &Request, kept: &Kept, before: &(dyn Fn(Bef
     let mut o = Options::default();
     o.filters = req.filters.clone();
     let mut report = |_: String, _: f32, _: Speed| {};
-    let mut r = Runner { tools, job: &job, o: &o, ctl, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None };
+    let mut r = Runner { tools, job: &job, o: &o, ctl, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.preview(req, kept, before)));
     remove_tmp(&tmp);
     res.unwrap_or_else(|_| Err(Fail::msg("Internal error")))

@@ -25,7 +25,11 @@ pub(super) fn failed_by_itself(ok: bool, tail: &VecDeque<String>) -> bool {
 impl Runner<'_> {
     /// The drawing step's arguments; None: nothing is drawn. `first`: the number of its first picture in the encode.
     pub(super) fn drawing(&self, first: u64, fps: (u32, u32), info: &VideoInfo, ten_bit: bool) -> Option<Vec<OsString>> {
-        self.burn.as_ref().map(|b| b.burn_args(first, fps, &encode::effective_color(info), info.width, info.height, info.dar, ten_bit))
+        let (info, ten_bit) = (&self.toned(info), self.depth(ten_bit));
+        match &self.burn {
+            Some(b) => Some(b.burn_args(first, fps, &encode::effective_color(info), info.width, info.height, info.dar, ten_bit)),
+            None => self.tone.as_ref().map(|t| encode::tone_args(&t.filters, fps)),
+        }
     }
 
     /// Notes the fonts the drawing step `p` did not find.
@@ -75,6 +79,7 @@ impl Runner<'_> {
         }
         let transfer = encode::effective_color(out).transfer;
         b.hdr = transfer.filter(|_| burned::is_hdr(transfer));
+        b.tone = self.tone.as_ref().map(|t| t.filters.clone());
         if b.pictures.is_some() {
             self.fit_pictures(&mut b, out)?;
         } else if b.file.ends_with(".mkv") {
