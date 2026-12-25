@@ -5132,7 +5132,7 @@ fn late_sound(c: &Ctx) -> (PathBuf, PathBuf) {
 fn trim_ts_late_sound_stops_at_the_end() {
     let Some(c) = ctx("trim_ts_late", &["x264"]) else { return };
     let (video, wav) = late_sound(&c);
-    let src = c.dir.join("src.ts");
+    let src = c.dir.join("src.m2ts");
     ff(&c.t, &[&"-i", &video, &"-itsoffset", &"2", &"-i", &wav, &"-c:v", &"copy", &"-c:a", &"aac", &src]);
     let d = c.dir.join("out");
     let (out, note) = done(run(&c, &trimmed(&c, &src, 3.0, 8.0), &trim_opts(AudioCodec::Flac, Container::Mkv, &d), &[]));
@@ -5647,6 +5647,11 @@ fn cues(c: &Ctx, p: &Path, id: u32) -> Vec<(String, String, String)> {
 
 /// A PGS stream: a small white box on screen during each of `shown` (seconds).
 fn pgs(shown: &[(f64, f64)]) -> Vec<u8> {
+    pgs_box((320, 180), (10, 10), (16, 2), shown)
+}
+
+/// The same made for a `canvas`, the box `size` (under 64 wide) put `at`.
+fn pgs_box(canvas: (u16, u16), at: (u16, u16), size: (u8, u16), shown: &[(f64, f64)]) -> Vec<u8> {
     fn segment(out: &mut Vec<u8>, at: f64, kind: u8, data: &[u8]) {
         out.extend(b"PG");
         out.extend(((at * 90000.0) as u32).to_be_bytes());
@@ -5655,19 +5660,23 @@ fn pgs(shown: &[(f64, f64)]) -> Vec<u8> {
         out.extend((data.len() as u16).to_be_bytes());
         out.extend(data);
     }
+    let words = |v: &[u16]| v.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>();
     let mut out = Vec::new();
-    let window = [1, 0, 0, 10, 0, 10, 0, 16, 0, 2];
+    let window = [vec![1, 0], words(&[at.0, at.1, size.0 as u16, size.1])].concat();
+    let set = |n: u8, state: u8, objects: u8| [words(&[canvas.0, canvas.1]), vec![0x10, 0, n, state, 0, 0, objects]].concat();
     for (n, &(from, to)) in shown.iter().enumerate() {
         let n = n as u8 * 2;
-        segment(&mut out, from, 0x16, &[1, 64, 0, 180, 0x10, 0, n, 0x80, 0, 0, 1, 0, 0, 0, 0, 0, 10, 0, 10]);
+        segment(&mut out, from, 0x16, &[set(n, 0x80, 1), vec![0, 0, 0, 0], words(&[at.0, at.1])].concat());
         segment(&mut out, from, 0x17, &window);
         segment(&mut out, from, 0x14, &[0, 0, 1, 235, 128, 128, 255]);
-        let line = [0, 0x90, 1, 0, 0];
-        let mut object = vec![0, 0, 0, 0xc0, 0, 0, 14, 0, 16, 0, 2];
-        object.extend(line.iter().chain(&line));
+        let lines = [0, 0x80 | size.0, 1, 0, 0].repeat(size.1 as usize);
+        let mut object = vec![0, 0, 0, 0xc0];
+        object.extend(&(lines.len() as u32 + 4).to_be_bytes()[1..]);
+        object.extend(words(&[size.0 as u16, size.1]));
+        object.extend(lines);
         segment(&mut out, from, 0x15, &object);
         segment(&mut out, from, 0x80, &[]);
-        segment(&mut out, to, 0x16, &[1, 64, 0, 180, 0x10, 0, n + 1, 0, 0, 0, 0]);
+        segment(&mut out, to, 0x16, &set(n + 1, 0, 0));
         segment(&mut out, to, 0x17, &window);
         segment(&mut out, to, 0x80, &[]);
     }
@@ -6902,11 +6911,16 @@ fn burn_refusals_and_no_lines() {
     let err = failed(run(&c, &burning(job(&c, &src)), &copy, &[]));
     assert_eq!(err, "Subtitles can only be burned in when the video is encoded");
     let mut j = burning(job(&c, &src));
-    j.media.tracks[1].codec = "hdmv_pgs_subtitle".into();
+    j.media.tracks[1].codec = "eia_608".into();
     let err = failed(run(&c, &j, &x264_opts(&d), &[]));
-    assert_eq!(err, "Track 2 cannot be burned in: only text subtitles can");
+    assert_eq!(err, "Track 2 cannot be burned in: eia_608 subtitles are not supported");
     no_temp(&d);
     let mut j = burning(job(&c, &src));
+    j.trim = Some((4.0, 5.0));
+    let (out, note) = done(run(&c, &j, &x264_opts(&d), &[]));
+    assert!(note.contains("Track 2 not burned in: it has no lines in the range"), "{note}");
+    on(&c, &out, &[]);
+    let mut j = burning(job(&c, &pictured(&c, &video, "pictures", &pgs(&[(2.0, 3.0)]), "copy")));
     j.trim = Some((4.0, 5.0));
     let (out, note) = done(run(&c, &j, &x264_opts(&d), &[]));
     assert!(note.contains("Track 2 not burned in: it has no lines in the range"), "{note}");
@@ -6916,6 +6930,300 @@ fn burn_refusals_and_no_lines() {
     let (out, note) = done(run(&c, &burning(job(&c, &empty)), &x264_opts(&d), &[]));
     assert!(note.contains("Track 2 not burned in: it has no lines") && !note.contains("range"), "{note}");
     assert_eq!(kinds(&probe::probe(&c.t, &out).unwrap()), vec![Kind::Video]);
+}
+/// `lines` as a PGS file, and `video` with them as `codec` ("copy": PGS itself, "dvdsub", "dvbsub") in MKV.
+fn pictured(c: &Ctx, video: &Path, name: &str, sup: &[u8], codec: &str) -> PathBuf {
+    let file = c.dir.join(format!("{name}.sup"));
+    std::fs::write(&file, sup).unwrap();
+    if codec == "copy" {
+        return muxed(c, &format!("{name}.mkv"), &[&video, &file]);
+    }
+    let out = c.dir.join(format!("{name}.mkv"));
+    // ffmpeg's own PGS lines have no end until the next one is read
+    ff(&c.t, &[&"-copyts", &"-i", &video, &"-fix_sub_duration", &"-i", &file, &"-map", &"0", &"-map", &"1", &"-c", &"copy", &"-c:s", &codec, &out]);
+    out
+}
+
+/// The corners of what is bright in picture `n`.
+fn box_of(c: &Ctx, p: &Path, n: u64) -> [u32; 4] {
+    let o = Command::new(&c.t.ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(p)
+        .args(["-map", "0:v:0", "-vf", &format!("select=eq(n\\,{n}),format=gray,bbox=min_val=128,metadata=print:file=-"), "-fps_mode", "passthrough", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    ["x1", "y1", "x2", "y2"].map(|k| text.lines().find_map(|l| l.strip_prefix(&format!("lavfi.bbox.{k}="))).unwrap_or_else(|| panic!("nothing bright in {}", p.display())).parse().unwrap())
+}
+
+/// Each picture's checksum.
+fn sums(c: &Ctx, p: &Path) -> Vec<String> {
+    let o = Command::new(&c.t.ffmpeg).args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"]).arg(p).args(["-map", "0:v:0", "-f", "framemd5", "-"]).output().unwrap();
+    String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.starts_with('#')).map(|l| l.rsplit(',').next().unwrap().trim().to_string()).collect()
+}
+
+#[test]
+fn burn_pgs_dvd_and_dvb() {
+    let Some(c) = ctx("burn_pictures", &["x264"]) else { return };
+    let video = dark(&c, "video.mkv", 6.0);
+    let lossless = |d: &str| {
+        let mut o = x264_opts(&c.dir.join(d));
+        o.vo_mut().quality = 0;
+        o
+    };
+    for codec in ["copy", "dvdsub", "dvbsub"] {
+        let src = pictured(&c, &video, codec, &pgs(&[(2.0, 4.0)]), codec);
+        let d = c.dir.join(format!("out-{codec}"));
+        let (out, note) = done(run(&c, &burning(job(&c, &src)), &lossless(&format!("out-{codec}")), &[]));
+        assert!(!note.contains("left out") && !note.contains("not burned"), "{codec}: {note}");
+        on(&c, &out, &[(48, 96)]);
+        assert_eq!(kinds(&probe::probe(&c.t, &out).unwrap()), vec![Kind::Video], "{codec}");
+        no_temp(&d);
+        // where nothing is shown the pictures are those of a run without the subtitles
+        let mut j = job(&c, &src);
+        j.media.tracks[1].keep = false;
+        let (plain, _) = done(run(&c, &j, &lossless(&format!("plain-{codec}")), &[]));
+        let (a, b) = (sums(&c, &out), sums(&c, &plain));
+        assert_eq!((a.len(), b.len()), (144, 144), "{codec}");
+        let differ: Vec<usize> = (0..144).filter(|&n| a[n] != b[n]).collect();
+        assert_eq!(differ, (48..96).collect::<Vec<_>>(), "{codec}");
+    }
+    let d = c.dir.join("mp4");
+    let (out, note) = done(run(&c, &burning(job(&c, &c.dir.join("copy.mkv"))), &opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mp4, &d), &[]));
+    assert!(!note.contains("left out"), "{note}");
+    on(&c, &out, &[(48, 96)]);
+}
+
+#[test]
+fn burn_external_sup_and_idx() {
+    let Some(c) = ctx("burn_pictures_external", &["x264"]) else { return };
+    let video = dark(&c, "video.mkv", 6.0);
+    let dvd = pictured(&c, &video, "dvd", &pgs(&[(2.0, 4.0)]), "dvdsub");
+    tool(&c.t.mkvextract, &c.dir, &[&dvd.to_string_lossy(), "tracks", "1:subs.idx"]);
+    for (file, codec) in [("dvd.sup", "hdmv_pgs_subtitle"), ("subs.idx", "dvd_subtitle")] {
+        let d = c.dir.join(format!("out-{codec}"));
+        let j = with_external(&c, &video, &c.dir.join(file));
+        assert_eq!(j.media.tracks[1].codec, codec);
+        let (out, _) = done(run(&c, &j, &x264_opts(&d), &[]));
+        on(&c, &out, &[(48, 96)]);
+        assert_eq!(kinds(&probe::probe(&c.t, &out).unwrap()), vec![Kind::Video]);
+        no_temp(&d);
+    }
+}
+
+#[test]
+fn burn_pictures_through_chunks_and_trim() {
+    let Some(c) = ctx("burn_picture_chunks", &["x264"]) else { return };
+    let video = dark(&c, "video.mkv", 62.5);
+    let mut lines = vec![(1.0, 3.0)];
+    lines.extend([5.0, 20.0, 33.0, 47.0].map(|t| (t, t + 1.0)));
+    lines.push((58.0, 62.0));
+    let spans: Vec<(u64, u64)> = lines.iter().map(|l| (l.0 as u64 * 24, l.1 as u64 * 24)).collect();
+    for codec in ["copy", "dvdsub"] {
+        let src = pictured(&c, &video, codec, &pgs(&lines), codec);
+        for trim in [None, Some((2.0, 60.0))] {
+            let d = c.dir.join(format!("{codec}-{}", if trim.is_some() { "trimmed" } else { "out" }));
+            let mut j = burning(job(&c, &src));
+            j.trim = trim;
+            let mut stages: Vec<String> = Vec::new();
+            let (out, note) = done(run_job(&c.t, &j, &x264_opts(&d), &[], &Control::new(), &mut |s, _, _| stages.push(s)));
+            assert!(!note.contains("Encoded in one piece"), "{note}");
+            assert!(stages.iter().any(|s| s == "Analysing"), "not scanned (little free memory?): {stages:?}");
+            assert!(std::fs::read(&out).unwrap().windows(12).any(|w| w == b"stitchable=1"), "encoded whole");
+            match trim {
+                None => on(&c, &out, &spans),
+                Some(_) => on(&c, &out, &spans.iter().map(|&(a, b)| (a.max(48) - 48, b.min(1440) - 48)).collect::<Vec<_>>()),
+            }
+            no_temp(&d);
+        }
+        let d = c.dir.join(format!("{codec}-short"));
+        let mut j = burning(job(&c, &src));
+        j.trim = Some((2.0, 5.5));
+        let (out, _) = done(run(&c, &j, &x264_opts(&d), &[]));
+        assert_eq!(frames_of(&c, &out), 84);
+        on(&c, &out, &[(0, 24), (72, 84)]);
+    }
+}
+
+#[test]
+fn burn_pictures_in_their_place() {
+    let Some(c) = ctx("burn_picture_place", &["x264"]) else { return };
+    // (video, canvas, box, its size, where it has to be drawn: corners)
+    let cases = [
+        ("640x360", (1920, 1080), (960, 900), (60, 39), [320, 300, 339, 312]),
+        ("640x270", (1920, 1080), (960, 900), (60, 39), [320, 256, 339, 268]),
+        ("640x360", (1280, 720), (640, 600), (40, 26), [320, 300, 339, 312]),
+    ];
+    for (n, (size, canvas, at, boxed, want)) in cases.into_iter().enumerate() {
+        let video = c.dir.join(format!("v{n}.mkv"));
+        let graph = format!("color=c=0x303030:s={size}:r=24:d=3");
+        ff(&c.t, &[&"-f", &"lavfi", &"-i", &graph, &"-c:v", &"libx264", &"-preset", &"ultrafast", &"-pix_fmt", &"yuv420p", &video]);
+        let src = pictured(&c, &video, &format!("s{n}"), &pgs_box(canvas, at, boxed, &[(1.0, 2.0)]), "copy");
+        // 8 bit, then 10
+        for ten_bit in [false, true] {
+            let d = c.dir.join(format!("out{n}-{ten_bit}"));
+            let (out, _) = done(run(&c, &burning(job(&c, &src)), &opts(VideoCodec::X264, ten_bit, AudioCodec::Copy, Container::Mkv, &d), &[]));
+            on(&c, &out, &[(24, 48)]);
+            let got = box_of(&c, &out, 30);
+            assert!(got.iter().zip(want).all(|(&g, w)| g.abs_diff(w) <= 2), "{size} {canvas:?} {ten_bit}: {got:?}, not {want:?}");
+        }
+    }
+}
+
+#[test]
+fn burn_pictures_with_nvenc_hevc_10bit() {
+    let Some(c) = ctx("burn_picture_nvenc", &["NVEncC"]) else { return };
+    if !gpu(&c.t) {
+        eprintln!("SKIP: no GPU");
+        return;
+    }
+    let video = dark(&c, "video.mkv", 6.0);
+    let src = pictured(&c, &video, "src", &pgs(&[(2.0, 4.0)]), "copy");
+    let d = c.dir.join("out");
+    let (out, _) = done(run(&c, &burning(job(&c, &src)), &opts(VideoCodec::NvencHevc, true, AudioCodec::Copy, Container::Mkv, &d), &[]));
+    on(&c, &out, &[(48, 96)]);
+    assert_eq!(frames_of(&c, &out), 144);
+}
+
+/// The time of the first packet of the output's subtitle track.
+fn picture_at(c: &Ctx, p: &Path) -> f64 {
+    let o = Command::new(&c.t.ffmpeg).args(["-hide_banner", "-loglevel", "error", "-nostdin", "-copyts", "-i"]).arg(p).args(["-map", "0:s:0", "-c", "copy", "-f", "framecrc", "-"]).output().unwrap();
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    let tb = text.lines().find_map(|l| l.strip_prefix("#tb 0: ")).unwrap().split_once('/').unwrap();
+    let pts = text.lines().find(|l| !l.starts_with('#')).unwrap().split(',').nth(2).unwrap().trim().parse::<f64>().unwrap();
+    pts * tb.0.parse::<f64>().unwrap() / tb.1.trim().parse::<f64>().unwrap()
+}
+
+#[test]
+fn burn_pictures_keep_their_time_when_the_video_or_the_file_starts_late() {
+    let Some(c) = ctx("burn_picture_late", &["x264"]) else { return };
+    let sup = c.dir.join("a.sup");
+    std::fs::write(&sup, pgs(&[(2.0, 4.0)])).unwrap();
+    let dark = "color=c=0x303030:s=320x180:r=25:d=6";
+    let mut bad = Vec::new();
+    // (video, everything else) starts, seconds
+    for (name, v, rest, lines) in [("late.mkv", "0.48", "0", "2"), ("start.mkv", "0.52", "0.52", "2.52")] {
+        let src = c.dir.join(name);
+        ff(&c.t, &[&"-itsoffset", &v, &"-f", &"lavfi", &"-i", &dark, &"-itsoffset", &rest, &"-f", &"lavfi", &"-i", &"sine=d=6", &"-itsoffset", &lines, &"-i", &sup,
+            &"-map", &"0", &"-map", &"1", &"-map", &"2", &"-c:v", &"libx264", &"-preset", &"ultrafast", &"-pix_fmt", &"yuv420p", &"-c:a", &"ac3", &"-c:s", &"copy", &src]);
+        let o = |d: &str| x264_opts(&c.dir.join(name.replace('.', "-")).join(d));
+        let (copied, _) = done(run(&c, &job(&c, &src), &o("copy"), &[]));
+        let (burned, note) = done(run(&c, &burning(job(&c, &src)), &o("burn"), &[]));
+        let (want, got) = (picture_at(&c, &copied), bright(&c, &burned));
+        let (first, count) = (got.first().map_or(-1.0, |x| x.1), got.len());
+        eprintln!("{name}: copied picture at {want:.3}, burned from {first:.3}, {count} pictures ({note})");
+        if (first - want).abs() > 0.041 || count.abs_diff(50) > 1 {
+            bad.push(format!("{name}: picture {want:.3}, burned {first:.3} ({count})"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+#[test]
+fn burn_pictures_with_auto_quality() {
+    let Some(c) = ctx("burn_picture_quality", &["x264"]) else { return };
+    let video = dark(&c, "video.mkv", 15.0);
+    let src = pictured(&c, &video, "src", &pgs(&[(2.0, 4.0)]), "copy");
+    let d = c.dir.join("out");
+    let mut o = x264_opts(&d);
+    o.auto_quality = true;
+    let (out, note) = done(run(&c, &burning(job(&c, &src)), &o, &[]));
+    assert!(note.contains("Auto quality: CRF "), "{note}");
+    on(&c, &out, &[(48, 96)]);
+    no_temp(&d);
+}
+
+#[test]
+fn burn_pictures_after_the_filters() {
+    let Some(c) = filter_ctx("burn_picture_filter") else { return };
+    let video = c.dir.join("video.mkv");
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &"color=c=0x303030:s=1280x720:r=24:d=15", &"-c:v", &"libx264", &"-preset", &"ultrafast", &"-pix_fmt", &"yuv420p", &video]);
+    let src = pictured(&c, &video, "src", &pgs_box((1280, 720), (640, 600), (40, 26), &[(2.0, 4.0)]), "copy");
+    let d = c.dir.join("out");
+    let mut o = filter_opts(&d, Filters { height: 480, ..Default::default() });
+    o.auto_quality = true;
+    let (out, note) = done(run(&c, &burning(job(&c, &src)), &o, &[]));
+    assert!(note.contains("Auto quality: CRF "), "{note}");
+    assert_eq!(video_of(&c, &out).height, 480);
+    on(&c, &out, &[(48, 96)]);
+    // the box shrinks with the picture
+    let got = box_of(&c, &out, 60);
+    assert!(got.iter().zip([427, 400, 453, 416]).all(|(&g, w)| g.abs_diff(w) <= 2), "{got:?}");
+}
+
+
+#[test]
+fn burn_pictures_on_a_picture_their_time_is_rounded_past() {
+    let Some(c) = ctx("burn_picture_ms", &["x264"]) else { return };
+    let video = c.dir.join("video.mkv");
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &"color=c=0x303030:s=320x180:r=24000/1001:d=16", &"-c:v", &"libx264", &"-preset", &"ultrafast", &"-g", &"24", &"-pix_fmt", &"yuv420p", &video]);
+    // picture 241 is at 10.0517 s, which Matroska stores as 10.052
+    let at = 241.0 * 1001.0 / 24000.0;
+    let sup = [pgs_box((320, 180), (10, 10), (16, 2), &[(2.0, at)]), pgs_box((320, 180), (10, 100), (16, 2), &[(at, 14.0)])].concat();
+    let src = pictured(&c, &video, "src", &sup, "copy");
+    for (trim, spans, boxes) in [(None, (48, 336), [(240, 10), (241, 100)]), (Some((10.05, 16.0)), (0, 95), [(0, 100), (94, 100)])] {
+        let d = c.dir.join(if trim.is_some() { "trimmed" } else { "out" });
+        let mut j = burning(job(&c, &src));
+        j.trim = trim;
+        let (out, _) = done(run(&c, &j, &x264_opts(&d), &[]));
+        on(&c, &out, &[spans]);
+        for (n, y) in boxes {
+            let got = box_of(&c, &out, n);
+            assert!(got[1].abs_diff(y) <= 2, "{trim:?}: picture {n} has {got:?}");
+        }
+    }
+}
+
+#[test]
+fn burn_pictures_of_a_track_with_none() {
+    let Some(c) = ctx("burn_picture_none", &["x264"]) else { return };
+    let video = dark(&c, "video.mkv", 6.0);
+    let full = pictured(&c, &video, "full", &pgs(&[(1.0, 2.0)]), "copy");
+    let part = muxed(&c, "part.mkv", &[&"--split", &"parts:00:00:03-00:00:06", &full]);
+    let d = c.dir.join("out");
+    let (out, note) = done(run(&c, &burning(job(&c, &part)), &x264_opts(&d), &[]));
+    assert!(note.contains("Track 2 not burned in: it has no lines") && !note.contains("range"), "{note}");
+    on(&c, &out, &[]);
+    assert_eq!(frames_of(&c, &out), 72);
+    no_temp(&d);
+}
+
+/// VobSub as other tools write it: the first line's second control sequence, which stops it, is not reached.
+#[test]
+fn burn_dvd_line_without_a_stop_command() {
+    let Some(c) = ctx("burn_dvd_nostop", &["x264"]) else { return };
+    let video = dark(&c, "video.mkv", 6.0);
+    let dvd = pictured(&c, &video, "dvd", &pgs(&[(2.0, 3.0), (4.0, 5.0)]), "dvdsub");
+    tool(&c.t.mkvextract, &c.dir, &[&dvd.to_string_lossy(), "tracks", "1:subs.idx"]);
+    let mut sub = std::fs::read(c.dir.join("subs.sub")).unwrap();
+    // the first private stream 1 packet: after its header and the stream's number, the subtitle
+    let packet = sub.windows(4).position(|w| w == [0, 0, 1, 0xbd]).unwrap();
+    let spu = packet + 10 + usize::from(sub[packet + 8]);
+    let control = usize::from(u16::from_be_bytes([sub[spu + 2], sub[spu + 3]]));
+    // the sequence names itself as the next one: it is the last
+    let next = spu + control + 2;
+    sub.copy_within(spu + 2..spu + 4, next);
+    std::fs::write(c.dir.join("subs.sub"), sub).unwrap();
+    let d = c.dir.join("out");
+    let (out, _) = done(run(&c, &with_external(&c, &video, &c.dir.join("subs.idx")), &x264_opts(&d), &[]));
+    on(&c, &out, &[(48, 120)]);
+}
+
+#[test]
+fn burn_pictures_of_a_ts_that_starts_late() {
+    let Some(c) = ctx("burn_picture_ts", &["x264"]) else { return };
+    let video = dark(&c, "video.mkv", 6.0);
+    let sup = c.dir.join("a.sup");
+    std::fs::write(&sup, pgs(&[(2.0, 4.0)])).unwrap();
+    // past 13.25 hours, where a .sup's times wrap
+    let src = c.dir.join("src.m2ts");
+    ff(&c.t, &[&"-copyts", &"-i", &video, &"-i", &sup, &"-map", &"0", &"-map", &"1", &"-c", &"copy", &"-output_ts_offset", &"50000", &"-mpegts_m2ts_mode", &"1", &src]);
+    let j = job(&c, &src);
+    assert!(j.media.start > 47722.0, "{}", j.media.start);
+    let d = c.dir.join("out");
+    let (out, note) = done(run(&c, &burning(j), &x264_opts(&d), &[]));
+    on(&c, &out, &[(48, 96)]);
+    assert!(!note.contains("not burned"), "{note}");
 }
 
 #[test]

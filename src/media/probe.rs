@@ -26,6 +26,7 @@ pub struct FfStream {
     pub video: Option<VideoInfo>,
     pub tbr: Option<(u32, u32)>,
     pub seconds: Option<f64>, // the stream's own DURATION tag
+    pub canvas: Option<(u32, u32)>, // the size picture subtitles were made for
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -425,7 +426,10 @@ fn parse_stream_line(rest: &str) -> Option<FfStream> {
                 s.bits16 = matches!(depth.trim_end_matches('p'), "s16" | "u8");
             }
         }
-        "Subtitle" => s.kind = Some(Kind::Subtitle),
+        "Subtitle" => {
+            s.kind = Some(Kind::Subtitle);
+            s.canvas = fields.iter().skip(1).find_map(|f| dims(f));
+        }
         _ => s.kind = None,
     }
     Some(s)
@@ -1109,6 +1113,18 @@ At least one output file must be specified
         assert_eq!(i.streams[2].codec, "mov_text");
         assert!(i.streams[2].forced);
         assert_eq!(i.streams[0].video.as_ref().unwrap().fps, Some((30, 1)));
+    }
+
+    #[test]
+    fn subtitle_canvases() {
+        let t = "Input #0, matroska,webm, from 'x.mkv':
+  Stream #0:0: Subtitle: hdmv_pgs_subtitle (pgssub), 1920x1080, start 1.0
+  Stream #0:1: Subtitle: dvd_subtitle (dvdsub), 720x576 (default)
+  Stream #0:2: Subtitle: dvb_subtitle (dvbsub)
+";
+        let i = parse_ffmpeg(t);
+        assert_eq!(i.streams.iter().map(|s| s.canvas).collect::<Vec<_>>(), [Some((1920, 1080)), Some((720, 576)), None]);
+        assert!(i.streams[1].default);
     }
 
     #[test]
