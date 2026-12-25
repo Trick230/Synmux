@@ -107,7 +107,7 @@ impl<'a> Runner<'a> {
         std::thread::scope(|s| {
             let other = s.spawn(move || {
                 let mut report = |_: String, _: f32, _: Speed| {};
-                let mut r = Runner { tools, job, o, ctl, report: &mut report, tmp, notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None };
+                let mut r = Runner { tools, job, o, ctl, report: &mut report, tmp, notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None };
                 match make_before(&mut r) {
                     // without it the other one is no use
                     Err(Fail::Msg(m)) if !ctl.cancelled() => {
@@ -137,7 +137,7 @@ impl<'a> Runner<'a> {
         dur: f64,
     ) -> R<Picture> {
         let ff = self.tools.ffmpeg.clone();
-        if let Err(e) = self.pipeline((&ff, dec), script, (&ff, preview::bgra_args(offset, matrix, out)), out, dur) {
+        if let Err(e) = self.pipeline((&ff, dec), script, None, (&ff, preview::bgra_args(offset, matrix, out)), out, dur, &mut false) {
             return Err(match e {
                 // the position lies past the last picture: nothing was selected
                 Fail::Msg(m) if m.ends_with(" wrote nothing") || m.ends_with("no picture arrived") => Fail::msg(preview::NO_PICTURE),
@@ -195,7 +195,7 @@ fn preview_inner(tools: &Tools, req: &Request, kept: &Kept, before: &(dyn Fn(Bef
     let job = Job { media, keep_chapters: false, keep_attachments: false, trim: None };
     let o = Options::default();
     let mut report = |_: String, _: f32, _: Speed| {};
-    let mut r = Runner { tools, job: &job, o: &o, ctl, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None };
+    let mut r = Runner { tools, job: &job, o: &o, ctl, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None };
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.preview(req, kept, before)));
     remove_tmp(&tmp);
     res.unwrap_or_else(|_| Err(Fail::msg("Internal error")))

@@ -275,6 +275,50 @@ pub fn ffv1_args(out: &str) -> Vec<OsString> {
     a
 }
 
+/// The subtitles drawn onto the pictures. The names are relative to the temporary folder, where the process runs.
+#[derive(Clone)]
+pub struct Burn {
+    pub file: String,
+    /// The folder `fonts` holds the files' own fonts.
+    pub fonts: bool,
+    /// What the encode's time 0 is in the subtitle file's own clock, in seconds.
+    pub zero: f64,
+}
+
+impl Burn {
+    /// Draws on the pictures from stdin to stdout; `first`: the number of the first one in the encode. The times come
+    /// from the pictures' numbers, so that a chunk or a sample gets what the whole encode gets.
+    pub fn burn_args(&self, first: u64, fps: (u32, u32), color: &Color, height: u32, dar: Option<(u32, u32)>) -> Vec<OsString> {
+        let (num, den) = fps;
+        let mut vf = format!("settb=1/90000,setpts=((N+{first})*{den}/{num}+0.0002+{:.6})/TB", self.zero);
+        // y4m does not carry the matrix
+        if let Some(m) = color.matrix.and_then(matrix_name) {
+            vf += &format!(",setparams=colorspace={m}");
+        }
+        // text without styles is in Matroska, which keeps its milliseconds; `ass` reads only scripts
+        if self.file.ends_with(".mkv") {
+            vf += &format!(",subtitles={}", self.file);
+            // the letters are not to be stretched with pixels that are not square
+            if let Some((n, d)) = dar {
+                vf += &format!(":original_size={}x{height}", (height as f64 * n as f64 / d as f64).round());
+            }
+        } else {
+            vf += &format!(",ass={}", self.file);
+        }
+        if self.fonts {
+            vf += ":fontsdir=fonts";
+        }
+        vf += &format!(",setpts=N*{den}/{num}/TB");
+        let mut a = Vec::new();
+        // only at this level does libass say which font it used
+        push(&mut a, &["-hide_banner", "-loglevel", "info", "-nostdin", "-progress", "pipe:2", "-nostats", "-f", "yuv4mpegpipe", "-i", "pipe:0", "-vf", &vf]);
+        // the graph's own guess at the rate is wrong at 119.88: pictures would be repeated
+        push(&mut a, &["-r", &format!("{num}/{den}")]);
+        push(&mut a, Y4M);
+        a
+    }
+}
+
 /// The file extension the encoder's output has.
 pub fn video_ext(c: VideoCodec) -> &'static str {
     match c {
@@ -1763,6 +1807,29 @@ mod tests {
     }
 
     #[test]
+    fn subtitles_are_timed_by_the_pictures_numbers() {
+        let color = Color { matrix: Some(1), ..Color::default() };
+        let mut b = Burn { file: "burn.ass".into(), fonts: false, zero: 0.0 };
+        let graph = |b: &Burn, first, color: &Color| {
+            let a = b.burn_args(first, (24000, 1001), color, 576, Some((16, 9)));
+            let at = a.iter().position(|x| x == "-vf").unwrap();
+            a[at + 1].to_string_lossy().into_owned()
+        };
+        assert_eq!(graph(&b, 0, &color), "settb=1/90000,setpts=((N+0)*1001/24000+0.0002+0.000000)/TB,setparams=colorspace=bt709,ass=burn.ass,setpts=N*1001/24000/TB");
+        (b.fonts, b.zero) = (true, 1.4);
+        assert_eq!(graph(&b, 960, &Color::default()), "settb=1/90000,setpts=((N+960)*1001/24000+0.0002+1.400000)/TB,ass=burn.ass:fontsdir=fonts,setpts=N*1001/24000/TB");
+        let a = b.burn_args(0, (25, 1), &color, 180, None);
+        assert!(a.windows(2).any(|w| w[0] == "-loglevel" && w[1] == "info") && a.ends_with(&["pipe:1".into()]));
+        assert!(a.windows(2).any(|w| w[0] == "-r" && w[1] == "25/1"));
+        let text = Burn { file: "burn.text.mkv".into(), fonts: false, zero: 0.0 };
+        for (dar, drawn) in [(None, "subtitles=burn.text.mkv"), (Some((16, 9)), "subtitles=burn.text.mkv:original_size=1024x576")] {
+            let a = text.burn_args(0, (25, 1), &Color::default(), 576, dar);
+            let at = a.iter().position(|x| x == "-vf").unwrap();
+            assert_eq!(a[at + 1].to_string_lossy(), format!("settb=1/90000,setpts=((N+0)*1/25+0.0002+0.000000)/TB,{drawn},setpts=N*1/25/TB"));
+        }
+    }
+
+    #[test]
     fn extraction_names() {
         let t = Track {
             kind: Kind::Subtitle,
@@ -1780,6 +1847,7 @@ mod tests {
             duration: 0.0,
             keep: true,
             audio: None,
+            burn: false,
         };
         assert_eq!(extract_name("ep1", &t), "ep1.track3.pt-BR.srt");
         assert_eq!(extract_ext("pcm_s16le"), "wav");

@@ -91,6 +91,7 @@ mod tests {
             duration: 0.0,
             keep,
             audio: None,
+            burn: false,
         }
     }
 

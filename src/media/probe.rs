@@ -698,6 +698,7 @@ fn build_track(s: &FfStream, id: Option<u32>, mk: &Option<MkInfo>, file: Option<
         duration: s.seconds.unwrap_or(0.0),
         keep: true,
         audio: None,
+        burn: false,
     }
 }
 

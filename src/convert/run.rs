@@ -24,6 +24,7 @@ use crate::media::script::{self, Host};
 use crate::tools::{self, Tools};
 use crate::tools::updates::{self, NO_SVT};
 
+mod burn;
 mod cards;
 mod cut;
 mod dynamic;
@@ -227,6 +228,8 @@ struct Runner<'a> {
     holds: Vec<(u32, f64, f64)>,
     /// The key picture a trimmed copy of the video starts at; None: its start is not cut.
     key: Option<trim::Packet>,
+    /// The subtitles drawn on the current video track.
+    burn: Option<encode::Burn>,
 }
 
 #[derive(Default)]
@@ -539,16 +542,17 @@ impl<'a> Runner<'a> {
         self.check()
     }
 
-    /// Decoder into encoder, through the filter script when there is one. Returns the decoder's final numbers,
-    /// with the script's picture count. When the script fails with TensorRT, all is run once more with DirectML;
+    /// Decoder into encoder, through the filter script when there is one, then the drawing step (`draw`). Returns the
+    /// decoder's final numbers, with the script's picture count. When the script fails with TensorRT, all is run once more with DirectML;
     /// when it fails on the graphics card, once more on the processor.
-    fn pipeline(&mut self, dec: (&Path, Vec<OsString>), mid: Option<&Script>, enc: (&Path, Vec<OsString>), out: &str, dur: f64) -> R<Prog> {
+    fn pipeline(&mut self, dec: (&Path, Vec<OsString>), mid: Option<&Script>, draw: Option<&[OsString]>, enc: (&Path, Vec<OsString>), out: &str, dur: f64, draw_failed: &mut bool) -> R<Prog> {
         let Some(m) = mid else {
-            return self.pipeline_once(dec, mid, enc, out, dur, &mut false);
+            return self.pipeline_once(dec, mid, draw, enc, out, dur, &mut false, draw_failed);
         };
         loop {
             let mut script_failed = false;
-            match self.pipeline_once((dec.0, dec.1.clone()), mid, (enc.0, enc.1.clone()), out, dur, &mut script_failed) {
+            *draw_failed = false;
+            match self.pipeline_once((dec.0, dec.1.clone()), mid, draw, (enc.0, enc.1.clone()), out, dur, &mut script_failed, draw_failed) {
                 Err(Fail::Msg(why)) if script_failed => {
                     self.check()?;
                     let to_processor = !self.processor && self.script_on_card(m);
@@ -584,8 +588,8 @@ impl<'a> Runner<'a> {
         }
     }
 
-    /// `script_failed`: whether the failure was the script's own.
-    fn pipeline_once(&mut self, dec: (&Path, Vec<OsString>), mid: Option<&Script>, enc: (&Path, Vec<OsString>), out: &str, dur: f64, script_failed: &mut bool) -> R<Prog> {
+    /// `script_failed`, `draw_failed`: whether the failure was the script's own, or the drawing step's.
+    fn pipeline_once(&mut self, dec: (&Path, Vec<OsString>), mid: Option<&Script>, draw: Option<&[OsString]>, enc: (&Path, Vec<OsString>), out: &str, dur: f64, script_failed: &mut bool, draw_failed: &mut bool) -> R<Prog> {
         let pipe = || make_pipe().map_err(|e| Fail::msg(format!("Cannot make a pipe: {e}")));
         let (mut r, w) = pipe()?;
         // the script's end of the decoder's pipe and its own pipe into the encoder
@@ -594,8 +598,18 @@ impl<'a> Runner<'a> {
             let (r2, w2) = pipe()?;
             ends = Some((std::mem::replace(&mut r, r2), w2));
         }
+        // the drawing step's end of what makes the pictures and its own pipe into the encoder
+        let mut lines = None;
+        if let Some(args) = draw {
+            let (r3, w3) = pipe()?;
+            lines = Some((args, std::mem::replace(&mut r, r3), w3));
+        }
         let mut encp = self.start(&exe_name(enc.0), enc.0, &enc.1, Flavor::Plain, r, None)?;
         // an early return drops what was started, which kills it
+        let mut drawp = match lines {
+            Some((args, input, output)) => Some(self.start("Subtitles", &self.tools.ffmpeg, args, Flavor::Ffmpeg, input, Some(output))?),
+            None => None,
+        };
         let mut midp = match (mid, ends) {
             (Some(m), Some((input, output))) => {
                 let mut cmd = engine::engine_command(&m.engine.dir, &m.engine.python);
@@ -622,11 +636,15 @@ impl<'a> Runner<'a> {
         };
         let mut procs = vec![&mut decp, &mut encp];
         procs.extend(midp.as_mut());
+        procs.extend(drawp.as_mut());
         let res = self.wait(&mut procs, 0, dur);
         if let Err(e) = res {
             decp.kill();
             encp.kill();
             if let Some(p) = &mut midp {
+                p.kill();
+            }
+            if let Some(p) = &mut drawp {
                 p.kill();
             }
             return Err(e);
@@ -640,6 +658,11 @@ impl<'a> Runner<'a> {
                 None => format!("{}: stopped", p.name),
             }));
         }
+        // the drawing step's own, before the others: they fail when its pipes break
+        if let Some(p) = drawp.as_ref().filter(|p| burn::failed_by_itself(p.ok(), &lock(&p.tail))) {
+            *draw_failed = true;
+            return Err(Fail::msg(p.error_line()));
+        }
         // a decoder that never produced a picture is the root cause; the encoder then only lacked input
         let produced = {
             let g = lock(&decp.prog);
@@ -652,6 +675,11 @@ impl<'a> Runner<'a> {
             // no picture for the script is none for the encoder, which fails for that
             let empty = midp.as_ref().filter(|p| decp.ok() && p.code() == Some(3));
             return Err(Fail::msg(empty.map_or_else(|| encp.error_line(), |p| p.last_line())));
+        }
+        // before the two that feed it, which fail when its pipe breaks
+        if let Some(p) = drawp.as_ref().filter(|p| !p.ok()) {
+            *draw_failed = true;
+            return Err(Fail::msg(p.error_line()));
         }
         if !decp.ok() {
             return Err(Fail::msg(decp.error_line()));
@@ -673,8 +701,16 @@ impl<'a> Runner<'a> {
                 return Err(Fail::msg(format!("The filters lost pictures ({frames} of {expected})")));
             }
         }
+        if let Some(p) = &drawp {
+            let drawn = lock(&p.prog).frames;
+            if drawn != frames {
+                *draw_failed = true;
+                return Err(Fail::msg(format!("The subtitles' step lost pictures ({drawn} of {frames})")));
+            }
+            self.note_fonts(p);
+        }
         self.note_damage(&decp, g.out_us, dur);
-        Ok(Prog { out_us: g.out_us, fps: g.fps, frames, own_frames: false, dup: g.dup, drop: g.drop, pct: g.pct, peak: None, warnings: Vec::new() })
+        Ok(Prog { out_us: g.out_us, fps: g.fps, frames, own_frames: false, dup: g.dup, drop: g.drop, pct: g.pct, peak: None, warnings: Vec::new(), fonts: Vec::new() })
     }
 
     fn keep_build(&mut self, enc: &Proc) {
@@ -946,8 +982,13 @@ impl<'a> Runner<'a> {
         }
         let mut act = vec![Act::Skip; media.tracks.len()];
         let mut dropped_pics = 0;
+        let burned = kept.iter().copied().find(|&i| media.tracks[i].kind == Kind::Subtitle && media.tracks[i].burn);
         for &i in &kept {
             let t = &media.tracks[i];
+            // neither copied nor converted: it goes onto the picture
+            if burned == Some(i) {
+                continue;
+            }
             act[i] = match t.kind {
                 Kind::Video if enc_video => Act::Video,
                 Kind::Audio if encode::audio_reencodes(&t.codec, t.channels, o.audio_for(t).codec, o.stereo, o.volume) => Act::Audio,
@@ -962,6 +1003,15 @@ impl<'a> Runner<'a> {
                 } else if !encode::mp4_can_carry(t.kind, &t.codec) {
                     return Err(Fail::msg(format!("MP4 cannot hold {} ({}); use MKV or convert it", t.codec, match t.kind { Kind::Video => "video", Kind::Audio => "audio", Kind::Subtitle => "subtitles" })));
                 }
+            }
+        }
+        if let Some(i) = burned {
+            if !act.contains(&Act::Video) {
+                return Err(Fail::msg("Subtitles can only be burned in when the video is encoded"));
+            }
+            let t = &media.tracks[i];
+            if !encode::mp4_text_sub(&t.codec) && !self.mkv_webvtt(t) {
+                return Err(Fail::msg(format!("Track {} cannot be burned in: only text subtitles can", i + 1)));
             }
         }
         if act.iter().all(|x| matches!(x, Act::Skip)) {
@@ -1072,6 +1122,11 @@ impl<'a> Runner<'a> {
             self.range = Some(range);
         }
 
+        let mut burn = match burned {
+            Some(i) => self.prepare_burn(i)?,
+            None => None,
+        };
+
         // stage weights: video 90, each audio 3 (and 1 to measure it), the remux steps 1, muxing 3, MP4 2
         let n_video = kept.iter().filter(|&&i| act[i] == Act::Video).count();
         let n_audio = kept.iter().filter(|&&i| act[i] == Act::Audio).count();
@@ -1129,8 +1184,8 @@ impl<'a> Runner<'a> {
                     }
                     if o.auto_quality && skip.is_none() {
                         let part = left * (60.0 / (60.0 + dur)) as f32;
-                        if engine.is_some() || self.host.is_some() {
-                            // the samples are filtered first (a script's: read first)
+                        if engine.is_some() || self.host.is_some() || (burn.is_some() && ways.is_empty()) {
+                            // the samples are filtered first (a script's: read first, subtitles: drawn first)
                             w.push(part * 0.3);
                             w.push(part * 0.7);
                         } else {
@@ -1201,6 +1256,11 @@ impl<'a> Runner<'a> {
                     self.unsure = self.range.is_some() && self.tagged(&t) != t.duration;
                     let seen = filter::decoded(&v, &o.filters);
                     let range = self.range_of(&t);
+                    // the first video track only; its time 0 is where the range starts
+                    self.burn = burn.take().map(|mut b| {
+                        b.zero += range.map_or(0.0, |r| r.start);
+                        b
+                    });
                     let delay = self.delay_of(&t)?;
                     let source = Source { path: &src, index: t.index, info: &seen, ten_bit: vo.ten_bit, fps, range, delay };
                     let plan = match &engine {
@@ -1302,7 +1362,7 @@ impl<'a> Runner<'a> {
                                 self.begin("Finding quality");
                                 match (&script, &plan) {
                                     (Some(f), Some(p)) => self.find_filtered_quality(&source, f, p, &vo, &exe, &starts)?,
-                                    _ if self.host.is_some() => self.find_script_quality(&source, &vo, &exe, &starts)?,
+                                    _ if self.host.is_some() || self.burn.is_some() => self.find_script_quality(&source, &vo, &exe, &starts)?,
                                     _ => self.find_quality(&source, &vo, &exe, &starts)?,
                                 }
                             }
@@ -1365,6 +1425,7 @@ impl<'a> Runner<'a> {
                             limits.extend(scenes::cap_args(c, vo.quality));
                         }
                         let before = self.notes.len();
+                        let draw = self.drawing(0, out_fps, out);
                         if range.is_some_and(|r| !r.seeks) {
                             self.pictures = source.limit().unwrap_or((dur * fps.0 as f64 / fps.1 as f64).round() as u64);
                         }
@@ -1374,9 +1435,10 @@ impl<'a> Runner<'a> {
                             all.extend(data.iter().cloned());
                             let enc = encode::encoder_args(o.video, self.program, &vo, o.content, &color, out_fps, &all, &name);
                             self.seen.args = vec![enc.clone()];
-                            match self.pipeline((&tl.ffmpeg, dec.clone()), script.as_ref(), (&exe, enc), &name, dur) {
+                            let mut draw_failed = false;
+                            match self.pipeline((&tl.ffmpeg, dec.clone()), script.as_ref(), draw.as_deref(), (&exe, enc), &name, dur, &mut draw_failed) {
                                 // an AV1 encoder given the HDR data may be what refuses it: once more without
-                                Err(Fail::Msg(_)) if !data.is_empty() => {
+                                Err(Fail::Msg(_)) if !data.is_empty() && !draw_failed => {
                                     self.check()?;
                                     self.notes.truncate(before);
                                     for (there, what) in [(keep.dv.is_some(), "Dolby Vision"), (keep.plus, "HDR10+")] {
@@ -1449,6 +1511,7 @@ impl<'a> Runner<'a> {
                     frames.push((i, p.frames));
                     enc_files.push((i, name, Some(out_fps)));
                     filtered.push((i, plan.map_or(seen, |p| p.info)));
+                    self.burn = None;
                 }
                 Act::Audio => {
                     an += 1;
@@ -1496,7 +1559,7 @@ impl<'a> Runner<'a> {
                             let n = if rate == RateMode::Vbr { number } else { kbps };
                             (tl.qaac.clone(), encode::qaac_args(rate, n, &o.qaac_extra, &name))
                         };
-                        self.pipeline((&tl.ffmpeg, dec), None, (&exe, enc), &name, dur)?;
+                        self.pipeline((&tl.ffmpeg, dec), None, None, (&exe, enc), &name, dur, &mut false)?;
                     }
                     let made = self.range.and_then(|_| probe::probe_any(&tl, &self.tmp.join(&name)).ok()).map(|m| m.duration);
                     // an empty Opus file still lasts its pre-skip
@@ -1918,7 +1981,7 @@ pub fn real_range(tools: &Tools, job: &Job, o: &Options, control: &Control) -> R
     }
     let tmp = make_tmp(&std::env::temp_dir()).map_err(|e| format!("Cannot make a temporary folder: {e}"))?;
     let mut report = |_: String, _: f32, _: Speed| {};
-    let mut r = Runner { tools, job, o, ctl: control, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None };
+    let mut r = Runner { tools, job, o, ctl: control, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None };
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.find_range(asked, video, None, o.vo().ten_bit)));
     remove_tmp(&tmp);
     match res {
@@ -1956,7 +2019,7 @@ fn run_inner(tools: &Tools, job: &Job, o: &Options, taken: &[PathBuf], ctl: &Con
             return Err(if ctl.cancelled() { Fail::Cancelled } else { Fail::Msg(e) });
         }
     };
-    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None };
+    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None };
     let res = match o.mode {
         Mode::Convert => r.convert(taken),
         Mode::Extract => r.extract(),
