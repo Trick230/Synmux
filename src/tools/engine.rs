@@ -335,6 +335,11 @@ pub trait Steps {
         free_space(dir)
     }
 
+    /// Size and sha256 of PyTorch's wheels.
+    fn pytorch_pins(&self) -> Vec<(u64, String)> {
+        crate::tools::pytorch::pins()
+    }
+
     /// Size and sha256 of TensorRT's wheels.
     fn tensorrt_pins(&self) -> [(u64, String); 3] {
         crate::tools::tensorrt::pins()
