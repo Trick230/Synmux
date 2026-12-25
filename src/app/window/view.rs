@@ -20,7 +20,7 @@ use super::{text, Dialog, MainWindow, Pane, ProfileRow, Tab, TabPrev};
 use crate::app::profiles;
 use crate::app::settings;
 use crate::app::theme::{self, Colors};
-use crate::app::widgets::{self, Btn, CheckBox, Dropdown, IconButton, Radios, ScrollView, Section, Stepper, Tabs};
+use crate::app::widgets::{self, Btn, CheckBox, Dropdown, IconButton, Radios, ScrollView, Section, Stepper, Tabs, TextBox};
 
 type Me = Entity<MainWindow>;
 
@@ -212,7 +212,10 @@ impl MainWindow {
             }
             let name = e.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let (summary, summary_warn) = match (&e.job, &e.error) {
-                (Some(j), _) => (text::summary(&j.media), false),
+                (Some(j), _) => match text::bad_trim(j, self.options.mode) {
+                    Some(why) => (why.to_string(), true),
+                    None => (text::summary(&j.media, text::trimmed(j, self.options.mode)), false),
+                },
                 (None, Some(err)) => (err.lines().next().unwrap_or("").to_string(), true),
                 (None, None) => ("Reading...".to_string(), false),
             };
@@ -236,7 +239,7 @@ impl MainWindow {
                 snap.runs += 1;
                 // one that could not be read is not converted
                 if e.error.is_none() {
-                    timed.push((&e.state, text::cost(e.job.as_ref())));
+                    timed.push((&e.state, text::cost(e.job.as_ref(), self.options.mode)));
                 }
                 match &e.state {
                     State::Done { .. } => {
@@ -712,6 +715,9 @@ impl MainWindow {
         match picked {
             Some(Picked { id, job: Some(job), running: locked, .. }) => {
                 let (id, locked) = (*id, *locked);
+                if o.mode == Mode::Convert && job.media.duration > 0. {
+                    panel = self.trim_rows(panel, job, id, locked, c, this);
+                }
                 let mut rows: Vec<gpui::AnyElement> = vec![];
                 let line = |b: CheckBox| div().flex_none().h(px(theme::HEIGHT)).flex().items_center().child(div().flex_1().min_w(px(0.)).child(b)).into_any_element();
                 for (i, t) in job.media.tracks.iter().enumerate() {
@@ -742,6 +748,42 @@ impl MainWindow {
             None => {}
         }
         panel
+    }
+
+    /// The kept part of the selected source: its start and end, and what is wrong or where a copied video is
+    /// really cut.
+    fn trim_rows(&self, panel: Section, job: &Job, id: u64, locked: bool, c: Colors, this: &Me) -> Section {
+        let cap = |t: &'static str| div().flex_none().text_color(c.dim).child(t);
+        let field = |b: &Entity<TextBox>| div().flex_none().flex().w(px(120.)).child(b.clone());
+        let bad = text::bad_trim(job, self.options.mode);
+        let length = text::trimmed(job, self.options.mode).unwrap_or(job.media.duration);
+        let panel = panel.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(cap("Start"))
+                .child(field(&self.trim_boxes[0]))
+                .child(cap("End"))
+                .child(field(&self.trim_boxes[1]))
+                .child(Btn::new("trim-clear", "Clear").enabled(!locked && job.trim.is_some()).on_click(act(this, move |t, _, cx| {
+                    t.set_trim(id, 0, String::new());
+                    t.set_trim(id, 1, String::new());
+                    cx.notify();
+                })))
+                .when(bad.is_none(), |d| d.child(div().min_w(px(0.)).text_color(c.dim).child(format!("Length {}", text::time(length))))),
+        );
+        let line = |said: String, warn: bool| div().text_color(if warn { c.warn } else { c.dim }).child(said);
+        match (bad, &self.real) {
+            (Some(why), _) => panel.child(line(why.into(), true)),
+            (None, Some(real)) => panel.child(match &real.found {
+                None => line("Finding the key pictures...".into(), false),
+                Some(Err(e)) => line(e.lines().next().unwrap_or("").to_string(), true),
+                Some(Ok((start, end))) => line(text::cut_at(*start, *end, job.media.duration), false),
+            }),
+            (None, None) => panel,
+        }
     }
 
     /// The menu of the named profiles, in the top row.
@@ -1002,7 +1044,8 @@ impl MainWindow {
         let f = &self.options.filters;
         let dim = |t: &'static str| div().min_w(px(0.)).text_color(c.dim).child(t);
         if self.options.video == VideoCodec::Copy {
-            return panel.child(dim("Filters need a video encoder. With Copy the video stays as it is."));
+            let preview = Btn::new("preview", "Preview...").enabled(!self.running && self.preview_source().is_some()).on_click(act(this, |t, _, cx| t.open_preview(cx)));
+            return panel.child(dim("Filters need a video encoder. With Copy the video stays as it is.")).child(div().flex().child(preview));
         }
         let engine = self.filters.installed.is_some();
         let engine_busy = self.filters.op().is_some_and(|op| !op.tools() && !op.tensorrt());
@@ -1357,11 +1400,14 @@ impl Render for MainWindow {
         let c = theme::colors(cx);
         let this = cx.entity();
         let running = self.running;
+        self.sync_trim(window, cx);
+        self.sync_real(cx);
         let snap = self.snapshot();
         let o = &self.options;
         let row = || div().flex().flex_row().items_center().gap(px(8.));
         let sources = snap.rows.len();
-        let good = snap.rows.iter().filter(|r| !r.summary_warn).count();
+        // every source but those that could not be read
+        let good = self.list.lock().unwrap().iter().filter(|e| e.error.is_none()).count();
 
         let (top, middle) = if self.settings {
             let top = row()

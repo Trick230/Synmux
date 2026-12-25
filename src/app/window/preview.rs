@@ -17,10 +17,11 @@ use synmux::filters::filter;
 use synmux::media::model::{Crop, Deint, Filters, Kind, Mode, Rotate, VideoCodec, CROP_MAX};
 use synmux::filters::preview::{self, Before, Error, Picture, Request, Shown};
 use synmux::convert::run::{self, Control, Kept};
+use synmux::convert::trim;
 use synmux::tools::Tools;
 
-use super::text::GAP;
-use super::{Done, MainWindow, RunHandle, Slot, Tab, TabPrev};
+use super::text::{self, parse_time, time, GAP};
+use super::{running, Done, MainWindow, RunHandle, Slot, Tab, TabPrev};
 use crate::app::theme::{self, Theme};
 use crate::app::widgets::{self, Btn};
 
@@ -99,11 +100,6 @@ fn place(
     Place { canvas, after, pan: (pan_x, pan_y) }
 }
 
-fn time(seconds: f64) -> String {
-    let ms = (seconds * 1000.).round() as u64;
-    format!("{}:{:02}:{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
-}
-
 const SIDES: [&str; 4] = ["Left", "Top", "Right", "Bottom"];
 /// How near to an edge a click takes it.
 const NEAR: f32 = 8.;
@@ -131,6 +127,14 @@ fn edges(canvas: Rect, sides: [u32; 4], source: (u32, u32)) -> [f32; 4] {
     let [l, t, r, b] = sides.map(|n| n as f32);
     let (l, t) = ((l * x).min(canvas.w), (t * y).min(canvas.h));
     [canvas.x + l, canvas.y + t, canvas.x + (canvas.w - r * x).max(l), canvas.y + (canvas.h - b * y).max(t)]
+}
+
+/// The entry whose kept part the window shows and sets.
+struct Part {
+    id: u64,
+    typed: [String; 2],
+    duration: f64,
+    trim: Option<(f64, f64)>,
 }
 
 /// What the pictures should show. A new engine version is a new picture too.
@@ -241,6 +245,9 @@ pub struct PreviewWindow {
     kept: Kept,
     keeping: bool, // the filter process may be there
     source: Option<(PathBuf, u32)>,
+    id: Option<u64>,      // the list's entry the picture is of
+    copy: bool,           // the video is copied: only the source's picture is shown
+    restore: Option<View>, // what was chosen before that
     frame: u64,
     frames: u64,
     fps: f64,
@@ -282,7 +289,11 @@ impl PreviewWindow {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let subscriptions = [
-            cx.observe_in(&main, window, |this, _, window, cx| this.refresh(window, cx)),
+            cx.observe_in(&main, window, |this, _, window, cx| {
+                // the kept part's row follows the list too
+                cx.notify();
+                this.refresh(window, cx);
+            }),
             cx.observe_window_appearance(window, |_, window, cx| {
                 Theme::system_changed(window, cx);
                 window.defer(cx, |window, cx| theme::apply_caption(window, cx));
@@ -296,6 +307,9 @@ impl PreviewWindow {
             kept,
             keeping: false,
             source: None,
+            id: None,
+            copy: false,
+            restore: None,
             frame: 0,
             frames: 1,
             fps: 25.,
@@ -368,6 +382,7 @@ impl PreviewWindow {
         };
         let found = if self.paused.is_some() { None } else { main.preview_source() };
         let engine = main.filters.installed.as_ref().map(|e| e.version.clone());
+        let (id, copy) = (main.selected, main.options.video == VideoCodec::Copy);
         let Some(mut request) = found else {
             self.cancel();
             let changed = self.wanted.is_some() || self.paused != paused;
@@ -377,6 +392,12 @@ impl PreviewWindow {
             }
             return;
         };
+        (self.id, self.copy) = (id, copy);
+        if !copy {
+            self.view = self.restore.take().unwrap_or(self.view);
+        } else if self.restore.is_none() {
+            self.restore = Some(std::mem::replace(&mut self.view, View::Before));
+        }
         let source = Some((request.path.clone(), request.index));
         let (n, d) = request.video.fps.unwrap_or((25, 1));
         self.fps = n as f64 / d.max(1) as f64;
@@ -581,7 +602,34 @@ impl PreviewWindow {
         (self.fps.round() as i64).max(1)
     }
 
+    /// The shown source's kept part as the list has it; None: it cannot be trimmed here now.
+    fn part(&self, cx: &App) -> Option<Part> {
+        self.wanted.as_ref()?;
+        let l = self.main.read(cx).list.lock().unwrap();
+        let e = l.iter().find(|e| Some(e.id) == self.id && !running(e))?;
+        let job = e.job.as_ref().filter(|j| j.media.duration > 0.)?;
+        Some(Part { id: e.id, typed: e.trim.clone(), duration: job.media.duration, trim: job.trim })
+    }
+
+    /// Writes the shown source's typed start (side 0) or end (1).
+    fn set_trim(&mut self, side: usize, typed: String, cx: &mut Context<Self>) {
+        let Some(part) = self.part(cx) else { return };
+        self.main.update(cx, |m, cx| {
+            m.set_trim(part.id, side, typed);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// The picture on screen becomes the first (side 0) or the last (1) kept one.
+    fn set_here(&mut self, side: usize, cx: &mut Context<Self>) {
+        self.set_trim(side, text::set_at(self.frame, self.frames, self.fps, side == 1), cx);
+    }
+
     fn swap(&mut self, cx: &mut Context<Self>) {
+        if self.copy {
+            return;
+        }
         self.view = if matches!(self.view, View::Before | View::Crop) { View::After } else { View::Before };
         cx.notify();
     }
@@ -596,6 +644,9 @@ impl PreviewWindow {
 
     /// The crop in force, as the sides of the picture on screen; None: it cannot be changed here now.
     fn crop_sides(&self, cx: &App) -> Option<[u32; 4]> {
+        if self.copy {
+            return None;
+        }
         let wanted = self.wanted.as_ref().filter(|w| w.engine.is_some() && w.request.filters.script.is_none())?;
         // the picture on screen has to be the wanted source, turned as it is wanted
         let (shown, asked) = (self.before_of.as_ref()?, &wanted.request);
@@ -724,6 +775,9 @@ impl PreviewWindow {
         }
         if let Some(e) = &self.error {
             return (e.clone(), true);
+        }
+        if self.copy {
+            return ("The video is copied".into(), false);
         }
         let Some(i) = &self.info else { return (String::new(), false) };
         let mut s = format!("{}x{}", i.source.0, i.source.1);
@@ -880,11 +934,23 @@ impl PreviewWindow {
         let ring = self.rail_focus.is_focused(window) && widgets::keyboard(cx);
         let at = if self.frames > 1 { self.frame as f32 / (self.frames - 1) as f32 } else { 0. };
         let rail = self.rail.clone();
+        // where the kept part lies: from its first picture to its last
+        let kept = self.part(cx).and_then(|p| {
+            let (start, end, _) = trim::check(p.trim?, p.duration).ok()?;
+            let last = (self.frames - 1).max(1) as f64;
+            let on = |frame: f64| (frame / last).clamp(0., 1.) as f32;
+            Some((on(start * self.fps), on(end * self.fps - 1.)))
+        });
         let paint = canvas(
             move |b, _, _| rail.set(b),
             move |b, _, window, _| {
                 let line = Bounds::new(b.origin + point(px(0.), b.size.height / 2. - px(2.)), size(b.size.width, px(4.)));
                 window.paint_quad(fill(line, c.track).corner_radii(px(2.)));
+                // higher than the rail, so it shows around the fill too
+                if let Some((from, to)) = kept {
+                    let at = b.origin + point(b.size.width * from, b.size.height / 2. - px(5.));
+                    window.paint_quad(fill(Bounds::new(at, size(b.size.width * (to - from).max(0.), px(10.))), c.mark).corner_radii(px(2.)));
+                }
                 window.paint_quad(fill(Bounds::new(line.origin, size(line.size.width * at, px(4.))), c.accent).corner_radii(px(2.)));
                 let thumb = Bounds::new(b.origin + point(b.size.width * at - px(5.), b.size.height / 2. - px(8.)), size(px(10.), px(16.)));
                 window.paint_quad(fill(thumb, c.accent).corner_radii(px(2.)));
@@ -925,7 +991,7 @@ impl Render for PreviewWindow {
                 t.update(cx, |t, cx| f(t, window, cx)).ok();
             })
         };
-        let view = |id, text, v: View, f| button(id, text, f).solid(self.view == v);
+        let view = |id, text, v: View, f| button(id, text, f).solid(self.view == v).enabled(!self.copy || v == View::Before);
         let zoom = |id, text, z: Zoom, f| button(id, text, f).solid(self.zoom == z);
         let (status, warn) = self.status(cx);
         let choices = row()
@@ -991,6 +1057,38 @@ impl Render for PreviewWindow {
             .child(div().flex_none().child(time(self.frame as f64 / self.fps)))
             .child(div().flex_none().text_color(c.dim).child(format!("#{}", self.frame)));
 
+        let part = self.part(cx);
+        let can = part.is_some();
+        let (typed, duration, asked) = part.map_or_else(|| (Default::default(), 0., None), |p| (p.typed, p.duration, p.trim));
+        let bad = asked.and_then(|t| trim::check(t, duration).err());
+        let shown = |typed: &String, empty: f64| {
+            let said = match typed.trim() {
+                "" => time(empty),
+                t => parse_time(t).map_or_else(|| t.to_string(), time),
+            };
+            div().flex_none().max_w(px(90.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(said)
+        };
+        let cap = |t: &'static str| div().flex_none().text_color(c.dim).child(t);
+        let length = asked.and_then(|t| trim::check(t, duration).ok()).map_or(duration, |(start, end, _)| end - start);
+        let kept = row()
+            .gap(px(6.))
+            .child(cap("Start"))
+            .child(shown(&typed[0], 0.))
+            .child(button("set-start", "Set", |t, _, cx| t.set_here(0, cx)).enabled(can))
+            .child(cap("End"))
+            .child(shown(&typed[1], duration))
+            .child(button("set-end", "Set", |t, _, cx| t.set_here(1, cx)).enabled(can))
+            .child(
+                button("trim-clear", "Clear", |t, _, cx| {
+                    t.set_trim(0, String::new(), cx);
+                    t.set_trim(1, String::new(), cx);
+                })
+                .enabled(can && asked.is_some()),
+            )
+            .when(bad.is_none(), |d| {
+                d.child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(c.dim).child(format!("Length {}", time(length))))
+            });
+
         div()
             .id("preview-root")
             .track_focus(&self.focus)
@@ -1012,6 +1110,7 @@ impl Render for PreviewWindow {
                     }
                     "left" => t.step(-one, window, cx),
                     "right" => t.step(one, window, cx),
+                    k @ ("i" | "o") if !e.keystroke.modifiers.modified() => t.set_here(usize::from(k == "o"), cx),
                     "space" if !widgets::keyboard(cx) => t.swap(cx),
                     _ => return,
                 }
@@ -1033,16 +1132,20 @@ impl Render for PreviewWindow {
             .text_size(px(13.))
             .child(self.picture_area(&this, window, cx))
             .child(choices)
+            .child(kept)
+            .children(bad.map(|why| row().child(div().text_color(c.warn).child(why))))
             .child(seek)
     }
 }
 
 impl MainWindow {
-    /// What the preview shows of the selected source; None: it has no video that gets re-encoded.
+    /// What the preview shows of the selected source; None: nothing is converted or it has no video. A copied
+    /// video is shown as it is, without filters.
     pub(super) fn preview_source(&self) -> Option<Request> {
-        if self.options.mode != Mode::Convert || self.options.video == VideoCodec::Copy {
+        if self.options.mode != Mode::Convert {
             return None;
         }
+        let copy = self.options.video == VideoCodec::Copy;
         let l = self.list.lock().unwrap();
         let job = l.iter().find(|e| Some(e.id) == self.selected)?.job.as_ref()?;
         let t = job.media.tracks.iter().find(|t| t.kind == Kind::Video && t.keep)?;
@@ -1051,7 +1154,7 @@ impl MainWindow {
             index: t.index,
             video: t.video.clone().unwrap_or_default(),
             duration: if t.duration > 0.0 { t.duration } else { job.media.duration },
-            filters: self.options.filters.clone(),
+            filters: if copy { Filters::default() } else { self.options.filters.clone() },
             ten_bit: self.options.vo().ten_bit,
             frame: 0,
             crop: None,
@@ -1207,12 +1310,5 @@ mod tests {
         assert!(!goes_on(Some(&live), &wanted("a", 6, 720), false));
         assert!(!goes_on(Some(&live), &wanted("a", 6, 480), true) && !goes_on(Some(&live), &wanted("b", 6, 720), true));
         assert!(!goes_on(None, &live, true));
-    }
-
-    #[test]
-    fn the_time_has_milliseconds() {
-        assert_eq!(time(0.), "0:00:00.000");
-        assert_eq!(time(754.5678), "0:12:34.568");
-        assert_eq!(time(3600.), "1:00:00.000");
     }
 }

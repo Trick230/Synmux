@@ -14,6 +14,7 @@ use synmux::media::files;
 use synmux::media::model::{AudioPick, Job, Kind, Mode, Options, State, Track, VideoCodec};
 use synmux::media::probe;
 use synmux::convert::run::{self, Control, Kept, NO_ENGINE};
+use synmux::convert::trim;
 use synmux::tools::Tools;
 
 use crate::app::profiles::{self, Profiles};
@@ -49,6 +50,15 @@ struct Entry {
     queued: bool, // the worker still has to take it
     in_run: bool, // part of the current or the last run: what the footer counts
     read: Control, // cancelled when the source leaves the list: a script's reading ends with it
+    trim: [String; 2], // the typed start and end of the kept part; the job's trim comes from them
+}
+
+/// The key pictures a copied, trimmed source is cut at.
+struct Real {
+    /// What was asked: the file, the trim, the video track.
+    of: (PathBuf, (f64, f64), u32, Option<PathBuf>),
+    control: Control,
+    found: Option<Result<(f64, f64), String>>,
 }
 
 type List = Arc<Mutex<Vec<Entry>>>;
@@ -141,6 +151,10 @@ struct MainWindow {
     extra_box: Entity<TextBox>,
     opus_box: Entity<TextBox>,
     qaac_box: Entity<TextBox>,
+    trim_boxes: [Entity<TextBox>; 2], // the selected source's start and end
+    boxes_for: Option<u64>,           // the source they were filled for
+    boxes_held: [String; 2],          // the texts they were last filled with or typed to
+    real: Option<Real>,
     profiles: Profiles,
     profiles_path: Option<PathBuf>, // none: profiles are off
     profile: Option<String>,        // the chosen one's name
@@ -206,7 +220,8 @@ impl MainWindow {
         let qaac_box = cx.new(|cx| TextBox::new(window, cx));
         qaac_box.update(cx, |t, cx| t.set_text(&options.qaac_extra, window, cx));
         let name_box = cx.new(|cx| TextBox::new(window, cx));
-        let _boxes = vec![
+        let trim_boxes: [Entity<TextBox>; 2] = [(); 2].map(|_| cx.new(|cx| TextBox::new(window, cx)));
+        let mut _boxes = vec![
             cx.subscribe_in(&out_box, window, |this, b, ev: &TextBoxEvent, _, cx| {
                 if matches!(ev, TextBoxEvent::Changed) {
                     this.options.out_dir = b.read(cx).text().to_string();
@@ -238,6 +253,16 @@ impl MainWindow {
                 }
             }),
         ];
+        for (side, b) in trim_boxes.iter().enumerate() {
+            _boxes.push(cx.subscribe_in(b, window, move |this, b, ev: &TextBoxEvent, _, cx| {
+                // to the source the box was filled for, which need not be the selected one any more
+                if let (TextBoxEvent::Changed, Some(id)) = (ev, this.boxes_for) {
+                    this.boxes_held[side] = b.read(cx).text().to_string();
+                    this.set_trim(id, side, this.boxes_held[side].clone());
+                    cx.notify();
+                }
+            }));
+        }
         // a focused button that goes away (its row turned into a progress line) would leave the keys with nobody
         let _focus_lost = cx.on_focus_lost(window, |t, window, cx| window.focus(&t.focus, cx));
         let filters = Filters::new(&tools, engine_slot);
@@ -292,6 +317,10 @@ impl MainWindow {
             extra_box,
             opus_box,
             qaac_box,
+            trim_boxes,
+            boxes_for: None,
+            boxes_held: Default::default(),
+            real: None,
             profiles,
             profiles_path,
             profile,
@@ -357,13 +386,23 @@ impl MainWindow {
     }
 
     fn can_start(&self) -> bool {
-        !self.running && !self.blocked && !self.busy() && !self.filters.clicked() && self.todo() > 0
+        !self.running && !self.blocked && !self.busy() && !self.filters.clicked() && self.todo() > 0 && !self.bad_trims()
+    }
+
+    /// A source a Start would run has a trim it cannot run with.
+    fn bad_trims(&self) -> bool {
+        let l = self.list.lock().unwrap();
+        let states: Vec<Option<&State>> = l.iter().map(|e| e.job.as_ref().map(|_| &e.state)).collect();
+        queue::runnable(&states).into_iter().any(|i| l[i].job.as_ref().is_some_and(|j| text::bad_trim(j, self.options.mode).is_some()))
     }
 
     // ---- adding and reading
 
     fn cancel_reads(&self) {
         self.list.lock().unwrap().iter().for_each(|e| e.read.cancel());
+        if let Some(r) = &self.real {
+            r.control.cancel();
+        }
     }
 
     fn add_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -407,6 +446,7 @@ impl MainWindow {
                 queued: live,
                 in_run: live,
                 read: Control::new(),
+                trim: Default::default(),
             });
             self.work.push(Work::Video { id, path });
             if self.selected.is_none() {
@@ -755,6 +795,88 @@ impl MainWindow {
             f(job);
             stale(e);
         }
+    }
+
+    /// The typed start (side 0) or end (1) of a source's kept part.
+    fn set_trim(&mut self, id: u64, side: usize, typed: String) {
+        let mut l = self.list.lock().unwrap();
+        let Some(e) = l.iter_mut().find(|e| e.id == id && !running(e)) else { return };
+        let Some(job) = &mut e.job else { return };
+        if e.trim[side] != typed {
+            e.trim[side] = typed;
+            job.trim = text::trim_of(&e.trim, job.media.duration);
+            stale(e);
+        }
+    }
+
+    /// The trim boxes show the selected source's texts: they are filled here and nowhere else, before the
+    /// window is drawn.
+    fn sync_trim(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let (id, typed, duration, free) = {
+            let l = self.list.lock().unwrap();
+            match self.selected.and_then(|id| l.iter().find(|e| e.id == id)) {
+                Some(e) => (Some(e.id), e.trim.clone(), e.job.as_ref().map_or(0., |j| j.media.duration), !running(e)),
+                None => (None, Default::default(), 0., false),
+            }
+        };
+        let switched = std::mem::replace(&mut self.boxes_for, id) != id;
+        let hints = [("Start", text::time(0.)), ("End", text::time(duration))];
+        // only what changed elsewhere is written: a draw can come between typing and its Changed event
+        let new = [0, 1].map(|i| switched || self.boxes_held[i] != typed[i]);
+        for (((b, typed), (label, hint)), new) in self.trim_boxes.iter().zip(&typed).zip(hints).zip(new) {
+            b.update(cx, |b, cx| {
+                // another source's box must not undo back to this one's
+                if switched {
+                    b.reset_text(typed, window, cx);
+                } else if new {
+                    b.set_text(typed, window, cx);
+                }
+                b.configure(label.into(), hint.into(), free);
+            });
+        }
+        self.boxes_held = typed;
+    }
+
+    /// Looks for the key pictures the selected source would be cut at, when its video is copied: a moment after
+    /// the last change, on a background thread.
+    fn sync_real(&mut self, cx: &mut Context<Self>) {
+        let wanted = {
+            let l = self.list.lock().unwrap();
+            let copies = self.options.mode == Mode::Convert && self.options.video == VideoCodec::Copy && !self.running;
+            self.selected.filter(|_| copies).and_then(|id| l.iter().find(|e| e.id == id)).and_then(|e| {
+                let job = e.job.as_ref()?;
+                let asked = job.trim.filter(|&t| trim::check(t, job.media.duration).is_ok())?;
+                let video = job.media.tracks.iter().find(|t| t.keep && t.kind == Kind::Video)?;
+                Some(((e.path.clone(), asked, video.index, video.file.clone()), job.clone()))
+            })
+        };
+        if self.real.as_ref().map(|r| &r.of) == wanted.as_ref().map(|w| &w.0) {
+            return;
+        }
+        if let Some(old) = self.real.take() {
+            old.control.cancel();
+        }
+        let Some((of, job)) = wanted else { return };
+        let control = Control::new();
+        self.real = Some(Real { of, control: control.clone(), found: None });
+        let (tools, o) = (self.tools.clone(), self.options.clone());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            if control.cancelled() {
+                return;
+            }
+            let c = control.clone();
+            let found = cx.background_executor().spawn(async move { run::real_range(&tools, &job, &o, &c) }).await;
+            this.update(cx, |t, cx| {
+                // cancelled: something else is asked for by now
+                if let Some(r) = t.real.as_mut().filter(|_| !control.cancelled()) {
+                    r.found = Some(found);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn set_keep(&mut self, id: u64, track: usize, keep: bool) {

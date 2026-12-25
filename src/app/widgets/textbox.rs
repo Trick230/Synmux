@@ -159,9 +159,14 @@ impl TextBox {
 
     /// The text set from outside: not a user edit, so nothing is emitted.
     pub fn set_text(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
-        if self.editor.text() == text {
-            return;
+        if self.editor.text() != text {
+            self.reset_text(text, window, cx);
         }
+    }
+
+    /// `set_text` that forgets what could be undone also when the text is the same: for a box that now stands
+    /// for something else.
+    pub fn reset_text(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
         self.editor.set_text(text);
         self.scroll = px(0.);
         window.notify_text_input_changed(&self.focus);
