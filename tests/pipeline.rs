@@ -1124,9 +1124,11 @@ struct Dynamic {
     dv: bool,
     plus: bool,
     hlg: bool,
+    /// Each picture has its own number in the data.
+    varies: bool,
 }
 
-const BOTH: Dynamic = Dynamic { frames: 48, dv: true, plus: true, hlg: false };
+const BOTH: Dynamic = Dynamic { frames: 48, dv: true, plus: true, hlg: false, varies: false };
 
 /// A raw 10-bit BT.2020 HEVC stream with the data asked for; Dolby Vision is 8.1, or 8.4 on HLG.
 fn dynamic_stream(c: &Ctx, name: &str, d: Dynamic) -> PathBuf {
@@ -1145,7 +1147,8 @@ fn dynamic_stream(c: &Ctx, name: &str, d: Dynamic) -> PathBuf {
     ff(&c.t, &[&"-f", &"lavfi", &"-i", &video, &"-frames:v", &frames, &"-c:v", &"libx265", &"-preset", &"ultrafast", &"-pix_fmt", &"yuv420p10le", &"-x265-params", &params, &"-f", &"hevc", &now]);
     if d.plus {
         let scenes: Vec<String> = (0..n)
-            .map(|i| format!(r#"{{"LuminanceParameters":{{"AverageRGB":1000,"LuminanceDistributions":{{"DistributionIndex":[1,5,10,25,50,75,90,95,99],"DistributionValues":[1,5,10,25,50,75,90,95,99]}},"MaxScl":[1000,1000,1000]}},"NumberOfWindows":1,"TargetedSystemDisplayMaximumLuminance":0,"SceneFrameIndex":{i},"SceneId":0,"SequenceFrameIndex":{i}}}"#))
+            .map(|i| (i, 1000 + if d.varies { 10 * i } else { 0 }))
+            .map(|(i, average)| format!(r#"{{"LuminanceParameters":{{"AverageRGB":{average},"LuminanceDistributions":{{"DistributionIndex":[1,5,10,25,50,75,90,95,99],"DistributionValues":[1,5,10,25,50,75,90,95,99]}},"MaxScl":[1000,1000,1000]}},"NumberOfWindows":1,"TargetedSystemDisplayMaximumLuminance":0,"SceneFrameIndex":{i},"SceneId":0,"SequenceFrameIndex":{i}}}"#))
             .collect();
         let summary = format!(r#""SceneInfoSummary":{{"SceneFirstFrameIndex":[0],"SceneFrameNumbers":[{n}]}},"ToolInfo":{{"Tool":"test","Version":"1"}}"#);
         let json = format!(r#"{{"JSONInfo":{{"HDR10plusProfile":"A","Version":"1.0"}},"SceneInfo":[{}],{summary}}}"#, scenes.join(","));
@@ -1154,8 +1157,16 @@ fn dynamic_stream(c: &Ctx, name: &str, d: Dynamic) -> PathBuf {
         now = dir.join("plus.hevc");
     }
     if d.dv {
+        // one shot, so only its first picture starts a scene
+        let level1 = |i: u32| format!(r#""metadata_blocks":[{{"Level1":{{"min_pq":0,"max_pq":{},"avg_pq":{}}}}}]"#, 2500 + i, 1300 + i);
+        let edits: Vec<String> = (1..n).map(|i| format!(r#"{{"edit_offset":{i},{}}}"#, level1(i))).collect();
+        let pictures = if d.varies {
+            format!(r#""shots":[{{"start":0,"duration":{n},{},"frame_edits":[{}]}}]"#, level1(0), edits.join(","))
+        } else {
+            format!(r#""length":{n}"#)
+        };
         let json = format!(
-            r#"{{"cm_version":"V40","length":{n},"level5":{{"active_area_left_offset":0,"active_area_right_offset":0,"active_area_top_offset":20,"active_area_bottom_offset":20}},"level6":{{"max_display_mastering_luminance":1000,"min_display_mastering_luminance":1,"max_content_light_level":1000,"max_frame_average_light_level":400}}}}"#
+            r#"{{"cm_version":"V40",{pictures},"level5":{{"active_area_left_offset":0,"active_area_right_offset":0,"active_area_top_offset":20,"active_area_bottom_offset":20}},"level6":{{"max_display_mastering_luminance":1000,"min_display_mastering_luminance":1,"max_content_light_level":1000,"max_frame_average_light_level":400}}}}"#
         );
         std::fs::write(dir.join("gen.json"), json).unwrap();
         tool(&c.t.dovi_tool, &dir, &["generate", "-j", "gen.json", "-p", if d.hlg { "8.4" } else { "8.1" }, "-o", "src.rpu"]);
@@ -1446,6 +1457,107 @@ fn cancel_while_the_hdr_data_is_read() {
     if d.exists() {
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "output left");
     }
+}
+
+/// The picture number each picture's data was made with in a `varies` clip: HDR10+, Dolby Vision, and the pictures
+/// marked as starting a scene. ffmpeg does not give Dolby Vision's level 1 of an AV1 file, so it is left empty.
+fn numbers_of(c: &Ctx, p: &Path, av1: bool, dovi: bool) -> (Vec<u64>, Vec<u64>, Vec<usize>) {
+    let after = |text: &str, key: &str| -> Vec<f64> { text.split(key).skip(1).map(|x| x[..x.find(|ch: char| !ch.is_ascii_digit() && ch != '.').unwrap()].parse().unwrap()).collect() };
+    let marked = |flags: Vec<f64>| flags.iter().enumerate().filter(|f| *f.1 == 1.0).map(|f| f.0).collect();
+    if av1 {
+        let o = Command::new(&c.t.ffmpeg).args(["-hide_banner", "-nostdin", "-i"]).arg(p).args(["-map", "0:v:0", "-vf", "showinfo", "-f", "null", "-"]).output().unwrap();
+        let text = String::from_utf8_lossy(&o.stderr);
+        let plus = after(&text, "average_maxrgb: ").iter().map(|x| (x * 10000.0).round() as u64 - 100).collect();
+        return (plus, Vec::new(), marked(after(&text, "scene_refresh_flag=")));
+    }
+    let dir = c.dir.join("back");
+    let dv = if dovi {
+        rpus_of(c, p).1
+    } else {
+        std::fs::create_dir_all(&dir).unwrap();
+        ff(&c.t, &[&"-i", &p, &"-map", &"0:v:0", &"-c", &"copy", &"-f", &"hevc", &dir.join("back.hevc")]);
+        String::new()
+    };
+    let _ = std::fs::remove_file(dir.join("plus.json"));
+    tool(&c.t.hdr10plus_tool, &dir, &["extract", "-o", "plus.json", "back.hevc"]);
+    let plus: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("plus.json")).unwrap()).unwrap();
+    let plus = plus["SceneInfo"].as_array().unwrap().iter().map(|s| s["LuminanceParameters"]["AverageRGB"].as_u64().unwrap() / 10 - 100).collect();
+    (plus, after(&dv, "\"avg_pq\":").iter().map(|&x| x as u64 - 1300).collect(), marked(after(&dv, "\"scene_refresh_flag\":")))
+}
+
+/// Trims a `varies` clip and holds every picture's data against the source's from the first kept one on.
+fn keeps_part(c: &Ctx, src: &Path, v: VideoCodec, cont: Container, (start, end): (f64, f64), n: u32, out: &str) -> PathBuf {
+    let step = 1001.0 / 24000.0;
+    let first = (start / step).round();
+    let count = ((end.min(n as f64 * step) - first * step) / step).round() as u64;
+    let out_dir = c.dir.join(out);
+    let (file, note) = done(run(c, &trimmed(c, src, start, end), &opts(v, true, AudioCodec::Copy, cont, &out_dir), &[]));
+    eprintln!("{out}: {note}");
+    let av1 = matches!(v, VideoCodec::SvtAv1 | VideoCodec::NvencAv1);
+    assert_eq!(frames_of(c, &file), count, "{out}: {note}");
+    // the probe does not find Dolby Vision in every container
+    let dovi = video_of(c, src).dovi_profile.is_some();
+    assert!(note.contains("HDR10+ kept"), "{out}: {note}");
+    assert_eq!(note.contains(&format!("Dolby Vision kept (profile {}.1)", if av1 { 10 } else { 8 })), dovi, "{out}: {note}");
+    assert!(!note.contains("dropped") && !note.contains("Frame rate converted"), "{out}: {note}");
+    let want: Vec<u64> = (first as u64..first as u64 + count).collect();
+    let (plus, dv, scenes) = numbers_of(c, &file, av1, dovi);
+    assert_eq!(plus, want, "{out}: HDR10+");
+    if av1 {
+        assert_eq!(decoded_with(c, &file, "Dolby Vision Metadata"), count as usize, "{out}");
+    } else {
+        assert_eq!(dv, if dovi { want } else { Vec::new() }, "{out}: Dolby Vision");
+    }
+    if dovi {
+        assert_eq!(scenes, [0], "{out}: scene cuts");
+    }
+    no_temp(&out_dir);
+    file
+}
+
+const VARIED: Dynamic = Dynamic { frames: 120, varies: true, ..BOTH };
+
+#[test]
+fn hdr_data_is_cut_with_a_trim() {
+    let Some(c) = hdr_ctx("hdr_data_trim", &["x265", "SvtAv1"]) else { return };
+    let src = dynamic_clip(&c, "src.mkv", VARIED);
+    for (codec, cont, range, out) in [
+        (VideoCodec::X265, Container::Mkv, (1.3, 3.7), "x265"),
+        (VideoCodec::X265, Container::Mp4, (1.3, 3.7), "x265-mp4"),
+        (VideoCodec::SvtAv1, Container::Mkv, (1.3, 3.7), "svt"),
+        (VideoCodec::SvtAv1, Container::Mp4, (1.3, 3.7), "svt-mp4"),
+        (VideoCodec::X265, Container::Mkv, (1.3, 1e9), "start"),
+        (VideoCodec::X265, Container::Mkv, (0.0, 3.0), "end"),
+    ] {
+        keeps_part(&c, &src, codec, cont, range, 120, out);
+    }
+    // a container that does not seek exactly
+    let ts = c.dir.join("src.ts");
+    // without -strict the Dolby Vision descriptor is left out
+    ff(&c.t, &[&"-i", &src, &"-map", &"0:v:0", &"-c", &"copy", &"-strict", &"unofficial", &ts]);
+    keeps_part(&c, &ts, VideoCodec::X265, Container::Mkv, (1.3, 3.7), 120, "ts");
+}
+
+#[test]
+fn hdr_data_is_cut_with_a_trim_through_pieces() {
+    let Some(c) = hdr_ctx("hdr_data_trim_pieces", &["x265"]) else { return };
+    let src = dynamic_clip(&c, "src.mkv", Dynamic { frames: 1500, ..VARIED });
+    let file = keeps_part(&c, &src, VideoCodec::X265, Container::Mkv, (5.3, 60.0), 1500, "x265");
+    // every chunk's encoder writes its own header
+    let encoders = std::fs::read(&file).unwrap().windows(11).filter(|w| *w == b"x265 (build").count();
+    assert!(encoders > 1, "{encoders} encoder(s): not in chunks (little free memory?)");
+}
+
+#[test]
+fn hdr_data_is_cut_with_a_trim_by_nvenc() {
+    let Some(c) = hdr_ctx("hdr_data_trim_nvenc", &["NVEncC"]) else { return };
+    if !gpu(&c.t) {
+        eprintln!("SKIP hdr_data_trim_nvenc: no NVIDIA GPU");
+        return;
+    }
+    let src = dynamic_clip(&c, "src.mkv", VARIED);
+    keeps_part(&c, &src, VideoCodec::NvencHevc, Container::Mkv, (1.3, 3.7), 120, "hevc");
+    keeps_part(&c, &src, VideoCodec::NvencAv1, Container::Mkv, (1.3, 3.7), 120, "av1");
 }
 
 // ------------------------------------------------------------------ muxing

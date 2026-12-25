@@ -1068,18 +1068,6 @@ impl<'a> Runner<'a> {
                         dovi_tool: tl.dovi_tool.exists(),
                         hdr10plus_tool: tl.hdr10plus_tool.exists(),
                     });
-                    // a trimmed job's data would not match its pictures
-                    let data = if self.range.is_some() && data.0.any() {
-                        let mut notes = data.1;
-                        for (there, what) in [(data.0.dv.is_some(), "Dolby Vision"), (data.0.plus, "HDR10+")] {
-                            if there {
-                                notes.push(format!("{what} dropped: the video is trimmed"));
-                            }
-                        }
-                        (dynamic::Keep::default(), notes)
-                    } else {
-                        data
-                    };
                     // a deinterlacer looks at the pictures before the first one, which a chunk does not have
                     // every worker would load a script again
                     let scan = engine.is_none()
@@ -1309,7 +1297,9 @@ impl<'a> Runner<'a> {
                             || (out.width, out.height) != (v.width, v.height)
                             || o.filters.rotate != Rotate::Off
                             || v.rotated;
-                        pictures = self.read_dynamic(&src, t.index, dur, &mut keep, zero, vn - 1)?;
+                        // the track is read whole, also in a trimmed job
+                        let whole = if t.duration > 0.0 { t.duration } else { media.duration };
+                        pictures = self.read_dynamic(&src, t.index, whole, &mut keep, zero, vn - 1, range.map(|r| (r, fps)))?;
                     }
                     self.begin("Video");
                     let mut p = Prog::default();
