@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::convert::run::Control;
 use crate::tools::engine::{
     busy, curl, delete_dir, engine_command, folders, has_passed, hold, is_id, new_dir, result_line, system_dir,
-    tail, value, write_synced, Engine, Error, Outcome, Real, Steps, MIN, PASSED,
+    tail, value, write_synced, Engine, Error, NewDir, Outcome, Real, Steps, MIN, PASSED,
 };
 use crate::tools::{self, Tools};
 
@@ -140,12 +140,12 @@ fn root(tools: &Tools) -> PathBuf {
 }
 
 /// The ids of the installs that passed their self-test, newest first.
-fn installs(root: &Path) -> Vec<String> {
+pub(crate) fn installs(root: &Path, marker: &str) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
     let mut ids: Vec<String> = entries
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| has_passed(root, n) && root.join(n).join(MARKER).is_file())
+        .filter(|n| has_passed(root, n) && root.join(n).join(marker).is_file())
         .collect();
     ids.sort_by(|a, b| b.cmp(a));
     ids
@@ -153,7 +153,7 @@ fn installs(root: &Path) -> Vec<String> {
 
 /// The newest install, if it was made for this card and Python.
 fn open(root: &Path, card: &Card) -> Option<TensorRt> {
-    let dir = root.join(installs(root).into_iter().next()?);
+    let dir = root.join(installs(root, MARKER).into_iter().next()?);
     let marker = hold(&dir.join(MARKER)).ok()?;
     let passed = std::fs::read_to_string(dir.join(PASSED)).ok()?;
     (passed == card.passed(&card.builder().ok()?)).then(|| TensorRt { dir, device: card.device, cc: card.cc.clone(), _marker: Arc::new(marker) })
@@ -176,12 +176,12 @@ pub(crate) fn plain_devices(c: &mut Command) {
     }
 }
 
-/// Puts the script, and the filter.py it asks about the card, in <root>/scripts.
-fn scripts(root: &Path) -> Result<PathBuf, Error> {
+/// Puts the scripts (name, text) in <root>/scripts.
+pub(crate) fn write_scripts(root: &Path, noun: &str, files: &[(&str, &str)]) -> Result<PathBuf, Error> {
     let dir = root.join("scripts");
-    let failed = |e: std::io::Error| Error::Failed(format!("Cannot write the TensorRT script: {e}"));
+    let failed = |e: std::io::Error| Error::Failed(format!("Cannot write the {noun} script: {e}"));
     std::fs::create_dir_all(&dir).map_err(failed)?;
-    for (name, text) in [("tensorrt.py", SCRIPT), ("filter.py", FILTER)] {
+    for &(name, text) in files {
         let path = dir.join(name);
         if std::fs::read_to_string(&path).ok().as_deref() != Some(text) {
             // renamed into place: another window's Python may be reading it
@@ -196,8 +196,13 @@ fn scripts(root: &Path) -> Result<PathBuf, Error> {
     Ok(dir)
 }
 
+/// Puts the script, and the filter.py it asks about the card, in <root>/scripts.
+fn scripts(root: &Path) -> Result<PathBuf, Error> {
+    write_scripts(root, "TensorRT", &[("tensorrt.py", SCRIPT), ("filter.py", FILTER)])
+}
+
 /// The result line of a run of the script, or why there is none.
-fn said(steps: &dyn Steps, cmd: Command, name: &str, timeout: Duration, ctl: &Control) -> Result<String, Error> {
+pub(crate) fn said(steps: &dyn Steps, cmd: Command, name: &str, timeout: Duration, ctl: &Control) -> Result<String, Error> {
     let done = steps.run(cmd, name, timeout, ctl)?;
     match result_line(&done.stdout) {
         Some(Ok(rest)) if done.code == Some(0) => Ok(rest),
@@ -226,7 +231,7 @@ pub fn status_with(steps: &dyn Steps, tools: &Tools) -> Option<State> {
     }
     let engine = Engine::find(tools)?;
     let root = root(tools);
-    let unusable = (!installs(&root).is_empty()).then_some(State::Unusable);
+    let unusable = (!installs(&root, MARKER).is_empty()).then_some(State::Unusable);
     if !steps.nvenc() {
         return unusable;
     }
@@ -237,7 +242,7 @@ pub fn status_with(steps: &dyn Steps, tools: &Tools) -> Option<State> {
     }
     Some(match open(&root, &card) {
         Some(_) => State::Installed,
-        None if installs(&root).is_empty() => State::Absent,
+        None if installs(&root, MARKER).is_empty() => State::Absent,
         None => State::Outdated,
     })
 }
@@ -250,7 +255,7 @@ pub fn find(tools: &Tools, control: &Control) -> Option<TensorRt> {
 #[doc(hidden)]
 pub fn find_with(steps: &dyn Steps, tools: &Tools, control: &Control) -> Option<TensorRt> {
     let root = root(tools);
-    if !cfg!(windows) || !steps.nvenc() || installs(&root).is_empty() {
+    if !cfg!(windows) || !steps.nvenc() || installs(&root, MARKER).is_empty() {
         return None;
     }
     let card = query(steps, &Engine::find(tools)?, &root, control).ok()?;
@@ -259,34 +264,40 @@ pub fn find_with(steps: &dyn Steps, tools: &Tools, control: &Control) -> Option<
 
 /// All but the newest install: what an abandoned install or removal left, and one that was in use when replaced.
 /// Only under the lock.
-fn sweep(root: &Path) {
-    let newest = installs(root).into_iter().next();
-    for old in folders(root, MARKER, &|id| newest.as_deref() == Some(id)) {
+pub(crate) fn sweep(root: &Path, marker: &str) {
+    let newest = installs(root, marker).into_iter().next();
+    for old in folders(root, marker, &|id| newest.as_deref() == Some(id)) {
         delete_dir(&old);
     }
 }
 
 /// Removes the abandoned folders, unless an operation is running.
 pub fn clean(tools: &Tools) {
-    let root = root(tools);
+    clean_root(&root(tools), MARKER);
+}
+
+pub(crate) fn clean_root(root: &Path, marker: &str) {
     if !cfg!(windows) || !root.is_dir() {
         return;
     }
-    if let Ok(Some(_lock)) = busy(&root) {
-        sweep(&root);
+    if let Ok(Some(_lock)) = busy(root) {
+        sweep(root, marker);
     }
 }
 
 /// Removes every install. One in use stays.
 pub fn remove(tools: &Tools) -> Result<Outcome, Error> {
-    let root = root(tools);
-    let Some(_lock) = busy(&root)? else { return Ok(Outcome::Busy) };
+    remove_root(&root(tools), MARKER, "TensorRT")
+}
+
+pub(crate) fn remove_root(root: &Path, marker: &str, noun: &str) -> Result<Outcome, Error> {
+    let Some(_lock) = busy(root)? else { return Ok(Outcome::Busy) };
     let mut left = false;
-    for dir in folders(&root, MARKER, &|_| false) {
+    for dir in folders(root, marker, &|_| false) {
         left |= !delete_dir(&dir) && dir.exists();
     }
     if left {
-        return Err(Error::Failed("TensorRT could not be removed: it is in use".into()));
+        return Err(Error::Failed(format!("{noun} could not be removed: it is in use")));
     }
     Ok(Outcome::UpToDate)
 }
@@ -317,7 +328,7 @@ pub fn install_with(steps: &dyn Steps, tools: &Tools, ctl: &Control, progress: &
     stage("Checking the card", 0.0)?;
     let card = query(steps, &engine, &root, ctl)?;
     let builder = card.builder()?;
-    sweep(&root);
+    sweep(&root, MARKER);
     if steps.free_space(&root).is_some_and(|n| n < FREE_NEEDED) {
         return Err(Error::Failed("TensorRT needs 4.5 GB of free disk space".into()));
     }
@@ -335,31 +346,8 @@ pub fn install_with(steps: &dyn Steps, tools: &Tools, ctl: &Control, progress: &
     };
 
     let pins = steps.tensorrt_pins();
-    let total = pins.iter().map(|p| p.0).sum::<u64>().max(1);
-    let mut before = 0;
-    for (wheel, (bytes, sha256)) in WHEELS.iter().zip(&pins) {
-        let to = tmp.join(wheel.file);
-        let fraction = |n: u64| 0.85 * (before + n.min(*bytes)) as f32 / total as f32;
-        stage("Downloading TensorRT", fraction(0))?;
-        let mut c = curl(&tmp, &to, DOWNLOAD_TIME);
-        c.arg("--max-filesize").arg(bytes.to_string()).arg(wheel.url);
-        c.env("TEMP", &tmp).env("TMP", &tmp);
-        let done = steps.run_watched(c, "Download", DOWNLOAD_TIME, ctl, &mut || {
-            let n = std::fs::metadata(&to).map_or(0, |m| m.len());
-            let _ = stage("Downloading TensorRT", fraction(n));
-        })?;
-        if done.code != Some(0) {
-            return Err(Error::Failed(format!("Download failed: {}", tail(&done.stderr))).download(wheel.url));
-        }
-        stage("Checking the download", fraction(*bytes))?;
-        if std::fs::metadata(&to).map_or(true, |m| m.len() != *bytes) {
-            return Err(Error::Failed(format!("{}: the download does not have the expected size", wheel.file)));
-        }
-        if sha256_file(&to, ctl)? != *sha256 {
-            return Err(Error::Failed(format!("{}: the download does not match its sha256", wheel.file)));
-        }
-        before += bytes;
-    }
+    let files: Vec<_> = WHEELS.iter().zip(&pins).map(|(w, (bytes, sha256))| (w.file, w.url, *bytes, sha256.as_str())).collect();
+    download(steps, ctl, &tmp, "TensorRT", &files, &mut stage)?;
 
     stage("Unpacking TensorRT", 0.88)?;
     let libs = ["nvinfer_11.dll", "nvinfer_plugin_11.dll", "nvonnxparser_11.dll", &builder].map(|d| format!("tensorrt_libs/{d}"));
@@ -390,7 +378,54 @@ pub fn install_with(steps: &dyn Steps, tools: &Tools, ctl: &Control, progress: &
     said(steps, c, "The TensorRT self-test", TEST_TIME, ctl)?;
 
     stage("Finishing", 0.99)?;
-    let failed = |e: std::io::Error| Error::Failed(format!("Cannot finish TensorRT: {e}"));
+    finish(&root, &mut new, MARKER, "TensorRT", &card.passed(&builder))?;
+    progress("Done".to_string(), 1.0);
+    Ok(Outcome::Installed { version: VERSION.into() })
+}
+
+/// Downloads each (file, url, size, sha256) into `tmp` and checks it; the first 0.85 of the progress.
+pub(crate) fn download(
+    steps: &dyn Steps,
+    ctl: &Control,
+    tmp: &Path,
+    noun: &str,
+    files: &[(&str, &str, u64, &str)],
+    stage: &mut dyn FnMut(&str, f32) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let total = files.iter().map(|f| f.2).sum::<u64>().max(1);
+    let name = format!("Downloading {noun}");
+    let mut before = 0;
+    for &(file, url, bytes, sha256) in files {
+        let to = tmp.join(file);
+        let fraction = |n: u64| 0.85 * (before + n.min(bytes)) as f32 / total as f32;
+        stage(&name, fraction(0))?;
+        let mut c = curl(tmp, &to, DOWNLOAD_TIME);
+        c.arg("--max-filesize").arg(bytes.to_string()).arg(url);
+        c.env("TEMP", tmp).env("TMP", tmp);
+        let done = steps.run_watched(c, "Download", DOWNLOAD_TIME, ctl, &mut || {
+            let n = std::fs::metadata(&to).map_or(0, |m| m.len());
+            let _ = stage(&name, fraction(n));
+        })?;
+        if done.code != Some(0) {
+            return Err(Error::Failed(format!("Download failed: {}", tail(&done.stderr))).download(url));
+        }
+        stage("Checking the download", fraction(bytes))?;
+        if std::fs::metadata(&to).map_or(true, |m| m.len() != bytes) {
+            return Err(Error::Failed(format!("{file}: the download does not have the expected size")));
+        }
+        if sha256_file(&to, ctl)? != sha256 {
+            return Err(Error::Failed(format!("{file}: the download does not match its sha256")));
+        }
+        before += bytes;
+    }
+    Ok(())
+}
+
+/// The new install passed: it is marked so and the others are removed.
+pub(crate) fn finish(root: &Path, new: &mut NewDir, marker: &str, noun: &str, passed: &str) -> Result<(), Error> {
+    let dir = new.0.clone();
+    let tmp = dir.join("tmp");
+    let failed = |e: std::io::Error| Error::Failed(format!("Cannot finish {noun}: {e}"));
     // a scanner may hold a new file for a moment
     let mut tries = 0;
     while let Err(e) = std::fs::remove_dir_all(&tmp) {
@@ -400,14 +435,13 @@ pub fn install_with(steps: &dyn Steps, tools: &Tools, ctl: &Control, progress: &
         tries += 1;
         std::thread::sleep(Duration::from_millis(100));
     }
-    write_synced(&dir.join(PASSED), &card.passed(&builder)).map_err(failed)?;
+    write_synced(&dir.join(PASSED), passed).map_err(failed)?;
     new.1 = true;
     let id = dir.file_name().and_then(|n| n.to_str()).filter(|n| is_id(n)).unwrap_or_default();
-    for old in folders(&root, MARKER, &|n| n == id) {
+    for old in folders(root, marker, &|n| n == id) {
         delete_dir(&old);
     }
-    progress("Done".to_string(), 1.0);
-    Ok(Outcome::Installed { version: VERSION.into() })
+    Ok(())
 }
 
 /// Lowercase hex, read in pieces: for files too big to hold.

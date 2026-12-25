@@ -8,6 +8,7 @@ use gpui::{
 use synmux::convert::run;
 use synmux::tools::apple_dir;
 use synmux::tools::engine;
+use synmux::tools::pytorch;
 use synmux::tools::tensorrt;
 use synmux::tools::updates::{cpu, Cpu, Kind as Updates, Status, Tool, NO_SVT};
 use synmux::media::model::{
@@ -523,7 +524,7 @@ impl MainWindow {
         let f = &self.filters;
         let free = !self.running && f.op().is_none();
         let click = |op: Op| act(this, move |t, _, cx| t.start_filters(op, cx));
-        if f.op().is_some_and(|op| !op.tools() && !op.tensorrt()) {
+        if f.op().is_some_and(|op| !op.tools() && !op.tensorrt() && !op.pytorch()) {
             return row
                 .child(div().flex_none().child(f.progress().unwrap_or_default()))
                 .child(Btn::new("engine-cancel", "Cancel").on_click(act(this, |t, _, _| t.filters.cancel())));
@@ -591,6 +592,36 @@ impl MainWindow {
             tensorrt::State::Installed => remove(row.child(div().flex_none().child(format!("TensorRT {}", tensorrt::VERSION)))),
         };
         Some(row.when_some(f.tensorrt_note.clone(), |d, (note, warn)| {
+            d.child(div().min_w(px(0.)).text_color(if warn { c.warn } else { c.dim }).child(note))
+        }))
+    }
+
+    /// PyTorch models, under TensorRT where the filter engine runs AI models.
+    fn pytorch_row(&self, c: Colors, this: &Me) -> Option<Div> {
+        let f = &self.filters;
+        let state = f.pytorch.filter(|_| f.installed.is_some())?;
+        let free = !self.running && f.op().is_none();
+        let click = |op: Op| act(this, move |t, _, cx| t.start_filters(op, cx));
+        let row = div().flex().flex_row().flex_wrap().items_center().gap(px(8.)).min_h(px(theme::HEIGHT));
+        if f.op().is_some_and(Op::pytorch) {
+            return Some(
+                row.child(div().flex_none().child(f.progress().unwrap_or_default())).when(!matches!(f.op(), Some(Op::PyTorchRemove)), |d| {
+                    d.child(Btn::new("pytorch-cancel", "Cancel").on_click(act(this, |t, _, _| t.filters.cancel())))
+                }),
+            );
+        }
+        let text = |t: &'static str| div().min_w(px(0.)).text_color(c.dim).child(t);
+        let install = |row: Div| row.child(Btn::new("pytorch-install", "Install").enabled(free).on_click(click(Op::PyTorch)));
+        let remove = |row: Div| row.child(Btn::new("pytorch-remove", "Remove").enabled(free).on_click(click(Op::PyTorchRemove)));
+        let row = match state {
+            pytorch::State::Absent => install(row.child(text(
+                "PyTorch models are not installed (170 MB download, about 500 MB on disk). Opens .pth and .safetensors AI models.",
+            ))),
+            pytorch::State::Outdated => remove(install(row.child(text("PyTorch models must be installed again (170 MB download, about 500 MB on disk).")))),
+            pytorch::State::Unusable => remove(row.child(text("PyTorch models cannot be used with this filter engine."))),
+            pytorch::State::Installed => remove(row.child(div().flex_none().child(format!("PyTorch {}", pytorch::VERSION)))),
+        };
+        Some(row.when_some(f.pytorch_note.clone(), |d, (note, warn)| {
             d.child(div().min_w(px(0.)).text_color(if warn { c.warn } else { c.dim }).child(note))
         }))
     }
@@ -1113,7 +1144,7 @@ impl MainWindow {
             return panel.child(dim("Filters need a video encoder. With Copy the video stays as it is.")).child(div().flex().child(preview));
         }
         let engine = self.filters.installed.is_some();
-        let engine_busy = self.filters.op().is_some_and(|op| !op.tools() && !op.tensorrt());
+        let engine_busy = self.filters.op().is_some_and(|op| !op.tools() && !op.tensorrt() && !op.pytorch());
         let free = !self.running;
         let line = || div().flex().flex_row().items_center().gap(px(8.));
         let row = |t: &'static str| line().child(div().flex_none().w(px(FILTER_LEAD)).text_color(c.dim).child(t));
@@ -1585,7 +1616,7 @@ impl Render for MainWindow {
             let middle = ScrollView::new("settings-page")
                 .fill(16., 12.)
                 .child(Section::new("Tools").child(self.tools_row(row(), c, &this)).children(self.tool_rows(c, &this)))
-                .child(Section::new("Filter engine").child(self.filters_row(row(), c, &this)).children(self.tensorrt_row(c, &this)));
+                .child(Section::new("Filter engine").child(self.filters_row(row(), c, &this)).children(self.tensorrt_row(c, &this)).children(self.pytorch_row(c, &this)));
             (top, middle)
         } else {
             // ---- top row

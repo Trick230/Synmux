@@ -9,6 +9,7 @@ use gpui::{Context, Task};
 use synmux::media::model::Row;
 use synmux::tools::engine::{self, Engine, Error, Outcome};
 use synmux::convert::run::{self, Control};
+use synmux::tools::pytorch;
 use synmux::tools::tensorrt;
 use synmux::tools::Tools;
 use synmux::tools::updates::{self, Kind, Report, Status};
@@ -25,6 +26,8 @@ pub enum Op {
     Tools(Kind),
     TensorRt,
     TensorRtRemove,
+    PyTorch,
+    PyTorchRemove,
 }
 
 impl Op {
@@ -35,6 +38,10 @@ impl Op {
 
     pub fn tensorrt(self) -> bool {
         matches!(self, Op::TensorRt | Op::TensorRtRemove)
+    }
+
+    pub fn pytorch(self) -> bool {
+        matches!(self, Op::PyTorch | Op::PyTorchRemove)
     }
 }
 
@@ -95,6 +102,9 @@ pub struct Filters {
     pub tensorrt: Option<tensorrt::State>,
     /// Like `note`, for TensorRT.
     pub tensorrt_note: Option<(String, bool)>,
+    /// The same two for PyTorch models.
+    pub pytorch: Option<pytorch::State>,
+    pub pytorch_note: Option<(String, bool)>,
 }
 
 impl Filters {
@@ -115,6 +125,8 @@ impl Filters {
             model_gone: Vec::new(),
             tensorrt: None,
             tensorrt_note: None,
+            pytorch: None,
+            pytorch_note: None,
         }
     }
 
@@ -147,9 +159,9 @@ fn note(op: Op, end: Option<&Result<Outcome, Error>>) -> Option<(String, bool)> 
     let (text, warn) = match end {
         Some(Err(Error::Cancelled)) => return None,
         Some(Ok(Outcome::Busy)) => ("Another Synmux window is updating", false),
-        Some(Ok(_)) if op == Op::TensorRtRemove => ("Removed", false),
+        Some(Ok(_)) if matches!(op, Op::TensorRtRemove | Op::PyTorchRemove) => ("Removed", false),
         Some(Ok(Outcome::UpToDate | Outcome::Skipped)) => ("Up to date", false),
-        Some(Ok(Outcome::Installed { .. })) if matches!(op, Op::Install | Op::TensorRt) => ("Installed", false),
+        Some(Ok(Outcome::Installed { .. })) if matches!(op, Op::Install | Op::TensorRt | Op::PyTorch) => ("Installed", false),
         Some(Ok(Outcome::Installed { .. })) => ("Updated", false),
         Some(Err(Error::Failed(m))) if !auto => return Some((m.lines().collect::<Vec<_>>().join(" "), true)),
         Some(Err(Error::Failed(m))) if m.starts_with("The new engine failed its self-test") => {
@@ -271,6 +283,7 @@ impl MainWindow {
                 updates::clean(&tools);
                 engine::clean(&tools);
                 tensorrt::clean(&tools);
+                pytorch::clean(&tools);
             })
             .detach();
     }
@@ -299,10 +312,18 @@ impl MainWindow {
         .detach();
     }
 
-    /// Looks what there is of TensorRT, off the UI thread: it runs the engine's Python.
+    /// Looks what there is of TensorRT and PyTorch models, off the UI thread: TensorRT's runs the engine's Python.
     pub(super) fn read_tensorrt(&mut self, cx: &mut Context<Self>) {
         let tools = self.tools.clone();
         cx.spawn(async move |this, cx| {
+            // PyTorch's first: it only looks at files
+            let at = tools.clone();
+            let pth = cx.background_executor().spawn(async move { pytorch::status(&at) }).await;
+            this.update(cx, |t, cx| {
+                t.filters.pytorch = pth;
+                cx.notify();
+            })
+            .ok();
             let state = cx.background_executor().spawn(async move { tensorrt::status(&tools) }).await;
             this.update(cx, |t, cx| {
                 t.filters.tensorrt = state;
@@ -441,6 +462,8 @@ impl MainWindow {
                 Op::Tools(kind) => Ran::Tools(updates::update(&tools, kind, &control, &mut report)),
                 Op::TensorRt => Ran::Engine(tensorrt::install(&tools, &control, &mut report)),
                 Op::TensorRtRemove => Ran::Engine(tensorrt::remove(&tools)),
+                Op::PyTorch => Ran::Engine(pytorch::install(&tools, &control, &mut report)),
+                Op::PyTorchRemove => Ran::Engine(pytorch::remove(&tools)),
                 _ => Ran::Engine(engine::update(&tools, kind, &control, &mut report)),
             };
             let now = installed(&tools);
@@ -450,6 +473,8 @@ impl MainWindow {
             self.filters.tools_note = None;
         } else if op.tensorrt() {
             self.filters.tensorrt_note = None;
+        } else if op.pytorch() {
+            self.filters.pytorch_note = None;
         } else {
             self.filters.note = None;
         }
@@ -505,6 +530,8 @@ impl MainWindow {
             });
             if op.tensorrt() {
                 self.filters.tensorrt_note = note(op, ran);
+            } else if op.pytorch() {
+                self.filters.pytorch_note = note(op, ran);
             } else {
                 self.filters.note = note(op, ran);
             }
@@ -519,6 +546,7 @@ impl MainWindow {
         let said = match op {
             _ if op.tools() => &self.filters.tools_note,
             _ if op.tensorrt() => &self.filters.tensorrt_note,
+            _ if op.pytorch() => &self.filters.pytorch_note,
             _ => &self.filters.note,
         };
         if let Some((text, true)) = said.as_ref().filter(|_| !self.settings) {
