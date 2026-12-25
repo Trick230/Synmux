@@ -10,6 +10,16 @@ pub(super) fn converted(frames: u64, from: (u32, u32), to: (u32, u32)) -> u64 {
     (frames as u128 * to.0 as u128 * from.1 as u128).div_ceil(to.1 as u128 * from.0 as u128) as u64
 }
 
+/// Where a quality sample at `t` seconds starts for a filter script, which is told its first source picture, one
+/// that starts a group of the rate change. Also that picture's number in the encode. `from_start`: the range's first.
+fn sample_start(t: f64, from_start: u64, rates: ((u32, u32), (u32, u32)), out: (u32, u32)) -> (u64, u64) {
+    let (from, to) = rates;
+    let rate = from.0 as f64 / from.1 as f64;
+    let group = filter::reduced(to.0 as u64 * from.1 as u64, to.1 as u64 * from.0 as u64).1 as u64;
+    let first = (from_start + (t * rate).round() as u64) / group * group;
+    (first, (first.saturating_sub(from_start) as f64 / rate * (out.0 as f64 / out.1 as f64)).round() as u64)
+}
+
 // ---------- decoder and encoder pairs, several at once ----------
 
 pub(super) struct Pair {
@@ -17,12 +27,15 @@ pub(super) struct Pair {
     exe: PathBuf,
     enc: Vec<OsString>,
     frames: u64,
+    /// The drawing step between the two.
+    draw: Option<Vec<OsString>>,
 }
 
 pub(super) struct Active {
     k: usize,
     dec: Proc,
     enc: Proc,
+    draw: Option<Proc>,
     accepted: bool,
 }
 
@@ -101,7 +114,7 @@ impl<'a> Runner<'a> {
     }
 
     /// Auto quality on a filtered track: every sample goes through the filters once, into a lossless file that the
-    /// search then reads like a source.
+    /// search then reads like a source; subtitles are drawn into it here.
     pub(super) fn find_filtered_quality(&mut self, s: &Source, script: &Script, plan: &filter::Plan, vo: &VideoOptions, exe: &Path, starts: &[f64]) -> R<Result<i32, String>> {
         let ff = self.tools.ffmpeg.clone();
         let name = |i: usize| format!("f{i}.mkv");
@@ -114,23 +127,26 @@ impl<'a> Runner<'a> {
         for (i, t) in starts.iter().enumerate() {
             self.span = (i as f32 / starts.len() as f32, 1.0 / starts.len() as f32);
             let (mut seek, mut args, mut start) = (Some(*t), script.args.clone(), 0);
+            // the number of the sample's first picture in the encode
+            let mut picture = (t * (plan.fps.0 as f64 / plan.fps.1 as f64)).round() as u64;
             if self.o.filters.script.is_some() {
                 // filter.py is told which picture the sample starts at, one that starts a group of the rate change
                 let rate = from.0 as f64 / from.1 as f64;
-                let group = filter::reduced(to.0 as u64 * from.1 as u64, to.1 as u64 * from.0 as u64).1 as u64;
                 let from_start = s.range.map_or(0, |r| r.first);
-                let first = (from_start + (t * rate).round() as u64) / group * group;
+                let (first, number) = sample_start(*t, from_start, script.rates, plan.fps);
                 seek = match s.range {
                     Some(_) => Some(first.saturating_sub(from_start) as f64 / rate),
                     None => chunk::seek_to(first, 0.0, rate),
                 };
                 args.push(format!("start={first}"));
                 start = first;
+                picture = number;
             }
             let dec = s.sample_args(seek, sources);
             let dur = sources as f64 * from.1 as f64 / from.0 as f64;
             let script = Script { engine: script.engine, args, rates: script.rates, start };
-            made = self.pipeline((&ff, dec), Some(&script), (&ff, encode::ffv1_args(&name(i))), &name(i), dur).map(|_| ());
+            let draw = self.drawing(picture, plan.fps, &plan.info);
+            made = self.pipeline((&ff, dec), Some(&script), draw.as_deref(), (&ff, encode::ffv1_args(&name(i))), &name(i), dur, &mut false).map(|_| ());
             if made.is_err() {
                 break;
             }
@@ -157,7 +173,7 @@ impl<'a> Runner<'a> {
     }
 
     /// Auto quality on a script: seeking in one runs it again, so every sample is read once into a lossless file that
-    /// the search then reads like a source.
+    /// the search then reads like a source. Also with subtitles to draw: the sample then holds them.
     pub(super) fn find_script_quality(&mut self, s: &Source, vo: &VideoOptions, exe: &Path, starts: &[f64]) -> R<Result<i32, String>> {
         let ff = self.tools.ffmpeg.clone();
         let name = |i: usize| format!("f{i}.mkv");
@@ -167,7 +183,9 @@ impl<'a> Runner<'a> {
         for (i, t) in starts.iter().enumerate() {
             self.span = (i as f32 / starts.len() as f32, 1.0 / starts.len() as f32);
             let dur = frames as f64 * s.fps.1 as f64 / s.fps.0 as f64;
-            made = self.pipeline((&ff, s.sample_args(Some(*t), frames)), None, (&ff, encode::ffv1_args(&name(i))), &name(i), dur).map(|_| ());
+            let picture = (t * s.fps.0 as f64 / s.fps.1 as f64).round() as u64;
+            let draw = self.drawing(picture, s.fps, s.info);
+            made = self.pipeline((&ff, s.sample_args(Some(*t), frames)), None, draw.as_deref(), (&ff, encode::ffv1_args(&name(i))), &name(i), dur, &mut false).map(|_| ());
             if made.is_err() {
                 break;
             }
@@ -204,9 +222,20 @@ impl<'a> Runner<'a> {
 
     fn start_pair(&self, k: usize, j: &Pair) -> R<Active> {
         let (r, w) = make_pipe().map_err(|e| Fail::msg(format!("Cannot make a pipe: {e}")))?;
+        let (r, w, lines) = match &j.draw {
+            Some(args) => {
+                let (r2, w2) = make_pipe().map_err(|e| Fail::msg(format!("Cannot make a pipe: {e}")))?;
+                (r2, w, Some((args, r, w2)))
+            }
+            None => (r, w, None),
+        };
         let enc = self.start(&exe_name(&j.exe), &j.exe, &j.enc, Flavor::Plain, r, None)?;
+        let draw = match lines {
+            Some((args, input, output)) => Some(self.start("Subtitles", &self.tools.ffmpeg, args, Flavor::Ffmpeg, input, Some(output))?),
+            None => None,
+        };
         let dec = self.start("ffmpeg", &self.tools.ffmpeg, &j.dec, Flavor::Ffmpeg, Stdio::null(), Some(w))?;
-        Ok(Active { k, dec, enc, accepted: false })
+        Ok(Active { k, dec, draw, enc, accepted: false })
     }
 
     /// Runs decoder-encoder pairs, `workers` at a time, in order; the first failure ends them all. `accept` sees
@@ -234,10 +263,19 @@ impl<'a> Runner<'a> {
                 let x = &mut active[i];
                 let enc_over = x.enc.poll()?;
                 let dec_over = x.dec.poll()?;
+                let draw_over = match &mut x.draw {
+                    Some(p) => p.poll()?,
+                    None => true,
+                };
                 let (frames, rate, produced) = {
                     let g = lock(&x.dec.prog);
                     (g.frames, g.fps, g.frames > 0 || g.out_us > 0)
                 };
+                // before the others, which fail when its pipes break
+                if let Some(p) = x.draw.as_ref().filter(|p| draw_over && burn::failed_by_itself(p.ok(), &lock(&p.tail))) {
+                    self.check()?;
+                    return Err(Stop::Pictures(p.error_line()));
+                }
                 if enc_over && !x.enc.ok() {
                     self.check()?; // a cancel kills them too
                     // a decoder that never produced a picture is the root cause
@@ -251,10 +289,20 @@ impl<'a> Runner<'a> {
                     accept(x.k, Part::Pictures(frames)).map_err(Stop::Pictures)?;
                     x.accepted = true;
                 }
-                if dec_over && enc_over {
+                if dec_over && enc_over && draw_over {
                     self.check()?;
+                    // before the decoder's, which fails when its pipe breaks
+                    if let Some(p) = x.draw.as_ref().filter(|p| !p.ok()) {
+                        return Err(Stop::Pictures(p.error_line()));
+                    }
                     if !x.dec.ok() {
                         return Err(Stop::Pictures(x.dec.error_line()));
+                    }
+                    if let Some(p) = &x.draw {
+                        if lock(&p.prog).frames != frames {
+                            return Err(Stop::Pictures("the subtitles' step lost pictures".into()));
+                        }
+                        self.note_fonts(p);
                     }
                     accept(x.k, Part::File).map_err(Stop::Pictures)?;
                     self.keep_build(&x.enc);
@@ -369,6 +417,7 @@ impl<'a> Runner<'a> {
                 exe: exe.to_path_buf(),
                 enc: encode::encoder_args(codec, self.program, vo, self.o.content, &color, s.fps, &share, &name(k)),
                 frames,
+                draw: self.drawing(first, s.fps, s.info),
             })
             .collect();
         let tmp = self.tmp.clone();
@@ -509,6 +558,7 @@ impl<'a> Runner<'a> {
                     exe: exe.to_path_buf(),
                     enc: encode::encoder_args(codec, self.program, &vo, self.o.content, &color, s.fps, &share, &name(i)),
                     frames,
+                    draw: None,
                 })
                 .collect();
             let sent = self.pairs(&jobs, workers, (at, part), &some_pictures)?;
@@ -553,6 +603,7 @@ impl<'a> Runner<'a> {
             exe: self.tools.ffmpeg.clone(),
             enc: quality::score_args(sample, (s.info.width, s.info.height), s.fps, cores(), self.o.video.hardware(), LOG),
             frames,
+            draw: None,
         };
         let sent = self.pairs(&[job], 1, span, &some_pictures)?;
         Ok((sent[0], log))
@@ -561,4 +612,20 @@ impl<'a> Runner<'a> {
 
 fn cores() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_script_sample_starts_a_group_and_knows_its_number() {
+        let (film, ntsc) = ((24000, 1001), (30000, 1001));
+        // no change of rate; the range starts at source picture 240
+        assert_eq!(sample_start(100.0, 240, (film, film), film), (2638, 2398));
+        // groups of 4 source pictures: 243 + 480 = 723 starts at 720, 477 pictures into the range
+        assert_eq!(sample_start(20.0, 243, (film, ntsc), ntsc), (720, 596));
+        // one before the range is its first
+        assert_eq!(sample_start(0.0, 243, (film, ntsc), ntsc), (240, 0));
+    }
 }

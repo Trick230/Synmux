@@ -252,6 +252,8 @@ pub(super) struct Prog {
     /// The highest peak astats measured, in dB. It prints one each time the sound changes its format.
     pub(super) peak: Option<f64>,
     pub(super) warnings: Vec<String>,
+    /// (asked for, used): the font libass first took for each name.
+    pub(super) fonts: Vec<(String, String)>,
 }
 
 const TAIL: usize = 40;
@@ -299,6 +301,19 @@ fn is_progress_key(k: &str) -> bool {
     ) || k.starts_with("stream_")
 }
 
+/// The name asked for and the font used, of libass's "fontselect: (name, weight, italic) -> path, index, name".
+fn parse_font(line: &str) -> Option<(&str, &str)> {
+    let said = line.strip_prefix("[Parsed_ass").or_else(|| line.strip_prefix("[Parsed_subtitles"))?.split_once("fontselect: (")?.1;
+    let (asked, used) = said.rsplit_once(") -> ")?;
+    Some((asked.rsplitn(3, ',').nth(2)?, used.rsplit(", ").next()?))
+}
+
+/// Whether libass fell back on Arial: the font asked for is not there.
+pub(super) fn missing_font(asked: &str, used: &str) -> bool {
+    let bare = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    bare(used).starts_with("arial") && !bare(used).starts_with(&bare(asked))
+}
+
 fn handle_line(flavor: Flavor, line: &str, tail: &Mutex<VecDeque<String>>, prog: &Mutex<Prog>) {
     let line = line.trim();
     if line.is_empty() {
@@ -332,6 +347,13 @@ fn handle_line(flavor: Flavor, line: &str, tail: &Mutex<VecDeque<String>>, prog:
             if let Some(v) = encode::parse_peak(line) {
                 let mut p = lock(prog);
                 p.peak = Some(p.peak.map_or(v, |was| was.max(v)));
+                return;
+            }
+            if let Some((asked, used)) = parse_font(line) {
+                let mut p = lock(prog);
+                if !p.fonts.iter().any(|f| f.0 == asked) {
+                    p.fonts.push((asked.to_string(), used.to_string()));
+                }
                 return;
             }
         }
@@ -735,6 +757,27 @@ mod tests {
         assert_eq!(telling(["mfx: failed to init", "QSVEncC.exe finished with error!"].into_iter()), Some("mfx: failed to init"));
         assert_eq!(telling(["fine", "x265 [error]: bad", "done"].into_iter()), Some("x265 [error]: bad"));
         assert_eq!(telling(["fine"].into_iter()), None);
+    }
+
+    #[test]
+    fn the_font_libass_took_is_kept_and_a_missing_one_told() {
+        let (tail, prog) = (Mutex::new(VecDeque::new()), Mutex::new(Prog::default()));
+        for l in [
+            "[Parsed_ass_3 @ 0000] fontselect: (No Such Font, 400, 0) -> ArialMT, 0, ArialMT",
+            "[Parsed_ass_3 @ 0000] fontselect: (A, (B), 700, 100) -> C:\\f, x\\a.ttf, 0, A-Bold",
+            "[Parsed_ass_3 @ 0000] fontselect: (No Such Font, 700, 0) -> Arial-BoldMT, 0, Arial-BoldMT",
+            "[Parsed_subtitles_3 @ 0000] fontselect: (Other, 400, 0) -> ArialMT, 0, ArialMT",
+        ] {
+            handle_line(Flavor::Ffmpeg, l, &tail, &prog);
+        }
+        let got = [("No Such Font", "ArialMT"), ("A, (B)", "A-Bold"), ("Other", "ArialMT")].map(|(a, u)| (a.to_string(), u.to_string()));
+        assert_eq!(lock(&prog).fonts, got);
+        assert!(lock(&tail).is_empty());
+        assert!(missing_font("No Such Font", "ArialMT"));
+        assert!(missing_font("Arial Narrow", "ArialMT") && missing_font("Arial Bold", "ArialMT"));
+        for (asked, used) in [("Segoe UI", "SegoeUI"), ("Arial", "ArialMT"), ("Arial Black", "Arial-Black"), ("Arial Bold", "Arial-BoldMT"), ("A", "A-Bold")] {
+            assert!(!missing_font(asked, used), "{asked}");
+        }
     }
 
     #[test]

@@ -223,7 +223,7 @@ impl Runner<'_> {
     }
 
     /// An mkvmerge run that makes `name` out of `file`.
-    fn pass(&mut self, name: &str, file: &Path, options: &[String]) -> R<PathBuf> {
+    pub(super) fn pass(&mut self, name: &str, file: &Path, options: &[String]) -> R<PathBuf> {
         // laced packets have no times of their own: a later --sync then stretches or drops some (ALAC)
         let mut args: Vec<OsString> = ["--gui-mode", "--ui-language", "en", "--disable-lacing", "-o", name].iter().map(|s| os(s)).collect();
         args.extend(options.iter().map(|s| os(s)));
@@ -253,7 +253,7 @@ impl Runner<'_> {
         Ok(a(&self.tmp.join(name)))
     }
 
-    fn extracted(&mut self, file: &Path, mode: &str, what: &str, name: &str) -> R<Vec<u8>> {
+    pub(super) fn extracted(&mut self, file: &Path, mode: &str, what: &str, name: &str) -> R<Vec<u8>> {
         let args = [os("--ui-language"), os("en"), os("--gui-mode"), file.as_os_str().to_owned(), os(mode), os(what)];
         let tool = self.tools.mkvextract.clone();
         let p = self.run_tool("mkvextract", &tool, &args, Flavor::Mkv, 0.0)?;

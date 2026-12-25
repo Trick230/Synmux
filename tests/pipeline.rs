@@ -6622,3 +6622,392 @@ fn a_ts_cut_anywhere_keeps_its_sync() {
         }
     }
 }
+
+// ------------------------------------------------------------------ burned-in subtitles
+
+/// A white box, drawn by ASS itself.
+const BOX: &str = r"{\an7\pos(100,60)\p1}m 0 0 l 120 0 120 60 0 60{\p0}";
+
+/// A dark still picture at 24 fps, without sound.
+fn dark(c: &Ctx, name: &str, seconds: f64) -> PathBuf {
+    let out = c.dir.join(name);
+    let graph = format!("color=c=0x303030:s=320x180:r=24:d={seconds}");
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &graph, &"-c:v", &"libx264", &"-preset", &"ultrafast", &"-g", &"24", &"-pix_fmt", &"yuv420p", &out]);
+    out
+}
+
+fn ass_file(c: &Ctx, name: &str, font: &str, lines: &[(f64, f64, &str)]) -> PathBuf {
+    let time = |t: f64| {
+        let cs = (t * 100.0).round() as u64;
+        format!("{}:{:02}:{:02}.{:02}", cs / 360000, cs / 6000 % 60, cs / 100 % 60, cs % 100)
+    };
+    let mut text = format!(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 320\nPlayResY: 180\n\n[V4+ Styles]\n\
+         Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+         Style: Default,{font},40,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,10,10,10,1\n\n\
+         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    );
+    for (from, to, what) in lines {
+        text += &format!("Dialogue: 0,{},{},Default,,0,0,0,,{what}\n", time(*from), time(*to));
+    }
+    let out = c.dir.join(name);
+    std::fs::write(&out, text).unwrap();
+    out
+}
+
+fn muxed(c: &Ctx, name: &str, args: &[&dyn AsRef<OsStr>]) -> PathBuf {
+    let out = c.dir.join(name);
+    let o = Command::new(&c.t.mkvmerge).arg("-o").arg(&out).args(args.iter().map(|a| a.as_ref())).output().unwrap();
+    assert!(matches!(o.status.code(), Some(0 | 1)), "mkvmerge failed: {}", String::from_utf8_lossy(&o.stdout));
+    out
+}
+
+/// The job with its first subtitle track burned in.
+fn burning(mut j: Job) -> Job {
+    j.media.tracks.iter_mut().find(|t| t.kind == Kind::Subtitle).unwrap().burn = true;
+    j
+}
+
+fn with_external(c: &Ctx, src: &Path, sub: &Path) -> Job {
+    let mut j = job(c, src);
+    j.media.tracks.push(probe::probe_external(&c.t, sub, "eng").unwrap());
+    burning(j)
+}
+
+/// The numbers and times of the pictures that have something bright.
+fn bright(c: &Ctx, p: &Path) -> Vec<(u64, f64)> {
+    let o = Command::new(&c.t.ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-copyts", "-i"])
+        .arg(p)
+        .args(["-map", "0:v:0", "-vf", "format=gray,signalstats,metadata=print:key=lavfi.signalstats.YMAX:file=-", "-fps_mode", "passthrough", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "decode failed: {}", String::from_utf8_lossy(&o.stderr));
+    let (mut at, mut n, mut got) = (0.0, 0, Vec::new());
+    for l in String::from_utf8_lossy(&o.stdout).lines() {
+        if let Some(t) = l.split("pts_time:").nth(1) {
+            at = t.trim().parse().unwrap();
+        } else if let Some(y) = l.rsplit('=').next().and_then(|y| y.parse::<f64>().ok()) {
+            if y > 160.0 {
+                got.push((n, at));
+            }
+            n += 1;
+        }
+    }
+    got
+}
+
+fn on(c: &Ctx, p: &Path, spans: &[(u64, u64)]) {
+    let got: Vec<u64> = bright(c, p).iter().map(|x| x.0).collect();
+    let want: Vec<u64> = spans.iter().flat_map(|&(a, b)| a..b).collect();
+    assert_eq!(got, want, "{}", p.display());
+}
+
+fn x264_opts(out: &Path) -> Options {
+    opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mkv, out)
+}
+
+#[test]
+fn burn_ass_from_mkv() {
+    let Some(c) = ctx("burn_ass", &["x264"]) else { return };
+    let video = dark(&c, "video.mkv", 6.0);
+    let ass = ass_file(&c, "a.ass", "Arial", &[(2.0, 4.0, BOX)]);
+    let other = c.dir.join("b.srt");
+    std::fs::write(&other, "1\n00:00:00,500 --> 00:00:01,500\nHello\n").unwrap();
+    let src = muxed(&c, "src.mkv", &[&video, &ass, &other]);
+    let d = c.dir.join("out");
+    let (out, note) = done(run(&c, &burning(job(&c, &src)), &x264_opts(&d), &[]));
+    assert!(!note.contains("left out") && !note.contains("not found"), "{note}");
+    on(&c, &out, &[(48, 96)]);
+    assert_eq!(frames_of(&c, &out), 144);
+    assert_eq!(kinds(&probe::probe(&c.t, &out).unwrap()), vec![Kind::Video, Kind::Subtitle]);
+    no_temp(&d);
+    let plain = c.dir.join("plain");
+    let (out, _) = done(run(&c, &job(&c, &src), &x264_opts(&plain), &[]));
+    on(&c, &out, &[]);
+}
+
+#[test]
+fn burn_ass_with_nvenc_hevc_10bit() {
+    let Some(c) = ctx("burn_nvenc", &["NVEncC"]) else { return };
+    if !gpu(&c.t) {
+        eprintln!("SKIP: no GPU");
+        return;
+    }
+    let video = dark(&c, "video.mkv", 6.0);
+    let src = muxed(&c, "src.mkv", &[&video, &ass_file(&c, "a.ass", "Arial", &[(2.0, 4.0, BOX)])]);
+    let d = c.dir.join("out");
+    let (out, _) = done(run(&c, &burning(job(&c, &src)), &opts(VideoCodec::NvencHevc, true, AudioCodec::Copy, Container::Mkv, &d), &[]));
+    on(&c, &out, &[(48, 96)]);
+    assert_eq!(frames_of(&c, &out), 144);
+}
+
+#[test]
+fn burn_external_srt_and_mov_text() {
+    let Some(c) = ctx("burn_text", &["x264"]) else { return };
+    let video = dark(&c, "video.mkv", 6.0);
+    let srt = c.dir.join("video.srt");
+    std::fs::write(&srt, b"1\r\n00:00:02,000 --> 00:00:04,000\r\nOl\xe1 HHHH\r\n").unwrap();
+    let d = c.dir.join("out");
+    let (out, _) = done(run(&c, &with_external(&c, &video, &srt), &x264_opts(&d), &[]));
+    on(&c, &out, &[(48, 96)]);
+    assert_eq!(kinds(&probe::probe(&c.t, &out).unwrap()), vec![Kind::Video]);
+    no_temp(&d);
+    let mp4 = c.dir.join("text.mp4");
+    let utf = c.dir.join("utf.srt");
+    std::fs::write(&utf, "1\n00:00:02,000 --> 00:00:04,000\nOl\u{e1} HHHH\n").unwrap();
+    ff(&c.t, &[&"-i", &video, &"-i", &utf, &"-c:v", &"copy", &"-c:s", &"mov_text", &mp4]);
+    let j = burning(job(&c, &mp4));
+    assert_eq!(j.media.tracks[1].codec, "mov_text");
+    let d = c.dir.join("out2");
+    let (out, _) = done(run(&c, &j, &opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mp4, &d), &[]));
+    on(&c, &out, &[(48, 96)]);
+    assert_eq!(kinds(&probe::probe(&c.t, &out).unwrap()), vec![Kind::Video]);
+}
+
+#[test]
+fn burn_webvtt() {
+    let Some(c) = ctx("burn_vtt", &["x264"]) else { return };
+    let video = dark(&c, "video.mkv", 6.0);
+    let vtt = c.dir.join("a.vtt");
+    std::fs::write(&vtt, "WEBVTT\n\n00:00:02.000 --> 00:00:04.000\nHHHH\n").unwrap();
+    let d = c.dir.join("out");
+    let (out, _) = done(run(&c, &with_external(&c, &video, &vtt), &x264_opts(&d), &[]));
+    on(&c, &out, &[(48, 96)]);
+    // as mkvmerge stores it (ffmpeg cannot read that) and as ffmpeg does
+    let by_mkvmerge = muxed(&c, "mm.mkv", &[&video, &vtt]);
+    let by_ffmpeg = c.dir.join("ff.mkv");
+    ff(&c.t, &[&"-i", &video, &"-i", &vtt, &"-c", &"copy", &by_ffmpeg]);
+    for src in [by_mkvmerge, by_ffmpeg] {
+        let d = c.dir.join(src.file_stem().unwrap()).join("out");
+        let (out, _) = done(run(&c, &burning(job(&c, &src)), &x264_opts(&d), &[]));
+        on(&c, &out, &[(48, 96)]);
+        no_temp(&d);
+    }
+}
+
+#[test]
+fn burn_through_chunks_and_trim() {
+    let Some(c) = ctx("burn_chunks", &["x264"]) else { return };
+    let video = dark(&c, "video.mkv", 62.5);
+    let mut lines = vec![(1.0, 3.0, BOX)];
+    lines.extend([5.0, 20.0, 33.0, 47.0].map(|t| (t, t + 1.0, BOX)));
+    lines.push((58.0, 62.0, BOX));
+    let src = muxed(&c, "src.mkv", &[&video, &ass_file(&c, "a.ass", "Arial", &lines)]);
+    let spans: Vec<(u64, u64)> = lines.iter().map(|l| (l.0 as u64 * 24, l.1 as u64 * 24)).collect();
+    for trim in [None, Some((2.0, 60.0))] {
+        let d = c.dir.join(if trim.is_some() { "trimmed" } else { "out" });
+        let mut j = burning(job(&c, &src));
+        j.trim = trim;
+        let mut stages: Vec<String> = Vec::new();
+        let (out, note) = done(run_job(&c.t, &j, &x264_opts(&d), &[], &Control::new(), &mut |s, _, _| stages.push(s)));
+        assert!(!note.contains("Encoded in one piece"), "{note}");
+        assert!(stages.iter().any(|s| s == "Analysing"), "not scanned (little free memory?): {stages:?}");
+        // only pieces are told to be stitchable: more than one was encoded
+        assert!(std::fs::read(&out).unwrap().windows(12).any(|w| w == b"stitchable=1"), "encoded whole");
+        match trim {
+            None => on(&c, &out, &spans),
+            Some(_) => on(&c, &out, &spans.iter().map(|&(a, b)| (a.max(48) - 48, b.min(1440) - 48)).collect::<Vec<_>>()),
+        }
+        no_temp(&d);
+    }
+    // a short range: one line is already there at the cut, one is cut at its end
+    let d = c.dir.join("short");
+    let mut j = burning(job(&c, &src));
+    j.trim = Some((2.0, 5.5));
+    let (out, _) = done(run(&c, &j, &x264_opts(&d), &[]));
+    assert_eq!(frames_of(&c, &out), 84);
+    on(&c, &out, &[(0, 24), (72, 84)]);
+}
+
+/// The time of the first cue of the output's subtitle track.
+fn cue_at(c: &Ctx, p: &Path) -> f64 {
+    let o = Command::new(&c.t.ffmpeg).args(["-hide_banner", "-loglevel", "error", "-nostdin", "-copyts", "-i"]).arg(p).args(["-map", "0:s:0", "-f", "srt", "-"]).output().unwrap();
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    let from = text.split(" --> ").next().unwrap().lines().last().unwrap().trim().replace(',', ".");
+    from.split(':').fold(0.0, |t, x| t * 60.0 + x.parse::<f64>().unwrap())
+}
+
+#[test]
+fn burn_keeps_the_time_of_a_copied_track_when_the_video_or_the_file_starts_late() {
+    let Some(c) = ctx("burn_late", &["x264"]) else { return };
+    let srt = c.dir.join("a.srt");
+    std::fs::write(&srt, "1\n00:00:02,000 --> 00:00:04,000\nHHHH\n").unwrap();
+    let dark = "color=c=0x303030:s=320x180:r=25:d=6";
+    let mut bad = Vec::new();
+    // (video, everything else) starts, seconds
+    for (name, v, rest) in [("late.mkv", "0.48", "0"), ("start.mkv", "0.52", "0.52"), ("late.mp4", "0.48", "0")] {
+        let src = c.dir.join(name);
+        let codec = if name.ends_with("mp4") { "mov_text" } else { "srt" };
+        ff(&c.t, &[&"-itsoffset", &v, &"-f", &"lavfi", &"-i", &dark, &"-itsoffset", &rest, &"-f", &"lavfi", &"-i", &"sine=d=6", &"-itsoffset", &rest, &"-i", &srt,
+            &"-map", &"0", &"-map", &"1", &"-map", &"2", &"-c:v", &"libx264", &"-preset", &"ultrafast", &"-pix_fmt", &"yuv420p", &"-c:a", &"ac3", &"-c:s", &codec, &src]);
+        let cont = if name.ends_with("mp4") { Container::Mp4 } else { Container::Mkv };
+        let o = |d: &str| opts(VideoCodec::X264, false, AudioCodec::Copy, cont, &c.dir.join(name.replace('.', "-")).join(d));
+        let (copied, _) = done(run(&c, &job(&c, &src), &o("copy"), &[]));
+        let (burned, note) = done(run(&c, &burning(job(&c, &src)), &o("burn"), &[]));
+        let (want, got) = (cue_at(&c, &copied), bright(&c, &burned));
+        let (first, count) = (got.first().map_or(-1.0, |x| x.1), got.len());
+        eprintln!("{name}: copied cue at {want:.3}, burned from {first:.3}, {count} pictures ({note})");
+        if (first - want).abs() > 0.041 || count.abs_diff(50) > 1 {
+            bad.push(format!("{name}: cue {want:.3}, burned {first:.3} ({count})"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+#[test]
+fn burn_with_auto_quality() {
+    let Some(c) = ctx("burn_auto_quality", &["x264"]) else { return };
+    let video = dark(&c, "video.mkv", 15.0);
+    let src = muxed(&c, "src.mkv", &[&video, &ass_file(&c, "a.ass", "Arial", &[(2.0, 4.0, BOX)])]);
+    let d = c.dir.join("out");
+    let mut o = x264_opts(&d);
+    o.auto_quality = true;
+    let (out, note) = done(run(&c, &burning(job(&c, &src)), &o, &[]));
+    assert!(note.contains("Auto quality: CRF "), "{note}");
+    on(&c, &out, &[(48, 96)]);
+    no_temp(&d);
+}
+
+#[test]
+fn burn_after_the_filters() {
+    let Some(c) = filter_ctx("burn_filter") else { return };
+    let video = dark(&c, "video.mkv", 15.0);
+    let ass = ass_file(&c, "a.ass", "Arial", &[(2.0, 4.0, BOX)]);
+    let src = muxed(&c, "src.mkv", &[&video, &ass]);
+    let d = c.dir.join("out");
+    let f = Filters { crop: Crop::Custom, crop_px: [0, 10, 0, 10], ..Default::default() };
+    let mut o = filter_opts(&d, f);
+    o.auto_quality = true;
+    let (out, note) = done(run(&c, &burning(job(&c, &src)), &o, &[]));
+    assert!(note.contains("Auto quality: CRF "), "{note}");
+    assert_eq!(video_of(&c, &out).height, 160);
+    on(&c, &out, &[(48, 96)]);
+    // inverse telecine changes the rate before the subtitles are drawn
+    let tape = c.dir.join("tape.mkv");
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &"color=c=0x303030:s=320x240:r=24000/1001:d=6,telecine=pattern=23", &"-c:v", &"libx264", &"-preset", &"ultrafast", &"-pix_fmt", &"yuv420p", &"-flags", &"+ilme+ildct", &"-x264-params", &"tff=1", &tape]);
+    let src = muxed(&c, "tape-subs.mkv", &[&tape, &ass]);
+    let d = c.dir.join("ivtc");
+    let (out, _) = done(run(&c, &burning(job(&c, &src)), &filter_opts(&d, Filters { deint: Deint::Ivtc, ..Default::default() }), &[]));
+    on(&c, &out, &[(48, 96)]);
+}
+
+#[test]
+fn burn_refusals_and_no_lines() {
+    let Some(c) = ctx("burn_errors", &["x264"]) else { return };
+    let video = dark(&c, "video.mkv", 6.0);
+    let src = muxed(&c, "src.mkv", &[&video, &ass_file(&c, "a.ass", "Arial", &[(2.0, 3.0, BOX)])]);
+    let d = c.dir.join("out");
+    let copy = opts(VideoCodec::Copy, false, AudioCodec::Copy, Container::Mkv, &d);
+    let err = failed(run(&c, &burning(job(&c, &src)), &copy, &[]));
+    assert_eq!(err, "Subtitles can only be burned in when the video is encoded");
+    let mut j = burning(job(&c, &src));
+    j.media.tracks[1].codec = "hdmv_pgs_subtitle".into();
+    let err = failed(run(&c, &j, &x264_opts(&d), &[]));
+    assert_eq!(err, "Track 2 cannot be burned in: only text subtitles can");
+    no_temp(&d);
+    let mut j = burning(job(&c, &src));
+    j.trim = Some((4.0, 5.0));
+    let (out, note) = done(run(&c, &j, &x264_opts(&d), &[]));
+    assert!(note.contains("Track 2 not burned in: it has no lines in the range"), "{note}");
+    on(&c, &out, &[]);
+    let empty = muxed(&c, "empty.mkv", &[&video, &ass_file(&c, "e.ass", "Arial", &[])]);
+    let d = c.dir.join("out2");
+    let (out, note) = done(run(&c, &burning(job(&c, &empty)), &x264_opts(&d), &[]));
+    assert!(note.contains("Track 2 not burned in: it has no lines") && !note.contains("range"), "{note}");
+    assert_eq!(kinds(&probe::probe(&c.t, &out).unwrap()), vec![Kind::Video]);
+}
+
+#[test]
+fn burn_uses_attached_fonts_and_tells_a_missing_one() {
+    let Some(c) = ctx("burn_fonts", &["x264"]) else { return };
+    // a font no computer has: Consolas under another name
+    let Ok(mut font) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") else {
+        eprintln!("SKIP: no consola.ttf");
+        return;
+    };
+    let wide = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    for (from, to) in [(wide("Consolas"), wide("Zonsolas")), (b"Consolas".to_vec(), b"Zonsolas".to_vec())] {
+        for i in 0..font.len() - from.len() {
+            if font[i..].starts_with(&from) {
+                font[i..i + to.len()].copy_from_slice(&to);
+            }
+        }
+    }
+    let ttf = c.dir.join("z.ttf");
+    std::fs::write(&ttf, font).unwrap();
+    let video = dark(&c, "video.mkv", 6.0);
+    let ass = ass_file(&c, "a.ass", "Zonsolas", &[(2.0, 4.0, "HHHH")]);
+    let with = muxed(&c, "with.mkv", &[&video, &ass, &"--attachment-mime-type", &"font/ttf", &"--attach-file", &ttf]);
+    let without = muxed(&c, "without.mkv", &[&video, &ass]);
+    for (src, told) in [(with, false), (without, true)] {
+        let d = c.dir.join(src.file_stem().unwrap());
+        let mut j = burning(job(&c, &src));
+        j.keep_attachments = false;
+        let (out, note) = done(run(&c, &j, &x264_opts(&d), &[]));
+        assert_eq!(note.contains("Font Zonsolas not found, Arial used"), told, "{note}");
+        on(&c, &out, &[(48, 96)]);
+        no_temp(&d);
+    }
+}
+
+#[test]
+fn burn_at_119_88() {
+    let Some(c) = ctx("burn_fast", &["x264"]) else { return };
+    let ass = ass_file(&c, "a.ass", "Arial", &[(1.0, 2.0, BOX), (35.0, 36.0, BOX)]);
+    // the second is long enough to be encoded in pieces
+    for (name, seconds, pictures, spans) in [("whole", 12, 1439, &[(120, 240)][..]), ("pieces", 40, 4796, &[(120, 240), (4196, 4316)][..])] {
+        let video = c.dir.join(format!("{name}.mkv"));
+        let graph = format!("color=c=0x303030:s=320x180:r=120000/1001:d={seconds}");
+        ff(&c.t, &[&"-f", &"lavfi", &"-i", &graph, &"-c:v", &"libx264", &"-preset", &"ultrafast", &"-g", &"120", &"-pix_fmt", &"yuv420p", &video]);
+        assert_eq!(frames_of(&c, &video), pictures);
+        let src = muxed(&c, &format!("{name}_src.mkv"), &[&video, &ass]);
+        let d = c.dir.join(name);
+        let (out, note) = done(run(&c, &burning(job(&c, &src)), &x264_opts(&d), &[]));
+        assert!(!note.contains("Encoded in one piece"), "{note}");
+        assert_eq!(std::fs::read(&out).unwrap().windows(12).any(|w| w == b"stitchable=1"), seconds > 30);
+        assert_eq!(frames_of(&c, &out), pictures);
+        on(&c, &out, spans);
+        no_temp(&d);
+    }
+}
+
+#[test]
+fn burn_drawing_step_that_fails_is_the_one_blamed() {
+    let Some(c) = ctx("burn_spoiled", &["x264"]) else { return };
+    let video = dark(&c, "video.mkv", 6.0);
+    let src = muxed(&c, "src.mkv", &[&video, &ass_file(&c, "a.ass", "Arial", &[(2.0, 4.0, "SPOIL-ME")])]);
+    let d = c.dir.join("out");
+    // the lines' file is taken away just before the drawing step is to open it
+    let mut spoiled = false;
+    let st = run_job(&c.t, &burning(job(&c, &src)), &x264_opts(&d), &[], &Control::new(), &mut |stage, _, _| {
+        if stage != "Video" || spoiled {
+            return;
+        }
+        // in the temporary folder beside the output
+        for e in std::fs::read_dir(&d).unwrap().filter_map(|e| e.ok()) {
+            let lines = e.path().join("burn.ass");
+            if std::fs::read_to_string(&lines).is_ok_and(|t| t.contains("SPOIL-ME")) {
+                std::fs::remove_file(&lines).unwrap();
+                spoiled = true;
+            }
+        }
+    });
+    let error = failed(st);
+    assert!(spoiled && error.starts_with("Subtitles:"), "{error}");
+    no_temp(&d);
+}
+
+#[test]
+fn burn_text_keeps_its_milliseconds() {
+    let Some(c) = ctx("burn_ms", &["x264"]) else { return };
+    let video = c.dir.join("video.mkv");
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &"color=c=0x303030:s=320x180:r=24000/1001:d=44", &"-c:v", &"libx264", &"-preset", &"ultrafast", &"-g", &"24", &"-pix_fmt", &"yuv420p", &video]);
+    // picture 1000 is shown at 41.708 and picture 1024 at 42.709, each rounded to a millisecond
+    let srt = c.dir.join("a.srt");
+    std::fs::write(&srt, "1\n00:00:41,708 --> 00:00:42,709\nHHHH\n").unwrap();
+    let d = c.dir.join("out");
+    let (out, _) = done(run(&c, &burning(job(&c, &muxed(&c, "src.mkv", &[&video, &srt]))), &x264_opts(&d), &[]));
+    on(&c, &out, &[(1000, 1024)]);
+    no_temp(&d);
+}

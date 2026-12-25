@@ -384,6 +384,7 @@ mod tests {
             duration: 0.0,
             keep: true,
             audio: None,
+            burn: false,
         }
     }
 

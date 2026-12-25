@@ -83,6 +83,8 @@ pub struct Track {
     pub keep: bool,
     /// An audio track's own format; None: as the options say.
     pub audio: Option<AudioPick>,
+    /// A subtitle track drawn onto the encoded picture instead of copied.
+    pub burn: bool,
 }
 
 /// What an audio track becomes.
@@ -896,6 +898,7 @@ mod tests {
             duration: 0.0,
             audio: None,
             keep: true,
+            burn: false,
         };
         let aac = |rate, number| AudioPick { codec: AudioCodec::Aac, rate: Some(rate), number, bits: 0 };
         assert_eq!(o.audio_for(&t), aac(RateMode::Cvbr, 192));
