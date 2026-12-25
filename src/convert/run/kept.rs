@@ -119,8 +119,9 @@ impl Kept {
         }
     }
 
-    /// Picture `offset` of what the script makes of the decoder's, in BGRA. None: it has to be made the one-shot way.
-    pub(super) fn picture(&self, r: &Runner, dec: &[OsString], script: &Script, (offset, matrix): (u64, u8), size: (u32, u32)) -> R<Option<Picture>> {
+    /// Picture `offset` of what the script makes of the decoder's, in BGRA, with `draw` (the drawing step's arguments
+    /// for that one picture) before it. None: it has to be made the one-shot way.
+    pub(super) fn picture(&self, r: &mut Runner, dec: &[OsString], script: &Script, (offset, matrix): (u64, u8), draw: Option<&[OsString]>, size: (u32, u32)) -> R<Option<Picture>> {
         let mut live = lock(&self.0.live);
         // after the lock: whoever ends the process cancels the pictures first
         r.check()?;
@@ -132,14 +133,40 @@ impl Kept {
         r.check()?;
         let Some(made) = made else { return Ok(None) };
         let y4m = made.ok_or_else(|| Fail::msg(preview::NO_PICTURE))?;
-        let ff = &r.tools.ffmpeg;
-        let mut p = r.start("ffmpeg", ff, &preview::bgra_args(0, matrix, "after.raw"), Flavor::Plain, Stdio::piped(), None)?;
+        let ff = &r.tools.ffmpeg.clone();
+        let bgra = preview::bgra_args(0, matrix, "after.raw");
+        let (mut p, mut drawp) = match draw {
+            None => (r.start("ffmpeg", ff, &bgra, Flavor::Plain, Stdio::piped(), None)?, None),
+            Some(args) => {
+                let (from, to) = make_pipe().map_err(|e| Fail::msg(format!("Cannot make a pipe: {e}")))?;
+                let p = r.start("ffmpeg", ff, &bgra, Flavor::Plain, from, None)?;
+                (p, Some(r.start("Subtitles", ff, args, Flavor::Ffmpeg, Stdio::piped(), Some(to))?))
+            }
+        };
         // when ffmpeg leaves early its exit code tells
-        let _ = p.child.stdin.take().map(|mut i| i.write_all(&y4m));
+        let _ = drawp.as_mut().unwrap_or(&mut p).child.stdin.take().map(|mut i| i.write_all(&y4m));
         while !p.poll()? {
             std::thread::sleep(Duration::from_millis(3));
         }
+        let mut undrawn = None;
+        if let Some(d) = &mut drawp {
+            while !d.poll()? {
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            undrawn = (!d.ok()).then(|| d.error_line());
+            r.note_fonts(d);
+        }
         r.check()?;
+        if let Some(why) = undrawn {
+            // not the filters' failure: the engine is not started again for it
+            r.note(format!("Subtitles not drawn: {why}"));
+            p = r.start("ffmpeg", ff, &bgra, Flavor::Plain, Stdio::piped(), None)?;
+            let _ = p.child.stdin.take().map(|mut i| i.write_all(&y4m));
+            while !p.poll()? {
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            r.check()?;
+        }
         Ok(if p.ok() { r.written("after.raw", size).ok() } else { None })
     }
 

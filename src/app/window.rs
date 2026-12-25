@@ -903,6 +903,17 @@ impl MainWindow {
         });
     }
 
+    /// One subtitle track of a source can be burned in: choosing one puts the others back.
+    fn set_burn(&mut self, id: u64, track: usize, on: bool) {
+        self.edit(id, |j| {
+            if j.media.tracks.get(track).is_some_and(|t| t.kind == Kind::Subtitle) {
+                for (i, t) in j.media.tracks.iter_mut().enumerate().filter(|(_, t)| t.kind == Kind::Subtitle) {
+                    t.burn = if i == track { on } else { t.burn && !on };
+                }
+            }
+        });
+    }
+
     fn remove_track(&mut self, id: u64, track: usize) {
         self.edit(id, |j| {
             if j.media.tracks.get(track).is_some_and(|t| t.file.is_some()) {

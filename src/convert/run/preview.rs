@@ -1,5 +1,6 @@
 // One preview picture.
 use super::*;
+use super::burn::of_pictures;
 use crate::filters::preview;
 
 pub(super) use crate::filters::preview::{bgra_args, NO_PICTURE};
@@ -61,7 +62,7 @@ impl<'a> Runner<'a> {
             // from the same seek as "after": another one can land on another source picture (late or VFR video)
             let (count, at) = (req.frame - first + 1, req.frame - first);
             let dec = untouched.sample_args(chunk::seek_to(first, 0.0, rate), count);
-            let picture = r.picture(dec, None, (at, matrix), "before.raw", even, count as f64 / rate)?;
+            let picture = r.picture(dec, None, None, (at, matrix), "before.raw", even, count as f64 / rate)?;
             before(Before { picture, dar: turned.dar });
             Ok(())
         };
@@ -80,14 +81,57 @@ impl<'a> Runner<'a> {
                 s.start = first;
             }
             let size = plan.as_ref().map_or(even, |p| (p.info.width, p.info.height));
+            // the window's first picture as the encode numbers what comes out of the filters
+            let from = (first * ratio.0 as u64).div_ceil(ratio.1 as u64);
+            let said = r.notes.len();
+            let mut subtitles = None;
+            if req.burn.is_some() {
+                let out = plan.as_ref().map_or(&seen, |p| &p.info);
+                let out_fps = plan.as_ref().map_or(fps, |p| p.fps);
+                let near = (from + offset) as f64 * out_fps.1 as f64 / out_fps.0 as f64;
+                match r.subtitles(plan.as_ref(), v, out, near) {
+                    Ok(true) => notes.extend_from_slice(&r.notes[said..]),
+                    // no lines here: nothing to say
+                    Ok(false) => {}
+                    Err(Fail::Msg(why)) => notes.push(why),
+                    Err(e) => return Err(e),
+                }
+                r.check()?;
+                subtitles = Some((out.clone(), out_fps));
+            }
+            let draw = |r: &Runner, first: u64| subtitles.as_ref().and_then(|(out, fps)| r.drawing(first, *fps, out, req.ten_bit));
+            let said = r.notes.len();
             let mut after = None;
             if let Some(s) = script.as_ref().filter(|_| req.filters.script.is_none() && r.host.is_none()) {
-                after = kept.picture(r, &dec, s, (offset, matrix), size)?;
+                let one = draw(r, from + offset);
+                after = kept.picture(r, &dec, s, (offset, matrix), one.as_deref(), size)?;
             }
             let after = match after {
                 Some(p) => p,
-                None => r.picture(dec, script.as_ref(), (offset, matrix), "after.raw", size, count as f64 / rate)?,
+                None => {
+                    let dur = count as f64 / rate;
+                    let mut drawn = None;
+                    if let Some(all) = draw(r, from) {
+                        match r.picture(dec.clone(), script.as_ref(), Some(&all), (offset, matrix), "after.raw", size, dur) {
+                            Ok(p) => drawn = Some(Ok(p)),
+                            Err(Fail::Msg(why)) => drawn = Some(Err(why)),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    match drawn {
+                        Some(Ok(p)) => p,
+                        failed => {
+                            // the picture is not lost with the subtitles
+                            let p = r.picture(dec, script.as_ref(), None, (offset, matrix), "after.raw", size, dur)?;
+                            if let Some(Err(why)) = failed {
+                                notes.push(format!("Subtitles not drawn: {why}"));
+                            }
+                            p
+                        }
+                    }
+                }
             };
+            notes.extend(r.notes[said..].iter().filter(|n| n.starts_with("Font ") || n.starts_with("Subtitles not drawn")).cloned());
             // but not that the processor had to make this picture
             if r.processor && !notes.iter().any(|n| n == prepared::CARD_NOTE) {
                 notes.push(prepared::CARD_NOTE.into());
@@ -126,18 +170,37 @@ impl<'a> Runner<'a> {
         })
     }
 
-    /// Picture `offset` of what comes out of the pipeline, in BGRA.
+    /// Gets the burned track's lines around `near` ready, as for the encode of `source` into `out`. False: there are
+    /// none there.
+    fn subtitles(&mut self, plan: Option<&filter::Plan>, source: &VideoInfo, out: &VideoInfo, near: f64) -> R<bool> {
+        let job = self.job;
+        let media = &job.media;
+        let Some(i) = media.tracks.iter().position(|t| t.kind == Kind::Subtitle && t.keep && t.burn) else { return Ok(false) };
+        let t = &media.tracks[i];
+        if !encode::mp4_text_sub(&t.codec) && !of_pictures(&t.codec) && !self.mkv_webvtt(t) {
+            return Err(Fail::msg(format!("Track {} cannot be burned in: {} subtitles are not supported", i + 1, t.codec)));
+        }
+        self.burn = self.prepare_burn(i, Some(near))?;
+        self.finish_burn(plan, source, out).map_err(|e| match e {
+            Fail::Msg(why) => Fail::msg(format!("Track {} cannot be burned in: {why}", i + 1)),
+            e => e,
+        })?;
+        Ok(self.burn.is_some())
+    }
+
+    /// Picture `offset` of what comes out of the pipeline, in BGRA; `draw`: the drawing step's arguments.
     fn picture(
         &mut self,
         dec: Vec<OsString>,
         script: Option<&Script>,
+        draw: Option<&[OsString]>,
         (offset, matrix): (u64, u8),
         out: &str,
         size: (u32, u32),
         dur: f64,
     ) -> R<Picture> {
         let ff = self.tools.ffmpeg.clone();
-        if let Err(e) = self.pipeline((&ff, dec), script, None, (&ff, preview::bgra_args(offset, matrix, out)), out, dur, &mut false) {
+        if let Err(e) = self.pipeline((&ff, dec), script, draw, (&ff, preview::bgra_args(offset, matrix, out)), out, dur, &mut false) {
             return Err(match e {
                 // the position lies past the last picture: nothing was selected
                 Fail::Msg(m) if m.ends_with(" wrote nothing") || m.ends_with("no picture arrived") => Fail::msg(preview::NO_PICTURE),
@@ -190,10 +253,12 @@ fn preview_inner(tools: &Tools, req: &Request, kept: &Kept, before: &(dyn Fn(Bef
             return Err(Fail::Msg(e));
         }
     };
-    // the runner wants a job and options; the preview reads neither
-    let media = Media { path: req.path.clone(), matroska: false, duration: req.duration, start: 0.0, tracks: Vec::new(), attachments: 0, chapters: 0 };
+    // the runner wants a job and options; the preview reads the media of subtitles that are burned in, and the
+    // filters for where they go (rotation, script)
+    let media = req.burn.clone().unwrap_or_else(|| Media { path: req.path.clone(), matroska: false, duration: req.duration, start: 0.0, tracks: Vec::new(), attachments: 0, chapters: 0 });
     let job = Job { media, keep_chapters: false, keep_attachments: false, trim: None };
-    let o = Options::default();
+    let mut o = Options::default();
+    o.filters = req.filters.clone();
     let mut report = |_: String, _: f32, _: Speed| {};
     let mut r = Runner { tools, job: &job, o: &o, ctl, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None };
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.preview(req, kept, before)));

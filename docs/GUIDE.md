@@ -13,6 +13,7 @@ encoder is driven, the notes a job can show, and the test suite.
 - [Auto quality](#auto-quality)
 - [Parallel chunks](#parallel-chunks)
 - [Audio](#audio)
+- [Burned-in subtitles](#burned-in-subtitles)
 - [MKV and MP4](#mkv-and-mp4)
 - [Notes and errors](#notes-and-errors)
 - [Keyboard](#keyboard)
@@ -320,6 +321,32 @@ Audio that starts late is padded with silence, so it stays in sync. A track that
 midway keeps the channels it starts with. Audio with more than 8 channels
 can only be encoded with Channels on Stereo.
 
+## Burned-in subtitles
+
+In **Convert**, each subtitle row of the **Tracks** tab has a list: **Copy** (the default) or **Burn in**.
+Burn in draws the subtitles on the picture for good, and that track is then not also copied. One track
+per source: choosing another puts the first back to Copy. The list needs a video encoder: with **Video**
+on Copy it is off and the track is copied, with a note. **Apply to all** copies the choice; it is not
+saved in the settings or in profiles.
+
+What can be burned: SRT, ASS, SSA, WebVTT, MP4 timed text, PGS, VobSub and DVB, from the source's own
+tracks or from external files.
+
+The subtitles are drawn after the video filters, at the output size, so they stay sharp after a resize.
+With a crop, picture subtitles keep their place on the full picture, but are moved inside the kept part
+if they were in the bars; text is handled the same way.
+
+- SRT and the like are drawn with FFmpeg's plain style, with no options.
+- ASS keeps its styles, and the fonts attached to the MKV. A font not found is replaced by Arial, with a note.
+- HDR: the subtitles are drawn with white at 203 nits, so they are not blinding.
+- Works with chunks, Auto quality, Trim, and the Preview's "after" picture.
+
+Limits:
+
+- Styled ASS is stretched with video whose pixels are not square.
+- Attached fonts are found only as `.ttf`, `.otf` or `.ttc` files.
+- The Preview does not show a line that began more than 60 s earlier; the encode does.
+
 ## MKV and MP4
 
 An MP4 is made from a finished MKV, by FFmpeg, without encoding again.
@@ -330,8 +357,8 @@ An MP4 is made from a finished MKV, by FFmpeg, without encoding again.
 | Copied audio | AAC, AC-3, E-AC-3, MP3, MP2, Opus, FLAC, ALAC, DTS |
 | Subtitles | SRT, ASS, SSA and WebVTT, turned into MP4 timed text (ASS styling is lost) |
 
-Picture subtitles and attachments are left out, with a note. Any other copied video or audio codec
-stops the job with an error.
+Picture subtitles are left out, with a note, unless one is burned in. Attachments are left out, with
+a note. Any other copied video or audio codec stops the job with an error.
 
 In an MKV, video made by SVT-AV1 or by an NVIDIA, AMD or Intel encoder carries the encoder's name
 and version and the settings used, which MediaInfo shows as "Writing library" and "Encoding
@@ -355,6 +382,11 @@ A finished job can carry a note about what was changed or left out.
 | Dolby Vision kept (profile ...), HDR10+ kept | The output carries the source's data |
 | HDR10+ kept (the source lacks it on some pictures; hdr10plus_tool filled them in) | Those pictures carry data the tool made up from their neighbours |
 | Dolby Vision dropped: ..., HDR10+ dropped: ... | The video was re-encoded without it, for the reason given |
+| Font ... not found, Arial used | A font the burned-in subtitles ask for is not found; Arial is drawn instead |
+| Subtitles copied, not burned in: the video is copied | The track was set to Burn in, but the video is copied, so it is copied too |
+| Track ... not burned in: it has no lines (in the range) | Nothing to draw, or nothing in the trimmed part |
+| The script changed the picture's shape: the burned-in subtitles are fitted to the new one | A script of your own changed the shape of the picture |
+| N subtitle lines were lost changing their colour for HDR | Lines that could not be rewritten for HDR are not drawn |
 
 ## Keyboard
 
@@ -554,7 +586,7 @@ clip.set_output()
 In the **Filters** tab, with a video encoder other than Copy, **Preview...** opens a
 second window with one picture of the selected source, before and after the filters. It is disabled
 while a job runs. Without a selected video that is re-encoded, the window says so. Dolby Vision
-profile 5 is refused, as in a conversion.
+profile 5 is refused, as in a conversion. The "after" picture also shows the burned-in subtitles.
 
 The window follows the options of the main window: after a change, the picture is made again 0.25 s
 after the last change. A move to another position starts at once, and the source's picture shows

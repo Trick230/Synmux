@@ -3227,7 +3227,7 @@ fn request(c: &Ctx, src: &Path, filters: Filters, frame: u64) -> Request {
     let t = &m.tracks[0];
     let duration = if t.duration > 0.0 { t.duration } else { m.duration };
     let video = t.video.clone().unwrap();
-    Request { path: src.to_path_buf(), index: t.index, video, duration, filters, ten_bit: false, frame, crop: None, before: true }
+    Request { path: src.to_path_buf(), index: t.index, video, duration, filters, ten_bit: false, frame, crop: None, before: true, burn: None }
 }
 
 struct Both {
@@ -6916,8 +6916,15 @@ fn burn_refusals_and_no_lines() {
     let src = muxed(&c, "src.mkv", &[&video, &ass_file(&c, "a.ass", "Arial", &[(2.0, 3.0, BOX)])]);
     let d = c.dir.join("out");
     let copy = opts(VideoCodec::Copy, false, AudioCodec::Copy, Container::Mkv, &d);
-    let err = failed(run(&c, &burning(job(&c, &src)), &copy, &[]));
-    assert_eq!(err, "Subtitles can only be burned in when the video is encoded");
+    // a copied video draws nothing: the track is copied like any other
+    let (out, note) = done(run(&c, &burning(job(&c, &src)), &copy, &[]));
+    assert!(note.contains("Subtitles copied, not burned in: the video is copied"), "{note}");
+    assert_eq!(kinds(&probe::probe(&c.t, &out).unwrap()), vec![Kind::Video, Kind::Subtitle]);
+    let pics = burning(job(&c, &pictured(&c, &video, "copied", &pgs(&[(2.0, 3.0)]), "copy")));
+    let mp4 = opts(VideoCodec::Copy, false, AudioCodec::Copy, Container::Mp4, &c.dir.join("out-mp4"));
+    let (out, note) = done(run(&c, &pics, &mp4, &[]));
+    assert!(note.contains("Subtitles copied, not burned in") && note.contains("left out"), "{note}");
+    assert_eq!(kinds(&probe::probe(&c.t, &out).unwrap()), vec![Kind::Video]);
     let mut j = burning(job(&c, &src));
     j.media.tracks[1].codec = "eia_608".into();
     let err = failed(run(&c, &j, &x264_opts(&d), &[]));
@@ -7503,5 +7510,149 @@ fn burn_white_in_hdr() {
             let got = level(&c, &out, n, "40:16:140:140", "YAVG");
             assert!((got - white).abs() <= 12.0, "{name} picture {n}: {got}");
         }
+    }
+}
+
+// ------------------------------------------------------------------ burned-in subtitles in the preview
+
+/// The request for picture `frame` of `j`'s video, with its burned track.
+fn burn_request(c: &Ctx, j: &Job, filters: Filters, frame: u64) -> Request {
+    Request { burn: Some(j.media.clone()), ..request(c, &j.media.path, filters, frame) }
+}
+
+fn drawn(c: &Ctx, r: &Request, kept: &Kept) -> (Both, Vec<String>) {
+    let early = Mutex::new(None);
+    let shown = preview(&c.t, r, kept, &|b: Before| *early.lock().unwrap() = Some(b.picture), &Control::new()).unwrap_or_else(|e| panic!("preview: {e:?}"));
+    (Both { before: early.into_inner().unwrap(), after: shown.after, kept: shown.kept }, shown.notes)
+}
+
+/// Whether the picture has something bright, as `bright` has it.
+fn white(p: &Picture) -> bool {
+    p.bgra.chunks(4).any(|x| x[..3].iter().all(|&v| v > 160))
+}
+
+#[test]
+fn a_preview_draws_the_burned_subtitles() {
+    let Some(c) = ctx("preview_burn", &["x264"]) else { return };
+    let video = dark(&c, "video.mkv", 6.0);
+    let srt = c.dir.join("a.srt");
+    std::fs::write(&srt, "1\n00:00:02,000 --> 00:00:04,000\nHHHH\n").unwrap();
+    let j = burning(job(&c, &muxed(&c, "src.mkv", &[&video, &srt])));
+    for (frame, on) in [(47, false), (48, true), (95, true), (96, false)] {
+        let (got, notes) = drawn(&c, &burn_request(&c, &j, Filters::default(), frame), &Kept::default());
+        let plain = shown(&c, &request(&c, &j.media.path, Filters::default(), frame));
+        assert!(notes.is_empty(), "{frame}: {notes:?}");
+        assert!(got.before.unwrap().bgra == plain.before.unwrap().bgra, "{frame}: drawn before");
+        assert_eq!(white(&got.after), on, "{frame}");
+        let differ: Vec<usize> = got.after.bgra.chunks(4).zip(plain.after.bgra.chunks(4)).enumerate().filter(|(_, (a, b))| a != b).map(|(n, _)| n).collect();
+        assert_eq!(!differ.is_empty(), on, "{frame}");
+        // only the text at the bottom
+        assert!(differ.iter().all(|&n| n / 320 > 120), "{frame}");
+    }
+    // a failure leaves the picture, with its reason
+    let mut bad = j.clone();
+    bad.media.tracks[1].codec = "eia_608".into();
+    let mut gone = with_external(&c, &video, &srt);
+    gone.media.tracks[1].file = Some(c.dir.join("gone.srt"));
+    for (job, why) in [(bad, "Track 2 cannot be burned in: eia_608"), (gone, "Track 2 cannot be burned in: ")] {
+        let (got, notes) = drawn(&c, &burn_request(&c, &job, Filters::default(), 60), &Kept::default());
+        assert!(!white(&got.after));
+        assert!(notes.iter().any(|n| n.starts_with(why)), "{notes:?}");
+    }
+    assert!(temp_folders().is_empty());
+}
+
+#[test]
+fn a_preview_draws_burned_picture_subtitles() {
+    let Some(c) = ctx("preview_burn_pgs", &["x264"]) else { return };
+    let video = dark(&c, "video.mkv", 40.0);
+    // the line ends long after what is read for the picture
+    let j = burning(job(&c, &pictured(&c, &video, "long", &pgs(&[(2.0, 30.0)]), "copy")));
+    for (frame, on) in [(47, false), (48, true), (600, true), (730, false)] {
+        let (got, notes) = drawn(&c, &burn_request(&c, &j, Filters::default(), frame), &Kept::default());
+        assert!(notes.is_empty(), "{frame}: {notes:?}");
+        assert_eq!(white(&got.after), on, "{frame}");
+    }
+}
+
+#[test]
+fn a_preview_draws_the_burned_subtitles_of_a_source_that_starts_late() {
+    let Some(c) = ctx("preview_burn_start", &["x264"]) else { return };
+    let video = dark(&c, "video.mkv", 90.0);
+    let src = muxed(&c, "src.mkv", &[&video, &ass_file(&c, "a.ass", "Arial", &[(75.0, 77.0, BOX)])]);
+    let late = c.dir.join("late.mkv");
+    ff(&c.t, &[&"-i", &src, &"-map", &"0", &"-c", &"copy", &"-output_ts_offset", &"100", &late]);
+    let j = burning(job(&c, &late));
+    assert!(j.media.start > 99.0, "{}", j.media.start);
+    for (frame, on) in [(120, false), (1799, false), (1800, true), (1847, true), (1848, false)] {
+        let (got, notes) = drawn(&c, &burn_request(&c, &j, Filters::default(), frame), &Kept::default());
+        assert!(notes.is_empty(), "{frame}: {notes:?}");
+        assert_eq!(white(&got.after), on, "{frame}");
+    }
+}
+
+#[test]
+fn a_filtered_preview_draws_the_burned_subtitles_where_the_encode_does() {
+    let Some(c) = filter_ctx("preview_burn_filtered") else { return };
+    let video = dark(&c, "video.mkv", 6.0);
+    let ass = ass_file(&c, "a.ass", "Arial", &[(2.0, 4.0, BOX)]);
+    let j = burning(job(&c, &muxed(&c, "src.mkv", &[&video, &ass])));
+    let crop = Filters { crop: Crop::Custom, crop_px: [0, 10, 0, 10], ..Default::default() };
+    // inverse telecine: picture 48 of what comes out is the source's 60th
+    let tape = c.dir.join("tape.mkv");
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &"color=c=0x303030:s=320x240:r=24000/1001:d=6,telecine=pattern=23", &"-c:v", &"libx264", &"-preset", &"ultrafast", &"-pix_fmt", &"yuv420p", &"-flags", &"+ilme+ildct", &"-x264-params", &"tff=1", &tape]);
+    let taped = burning(job(&c, &muxed(&c, "tape-subs.mkv", &[&tape, &ass])));
+    let ivtc = Filters { deint: Deint::Ivtc, ..Default::default() };
+    let twice = own_script(&c, "twice.vpy", "clip = core.std.Interleave([clip, clip])\nclip.set_output()\n");
+    let kept = Kept::default();
+    for (j, f, frames) in [(&j, &crop, [47, 48]), (&taped, &ivtc, [59, 60]), (&j, &twice, [47, 48])] {
+        for (frame, on) in frames.into_iter().zip([false, true]) {
+            let (got, notes) = drawn(&c, &burn_request(&c, j, f.clone(), frame), &kept);
+            assert!(notes.is_empty(), "{f:?} {frame}: {notes:?}");
+            assert_eq!(white(&got.after), on, "{f:?} {frame}");
+            if f.crop == Crop::Custom {
+                assert_eq!((got.after.height, got.kept), (160, [0, 10, 0, 10]));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_preview_draws_a_line_from_before_the_video_starts() {
+    let Some(c) = ctx("preview_burn_video_late", &["x264"]) else { return };
+    let video = dark(&c, "video.mkv", 12.0);
+    let audio = c.dir.join("audio.mka");
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &"anullsrc", &"-t", &"20", &"-c:a", &"flac", &audio]);
+    let ass = ass_file(&c, "a.ass", "Arial", &[(3.0, 9.0, BOX)]);
+    let j = burning(job(&c, &muxed(&c, "src.mkv", &[&"--sync", &"0:8000", &video, &audio, &ass])));
+    let (out, _) = done(run(&c, &j, &x264_opts(&c.dir.join("out")), &[]));
+    let encoded: Vec<u64> = bright(&c, &out).iter().map(|p| p.0).collect();
+    assert!(encoded.contains(&144), "{encoded:?}");
+    for frame in [48, 144] {
+        let (got, notes) = drawn(&c, &burn_request(&c, &j, Filters::default(), frame), &Kept::default());
+        assert!(notes.is_empty(), "{frame}: {notes:?}");
+        assert_eq!(white(&got.after), encoded.contains(&frame), "{frame}");
+    }
+}
+
+#[test]
+fn a_turned_preview_places_the_burned_subtitles_as_the_encode_does() {
+    let Some(c) = filter_ctx("preview_burn_turned") else { return };
+    let video = dark(&c, "video.mkv", 6.0);
+    let ass = ass_file(&c, "a.ass", "Arial", &[(2.0, 4.0, BOX)]);
+    let j = burning(job(&c, &muxed(&c, "src.mkv", &[&video, &ass])));
+    let turned = Filters { rotate: Rotate::Right, crop: Crop::Custom, crop_px: [40, 0, 0, 20], ..Default::default() };
+    // a script that changes the shape has the lines fitted to what comes out of it
+    let narrow = own_script(&c, "narrow.vpy", "clip = core.std.Crop(clip, left=120)\nclip.set_output()\n");
+    for (dir, f, said) in [("turned", turned, ""), ("narrow", narrow, "changed the picture's shape")] {
+        let (out, _) = done(run(&c, &j, &filter_opts(&c.dir.join(dir), f.clone()), &[]));
+        let (got, notes) = drawn(&c, &burn_request(&c, &j, f, 60), &Kept::default());
+        assert_eq!(notes.iter().any(|n| n.contains("changed the picture's shape")), !said.is_empty(), "{notes:?}");
+        let p = got.after;
+        let lit: Vec<(u32, u32)> = p.bgra.chunks(4).enumerate().filter(|(_, x)| x[..3].iter().all(|&v| v > 128)).map(|(n, _)| (n as u32 % p.width, n as u32 / p.width)).collect();
+        let (xs, ys) = (lit.iter().map(|x| x.0), lit.iter().map(|x| x.1));
+        let shown = [xs.clone().min(), ys.clone().min(), xs.max(), ys.max()].map(|v| v.expect("nothing drawn"));
+        let encoded = box_of(&c, &out, 60);
+        assert!(shown.iter().zip(encoded).all(|(&a, b)| a.abs_diff(b) <= 2), "{dir}: {shown:?} {encoded:?}");
     }
 }

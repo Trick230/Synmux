@@ -982,7 +982,12 @@ impl<'a> Runner<'a> {
         }
         let mut act = vec![Act::Skip; media.tracks.len()];
         let mut dropped_pics = 0;
-        let burned = kept.iter().copied().find(|&i| media.tracks[i].kind == Kind::Subtitle && media.tracks[i].burn);
+        let mut burned = kept.iter().copied().find(|&i| media.tracks[i].kind == Kind::Subtitle && media.tracks[i].burn);
+        if burned.is_some() && !enc_video {
+            // copied like any other track
+            self.notes.push("Subtitles copied, not burned in: the video is copied".into());
+            burned = None;
+        }
         for &i in &kept {
             let t = &media.tracks[i];
             // neither copied nor converted: it goes onto the picture
@@ -1123,7 +1128,7 @@ impl<'a> Runner<'a> {
         }
 
         let mut burn = match burned {
-            Some(i) => self.prepare_burn(i)?,
+            Some(i) => self.prepare_burn(i, None)?,
             None => None,
         };
 
