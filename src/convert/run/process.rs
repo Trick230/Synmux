@@ -441,6 +441,10 @@ impl Proc {
             return m;
         }
         let t = lock(&self.tail);
+        // H.264 with B pictures in WMV: nothing there says when they are shown
+        if t.iter().any(|l| l.contains("Can't write packet with unknown timestamp")) {
+            return "The file does not say when its pictures are shown, so the video cannot be copied; re-encode it".into();
+        }
         // the filters' step of an audio track found nothing to work on
         if t.iter().any(|l| l.contains("Cannot initialize a standalone decoder")) {
             return NO_SOUND.into();
