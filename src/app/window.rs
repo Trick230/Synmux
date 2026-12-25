@@ -10,16 +10,15 @@ use gpui::{
     Window, WindowBounds, WindowHandle, WindowOptions,
 };
 use gpui_platform::application;
+use synmux::batch::profiles::{self, Profiles};
+use synmux::batch::{queue, settings};
 use synmux::media::files;
 use synmux::media::model::{AudioPick, Job, Kind, Mode, Options, Row, State, Track, VideoCodec};
 use synmux::media::probe;
-use synmux::convert::run::{self, Control, Kept, NO_ENGINE};
+use synmux::convert::run::{self, Control, Kept, NotReady};
 use synmux::convert::trim;
 use synmux::tools::Tools;
 
-use crate::app::profiles::{self, Profiles};
-use crate::app::queue;
-use crate::app::settings;
 use crate::app::theme::{self, Theme};
 use crate::app::widgets::{self, TextBox, TextBoxEvent};
 use filters::Filters;
@@ -952,35 +951,25 @@ impl MainWindow {
             return;
         }
         self.profile_row = None;
-        let o = &self.options;
-        if o.mode == Mode::Convert && o.video != VideoCodec::Copy && o.filters.needs_engine() && self.filters.installed.is_none() {
-            self.message = NO_ENGINE.into();
-            return;
-        }
         // the script's text is read once, for the whole batch
         let mut options = self.options.clone();
-        if options.mode == Mode::Convert && options.video != VideoCodec::Copy {
-            for (_, path) in options.filters.models() {
-                self.check_model_file(cx);
-                let ort = self.filters.installed.as_ref().is_some_and(|e| e.ort);
-                let usable = run::model_stamp(path).and_then(|_| ort.then_some(()).ok_or_else(|| run::NO_ORT.into()));
-                if let Err(e) = usable.and_then(|()| run::pytorch_ready(&self.tools, path)) {
-                    self.message = e.into();
-                    return;
+        let ready = run::make_ready(&self.tools, &mut options, self.filters.installed.as_ref().map(|e| e.ort));
+        let converts = options.mode == Mode::Convert && options.video != VideoCodec::Copy;
+        if converts && ready != Err(NotReady::Engine) && !options.filters.models().is_empty() {
+            self.check_model_file(cx);
+        }
+        match ready {
+            Ok(()) => {
+                if converts && options.filters.script.is_some() {
+                    self.filters.script_gone = false;
                 }
             }
-            if let Some(path) = &options.filters.script {
-                match run::read_script(path) {
-                    Ok(text) => {
-                        options.filters.script_text = Some(text);
-                        self.filters.script_gone = false;
-                    }
-                    Err(e) => {
-                        self.filters.script_gone = true;
-                        self.message = e.into();
-                        return;
-                    }
+            Err(e) => {
+                if matches!(e, NotReady::Script(_)) {
+                    self.filters.script_gone = true;
                 }
+                self.message = e.message().into();
+                return;
             }
         }
         {

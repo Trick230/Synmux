@@ -5,6 +5,7 @@ use gpui::{
     canvas, div, fill, point, prelude::*, px, relative, size, App, Bounds, Context, Div, ElementId, Entity, ExternalPaths, FontWeight, IntoElement, KeyDownEvent, LineCap, LineJoin,
     MouseButton, PathBuilder, PathStyle, Render, Rgba, Role, SharedString, StrokeOptions, TextRun, Window,
 };
+use synmux::batch::{profiles, settings};
 use synmux::convert::run;
 use synmux::tools::apple_dir;
 use synmux::tools::engine;
@@ -18,8 +19,6 @@ use synmux::media::model::{
 
 use super::filters::{status_text, summary, Op};
 use super::{text, Dialog, MainWindow, Pane, ProfileRow, Tab, TabPrev};
-use crate::app::profiles;
-use crate::app::settings;
 use crate::app::theme::{self, Colors};
 use crate::app::widgets::{self, Btn, CheckBox, Dropdown, IconButton, Radios, ScrollView, Section, Stepper, Tabs, TextBox};
 

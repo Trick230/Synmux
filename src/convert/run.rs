@@ -41,7 +41,7 @@ mod tone;
 pub(crate) use cards::encoder_trial;
 pub(crate) use dynamic::{count_rpus, count_scenes};
 pub use cards::{encoder_works, hardware_encoders, nvenc_encoders};
-pub use files::{model_stamp, move_noreplace, place, read_script};
+pub use files::{make_ready, model_stamp, move_noreplace, place, read_script, NotReady};
 pub use pth::pytorch_ready;
 use pth::{converted as torch, models_dir};
 use files::{check_model, make_tmp, remove_tmp, script_gone, OWN_SCRIPT, PROBE_LIMIT, SCRIPT};

@@ -7,8 +7,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use synmux::convert::run::move_noreplace;
-use synmux::media::model::{
+use crate::convert::run::move_noreplace;
+use crate::media::model::{
     Aa, AudioCodec, Container, Content, Crop, Deband, Deint, Denoise, Field, Filters, Kernel, Mode, Options, Rate, RateMode, Rotate, Row, Strength, VideoCodec,
     Volume, follow_model, AAC_LEVELS, BITRATES, CROP_MAX, FLAC_BITS, FLAC_LEVELS, FRAME_RATES, HEIGHTS,
 };

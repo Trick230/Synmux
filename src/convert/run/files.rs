@@ -144,6 +144,43 @@ pub fn model_stamp(path: &Path) -> Result<String, String> {
     Ok(format!("{}:{}", file.len(), time.as_nanos()))
 }
 
+/// Why a Start cannot run.
+#[derive(Debug, PartialEq)]
+pub enum NotReady {
+    Engine,
+    Model(String),
+    Script(String),
+}
+
+impl NotReady {
+    pub fn message(self) -> String {
+        match self {
+            NotReady::Engine => NO_ENGINE.into(),
+            NotReady::Model(m) | NotReady::Script(m) => m,
+        }
+    }
+}
+
+/// The checks before a Start; the user's script is read once, into `o`, for the whole batch.
+/// `engine`: None when it is not installed, else whether it runs AI models.
+pub fn make_ready(tools: &Tools, o: &mut Options, engine: Option<bool>) -> Result<(), NotReady> {
+    if o.mode != Mode::Convert || o.video == VideoCodec::Copy {
+        return Ok(());
+    }
+    if o.filters.needs_engine() && engine.is_none() {
+        return Err(NotReady::Engine);
+    }
+    for (_, path) in o.filters.models() {
+        let ort = engine == Some(true);
+        let usable = model_stamp(path).and_then(|_| ort.then_some(()).ok_or_else(|| NO_ORT.into()));
+        usable.and_then(|()| pytorch_ready(tools, path)).map_err(NotReady::Model)?;
+    }
+    if let Some(path) = &o.filters.script {
+        o.filters.script_text = Some(read_script(path).map_err(NotReady::Script)?);
+    }
+    Ok(())
+}
+
 /// Tries the model in filter.py, which must be in `tmp`; the answer is kept until the file or the engine changes.
 /// `converted`: the folder of the converted PyTorch models, whose picture the card must draw as PyTorch did.
 pub(super) fn check_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path, converted: &Path) -> R<filter::Model> {
@@ -491,5 +528,28 @@ mod tests {
         }
         assert_eq!(asked(500, 5), Some(5));
         assert_eq!(asked(100, 9), Some(9));
+    }
+}
+
+#[cfg(test)]
+mod ready_tests {
+    use super::*;
+
+    #[test]
+    fn make_ready_checks_what_a_start_needs() {
+        let tools = Tools::at(Path::new("tools"));
+        let script = std::env::temp_dir().join(format!("synmux-ready-{}.vpy", std::process::id()));
+        let filters = Filters { script: Some(script.clone()), ..Filters::default() };
+        let mut o = Options { video: VideoCodec::Copy, filters, ..Options::default() };
+        assert_eq!(make_ready(&tools, &mut o, None), Ok(()));
+        assert_eq!(o.filters.script_text, None);
+        o.video = VideoCodec::X264;
+        assert_eq!(make_ready(&tools, &mut o, None), Err(NotReady::Engine));
+        assert_eq!(make_ready(&tools, &mut o, Some(true)), Err(NotReady::Script(script_gone(&script))));
+        std::fs::write(&script, b"clip").unwrap();
+        let ready = make_ready(&tools, &mut o, Some(true));
+        std::fs::remove_file(&script).unwrap();
+        assert_eq!(ready, Ok(()));
+        assert_eq!(o.filters.script_text.as_deref(), Some(&b"clip"[..]));
     }
 }
