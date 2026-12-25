@@ -107,6 +107,7 @@ mod tests {
             },
             keep_chapters: chapters,
             keep_attachments: chapters,
+            trim: None,
         }
     }
 

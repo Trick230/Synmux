@@ -22,7 +22,7 @@ impl<'a> Runner<'a> {
         }
         let engine = if req.filters.needs_engine() { Some(self.load_engine(&req.filters)?) } else { None };
         let seen = filter::decoded(v, &req.filters);
-        let source = Source { path: &path, index: req.index, info: &seen, ten_bit: req.ten_bit, fps };
+        let source = Source { path: &path, index: req.index, info: &seen, ten_bit: req.ten_bit, fps, range: None };
         let planned = |r: &mut Runner| -> R<(Option<filter::Plan>, Option<Option<[u32; 4]>>)> {
             let mut crop = req.crop;
             let Some(e) = &engine else { return Ok((None, crop)) };
@@ -57,7 +57,7 @@ impl<'a> Runner<'a> {
                 return Ok(());
             }
             let info = VideoInfo { bwdif: false, ..turned.clone() };
-            let untouched = Source { path: &path, index: req.index, info: &info, ten_bit: req.ten_bit, fps };
+            let untouched = Source { path: &path, index: req.index, info: &info, ten_bit: req.ten_bit, fps, range: None };
             // from the same seek as "after": another one can land on another source picture (late or VFR video)
             let (count, at) = (req.frame - first + 1, req.frame - first);
             let dec = untouched.sample_args(chunk::seek_to(first, 0.0, rate), count);
@@ -107,7 +107,7 @@ impl<'a> Runner<'a> {
         std::thread::scope(|s| {
             let other = s.spawn(move || {
                 let mut report = |_: String, _: f32, _: Speed| {};
-                let mut r = Runner { tools, job, o, ctl, report: &mut report, tmp, notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false };
+                let mut r = Runner { tools, job, o, ctl, report: &mut report, tmp, notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new() };
                 match make_before(&mut r) {
                     // without it the other one is no use
                     Err(Fail::Msg(m)) if !ctl.cancelled() => {
@@ -192,10 +192,10 @@ fn preview_inner(tools: &Tools, req: &Request, kept: &Kept, before: &(dyn Fn(Bef
     };
     // the runner wants a job and options; the preview reads neither
     let media = Media { path: req.path.clone(), matroska: false, duration: req.duration, start: 0.0, tracks: Vec::new(), attachments: 0, chapters: 0 };
-    let job = Job { media, keep_chapters: false, keep_attachments: false };
+    let job = Job { media, keep_chapters: false, keep_attachments: false, trim: None };
     let o = Options::default();
     let mut report = |_: String, _: f32, _: Speed| {};
-    let mut r = Runner { tools, job: &job, o: &o, ctl, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false };
+    let mut r = Runner { tools, job: &job, o: &o, ctl, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new() };
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.preview(req, kept, before)));
     remove_tmp(&tmp);
     res.unwrap_or_else(|_| Err(Fail::msg("Internal error")))

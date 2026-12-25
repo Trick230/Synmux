@@ -1,5 +1,6 @@
 // Automatic quality and chunks.
 use super::*;
+use crate::convert::trim;
 
 /// The whole of the current stage.
 pub(super) const WHOLE: (f32, f32) = (0.0, 1.0);
@@ -117,8 +118,12 @@ impl<'a> Runner<'a> {
                 // filter.py is told which picture the sample starts at, one that starts a group of the rate change
                 let rate = from.0 as f64 / from.1 as f64;
                 let group = filter::reduced(to.0 as u64 * from.1 as u64, to.1 as u64 * from.0 as u64).1 as u64;
-                let first = (t * rate).round() as u64 / group * group;
-                seek = chunk::seek_to(first, 0.0, rate);
+                let from_start = s.range.map_or(0, |r| r.first);
+                let first = (from_start + (t * rate).round() as u64) / group * group;
+                seek = match s.range {
+                    Some(_) => Some(first.saturating_sub(from_start) as f64 / rate),
+                    None => chunk::seek_to(first, 0.0, rate),
+                };
                 args.push(format!("start={first}"));
                 start = first;
             }
@@ -138,7 +143,7 @@ impl<'a> Runner<'a> {
         let found = match made {
             Ok(()) => {
                 let files: Vec<PathBuf> = (0..starts.len()).map(|i| self.tmp.join(name(i))).collect();
-                let sample = |i: usize| Source { path: &files[i], index: 0, info: &plan.info, ten_bit: s.ten_bit, fps: plan.fps };
+                let sample = |i: usize| Source { path: &files[i], index: 0, info: &plan.info, ten_bit: s.ten_bit, fps: plan.fps, range: None };
                 let decs = (0..files.len()).map(|i| sample(i).sample_args(None, frames)).collect();
                 let r = self.search_quality(&sample(0), decs, vo, exe);
                 self.measured(r)
@@ -184,7 +189,7 @@ impl<'a> Runner<'a> {
                     ..s.info.clone()
                 };
                 let files: Vec<PathBuf> = (0..starts.len()).map(|i| self.tmp.join(name(i))).collect();
-                let sample = |i: usize| Source { path: &files[i], index: 0, info: &info, ten_bit: s.ten_bit, fps: s.fps };
+                let sample = |i: usize| Source { path: &files[i], index: 0, info: &info, ten_bit: s.ten_bit, fps: s.fps, range: None };
                 let decs = (0..files.len()).map(|i| sample(i).sample_args(None, frames)).collect();
                 let r = self.search_quality(&sample(0), decs, vo, exe);
                 self.measured(r)
@@ -297,8 +302,9 @@ impl<'a> Runner<'a> {
             return Ok(Err(format!("the scan has {} of {sent} frames", crc.len())));
         }
         let fps = s.fps.0 as f64 / s.fps.1 as f64;
-        let phase = chunk::phase(first, fps);
-        let damaged = dur - crc.len() as f64 / fps > 1.0 || !lock(&p.tail).is_empty();
+        // a range's pictures are counted from its first one
+        let phase = if s.range.is_some() { 0.0 } else { chunk::phase(first, fps) };
+        let damaged = !self.unsure && dur - crc.len() as f64 / fps > 1.0 || lock(&p.tail).iter().any(|l| !self.seek_noise(l));
         let plan = chunk::plan(crc.len() as u64, &chunk::cut_frames(&cuts, phase, fps), fps);
         let mut scan = Scan { crc, plan, phase, dup, drop, damaged };
         let good = self.probe_cuts(s, &scan)?;
@@ -309,20 +315,23 @@ impl<'a> Runner<'a> {
                 return Ok(Err(format!("{bad} of {} chunk starts give other pictures", good.len() - 1)));
             }
         }
+        // only a range has its first chunk checked, and no other can take its place
+        if !good.is_empty() && !good[0] {
+            return Ok(Err("the range's start gives other pictures".into()));
+        }
         Ok(Ok(scan))
     }
 
     /// Whether seeking to each chunk gives the scan's pictures, judged by its first ones.
     fn probe_cuts(&mut self, s: &Source, scan: &Scan) -> R<Vec<bool>> {
-        let fps = s.fps.0 as f64 / s.fps.1 as f64;
         let ff = self.tools.ffmpeg.clone();
         let mut good = vec![true; scan.plan.len()];
-        let starts: Vec<usize> = (1..scan.plan.len()).collect();
+        let starts: Vec<usize> = (usize::from(s.range.is_none())..scan.plan.len()).collect();
         for some in starts.chunks(chunk::workers(s.info.width, s.info.height, chunk::free_ram())) {
             let mut procs = Vec::new();
             for &k in some {
                 let (first, len) = scan.plan[k];
-                let args = s.probe_args(chunk::seek_to(first, scan.phase, fps), len.min(PROBE), &format!("p{k}.crc"));
+                let args = s.probe_args(s.seek_of(first, scan.phase), len.min(PROBE), &format!("p{k}.crc"));
                 procs.push(self.start("ffmpeg", &ff, &args, Flavor::Ffmpeg, Stdio::null(), None)?);
             }
             self.wait(&mut procs.iter_mut().collect::<Vec<_>>(), 0, 0.0)?;
@@ -341,7 +350,6 @@ impl<'a> Runner<'a> {
     /// nothing); nothing is left behind then.
     pub(super) fn chunks(&mut self, s: &Source, scan: &Scan, vo: &VideoOptions, exe: &Path, out: &str) -> R<Result<(), String>> {
         let codec = self.o.video;
-        let fps = s.fps.0 as f64 / s.fps.1 as f64;
         let plan = &scan.plan;
         let workers = chunk::workers(s.info.width, s.info.height, chunk::free_ram()).min(plan.len());
         if workers < 2 {
@@ -357,7 +365,7 @@ impl<'a> Runner<'a> {
             .iter()
             .enumerate()
             .map(|(k, &(first, frames))| Pair {
-                dec: s.chunk_args(chunk::seek_to(first, scan.phase, fps), frames, &format!("c{k}.crc")),
+                dec: s.chunk_args(s.seek_of(first, scan.phase), frames, &format!("c{k}.crc")),
                 exe: exe.to_path_buf(),
                 enc: encode::encoder_args(codec, self.program, vo, self.o.content, &color, s.fps, &share, &name(k)),
                 frames,
@@ -453,7 +461,10 @@ impl<'a> Runner<'a> {
         let list = self.tmp.join(LIST);
         let found = std::fs::File::open(&list).ok().and_then(|f| scenes::parse_packets(BufReader::new(f)));
         let _ = std::fs::remove_file(&list);
-        match found {
+        match found.map(|v| match &s.range {
+            Some(r) => trim::within(v, r),
+            None => v,
+        }) {
             Some(v) if p.ok() => Ok((v.iter().map(|x| x.1).sum(), scenes::packet_span(&v), scenes::samples(&v, dur))),
             _ => Err(Stop::Pictures("the packets cannot be read".into())),
         }
