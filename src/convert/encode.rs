@@ -283,35 +283,98 @@ pub struct Burn {
     pub fonts: bool,
     /// What the encode's time 0 is in the subtitle file's own clock, in seconds.
     pub zero: f64,
+    /// None: text.
+    pub pictures: Option<Pictures>,
+}
+
+/// Subtitles that are pictures themselves. Times are in the subtitle file's own clock.
+#[derive(Clone)]
+pub struct Pictures {
+    /// The size they were made for, when known.
+    pub canvas: Option<(u32, u32)>,
+    /// A DVD's that says no size, for a video of NTSC's height.
+    pub ntsc: bool,
+    /// The time of the file's first packet.
+    pub first: f64,
+    /// When the reading may begin, sorted; empty: always from the beginning.
+    pub starts: Vec<f64>,
+}
+
+/// What is added to a picture's time before picture subtitles are looked up: Matroska rounds a line's start to 1 ms,
+/// up to 0.5 ms after the picture it starts on.
+const PICTURE_SHIFT: f64 = 0.0006;
+
+/// The size pictures made for `canvas` are drawn in on a video of `width`x`height`, and where.
+fn placed(canvas: Option<(u32, u32)>, width: u32, height: u32, dar: Option<(u32, u32)>) -> (u32, u32, i32, i32) {
+    // SD subtitles have the pixels' shape of their own video
+    let Some((cw, ch)) = canvas.filter(|c| c.1 > 576) else { return (width, height, 0, 0) };
+    // in square pixels: covering the picture, centred
+    let shown = dar.map_or(width as f64, |(n, d)| height as f64 * n as f64 / d as f64);
+    let scale = (shown / cw as f64).max(height as f64 / ch as f64);
+    let size = |v: f64, full: u32| {
+        let v = (v / 2.0).round() as u32 * 2;
+        if v.abs_diff(full) <= 2 { full } else { v }
+    };
+    let (w, h) = (size(cw as f64 * scale * width as f64 / shown, width), size(ch as f64 * scale, height));
+    let at = |full: u32, v: u32| ((full as i32 - v as i32) / 4 * 2).min(0);
+    (w, h, at(width, w), at(height, h))
 }
 
 impl Burn {
     /// Draws on the pictures from stdin to stdout; `first`: the number of the first one in the encode. The times come
     /// from the pictures' numbers, so that a chunk or a sample gets what the whole encode gets.
-    pub fn burn_args(&self, first: u64, fps: (u32, u32), color: &Color, height: u32, dar: Option<(u32, u32)>) -> Vec<OsString> {
+    pub fn burn_args(&self, first: u64, fps: (u32, u32), color: &Color, width: u32, height: u32, dar: Option<(u32, u32)>, ten_bit: bool) -> Vec<OsString> {
         let (num, den) = fps;
-        let mut vf = format!("settb=1/90000,setpts=((N+{first})*{den}/{num}+0.0002+{:.6})/TB", self.zero);
-        // y4m does not carry the matrix
-        if let Some(m) = color.matrix.and_then(matrix_name) {
-            vf += &format!(",setparams=colorspace={m}");
-        }
-        // text without styles is in Matroska, which keeps its milliseconds; `ass` reads only scripts
-        if self.file.ends_with(".mkv") {
-            vf += &format!(",subtitles={}", self.file);
-            // the letters are not to be stretched with pixels that are not square
-            if let Some((n, d)) = dar {
-                vf += &format!(":original_size={}x{height}", (height as f64 * n as f64 / d as f64).round());
-            }
-        } else {
-            vf += &format!(",ass={}", self.file);
-        }
-        if self.fonts {
-            vf += ":fontsdir=fonts";
-        }
-        vf += &format!(",setpts=N*{den}/{num}/TB");
+        let shift = if self.pictures.is_some() { PICTURE_SHIFT } else { 0.0002 };
+        let mut vf = format!("settb=1/90000,setpts=((N+{first})*{den}/{num}+{shift}+{:.6})/TB", self.zero);
         let mut a = Vec::new();
         // only at this level does libass say which font it used
-        push(&mut a, &["-hide_banner", "-loglevel", "info", "-nostdin", "-progress", "pipe:2", "-nostats", "-f", "yuv4mpegpipe", "-i", "pipe:0", "-vf", &vf]);
+        push(&mut a, &["-hide_banner", "-loglevel", "info", "-nostdin", "-progress", "pipe:2", "-nostats", "-f", "yuv4mpegpipe", "-i", "pipe:0"]);
+        if let Some(p) = &self.pictures {
+            // ffmpeg adds the file's start time, when it has one, to -ss: without `first` taken off, it would seek too far
+            let t0 = first as f64 * den as f64 / num as f64 + self.zero;
+            if let Some(at) = p.starts.iter().rfind(|&&s| s <= t0 + PICTURE_SHIFT).map(|s| s - 0.1 - p.first).filter(|&x| x > 0.0) {
+                push(&mut a, &["-ss", &format!("{at:.6}")]);
+            }
+            if p.ntsc {
+                push(&mut a, &["-canvas_size", "720x480"]);
+            }
+            // the same matrix is said of both, so that the video's colours are not converted
+            let same = color.matrix.and_then(matrix_name).unwrap_or("unknown");
+            let into = match color.matrix {
+                Some(1 | 4..=7 | 9) => same,
+                Some(10..=14) => "bt2020nc",
+                _ if height > 576 => "bt709",
+                _ => "smpte170m",
+            };
+            let (pix, out) = if ten_bit { ("yuva420p10le", "yuv420p10") } else { ("yuva420p", "yuv420") };
+            let (w, h, x, y) = placed(p.canvas, width, height, dar);
+            let graph = format!(
+                "[0:v]{vf},setparams=colorspace={same}[v];[1:s]scale={w}:{h}:out_color_matrix={into}:out_range=tv,format={pix},setparams=colorspace={same}[s];\
+                 [v][s]overlay={x}:{y}:eof_action=pass:format={out},setpts=N*{den}/{num}/TB[o]"
+            );
+            push(&mut a, &["-copyts", "-i", &self.file, "-filter_complex", &graph, "-map", "[o]"]);
+        } else {
+            // y4m does not carry the matrix
+            if let Some(m) = color.matrix.and_then(matrix_name) {
+                vf += &format!(",setparams=colorspace={m}");
+            }
+            // text without styles is in Matroska, which keeps its milliseconds; `ass` reads only scripts
+            if self.file.ends_with(".mkv") {
+                vf += &format!(",subtitles={}", self.file);
+                // the letters are not to be stretched with pixels that are not square
+                if let Some((n, d)) = dar {
+                    vf += &format!(":original_size={}x{height}", (height as f64 * n as f64 / d as f64).round());
+                }
+            } else {
+                vf += &format!(",ass={}", self.file);
+            }
+            if self.fonts {
+                vf += ":fontsdir=fonts";
+            }
+            vf += &format!(",setpts=N*{den}/{num}/TB");
+            push(&mut a, &["-vf", &vf]);
+        }
         // the graph's own guess at the rate is wrong at 119.88: pictures would be repeated
         push(&mut a, &["-r", &format!("{num}/{den}")]);
         push(&mut a, Y4M);
@@ -1809,24 +1872,59 @@ mod tests {
     #[test]
     fn subtitles_are_timed_by_the_pictures_numbers() {
         let color = Color { matrix: Some(1), ..Color::default() };
-        let mut b = Burn { file: "burn.ass".into(), fonts: false, zero: 0.0 };
+        let mut b = Burn { file: "burn.ass".into(), fonts: false, zero: 0.0, pictures: None };
         let graph = |b: &Burn, first, color: &Color| {
-            let a = b.burn_args(first, (24000, 1001), color, 576, Some((16, 9)));
+            let a = b.burn_args(first, (24000, 1001), color, 720, 576, Some((16, 9)), false);
             let at = a.iter().position(|x| x == "-vf").unwrap();
             a[at + 1].to_string_lossy().into_owned()
         };
         assert_eq!(graph(&b, 0, &color), "settb=1/90000,setpts=((N+0)*1001/24000+0.0002+0.000000)/TB,setparams=colorspace=bt709,ass=burn.ass,setpts=N*1001/24000/TB");
         (b.fonts, b.zero) = (true, 1.4);
         assert_eq!(graph(&b, 960, &Color::default()), "settb=1/90000,setpts=((N+960)*1001/24000+0.0002+1.400000)/TB,ass=burn.ass:fontsdir=fonts,setpts=N*1001/24000/TB");
-        let a = b.burn_args(0, (25, 1), &color, 180, None);
+        let a = b.burn_args(0, (25, 1), &color, 320, 180, None, false);
         assert!(a.windows(2).any(|w| w[0] == "-loglevel" && w[1] == "info") && a.ends_with(&["pipe:1".into()]));
         assert!(a.windows(2).any(|w| w[0] == "-r" && w[1] == "25/1"));
-        let text = Burn { file: "burn.text.mkv".into(), fonts: false, zero: 0.0 };
+        let text = Burn { file: "burn.text.mkv".into(), fonts: false, zero: 0.0, pictures: None };
         for (dar, drawn) in [(None, "subtitles=burn.text.mkv"), (Some((16, 9)), "subtitles=burn.text.mkv:original_size=1024x576")] {
-            let a = text.burn_args(0, (25, 1), &Color::default(), 576, dar);
+            let a = text.burn_args(0, (25, 1), &Color::default(), 720, 576, dar, false);
             let at = a.iter().position(|x| x == "-vf").unwrap();
             assert_eq!(a[at + 1].to_string_lossy(), format!("settb=1/90000,setpts=((N+0)*1/25+0.0002+0.000000)/TB,{drawn},setpts=N*1/25/TB"));
         }
+    }
+
+    #[test]
+    fn picture_subtitles_are_placed_on_the_picture() {
+        assert_eq!(placed(None, 1920, 800, None), (1920, 800, 0, 0));
+        assert_eq!(placed(Some((720, 576)), 1920, 1080, None), (1920, 1080, 0, 0));
+        let hd = Some((1920, 1080));
+        assert_eq!(placed(hd, 1920, 800, None), (1920, 1080, 0, -140));
+        assert_eq!(placed(hd, 1440, 1080, None), (1920, 1080, -240, 0));
+        assert_eq!(placed(hd, 720, 576, Some((16, 9))), (720, 576, 0, 0));
+        assert_eq!(placed(hd, 1280, 720, None), (1280, 720, 0, 0));
+    }
+
+    #[test]
+    fn picture_subtitles_are_laid_over_the_video() {
+        let color = Color { matrix: Some(1), ..Color::default() };
+        let pictures = Pictures { canvas: None, ntsc: false, first: 0.0, starts: vec![0.0, 10.0] };
+        let mut b = Burn { file: "burn.pic.mkv".into(), fonts: false, zero: 0.0, pictures: Some(pictures) };
+        let line = |b: &Burn, first, color: &Color, ten_bit| b.burn_args(first, (25, 1), color, 320, 180, None, ten_bit).iter().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            line(&b, 0, &color, false),
+            "-hide_banner -loglevel info -nostdin -progress pipe:2 -nostats -f yuv4mpegpipe -i pipe:0 -copyts -i burn.pic.mkv -filter_complex \
+             [0:v]settb=1/90000,setpts=((N+0)*1/25+0.0006+0.000000)/TB,setparams=colorspace=bt709[v];[1:s]scale=320:180:out_color_matrix=bt709:out_range=tv,format=yuva420p,setparams=colorspace=bt709[s];\
+             [v][s]overlay=0:0:eof_action=pass:format=yuv420,setpts=N*1/25/TB[o] -map [o] -r 25/1 -f yuv4mpegpipe -strict -1 pipe:1"
+        );
+        let ten = line(&b, 300, &Color::default(), true);
+        assert!(ten.contains("-ss 9.900000 -copyts -i burn.pic.mkv"), "{ten}");
+        assert!(ten.contains("setparams=colorspace=unknown[v];[1:s]scale=320:180:out_color_matrix=smpte170m:out_range=tv,format=yuva420p10le,setparams=colorspace=unknown[s];[v][s]overlay=0:0:eof_action=pass:format=yuv420p10,"), "{ten}");
+        b.pictures.as_mut().unwrap().first = 1.5;
+        assert!(line(&b, 300, &color, false).contains("-ss 8.400000 -copyts"));
+        assert!(!line(&b, 0, &color, false).contains("-ss"));
+        // a line rounded up to after the picture it starts on is that picture's
+        b.pictures = Some(Pictures { canvas: None, ntsc: false, first: 0.0, starts: vec![0.0, 10.0005, 14.0007] });
+        assert!(line(&b, 250, &color, false).contains("-ss 9.900500 -copyts"));
+        assert!(line(&b, 350, &color, false).contains("-ss 9.900500 -copyts"));
     }
 
     #[test]

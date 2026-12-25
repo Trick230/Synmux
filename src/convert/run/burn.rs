@@ -3,6 +3,15 @@ use super::*;
 use crate::convert::retime;
 use std::collections::VecDeque;
 
+/// In the copy of the source's own picture tracks the container's start is here: room for a packet before it, none
+/// negative (Matroska would shift them all) and none so late that a .sup's times wrap.
+const OWN_ZERO: f64 = 10.0;
+
+/// Whether subtitles of `codec` are pictures that can be drawn.
+pub(super) fn of_pictures(codec: &str) -> bool {
+    matches!(codec, "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle")
+}
+
 /// Whether the drawing step failed by itself: not when it says the encoder left first, or that nothing came in.
 pub(super) fn failed_by_itself(ok: bool, tail: &VecDeque<String>) -> bool {
     const OTHERS: [&str; 4] = ["Error muxing a packet", "Error writing trailer", "Could not write header", "Error opening input"];
@@ -11,8 +20,8 @@ pub(super) fn failed_by_itself(ok: bool, tail: &VecDeque<String>) -> bool {
 
 impl Runner<'_> {
     /// The drawing step's arguments; None: nothing is drawn. `first`: the number of its first picture in the encode.
-    pub(super) fn drawing(&self, first: u64, fps: (u32, u32), info: &VideoInfo) -> Option<Vec<OsString>> {
-        self.burn.as_ref().map(|b| b.burn_args(first, fps, &encode::effective_color(info), info.height, info.dar))
+    pub(super) fn drawing(&self, first: u64, fps: (u32, u32), info: &VideoInfo, ten_bit: bool) -> Option<Vec<OsString>> {
+        self.burn.as_ref().map(|b| b.burn_args(first, fps, &encode::effective_color(info), info.width, info.height, info.dar, ten_bit))
     }
 
     /// Notes the fonts the drawing step `p` did not find.
@@ -28,16 +37,90 @@ impl Runner<'_> {
         t.codec == "none" && probe::mkv_info(&self.tools, &self.track_src(t)).is_some_and(|m| m.matroska && m.tracks.iter().any(|x| Some(x.id) == t.mkv_id && x.codec == "WebVTT"))
     }
 
-    /// Writes track `i` as burn.ass (styled) or burn.text.mkv, with the source's own times, and its fonts into `fonts`. None: it has no lines.
+    /// Writes track `i` as burn.ass (styled), burn.text.mkv or burn.pic.mkv (pictures), with the source's own times,
+    /// and its fonts into `fonts`. None: it has no lines.
     pub(super) fn prepare_burn(&mut self, i: usize) -> R<Option<encode::Burn>> {
-        let made = self.burn_file(i).map_err(|e| match e {
+        let made = if of_pictures(&self.job.media.tracks[i].codec) { self.burn_pictures(i) } else { self.burn_file(i) };
+        let made = made.map_err(|e| match e {
             Fail::Msg(why) => Fail::msg(format!("Track {} cannot be burned in: {why}", i + 1)),
             e => e,
         });
-        for name in ["burn.mkv", "burn.vtt"] {
+        for name in ["burn.mkv", "burn.vtt", "burn.sup", "burn.pic.crc"] {
             let _ = std::fs::remove_file(self.tmp.join(name));
         }
         made
+    }
+
+    /// The encode's time 0 and the range that is kept, in a subtitle file's clock in which the encode starts at `zero`.
+    fn burn_span(&self, zero: f64) -> (f64, Option<f64>) {
+        let from = zero + self.range.map_or(0.0, |r| r.start);
+        (from, self.range.filter(|r| !r.to_end).map(|r| zero + r.end))
+    }
+
+    fn no_lines(&mut self, i: usize) {
+        let place = if self.range.is_some() { " in the range" } else { "" };
+        self.note(format!("Track {} not burned in: it has no lines{place}", i + 1));
+    }
+
+    fn burn_pictures(&mut self, i: usize) -> R<Option<encode::Burn>> {
+        let media = &self.job.media;
+        let t = &media.tracks[i];
+        let src = self.track_src(t);
+        self.begin_hold("Muxing");
+        // the source's own tracks keep the container's start, which the copy moves to OWN_ZERO
+        let (zero, offset) = if t.file.is_none() { (OWN_ZERO, Some(format!("{:.6}", OWN_ZERO - media.start))) } else { (0.0, None) };
+        let map = format!("0:{}", t.index);
+        let mut output = vec!["-map", &map, "-c", "copy"];
+        // a DVD's line without a stop command has no duration and would not be drawn: it lasts until the next one
+        if t.codec == "dvd_subtitle" {
+            output.extend(["-bsf:s", r"setts=duration=if(gt(DURATION\,0)\,DURATION\,if(gt(NEXT_PTS\,PTS)\,NEXT_PTS-PTS\,5/TB))"]);
+        }
+        if let Some(by) = &offset {
+            output.extend(["-output_ts_offset", by]);
+        }
+        let mut args: Vec<OsString> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-progress", "pipe:2", "-nostats", "-copyts", "-i"].iter().map(|s| os(s)).collect();
+        args.push(src.into_os_string());
+        args.extend(output.iter().chain(&["burn.pic.mkv"]).map(|s| os(s)));
+        // the same packets listed: a file with none cannot be opened
+        args.extend(output.iter().chain(&["-f", "framecrc", "burn.pic.crc"]).map(|s| os(s)));
+        let ff = self.tools.ffmpeg.clone();
+        let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, media.duration)?;
+        if !p.ok() {
+            return Err(Fail::msg(p.error_line()));
+        }
+        let list = std::fs::File::open(self.tmp.join("burn.pic.crc")).map_err(|e| Fail::msg(format!("Cannot read the subtitles: {e}")))?;
+        let packets = trim::parse_packets(BufReader::new(list));
+        if packets.is_empty() {
+            self.no_lines(i);
+            return Ok(None);
+        }
+        let file = self.tmp.join("burn.pic.mkv");
+        let canvas = probe::ffmpeg_info(&self.tools, &file).map_err(Fail::msg)?.streams.first().and_then(|s| s.canvas);
+        let video = media.tracks.iter().find(|x| x.kind == Kind::Video && x.file.is_none()).and_then(|x| x.video.as_ref());
+        // ffmpeg takes a DVD's of no size to be PAL's; a video at PAL's rates is one, however low
+        let ntsc = t.codec == "dvd_subtitle" && canvas.is_none() && video.is_some_and(|v| v.height <= 480 && v.fps.is_none_or(|(n, d)| n != 25 * d && n != 50 * d));
+        let (lines, first, starts): (Vec<(f64, f64)>, f64, Vec<f64>) = if t.codec == "hdmv_pgs_subtitle" {
+            let sup = self.extracted(&file, "tracks", "0:burn.sup", "burn.sup")?;
+            let (first, starts) = retime::pgs_starts(&sup);
+            (retime::pgs(&sup), first, starts)
+        } else {
+            let times: Vec<f64> = packets.iter().map(|p| p.time).collect();
+            let lines = packets.iter().enumerate().filter(|(_, p)| !p.discard).map(|(n, p)| {
+                let end = if p.duration > 0.0 { times[n] + p.duration } else { times.get(n + 1).copied().unwrap_or(f64::INFINITY) };
+                (times[n], end)
+            });
+            let lines = lines.collect();
+            // DVB's pages may lean on earlier ones
+            let first = times.first().copied().unwrap_or(0.0);
+            (lines, first, if t.codec == "dvd_subtitle" { times } else { Vec::new() })
+        };
+        let (from, to) = self.burn_span(zero);
+        if !lines.iter().any(|&(a, b)| b > from && to.is_none_or(|to| a < to)) {
+            self.no_lines(i);
+            return Ok(None);
+        }
+        let pictures = encode::Pictures { canvas, ntsc, first, starts };
+        Ok(Some(encode::Burn { file: "burn.pic.mkv".into(), fonts: false, zero, pictures: Some(pictures) }))
     }
 
     fn burn_file(&mut self, i: usize) -> R<Option<encode::Burn>> {
@@ -78,11 +161,9 @@ impl Runner<'_> {
         let text = String::from_utf8(text).map_err(|_| Fail::msg("its text is not UTF-8"))?;
         // the source's own tracks keep the container's start
         let zero = if t.file.is_none() { media.start } else { 0.0 };
-        let from = zero + self.range.map_or(0.0, |r| r.start);
-        let to = self.range.filter(|r| !r.to_end).map(|r| zero + r.end);
+        let (from, to) = self.burn_span(zero);
         if retime::ass(&text, from, to).1 == 0 {
-            let place = if self.range.is_some() { " in the range" } else { "" };
-            self.note(format!("Track {} not burned in: it has no lines{place}", i + 1));
+            self.no_lines(i);
             return Ok(None);
         }
         let mut fonts = 0;
@@ -105,7 +186,7 @@ impl Runner<'_> {
             let _ = std::fs::remove_file(self.tmp.join("burn.ass"));
         }
         let file = if styled { "burn.ass" } else { "burn.text.mkv" };
-        Ok(Some(encode::Burn { file: file.into(), fonts: fonts > 0, zero }))
+        Ok(Some(encode::Burn { file: file.into(), fonts: fonts > 0, zero, pictures: None }))
     }
 }
 

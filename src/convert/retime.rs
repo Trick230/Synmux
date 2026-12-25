@@ -107,6 +107,23 @@ pub fn pgs(sup: &[u8]) -> Vec<(f64, f64)> {
     out
 }
 
+/// The time of a PGS stream's first composition, and of those that start an epoch: only from such a one can a
+/// decoder draw everything.
+pub fn pgs_starts(sup: &[u8]) -> (f64, Vec<f64>) {
+    let (mut first, mut starts, mut at) = (None, Vec::new(), 0);
+    while let Some(head) = sup.get(at..at + 13).filter(|h| h.starts_with(b"PG")) {
+        if head[10] == 0x16 {
+            let time = f64::from(u32::from_be_bytes([head[2], head[3], head[4], head[5]])) / 90000.0;
+            first.get_or_insert(time);
+            if sup.get(at + 13 + 7) == Some(&0x80) {
+                starts.push(time);
+            }
+        }
+        at += 13 + usize::from(u16::from_be_bytes([head[11], head[12]]));
+    }
+    (first.unwrap_or(0.0), starts)
+}
+
 /// "[h:]mm:ss" with a fraction after a comma or a dot.
 fn seconds(s: &str) -> Option<f64> {
     s.split(':').try_fold(0.0, |sum, x| Some(sum * 60.0 + x.replace(',', ".").parse::<f64>().ok()?))
@@ -257,6 +274,12 @@ mod tests {
         };
         let sup = [set(1, 1), set(2, 0), set(3, 1), set(5, 1)].concat();
         assert_eq!(pgs(&sup), [(1.0, 2.0), (3.0, 5.0), (5.0, f64::INFINITY)]);
+        // the state byte: 0x80 starts an epoch, 0x40 only repeats it
+        let mut states = sup.clone();
+        for (n, state) in [(0, 0), (1, 0x80), (2, 0x40), (3, 0x80)] {
+            states[n * 24 + 13 + 7] = state;
+        }
+        assert_eq!(pgs_starts(&states), (1.0, vec![2.0, 5.0]));
     }
 
     #[test]

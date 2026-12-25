@@ -145,7 +145,7 @@ impl<'a> Runner<'a> {
             let dec = s.sample_args(seek, sources);
             let dur = sources as f64 * from.1 as f64 / from.0 as f64;
             let script = Script { engine: script.engine, args, rates: script.rates, start };
-            let draw = self.drawing(picture, plan.fps, &plan.info);
+            let draw = self.drawing(picture, plan.fps, &plan.info, s.ten_bit);
             made = self.pipeline((&ff, dec), Some(&script), draw.as_deref(), (&ff, encode::ffv1_args(&name(i))), &name(i), dur, &mut false).map(|_| ());
             if made.is_err() {
                 break;
@@ -184,7 +184,7 @@ impl<'a> Runner<'a> {
             self.span = (i as f32 / starts.len() as f32, 1.0 / starts.len() as f32);
             let dur = frames as f64 * s.fps.1 as f64 / s.fps.0 as f64;
             let picture = (t * s.fps.0 as f64 / s.fps.1 as f64).round() as u64;
-            let draw = self.drawing(picture, s.fps, s.info);
+            let draw = self.drawing(picture, s.fps, s.info, s.ten_bit);
             made = self.pipeline((&ff, s.sample_args(Some(*t), frames)), None, draw.as_deref(), (&ff, encode::ffv1_args(&name(i))), &name(i), dur, &mut false).map(|_| ());
             if made.is_err() {
                 break;
@@ -417,7 +417,7 @@ impl<'a> Runner<'a> {
                 exe: exe.to_path_buf(),
                 enc: encode::encoder_args(codec, self.program, vo, self.o.content, &color, s.fps, &share, &name(k)),
                 frames,
-                draw: self.drawing(first, s.fps, s.info),
+                draw: self.drawing(first, s.fps, s.info, s.ten_bit),
             })
             .collect();
         let tmp = self.tmp.clone();

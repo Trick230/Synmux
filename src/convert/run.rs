@@ -1010,8 +1010,8 @@ impl<'a> Runner<'a> {
                 return Err(Fail::msg("Subtitles can only be burned in when the video is encoded"));
             }
             let t = &media.tracks[i];
-            if !encode::mp4_text_sub(&t.codec) && !self.mkv_webvtt(t) {
-                return Err(Fail::msg(format!("Track {} cannot be burned in: only text subtitles can", i + 1)));
+            if !encode::mp4_text_sub(&t.codec) && !burn::of_pictures(&t.codec) && !self.mkv_webvtt(t) {
+                return Err(Fail::msg(format!("Track {} cannot be burned in: {} subtitles are not supported", i + 1, t.codec)));
             }
         }
         if act.iter().all(|x| matches!(x, Act::Skip)) {
@@ -1425,7 +1425,7 @@ impl<'a> Runner<'a> {
                             limits.extend(scenes::cap_args(c, vo.quality));
                         }
                         let before = self.notes.len();
-                        let draw = self.drawing(0, out_fps, out);
+                        let draw = self.drawing(0, out_fps, out, vo.ten_bit);
                         if range.is_some_and(|r| !r.seeks) {
                             self.pictures = source.limit().unwrap_or((dur * fps.0 as f64 / fps.1 as f64).round() as u64);
                         }
