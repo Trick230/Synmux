@@ -6537,6 +6537,44 @@ fn a_late_track_keeps_its_delay_when_one_or_both_are_encoded() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
+/// WMV: ordinary video with a late track, and B pictures that have a decoding time only.
+#[test]
+fn wmv_keeps_a_delay_and_copies_b_pictures() {
+    let Some(c) = ctx("wmv_times", &["x264", "opusenc"]) else { return };
+    let (x, copy) = (VideoCodec::X264, VideoCodec::Copy);
+    let make = |name: &str, (v, a): (f64, f64), codec: &str, bf: &str| {
+        let mkv = late_source(&c, "mkv", (v, a), 50);
+        let out = c.dir.join(name);
+        ff(&c.t, &[&"-i", &mkv, &"-c:v", &codec, &"-bf", &bf, &"-c:a", &"wmav2", &"-f", &"asf", &out]);
+        out
+    };
+    let mut bad = Vec::new();
+    for (name, late, codec, bf, video) in [
+        ("a.wmv", (0.0, 0.48), "wmv2", "0", &[x, copy][..]),
+        ("v.wmv", (0.48, 0.0), "wmv2", "0", &[x, copy][..]),
+        ("b.wmv", (0.0, 0.0), "mpeg4", "2", &[copy][..]),
+    ] {
+        let src = make(name, late, codec, bf);
+        let j = job(&c, &src);
+        let want = late.0 - late.1;
+        for &v in video {
+            for a in [AudioCodec::Opus, AudioCodec::Copy] {
+                let (out, note) = done(run(&c, &j, &opts(v, false, a, Container::Mkv, &c.dir.join("out")), &[]));
+                let (got, frames) = (flash_after_beep(&c, &out), frames_of(&c, &out));
+                let line = format!("{name} {v:?}+{a:?}: {got:.3} for {want:.3}, {frames} frames ({note})");
+                eprintln!("{line}");
+                if (got - want).abs() > 0.025 || (v == copy && frames != frames_of(&c, &src)) {
+                    bad.push(line);
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    let j = job(&c, &make("h.wmv", (0.0, 0.0), "libx264", "2"));
+    let e = failed(run(&c, &j, &opts(copy, false, AudioCodec::Copy, Container::Mkv, &c.dir.join("out")), &[]));
+    assert!(e.contains("cannot be copied; re-encode it"), "{e}");
+}
+
 #[test]
 fn only_a_late_copied_track_is_muxed_twice() {
     let Some(c) = ctx("late_mux", &["x264", "opusenc"]) else { return };

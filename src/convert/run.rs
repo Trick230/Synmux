@@ -808,6 +808,10 @@ impl<'a> Runner<'a> {
             let mut args: Vec<OsString> =
                 ["-hide_banner", "-loglevel", "error", "-nostdin", "-progress", "pipe:2", "-nostats", "-i"].iter().map(|s| os(s)).collect();
             args.push(path.clone().into_os_string());
+            // B pictures of WMV and AVI may have a decoding time only: the time shown comes from the next pictures
+            if idxs.iter().any(|&i| matches!(media.tracks[i].codec.as_str(), "vc1" | "wmv3" | "mpeg4")) {
+                args.splice(args.len() - 2..args.len() - 2, [os("-fflags"), os("+genpts")]);
+            }
             // a trimmed job measures the source's times in the result
             if primary && self.range.is_some() {
                 args.insert(args.len() - 2, os("-copyts"));

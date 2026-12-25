@@ -278,6 +278,15 @@ impl Runner<'_> {
                 }
                 let mut found = there.windows(here.len()).filter(|w| w.iter().zip(&here).all(|(a, b)| a.size == b.size && a.crc == b.crc));
                 if let (Some(w), None) = (found.next(), found.next()) {
+                    let (mut w, mut here) = (w.to_vec(), here.clone());
+                    // a remux gives the B pictures of WMV and AVI the times they lack
+                    if w[0].untimed != here[0].untimed && matches!(t.codec.as_str(), "vc1" | "wmv3" | "mpeg4") {
+                        let fps = t.video.as_ref().and_then(|v| v.fps).unwrap_or((25, 1));
+                        for p in [&mut w, &mut here] {
+                            trim::shown(p, fps.1 as f64 / fps.0 as f64);
+                            p.iter_mut().for_each(|p| p.untimed = false);
+                        }
+                    }
                     if w[0].untimed == here[0].untimed {
                         // Matroska rounds to 1 ms: the mean over the run takes that out
                         let first = w[0].time - here[0].time;
