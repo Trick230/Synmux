@@ -3,6 +3,7 @@ use super::*;
 use crate::convert::retime;
 
 const LIST: &str = "trim.crc";
+const REFRESH: &str = "Trim: the video refreshes itself gradually, so it cannot be cut in this container without re-encoding";
 
 impl Runner<'_> {
     /// The track's packets from `from` on, with times from the container's start. `bsf`: see `trim::bare`.
@@ -28,6 +29,7 @@ impl Runner<'_> {
         let _ = std::fs::remove_file(&list);
         for p in &mut found {
             p.time -= self.job.media.start;
+            p.dts -= self.job.media.start;
         }
         Ok(found)
     }
@@ -39,36 +41,67 @@ impl Runner<'_> {
         let (zero, duration) = (media.start, media.duration);
         // Matroska seeks by its first video track's key pictures
         let first = media.tracks.iter().find(|x| x.kind == Kind::Video && x.file.is_none()).map(|x| x.index);
-        let exact = r.seeks && !(media.matroska && first != Some(t.index));
-        let src = self.track_src(t);
+        let mut exact = r.seeks && !(media.matroska && first != Some(t.index));
+        let number = media.tracks.iter().position(|x| x.index == t.index && x.file == t.file).unwrap_or(0) + 1;
+        let mut src = self.track_src(t);
+        let mut index = t.index;
         let bsf = trim::bare(&t.codec);
         let fps = t.video.as_ref().and_then(|v| v.fps).unwrap_or((25, 1));
+        let one = fps.1 as f64 / fps.0 as f64;
         let to = format!("{:.6}", zero + asked + 60.0);
-        // without a presentation time only MPEG-4's decoding one is good enough; other key pictures would be placed too early
-        let guessed = t.codec != "mpeg4";
-        let timed = |mut p: Vec<trim::Packet>| {
-            p.iter_mut().for_each(|p| p.key &= !(guessed && p.untimed));
+        // H.264 in AVI has no presentation time at all: mkvmerge finds them, so its remux of the video is listed
+        let (mut apart, mut remux) = (0.0, None);
+        if let Some(id) = t.mkv_id.filter(|_| t.codec == "h264") {
+            let here = self.listed(&src, index, None, &["-frames", "8"], None)?;
+            if !here.is_empty() && here.iter().all(|p| p.untimed) {
+                let options = ["--video-tracks", &id.to_string(), "-A", "-S", "--no-chapters", "--no-attachments", "--no-global-tags"].map(String::from);
+                let file = self.pass("keys.mkv", &src, &options)?;
+                let there = self.listed(&file, 0, None, &["-frames", "8"], None)?;
+                let low = |p: &[trim::Packet]| p.iter().map(|p| p.time).fold(f64::INFINITY, f64::min);
+                apart = low(&there) - low(&here);
+                (src, index, exact, remux) = (file.clone(), 0, true, Some(file));
+            }
+        }
+        // without a presentation time only MPEG's pictures can be placed; other key pictures would be placed too early
+        let mpeg = matches!(t.codec.as_str(), "mpeg4" | "mpeg2video" | "mpeg1video");
+        // mkvmerge keeps the decoding time of such a picture from AVI (and MKV), and works out its own for MPEG's files
+        let decoding = r.seeks;
+        let stored = move |p: &trim::Packet| if p.untimed && decoding { p.dts } else { p.time };
+        let mut passed = Vec::new();
+        let mut timed = |mut p: Vec<trim::Packet>| {
+            if mpeg {
+                trim::shown(&mut p, one);
+            } else {
+                passed.extend(p.iter().filter(|p| p.key && p.untimed).map(|p| p.time));
+                p.iter_mut().for_each(|p| p.key &= !p.untimed);
+            }
+            p.iter_mut().for_each(|p| (p.time, p.dts) = (p.time - apart, p.dts - apart));
             p
         };
         let mut packets = Vec::new();
+        let mut partial = false;
         for back in [10.0, 40.0, 160.0, f64::INFINITY] {
             let from = (exact && asked > back).then(|| asked - back);
-            packets = timed(self.listed(&src, t.index, from, &["-to", &to], bsf)?);
+            partial = from.is_some();
+            packets = timed(self.listed(&src, index, from, &["-to", &to], bsf)?);
             if from.is_none() || packets.iter().any(|p| p.key && p.time <= asked + 0.001) {
                 if !packets.iter().any(|p| p.time > asked) || !packets.iter().any(|p| p.key) {
-                    packets = timed(self.listed(&src, t.index, from, &[], bsf)?);
+                    packets = timed(self.listed(&src, index, from, &[], bsf)?);
                 }
                 break;
             }
         }
-        // pictures an MP4 edit list hides: mkvmerge keeps them, so only a key picture after them can be cut at
+        // the last key picture shown by then
+        let last = |p: &[trim::Packet], by: f64, hidden: bool| p.iter().filter(|p| p.key && p.discard == hidden && p.time <= by + 0.001).max_by(|a, b| a.time.total_cmp(&b.time)).cloned();
+        // pictures an MP4 edit list hides: mkvmerge keeps them, so before the first key picture after them one of theirs is cut at
         let hidden = packets.iter().any(|p| p.discard);
+        let unseen = last(&packets, asked, true);
         packets.retain(|p| !p.discard);
         if packets.is_empty() {
             return Err(Fail::msg("Trim: the pictures' times cannot be read"));
         }
         // not to be taken for a video that starts late
-        if !packets.iter().any(|p| p.key) {
+        if !packets.iter().any(|p| p.key) && unseen.is_none() {
             return Err(Fail::msg("Trim: the video's key pictures cannot be found, so it cannot be cut without re-encoding"));
         }
         let times: Vec<(f64, bool)> = packets.iter().map(|p| (p.time, p.key)).collect();
@@ -76,32 +109,117 @@ impl Runner<'_> {
             return Err(Fail::msg("Trim: the start is past the video's last picture"));
         }
         let packets_untimed = packets.iter().any(|p| p.untimed && p.time <= asked + 0.001);
-        let key = packets.into_iter().filter(|p| p.key && p.time <= asked + 0.001).max_by(|a, b| a.time.total_cmp(&b.time));
+        let mut key = last(&packets, asked, false);
         // pictures there but none with a time: not to be taken for a video that starts late
-        if key.is_none() && guessed && packets_untimed {
+        if key.is_none() && !mpeg && packets_untimed {
             return Err(Fail::msg("Trim: the video's key pictures cannot be found, so it cannot be cut without re-encoding"));
         }
+        key = key.or(unseen);
         if key.is_none() && hidden {
             return Err(Fail::msg("Trim: the video's first pictures are hidden by the file, so it cannot be cut there without re-encoding; start later"));
         }
+        // a video may start inside its first picture: that key picture is the one
+        key = key.or_else(|| packets.iter().find(|p| p.key && stored(p) <= asked + 0.001).cloned());
+        // a picture that only starts a gradual refresh is clean some pictures later
+        if let Some(k) = key.clone().filter(|k| t.codec == "h264" && !k.discard && k.time > 0.001) {
+            let count = self.recovery(&src, index, k.time + apart)?;
+            if count > 0 && !r.seeks {
+                return Err(Fail::msg(REFRESH));
+            }
+            if count > 0 {
+                // the refresh counts the pictures others refer to, in decoding order; one more, as mkvmerge may mark the wrong ones
+                let clean = |p: &[trim::Packet], key: &trim::Packet| {
+                    let at = p.iter().position(|x| x.dts == key.dts)?;
+                    p[at + 1..].iter().filter(|x| !x.disposable).nth(count as usize).map(|x| x.time)
+                };
+                let search = |p: &[trim::Packet]| p.iter().rev().find(|k| k.key && clean(p, k).is_some_and(|c| c <= asked + 0.001)).cloned();
+                let mut found = search(&packets);
+                if found.is_none() {
+                    if partial {
+                        packets = timed(self.listed(&src, index, None, &["-to", &to], bsf)?);
+                        packets.retain(|p| !p.discard);
+                        found = search(&packets);
+                    }
+                    found = found.or_else(|| packets.iter().find(|p| p.key).cloned());
+                }
+                key = found;
+                // the one taken may be whole, as a file's first picture is
+                if let Some(f) = key.as_ref() {
+                    if f.dts == k.dts || self.recovery(&src, index, f.time + apart)? > 0 {
+                        let broken = clean(&packets, f).map_or(count as f64 * one, |c| c - f.time);
+                        self.notes.push(format!("Track {number}: the first {broken:.1} s may be broken up, the video refreshes itself gradually"));
+                    }
+                }
+            }
+        }
         // no key picture there: the video's start is not cut
-        r.start = key.as_ref().map_or(asked, |k| k.time.max(0.0));
-        self.key = key.filter(|k| k.time > 0.001 || hidden);
+        r.start = key.as_ref().map_or(asked, |k| if k.discard { stored(k) } else { stored(k).max(0.0) });
+        if key.as_ref().is_some_and(|k| k.discard) && r.start < -0.001 {
+            self.notes.push(format!("Track {number}: {:.1} s of pictures hidden in the source are shown at the start", -r.start));
+        }
+        let chosen = key.as_ref().map(|k| k.time);
+        self.key = key.filter(|k| stored(k) > 0.001 || hidden);
+        let mut ended = None;
         if !r.to_end {
             let end = r.end;
             let from = exact.then_some(end - 0.001);
             let until = format!("{:.6}", zero + end + 60.0);
-            let after = |p: Vec<trim::Packet>| p.into_iter().filter(|p| p.key && !p.discard && p.time >= end - 0.001).map(|p| p.time).reduce(f64::min);
-            let mut next = after(timed(self.listed(&src, t.index, from, &["-to", &until], bsf)?));
+            let after = |p: Vec<trim::Packet>| p.into_iter().filter(|p| p.key && !p.discard && p.time >= end - 0.001).min_by(|a, b| a.time.total_cmp(&b.time));
+            let mut next = after(timed(self.listed(&src, index, from, &["-to", &until], bsf)?));
             if next.is_none() {
-                next = after(timed(self.listed(&src, t.index, from, &[], bsf)?));
+                next = after(timed(self.listed(&src, index, from, &[], bsf)?));
+            }
+            let gradual = next.as_ref().filter(|_| t.codec == "h264" && !r.seeks);
+            if gradual.map(|k| self.recovery(&src, index, k.time + apart)).transpose()?.is_some_and(|count| count > 0) {
+                return Err(Fail::msg(REFRESH));
             }
             match next {
-                Some(at) => r.end = at,
-                None => (r.end, r.to_end) = (duration, true),
+                Some(k) => (r.end, ended) = (stored(&k), Some((end, k.time))),
+                None => (r.end, r.to_end, ended) = (duration, true, Some((end, duration))),
             }
         }
+        // key pictures that had to be passed over, as they have no time
+        let note = |s: f64| format!("Track {number}: cut at {s:.1} s, the nearest key picture found");
+        if chosen.is_some_and(|at| passed.iter().any(|&x| x > at + 0.001 && x < asked - 0.5)) {
+            self.notes.push(note(r.start));
+        }
+        if ended.is_some_and(|(end, at)| passed.iter().any(|&x| x >= end && x < at - 0.001)) {
+            self.notes.push(note(r.end));
+        }
+        if let Some(file) = remux {
+            let _ = std::fs::remove_file(file);
+        }
         Ok(r)
+    }
+
+    /// How many reference pictures after the key picture at `at` the video is clean, as its recovery point says; 0: at
+    /// once. ffmpeg lists the packets it traces, so the key picture's own is the one read.
+    fn recovery(&mut self, src: &Path, index: u32, at: f64) -> R<u32> {
+        let time = at + self.job.media.start;
+        let (map, to) = (format!("0:{index}"), format!("{:.6}", time + 0.5));
+        // a seek may land after the picture asked for: then from further back
+        for back in [-0.001, 5.0, 40.0] {
+            let from = format!("{:.6}", time - back);
+            let mut args: Vec<&std::ffi::OsStr> = vec!["-hide_banner".as_ref(), "-nostdin".as_ref()];
+            if time > back {
+                args.extend::<[&std::ffi::OsStr; 2]>(["-ss".as_ref(), from.as_ref()]);
+            }
+            args.extend::<[&std::ffi::OsStr; 2]>(["-copyts".as_ref(), "-i".as_ref()]);
+            args.push(src.as_os_str());
+            args.extend::<[&std::ffi::OsStr; 13]>([
+                "-map".as_ref(), map.as_ref(), "-c".as_ref(), "copy".as_ref(), "-copyinkf".as_ref(), "-bsf:v".as_ref(), "trace_headers".as_ref(),
+                "-to".as_ref(), to.as_ref(), "-f".as_ref(), "framecrc".as_ref(), "-flush_packets".as_ref(), "1".as_ref(),
+            ]);
+            args.push("-".as_ref());
+            let said = probe::capture(&self.tools.ffmpeg, &args).map_err(Fail::msg)?;
+            let listed = trim::parse_packets(said.stdout.as_bytes());
+            if let Some(i) = listed.iter().position(|p| p.key && (p.time - time).abs() < 0.005) {
+                let traced = said.stderr.split("] Packet: ").nth(i + 1).unwrap_or_default();
+                let count = traced.lines().find_map(|l| l.split_once("recovery_frame_cnt")?.1.rsplit('=').next()?.trim().parse().ok());
+                return Ok(count.unwrap_or(0));
+            }
+        }
+        Err(Fail::msg("Trim: a key picture of the video cannot be read"))
     }
 
     /// An mkvmerge run that makes `name` out of `file`.
@@ -160,10 +278,10 @@ impl Runner<'_> {
                 }
                 let mut found = there.windows(here.len()).filter(|w| w.iter().zip(&here).all(|(a, b)| a.size == b.size && a.crc == b.crc));
                 if let (Some(w), None) = (found.next(), found.next()) {
-                    if !w[0].untimed && !here[0].untimed {
+                    if w[0].untimed == here[0].untimed {
                         // Matroska rounds to 1 ms: the mean over the run takes that out
                         let first = w[0].time - here[0].time;
-                        let all: Vec<f64> = w.iter().zip(&here).filter(|(a, b)| !a.untimed && !b.untimed).map(|(a, b)| a.time - b.time).filter(|d| (d - first).abs() < 0.0015).collect();
+                        let all: Vec<f64> = w.iter().zip(&here).filter(|(a, b)| a.untimed == b.untimed).map(|(a, b)| a.time - b.time).filter(|d| (d - first).abs() < 0.0015).collect();
                         return Ok(Some(all.iter().sum::<f64>() / all.len() as f64));
                     }
                 }

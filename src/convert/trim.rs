@@ -69,7 +69,9 @@ impl Cut {
         let (first, rest) = af.find(',').map_or((af, ""), |i| af.split_at(i));
         let zero = self.origin.map_or_else(String::new, |o| format!("asetpts=PTS-{o:.6}/TB,"));
         let end = self.end.map_or_else(String::new, |e| format!(":end={e:.6}"));
-        format!("{zero}{first},atrim=start={:.6}{end},asetpts=PTS-STARTPTS{rest}", self.start)
+        // a start before the file's zero (pictures an edit list hides): silence until there
+        let delay = if self.start < 0.0 { format!(",adelay=delays={:.0}:all=1", -self.start * 1000.0) } else { String::new() };
+        format!("{zero}{first},atrim=start={:.6}{end},asetpts=PTS-STARTPTS{delay}{rest}", self.start.max(0.0))
     }
 }
 
@@ -104,6 +106,11 @@ pub fn seeks_exactly(said: &str) -> bool {
     matches!(container(said), Some("matroska" | "mov" | "flv" | "asf" | "avi"))
 }
 
+/// Whether it names MP4 or MOV.
+pub fn mp4(said: &str) -> bool {
+    container(said) == Some("mov")
+}
+
 /// Whether it names one whose times may jump: there ffmpeg counts from the streams it uses, not from the container.
 pub fn discontinuous(said: &str) -> bool {
     matches!(container(said), Some("mpegts" | "mpeg"))
@@ -120,8 +127,11 @@ pub struct Packet {
     pub crc: String,
     /// Decoded, then thrown away: an encoder's delay.
     pub discard: bool,
-    /// No presentation time; `time` is the decoding one (MPEG-4 with B pictures in AVI).
+    /// No presentation time; `time` is the decoding one (MPEG-4 with B pictures in AVI), see `shown`.
     pub untimed: bool,
+    pub dts: f64,
+    /// Nothing refers to it (H.264, where the container says so).
+    pub disposable: bool,
 }
 
 pub fn parse_packets(text: impl BufRead) -> Vec<Packet> {
@@ -137,7 +147,8 @@ pub fn parse_packets(text: impl BufRead) -> Vec<Packet> {
             let time = if untimed { f.get(1).and_then(|d| d.parse::<i64>().ok()).filter(|&d| d != i64::MIN) } else { Some(pts) };
             if let Some(time) = time {
                 let number = |k: usize| f.get(k).and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
-                out.push(Packet { time: time as f64 * tb, duration: number(3) as f64 * tb, key: flags & 1 != 0, size: number(4), crc: f.get(5).unwrap_or(&"").to_string(), discard: flags & 4 != 0, untimed });
+                let dts = f.get(1).and_then(|d| d.parse::<i64>().ok()).filter(|&d| d != i64::MIN).unwrap_or(time);
+                out.push(Packet { time: time as f64 * tb, duration: number(3) as f64 * tb, key: flags & 1 != 0, size: number(4), crc: f.get(5).unwrap_or(&"").to_string(), discard: flags & 4 != 0, untimed, dts: dts as f64 * tb, disposable: flags & 0x10 != 0 });
             }
         }
     }
@@ -148,6 +159,21 @@ pub fn parse_packets(text: impl BufRead) -> Vec<Packet> {
 pub fn parse_times(text: impl BufRead) -> Vec<(f64, bool)> {
     // no time, or a picture that is not shown
     parse_packets(text).into_iter().filter(|p| !p.discard && !p.untimed).map(|p| (p.time, p.key)).collect()
+}
+
+/// Gives MPEG-2's and MPEG-4's untimed pictures the time they are shown at. Those are reference pictures, and each
+/// is shown when the next reference picture is decoded; the last one a picture after it is decoded.
+pub fn shown(packets: &mut [Packet], one: f64) {
+    let mut next = None;
+    for p in packets.iter_mut().rev() {
+        let reference = p.untimed || p.time > p.dts + 1e-6;
+        if p.untimed {
+            p.time = next.unwrap_or(p.dts + one);
+        }
+        if reference {
+            next = Some(p.dts);
+        }
+    }
 }
 
 /// The bitstream filter that leaves only the picture's own data, the same in every container; None: it already is.
@@ -270,6 +296,21 @@ mod tests {
         assert_eq!(place(&held, 5.03, FPS), Some((5.0, 4.0, 0.0)));
         assert_eq!(place(&held, 5.1, FPS), None);
         assert_eq!(place(&[], 0.0, FPS), None);
+    }
+
+    #[test]
+    fn untimed_reference_pictures_are_shown_at_the_next_ones_decoding_time() {
+        // I B P B as AVI lists them, then with the times a PS gives some
+        for text in [
+            "0, 0, -9223372036854775808, 1, 9, 0x1\n0, 1, 1, 1, 9, 0x1, F=0x0\n0, 2, -9223372036854775808, 1, 9, 0x1, F=0x0\n0, 3, 3, 1, 9, 0x1, F=0x0\n",
+            "0, 0, 1, 1, 9, 0x1\n0, 1, 1, 1, 9, 0x1, F=0x0\n0, 2, -9223372036854775808, 1, 9, 0x1, F=0x0\n0, 3, 3, 1, 9, 0x1, F=0x0\n",
+        ] {
+            let mut p = parse_packets(format!("#tb 0: 1/1\n{text}").as_bytes());
+            shown(&mut p, 1.0);
+            assert_eq!(p[1..].iter().map(|p| p.time).collect::<Vec<_>>(), [1.0, 3.0, 3.0]);
+        }
+        let hidden = Range { start: -1.3, ..range() }.cut(true);
+        assert_eq!(hidden.filters("aresample=async=1"), "aresample=async=1,atrim=start=0.000000:end=14.000000,asetpts=PTS-STARTPTS,adelay=delays=1300:all=1");
     }
 
     #[test]

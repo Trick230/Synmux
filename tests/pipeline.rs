@@ -5844,56 +5844,36 @@ fn trim_copy_mpeg4_with_b_pictures_in_avi_and_mkv() {
     let mp4 = c.dir.join("src.mp4");
     // MPEG-4 in MP4 as ffmpeg writes it, the headers apart from the pictures
     ff(&c.t, &[&"-i", &avi, &"-c:v", &"mpeg4", &"-bf", &"2", &"-g", &"48", &"-sc_threshold", &"1000000000", &"-c:a", &"aac", &mp4]);
+    // untrimmed, ffmpeg rewrites the MP4 first: pictures and sound stay where they were
+    let (whole, _) = done(run(&c, &job(&c, &mp4), &copy_opts(AudioCodec::Copy, Container::Mkv, &c.dir.join("whole")), &[]));
+    decodes(&c, &whole);
+    let (at, n) = copied_pictures(&c, &mp4, &whole);
+    let lag = sound_lag(&c, &mp4, "0:a:0", &whole, "0:a:0", at);
+    eprintln!("ASP untrimmed mp4: {n} pictures from {at}, sound off by {lag}");
+    assert!(at.abs() < 0.005 && n == 288 && lag.abs() < 0.005, "untrimmed mp4: {n} pictures from {at}, sound off by {lag} s");
+    // mkvmerge's own file of that MP4 has the headers in the first picture only: a later part would not decode
+    let once = c.dir.join("once.mkv");
+    tool(&c.t.mkvmerge, &c.dir, &["-q", "-o", &once.to_string_lossy(), &mp4.to_string_lossy()]);
+    let error = failed(run(&c, &trimmed(&c, &once, 5.0, 9.0), &copy_opts(AudioCodec::Copy, Container::Mkv, &c.dir.join("once")), &[]));
+    assert!(error.contains("headers are only at its start"), "{error}");
     for src in [&avi, &mkv, &mp4] {
         for (start, end) in [(5.0, 9.0), (0.0, 3.0), (5.0, 1e9)] {
             let d = c.dir.join(format!("{}-{start}-{end}", src.extension().unwrap().to_string_lossy()));
-            // mkvmerge leaves the headers of MPEG-4 from MP4 in the first picture only: a later part would not decode
-            if src == &mp4 && start > 0.0 {
-                let error = failed(run(&c, &trimmed(&c, src, start, end), &copy_opts(AudioCodec::Copy, Container::Mkv, &d), &[]));
-                assert!(error.contains("headers are only at its start"), "{error}");
-                continue;
-            }
             let (out, note) = done(run(&c, &trimmed(&c, src, start, end), &copy_opts(AudioCodec::Copy, Container::Mkv, &d), &[]));
             assert_eq!(note, "", "{} {start}..{end}", src.display());
-            // the MP4's B pictures move in the untrimmed copy already, so that is what it is compared with
-            let whole = (src == &mp4).then(|| done(run(&c, &job(&c, src), &copy_opts(AudioCodec::Copy, Container::Mkv, &d.join("whole")), &[])).0);
-            let of = whole.as_ref().unwrap_or(src);
-            let (at, n) = copied_pictures(&c, of, &out);
+            decodes(&c, &out);
+            let (at, n) = copied_pictures(&c, src, &out);
             let first = if start == 0.0 { 0 } else { 96 };
             let count = if start == 0.0 { 96 } else if end > 100.0 { 288 - 96 } else { 144 };
             eprintln!("ASP {} {start}..{end}: {n} pictures from {at}", src.display());
             assert!((at - frame(first)).abs() < 0.09 && n.abs_diff(count) <= 4, "{} {start}..{end}: {n} pictures from {at}", src.display());
-            let lag = sound_lag(&c, of, "0:a:0", &out, "0:a:0", at);
+            let lag = sound_lag(&c, src, "0:a:0", &out, "0:a:0", at);
             eprintln!("ASP lag {lag}");
             assert!(lag.abs() < 0.005, "{} {start}..{end}: sound off by {lag} s", src.display());
-            // ffmpeg's times of these pictures are its own guesses: the file's must have moved as its sound has
-            if src == &mp4 {
-                let (pictures, sound) = (moved(&c, of, &out, "0:v"), moved(&c, of, &out, "0:a"));
-                assert!((pictures - sound).abs() < 0.002, "pictures moved by {pictures} s, sound by {sound} s");
-            }
+            let range = real_range(&c.t, &trimmed(&c, src, start, end), &copy_opts(AudioCodec::Copy, Container::Mkv, &d), &Control::new()).unwrap();
+            assert!((range.0 - at).abs() < 0.09 && (end > 100.0 || (range.1 - at - frame(n as u32)).abs() < 0.2), "{} {start}..{end}: {n} pictures from {at}, not {range:?}", src.display());
         }
     }
-}
-
-/// Seconds by which the first packet of `out`'s stream `map` lies before the same packet of `from`, in the files' own times.
-fn moved(c: &Ctx, from: &Path, out: &Path, map: &str) -> f64 {
-    let list = |p: &Path| {
-        let o = Command::new(&c.t.ffmpeg)
-            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-copyts", "-i"])
-            .arg(p)
-            .args(["-map", map, "-c", "copy", "-copyinkf", "-f", "framecrc", "-"])
-            .output()
-            .unwrap();
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        let text = String::from_utf8_lossy(&o.stdout).into_owned();
-        let tb = text.lines().find_map(|l| l.strip_prefix("#tb 0: ")).unwrap().split_once('/').unwrap();
-        let tb = tb.0.parse::<f64>().unwrap() / tb.1.trim().parse::<f64>().unwrap();
-        let fields = text.lines().filter(|l| !l.starts_with('#')).map(|l| l.split(',').map(str::trim).collect::<Vec<_>>());
-        // the decoding time: the only one every packet has
-        fields.map(|f| (f[1].parse::<f64>().unwrap() * tb, format!("{} {}", f[4], f[5]))).collect::<Vec<_>>()
-    };
-    let (all, got) = (list(from), list(out));
-    all.iter().find(|p| p.1 == got[0].1).expect("the first packet is none of the source's").0 - got[0].0
 }
 
 #[test]
@@ -5986,35 +5966,55 @@ fn trim_ass_in_another_field_order_and_webvtt_across_the_end() {
     assert_eq!(said, ["Dialogue: 0,Default,0:00:01.98,0:00:02.98,,0,0,0,,inside, yes"]);
 }
 
+/// The file decodes without a word from ffmpeg's decoders. After leading pictures that are dropped, ffmpeg guesses
+/// some times twice for pictures stored by decoding time (MPEG-2 from AVI), which only the null muxer complains of.
+fn decodes(c: &Ctx, p: &Path) {
+    let o = Command::new(&c.t.ffmpeg).args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"]).arg(p).args(["-map", "0", "-sn", "-f", "null", "-"]).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr);
+    let wrong: Vec<&str> = said.lines().filter(|l| !l.contains("non monotonically increasing dts to muxer")).collect();
+    assert!(o.status.success() && wrong.is_empty(), "{}: {wrong:?}", p.display());
+}
+
 /// Trims with copied pictures and sound and holds the result against the untrimmed copy: the sound within 5 ms of
-/// the pictures, and nothing asked for left out. Or it is refused with `refusal`.
-fn against_untrimmed(c: &Ctx, src: &Path, asked: (f64, f64), refusal: &str) {
+/// the pictures, nothing asked for left out, and `real_range` says what the job did. `wide`: key pictures without a
+/// time can be passed over (H.264 in MPG), which the note has to say.
+fn against_untrimmed(c: &Ctx, src: &Path, asked: (f64, f64), wide: bool) {
     let name = format!("{} {}..{}", src.file_name().unwrap().to_string_lossy(), asked.0, asked.1);
     let d = c.dir.join(&name);
     let o = |to: &str| copy_opts(AudioCodec::Copy, Container::Mkv, &d.join(to));
     let (whole, _) = done(run(c, &job(c, src), &o("whole"), &[]));
-    let (part, note) = match run(c, &trimmed(c, src, asked.0, asked.1), &o("part"), &[]) {
-        State::Failed { error } if !refusal.is_empty() && error.contains(refusal) => return eprintln!("{name}: refused: {error}"),
-        s => done(s),
-    };
-    assert_eq!(note, "", "{name}");
-    let (at, n) = copied_pictures(c, &whole, &part);
+    let (part, note) = done(run(c, &trimmed(c, src, asked.0, asked.1), &o("part"), &[]));
+    assert!(note.is_empty() != wide && (!wide || note.split("; ").all(|n| n.ends_with("the nearest key picture found"))), "{name}: {note}");
+    decodes(c, &part);
+    let (first, n) = copied_pictures(c, &whole, &part);
+    // the middle one of all pictures: ffmpeg guesses the time of a first one that has leading pictures after it
+    let (all, got) = (timed_pictures(c, &whole, AS_IS), timed_pictures(c, &part, AS_IS));
+    let from = all.iter().position(|p| p.1 == got[0].1).unwrap();
+    let mut offsets: Vec<f64> = got.iter().zip(&all[from..]).map(|(g, a)| a.0 - g.0).collect();
+    offsets.sort_by(f64::total_cmp);
+    let at = offsets[offsets.len() / 2];
     let lag = sound_lag(c, &whole, "0:a:0", &part, "0:a:0", at);
-    eprintln!("{name}: {n} pictures from {at}, sound off by {lag}");
+    let range = real_range(&c.t, &trimmed(c, src, asked.0, asked.1), &o("range"), &Control::new()).unwrap();
+    eprintln!("{name}: {n} pictures from {at} (first {first}), sound off by {lag}, range {range:?}");
     assert!(lag.abs() < 0.005, "{name}: sound off by {lag} s against the untrimmed copy");
-    let end = asked.1.min(timed_pictures(c, &whole, AS_IS).last().unwrap().0);
+    let end = asked.1.min(all.last().unwrap().0);
     assert!(at <= asked.0 + 0.15 && at + frame(n as u32) >= end - 0.2, "{name}: {n} pictures from {at}");
+    // and not much more than a group of pictures (48) around what was asked
+    assert!(!note.is_empty() || at >= asked.0 - 2.2 && at + frame(n as u32) <= end + 2.3, "{name}: {n} pictures from {at}");
+    assert!((range.0 - at).abs() < 0.05, "{name}: from {at}, not {range:?}");
+    assert!(asked.1 > 12.0 || (range.1 - at - frame(n as u32)).abs() < 0.2, "{name}: {n} pictures from {at}, not {range:?}");
 }
 
 #[test]
 fn trim_copy_key_pictures_without_a_time() {
     let Some(c) = ctx("trim_copy_untimed", &["x264"]) else { return };
     let mpeg2 = ["-c:v", "mpeg2video", "-bf", "2", "-g", "48", "-sc_threshold", "1000000000", "-c:a", "mp2"];
+    let closed = ["-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-c:a", "mp2"];
     let open = ["-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-x264-params", "open-gop=1", "-c:a", "mp2"];
-    for (name, video) in [("m2.mpg", &mpeg2[..]), ("m2.vob", &mpeg2[..]), ("m2.avi", &mpeg2[..]), ("open.mpg", &open[..]), ("open.avi", &open[..])] {
+    for (name, video) in [("m2.mpg", &mpeg2[..]), ("m2.vob", &mpeg2[..]), ("m2.avi", &mpeg2[..]), ("h.avi", &closed[..]), ("open.mpg", &open[..]), ("open.avi", &open[..])] {
         let src = trim_source(&c, name, 12, 5.5, 0.0, video);
         for asked in [(5.0, 9.0), (0.0, 3.0), (5.0, 1e9), (6.3, 10.1)] {
-            against_untrimmed(&c, &src, asked, "key pictures cannot be found");
+            against_untrimmed(&c, &src, asked, name == "open.mpg");
         }
     }
 }
@@ -6185,13 +6185,28 @@ fn trim_copy_mp4_sounds() {
     ff(&c.t, &[&"-ss", &"1.3", &"-i", &plain, &"-c", &"copy", &edit]);
     for src in [&opus, &late] {
         for asked in [(5.0, 9.0), (0.0, 3.0), (5.0, 1e9)] {
-            against_untrimmed(&c, src, asked, "");
+            against_untrimmed(&c, src, asked, false);
         }
     }
-    // before the first key picture that is not hidden there is nowhere to cut
-    let d = c.dir.join("edit-hidden");
-    let error = failed(run(&c, &trimmed(&c, &edit, 0.0, 3.0), &copy_opts(AudioCodec::Copy, Container::Mkv, &d), &[]));
-    assert!(error.contains("hidden by the file"), "{error}");
+    // before the first key picture that is not hidden, the cut is at a hidden one, and the hidden part is shown
+    let (whole, _) = done(run(&c, &job(&c, &edit), &copy_opts(AudioCodec::Copy, Container::Mkv, &c.dir.join("edit-whole")), &[]));
+    for (name, codec) in [("copied", AudioCodec::Copy), ("encoded", AudioCodec::Flac)] {
+        for start in [0.0, 0.5] {
+            let d = c.dir.join(format!("edit-hidden-{name}-{start}"));
+            let (out, note) = done(run(&c, &trimmed(&c, &edit, start, 3.0), &copy_opts(codec, Container::Mkv, &d), &[]));
+            assert_eq!(note, "Track 1: 1.3 s of pictures hidden in the source are shown at the start", "{name} from {start}");
+            decodes(&c, &out);
+            let (at, n) = copied_pictures(&c, &whole, &out);
+            let off = onset(&c, &out) - onset(&c, &whole);
+            let range = real_range(&c.t, &trimmed(&c, &edit, start, 3.0), &copy_opts(codec, Container::Mkv, &d), &Control::new()).unwrap();
+            eprintln!("edit {name} {start}..3: {n} pictures from {at}, beep off by {off}, range {range:?}");
+            // AAC starts before the pictures, so both may start a little later in the file: by the same
+            assert!(at.abs() < 0.03 && (off + at).abs() < 0.005, "edit {name}: from {at}, sound off by {off} s");
+            // 1.3 s hidden, so 3 s of the source is 4.3 s of the whole copy; the next key picture is at 6.006
+            assert!((n as i64 - 144).abs() <= 4, "edit {name}: {n} pictures");
+            assert!(range.0 == 0.0 && (range.1 + 1.3 - frame(n as u32)).abs() < 0.2, "edit {name}: {n} pictures, range {range:?}");
+        }
+    }
     for (start, end) in [(5.0, 9.0), (1.0, 3.0), (5.0, 1e9)] {
         let d = c.dir.join(format!("edit-{start}-{end}"));
         let (out, note) = done(run(&c, &trimmed(&c, &edit, start, end), &copy_opts(AudioCodec::Copy, Container::Mkv, &d), &[]));
@@ -6211,22 +6226,221 @@ fn trim_copy_mp4_sounds() {
         eprintln!("edit, {name} re-encoded: {n} pictures from {at}, sound off by {lag}");
         assert!(lag.abs() < 0.005, "edit, {name} re-encoded: sound off by {lag} s");
     }
-    // a sound of its own in an MP4
+    // a sound of its own in an MP4, and one whose start an edit list hides
     let other = trim_source(&c, "other.mp4", 12, 7.0, 0.0, &["-c:a", "aac", "-vn"]);
-    let with = |mut j: Job| {
-        j.media.tracks[1].keep = false;
-        j.media.tracks.push(probe::probe_external(&c.t, &other, "eng").unwrap());
-        j
+    let cut = c.dir.join("other-edit.mp4");
+    ff(&c.t, &[&"-ss", &"1.3", &"-i", &other, &"-c", &"copy", &cut]);
+    for (kind, other) in [("external", &other), ("external-edit", &cut)] {
+        let with = |mut j: Job| {
+            j.media.tracks[1].keep = false;
+            j.media.tracks.push(probe::probe_external(&c.t, other, "eng").unwrap());
+            j
+        };
+        let (whole, _) = done(run(&c, &with(job(&c, &plain)), &copy_opts(AudioCodec::Copy, Container::Mkv, &c.dir.join(format!("whole-{kind}"))), &[]));
+        for (start, end) in [(5.0, 9.0), (0.0, 3.0), (5.0, 1e9)] {
+            let d = c.dir.join(format!("{kind}-{start}-{end}"));
+            let (out, note) = done(run(&c, &with(trimmed(&c, &plain, start, end)), &copy_opts(AudioCodec::Copy, Container::Mkv, &d), &[]));
+            assert_eq!(note, "", "{kind} {start}..{end}");
+            decodes(&c, &out);
+            let (at, _) = copied_pictures(&c, &whole, &out);
+            let lag = sound_lag(&c, &whole, "0:a:0", &out, "0:a:0", at);
+            eprintln!("{kind} {start}..{end}: sound off by {lag} from {at}");
+            assert!(lag.abs() < 0.005, "{kind} {start}..{end}: sound off by {lag} s");
+        }
+    }
+}
+
+/// An MP4 with an edit list in which no packet is found only once: every picture and every first packet of sound
+/// is like the others, so the tracks are placed by their first times.
+#[test]
+fn trim_copy_mp4_edit_list_with_no_packet_found_once() {
+    let Some(c) = ctx("trim_copy_alike", &["x264"]) else { return };
+    let plain = c.dir.join("plain.mp4");
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &"color=black:size=160x90:rate=24000/1001:duration=12", &"-f", &"lavfi", &"-i", &"aevalsrc=0.8*sin(2*PI*1000*t)*between(t\\,5.5\\,5.7):s=48000:d=12",
+        &"-c:v", &"libx264", &"-preset", &"veryfast", &"-pix_fmt", &"yuv420p", &"-g", &"48", &"-keyint_min", &"48", &"-sc_threshold", &"0", &"-c:a", &"aac", &plain]);
+    let edit = c.dir.join("edit.mp4");
+    ff(&c.t, &[&"-ss", &"1.3", &"-i", &plain, &"-c", &"copy", &edit]);
+    let o = copy_opts(AudioCodec::Copy, Container::Mkv, &c.dir.join("out"));
+    let (start, end) = real_range(&c.t, &trimmed(&c, &edit, 3.0, 8.0), &o, &Control::new()).unwrap();
+    let (out, note) = done(run(&c, &trimmed(&c, &edit, 3.0, 8.0), &o, &[]));
+    assert_eq!(note, "");
+    decodes(&c, &out);
+    let off = onset(&c, &out) - (onset(&c, &edit) - start);
+    let (n, length) = (timed_pictures(&c, &out, AS_IS).len(), length_of_sound(&c, &out));
+    eprintln!("alike: {start}..{end}, {n} pictures, {length} s of sound, beep off by {off}");
+    assert!(off.abs() < 0.025, "beep off by {off} s");
+    assert!(start <= 3.0 && start > 0.6 && end >= 8.0 && end < 10.3, "{start}..{end}");
+    assert!((end - start - frame(n as u32)).abs() < 0.1 && (length - (end - start)).abs() < 0.1, "{n} pictures, {length} s of sound, {start}..{end}");
+}
+
+/// The video refreshes itself a column at a time: only the first picture is a whole one.
+#[test]
+fn trim_copy_h264_intra_refresh() {
+    let Some(c) = ctx("trim_copy_refresh", &["x264"]) else { return };
+    let x264 = ["-g", "24", "-keyint_min", "24", "-sc_threshold", "0", "-x264-params", "intra-refresh=1", "-c:a", "aac"];
+    for name in ["src.mkv", "src.mp4"] {
+        let src = trim_source(&c, name, 12, 5.5, 0.0, &x264);
+        let from = timed_pictures(&c, &src, AS_IS);
+        for (asked, end) in [(5.0, 9.0), (0.5, 3.0), (6.3, 1e9)] {
+            let d = c.dir.join(format!("{name}-{asked}-{end}"));
+            let o = copy_opts(AudioCodec::Copy, Container::Mkv, &d);
+            let range = real_range(&c.t, &trimmed(&c, &src, asked, end), &o, &Control::new()).unwrap();
+            let (out, note) = done(run(&c, &trimmed(&c, &src, asked, end), &o, &[]));
+            // a cut at the first picture, a whole one, needs no note
+            assert_eq!(note.contains("the video refreshes itself gradually"), range.0 > 0.1, "{name} from {asked}: {note}");
+            let got = timed_pictures(&c, &out, AS_IS);
+            let at = from.iter().find(|p| p.1 == got[0].1).map(|p| p.0 - got[0].0).expect("the first picture is none of the source's");
+            assert!((range.0 - at).abs() < 0.03, "{name} from {asked}: from {at}, not {range:?}");
+            // every picture asked for is there, whole, where its time says
+            let missing = from.iter().filter(|p| p.0 >= asked && p.0 < end.min(12.0) - 0.05)
+                .filter(|p| !got.iter().any(|g| g.1 == p.1 && (g.0 + at - p.0).abs() < 0.005)).count();
+            eprintln!("refresh {name} {asked}..{end}: range {range:?}, {} pictures, {missing} missing, note '{note}'", got.len());
+            assert_eq!(missing, 0, "{name} from {asked}: {range:?}");
+            assert!(range.0 >= asked - 2.2 && range.1 <= end.min(12.1) + 1.1, "{name} from {asked}: {range:?}");
+            let lag = sound_lag(&c, &src, "0:a:0", &out, "0:a:0", at);
+            assert!(lag.abs() < 0.025, "{name} from {asked}: sound off by {lag} s");
+        }
+    }
+    // in TS mkvmerge takes other pictures for key ones than ffmpeg does: refused
+    let src = trim_source(&c, "src.ts", 12, 5.5, 0.0, &x264);
+    let error = failed(run(&c, &trimmed(&c, &src, 5.0, 9.0), &copy_opts(AudioCodec::Copy, Container::Mkv, &c.dir.join("ts")), &[]));
+    assert!(error.contains("refreshes itself gradually"), "{error}");
+}
+
+/// 12 s of 320x180 with B pictures and a sweep for sound.
+fn clip(c: &Ctx, name: &str, video: &[&str]) -> PathBuf {
+    let out = c.dir.join(name);
+    let mut a = vec!["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24000/1001:duration=12", "-f", "lavfi", "-i", "aevalsrc=0.5*sin(2*PI*(200+30*t)*t):s=48000:d=12", "-pix_fmt", "yuv420p"];
+    a.extend_from_slice(video);
+    let mut r: Vec<&dyn AsRef<OsStr>> = a.iter().map(|s| s as &dyn AsRef<OsStr>).collect();
+    r.push(&out);
+    ff(&c.t, &r);
+    out
+}
+
+const REFRESHING: [&str; 16] = ["-c:v", "libx264", "-preset", "veryfast", "-bf", "3", "-g", "24", "-keyint_min", "24", "-sc_threshold", "0", "-x264-params", "intra-refresh=1", "-c:a", "aac"];
+
+#[test]
+fn trim_copy_h264_intra_refresh_with_b_pictures() {
+    let Some(c) = ctx("trim_copy_refresh_b", &["x264"]) else { return };
+    let made = clip(&c, "src.mkv", &REFRESHING);
+    let mp4 = clip(&c, "src.mp4", &REFRESHING);
+    // mkvmerge says of other pictures than ffmpeg that nothing refers to them
+    let merged = c.dir.join("merged.mkv");
+    tool(&c.t.mkvmerge, &c.dir, &["-q", "-o", &merged.to_string_lossy(), &mp4.to_string_lossy()]);
+    let mut wrong = Vec::new();
+    let avi = clip(&c, "src.avi", &REFRESHING);
+    // AVI has no times to compare with: its untrimmed copy has those the cuts must keep
+    let (whole, _) = done(run(&c, &job(&c, &avi), &copy_opts(AudioCodec::Copy, Container::Mkv, &c.dir.join("whole")), &[]));
+    for (src, of) in [(&made, &made), (&mp4, &mp4), (&merged, &merged), (&avi, &whole)] {
+        let from = timed_pictures(&c, of, AS_IS);
+        for asked in [1.3, 5.5] {
+            let name = src.file_name().unwrap().to_string_lossy().into_owned();
+            let o = copy_opts(AudioCodec::Copy, Container::Mkv, &c.dir.join(format!("{name}-{asked}")));
+            let range = real_range(&c.t, &trimmed(&c, src, asked, 9.0), &o, &Control::new()).unwrap();
+            let (out, note) = done(run(&c, &trimmed(&c, src, asked, 9.0), &o, &[]));
+            let got = timed_pictures(&c, &out, AS_IS);
+            let first = from.iter().find(|p| p.1 == got[0].1).expect("the first picture is none of the source's").0;
+            // the middle one of all pictures: ffmpeg guesses some times after the pictures it drops
+            let mut offsets: Vec<f64> = got.iter().filter_map(|g| from.iter().find(|p| p.1 == g.1).map(|p| p.0 - g.0)).collect();
+            offsets.sort_by(f64::total_cmp);
+            let at = offsets[offsets.len() / 2];
+            let missing = from.iter().filter(|p| p.0 >= asked && p.0 < 8.95).filter(|p| !got.iter().any(|g| g.1 == p.1 && (g.0 + at - p.0).abs() < 0.005)).count();
+            eprintln!("refresh b {name} {asked}: range {range:?}, first picture {first}, {missing} missing, note '{note}'");
+            if first > asked + 0.001 || missing > 0 || (range.0 - at).abs() > 0.03 || (range.1 - at - got.last().unwrap().0).abs() > 0.2 || (range.0 > 0.1) != note.contains("refreshes itself") {
+                wrong.push(format!("{name} from {asked}: {range:?}, first {first}, {missing} missing, '{note}'"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn trim_copy_h264_intra_refresh_in_ts() {
+    let Some(c) = ctx("trim_copy_refresh_ts", &["x264"]) else { return };
+    let src = clip(&c, "src.ts", &REFRESHING);
+    let o = copy_opts(AudioCodec::Copy, Container::Mkv, &c.dir.join("out"));
+    for (start, end) in [(0.0, 3.0), (5.0, 1e9)] {
+        let error = failed(run(&c, &trimmed(&c, &src, start, end), &o, &[]));
+        assert!(error.contains("refreshes itself gradually"), "{start}..{end}: {error}");
+        let error = real_range(&c.t, &trimmed(&c, &src, start, end), &o, &Control::new()).unwrap_err();
+        assert!(error.contains("refreshes itself gradually"), "{start}..{end}: {error}");
+    }
+    let (out, _) = done(run(&c, &trimmed(&c, &src, 0.0, 1e9), &o, &[]));
+    assert_eq!(timed_pictures(&c, &out, AS_IS).len(), timed_pictures(&c, &src, AS_IS).len());
+}
+
+/// A start inside the first picture is the video's start.
+#[test]
+fn trim_copy_avi_from_inside_the_first_picture() {
+    let Some(c) = ctx("trim_copy_first", &["x264"]) else { return };
+    for codec in ["mpeg4", "mpeg2video"] {
+        let src = clip(&c, &format!("{codec}.avi"), &["-c:v", codec, "-bf", "2", "-g", "48", "-sc_threshold", "1000000000", "-c:a", "ac3"]);
+        let o = copy_opts(AudioCodec::Copy, Container::Mkv, &c.dir.join(codec));
+        let (out, note) = done(run(&c, &trimmed(&c, &src, 0.03, 3.0), &o, &[]));
+        assert_eq!(note, "", "{codec}");
+        decodes(&c, &out);
+        let (from, got) = (timed_pictures(&c, &src, AS_IS), timed_pictures(&c, &out, AS_IS));
+        let wrong = got.iter().zip(&from).filter(|(g, f)| g.1 != f.1).count();
+        assert!(wrong == 0 && got.len() >= 72, "{codec}: {wrong} bad pictures of {}", got.len());
+        assert_eq!(real_range(&c.t, &trimmed(&c, &src, 0.03, 3.0), &o, &Control::new()).unwrap().0, 0.0, "{codec}");
+    }
+}
+
+/// TTA's packets are 1.04 s long, so the sound is cut up to that far from the pictures' end, which the note says.
+#[test]
+fn trim_copy_tta() {
+    let Some(c) = ctx("trim_copy_tta", &["x264"]) else { return };
+    let src = trim_source(&c, "src.mkv", 12, 5.5, 0.0, &["-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-strict", "-2", "-c:a", "tta"]);
+    for (start, end, first, last) in [(5.0, 9.0, 96, 240), (0.0, 3.0, 0, 96), (5.0, 1e9, 96, 288)] {
+        let d = c.dir.join(format!("{start}-{end}"));
+        let (out, note) = done(run(&c, &trimmed(&c, &src, start, end), &copy_opts(AudioCodec::Copy, Container::Mkv, &d), &[]));
+        assert!(note.is_empty() || note.starts_with("Track 2: the sound ends at"), "{start}..{end}: {note}");
+        // not `decodes`: ffmpeg cannot decode the last packet of its own TTA in the source either
+        let (at, n) = copied_pictures(&c, &src, &out);
+        assert!((at - frame(first)).abs() < 0.005 && n as u32 == last - first, "{start}..{end}: {n} pictures from {at}");
+        let lag = sound_lag(&c, &src, "0:a:0", &out, "0:a:0", at);
+        // the source's decoded sound ends before its last packet
+        let (length, want) = (length_of_sound(&c, &out), frame(last).min(length_of_sound(&c, &src)) - frame(first));
+        eprintln!("TTA {start}..{end}: off by {lag}, {length} s of sound for {want}, note '{note}'");
+        assert!(lag.abs() < 0.025 && length > want - 0.1 && length < want + 1.05, "{start}..{end}: off by {lag} s, {length} s of sound");
+    }
+}
+
+/// DVB and DVD subtitles are pictures that say how long they stay.
+#[test]
+fn trim_copy_dvb_and_dvd_subtitles() {
+    let Some(c) = ctx("trim_copy_bitmaps", &["x264"]) else { return };
+    let base = keyed_source(&c, "base.mkv", &[]);
+    let sup = c.dir.join("cues.sup");
+    std::fs::write(&sup, pgs(&[(1.0, 2.0), (6.0, 7.0), (10.5, 11.0)])).unwrap();
+    let said = |p: &Path| {
+        let o = Command::new(&c.t.ffmpeg).args(["-hide_banner", "-loglevel", "error", "-nostdin", "-copyts", "-i"]).arg(p).args(["-map", "0:s:0", "-c", "copy", "-f", "framecrc", "-"]).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let text = String::from_utf8_lossy(&o.stdout).into_owned();
+        let tb = text.lines().find_map(|l| l.strip_prefix("#tb 0: ")).unwrap().split_once('/').unwrap();
+        let tb = tb.0.parse::<f64>().unwrap() / tb.1.trim().parse::<f64>().unwrap();
+        let fields = text.lines().filter(|l| !l.starts_with('#')).map(|l| l.split(',').map(str::trim).collect::<Vec<_>>());
+        fields.map(|f| (f[2].parse::<f64>().unwrap() * tb, f[3].parse::<f64>().unwrap() * tb, f[5].to_string())).collect::<Vec<_>>()
     };
-    let (whole, _) = done(run(&c, &with(job(&c, &plain)), &copy_opts(AudioCodec::Copy, Container::Mkv, &c.dir.join("whole-external")), &[]));
-    for (start, end) in [(5.0, 9.0), (0.0, 3.0), (5.0, 1e9)] {
-        let d = c.dir.join(format!("external-{start}-{end}"));
-        let (out, note) = done(run(&c, &with(trimmed(&c, &plain, start, end)), &copy_opts(AudioCodec::Copy, Container::Mkv, &d), &[]));
-        assert_eq!(note, "", "external {start}..{end}");
-        let (at, _) = copied_pictures(&c, &whole, &out);
-        let lag = sound_lag(&c, &whole, "0:a:0", &out, "0:a:0", at);
-        eprintln!("external {start}..{end}: sound off by {lag} from {at}");
-        assert!(lag.abs() < 0.005, "external {start}..{end}: sound off by {lag} s");
+    for codec in ["dvbsub", "dvdsub"] {
+        let src = c.dir.join(format!("{codec}.mkv"));
+        // ffmpeg's own PGS lines have no end until the next one is read
+        ff(&c.t, &[&"-i", &base, &"-fix_sub_duration", &"-i", &sup, &"-map", &"0", &"-map", &"1", &"-c", &"copy", &"-c:s", &codec, &src]);
+        let d = c.dir.join(format!("out-{codec}"));
+        let (out, note) = done(run(&c, &trimmed(&c, &src, 5.0, 9.0), &copy_opts(AudioCodec::Copy, Container::Mkv, &d), &[]));
+        assert_eq!(note, "", "{codec}");
+        decodes(&c, &out);
+        let (at, _) = copied_pictures(&c, &src, &out);
+        let (all, got) = (said(&src), said(&out));
+        eprintln!("{codec} from {at}: {all:?} then {got:?}");
+        // those from the start to where the pictures end, at the key picture at 10.01
+        let want: Vec<_> = all.iter().filter(|p| p.0 >= at - 0.002 && p.0 < frame(240)).collect();
+        assert!(!want.is_empty(), "{codec}: {all:?}");
+        assert_eq!(got.len(), want.len(), "{codec}: {got:?}");
+        for (g, w) in got.iter().zip(want) {
+            assert!((g.0 + at - w.0).abs() < 0.002 && (g.1 - w.1).abs() < 0.002 && g.2 == w.2, "{codec}: {g:?} for {w:?} from {at}");
+        }
     }
 }
 

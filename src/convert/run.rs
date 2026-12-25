@@ -358,9 +358,10 @@ impl<'a> Runner<'a> {
             return Ok(true);
         }
         // an external file is listed whole (its seek may only guess), and its times are its own
-        let packets = self.packet_times(&self.track_src(t), t.index, (start > 0.0 && !external).then_some(start), &[])?;
+        // untimed pictures count by their decoding time: H.264 in AVI has no other
+        let packets = self.listed(&self.track_src(t), t.index, (start > 0.0 && !external).then_some(start), &[], None)?;
         let shift = if external { self.job.media.start } else { 0.0 };
-        Ok(!packets.iter().any(|p| p.0 + shift >= start - 0.001))
+        Ok(!packets.iter().any(|p| !p.discard && p.time + shift >= start - 0.001))
     }
 
     /// Where a range asked to start at `asked` starts, as `trim::place` gives it.
@@ -775,7 +776,15 @@ impl<'a> Runner<'a> {
         // ffmpeg cannot carry every chapter and cover of a non-Matroska source, so what its group will not
         // bring comes from a side file; chapters stay with remuxed tracks, to share their timeline
         let absent = !order.contains(&None);
-        let remuxed = !absent && (force_mkv || copied.iter().any(|&i| media.tracks[i].file.is_none() && media.tracks[i].mkv_id.is_none()));
+        // mkvmerge loses the times of MP4's MPEG-4 B pictures, and leaves its headers in the first picture only
+        let mut asp = Vec::new();
+        for t in copied.iter().map(|&i| &media.tracks[i]).filter(|t| t.codec == "mpeg4" && !(t.file.is_none() && media.matroska)) {
+            let said = probe::capture(&self.tools.ffmpeg, &["-hide_banner".as_ref(), "-i".as_ref(), a(t.file.as_deref().unwrap_or(&media.path)).as_os_str()]).map_err(Fail::msg)?;
+            if trim::mp4(&said.stderr) {
+                asp.push(t.file.clone());
+            }
+        }
+        let remuxed = !absent && (force_mkv || asp.contains(&None) || copied.iter().any(|&i| media.tracks[i].file.is_none() && media.tracks[i].mkv_id.is_none()));
         let side_chapters = !media.matroska && want_chapters && absent;
         let side_attach = !media.matroska && want_attach && (absent || remuxed);
         let mut out = Vec::new();
@@ -783,7 +792,7 @@ impl<'a> Runner<'a> {
             let primary = f.is_none();
             let idxs: Vec<usize> = copied.iter().copied().filter(|&i| media.tracks[i].file == f).collect();
             let path = a(f.as_deref().unwrap_or(&media.path));
-            let need_remux = idxs.iter().any(|&i| media.tracks[i].mkv_id.is_none()) || (force_mkv && !(primary && media.matroska));
+            let need_remux = asp.contains(&f) || idxs.iter().any(|&i| media.tracks[i].mkv_id.is_none()) || (force_mkv && !(primary && media.matroska));
             if !need_remux {
                 let tids = idxs.iter().map(|&i| (i, media.tracks[i].mkv_id.unwrap_or(0))).collect();
                 let attachments = if primary && want_attach {
@@ -1909,7 +1918,8 @@ pub fn real_range(tools: &Tools, job: &Job, o: &Options, control: &Control) -> R
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.find_range(asked, video, None, o.vo().ten_bit)));
     remove_tmp(&tmp);
     match res {
-        Ok(Ok(range)) => Ok((range.start, range.end)),
+        // pictures an edit list hides are before the file's zero
+        Ok(Ok(range)) => Ok((range.start.max(0.0), range.end)),
         Ok(Err(Fail::Cancelled)) => Err("Cancelled".into()),
         Ok(Err(Fail::Msg(m))) => Err(m),
         Err(_) => Err("Internal error".into()),
