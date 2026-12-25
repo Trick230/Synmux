@@ -101,6 +101,8 @@ pub struct Source<'a> {
     pub fps: (u32, u32),
     /// The kept part; seek times then count from its first picture.
     pub range: Option<Range>,
+    /// Seconds the track starts after its container, where ffmpeg would not keep that; else 0.
+    pub delay: f64,
 }
 
 impl Source<'_> {
@@ -126,6 +128,7 @@ impl Source<'_> {
         }
         push(&mut a, &["-i"]);
         a.push(self.path.as_os_str().to_owned());
+        delay_input(&mut a, self.delay);
         a
     }
 
@@ -252,6 +255,13 @@ impl Source<'_> {
         let mut a = self.opened(None, self.range.is_some());
         push(&mut a, &["-map", &format!("0:{}", self.index), "-c", "copy", "-f", "framecrc", to]);
         a
+    }
+}
+
+/// Gives the first input of ffmpeg's `args` back the `seconds` it starts late.
+pub fn delay_input(args: &mut Vec<OsString>, seconds: f64) {
+    if let Some(at) = args.iter().position(|x| x == "-i").filter(|_| seconds > 0.0) {
+        args.splice(at..at, ["-itsoffset".into(), format!("{seconds:.6}").into()]);
     }
 }
 
@@ -1205,7 +1215,7 @@ mod tests {
     use super::*;
 
     fn decode(path: &Path, index: u32, info: &VideoInfo, ten_bit: bool, fps: (u32, u32)) -> Vec<OsString> {
-        Source { path, index, info, ten_bit, fps, range: None }.decode_args()
+        Source { path, index, info, ten_bit, fps, range: None, delay: 0.0 }.decode_args()
     }
     use crate::media::model::{Options, VideoCodec as VC, VideoInfo};
     use std::path::PathBuf;
@@ -1492,7 +1502,7 @@ mod tests {
     #[test]
     fn clip_lines() {
         let v = VideoInfo { width: 1920, height: 1080, color: Color { full_range: true, ..Default::default() }, ..Default::default() };
-        let s = Source { path: Path::new("a.mkv"), index: 1, info: &v, ten_bit: true, fps: FPS, range: None };
+        let s = Source { path: Path::new("a.mkv"), index: 1, info: &v, ten_bit: true, fps: FPS, range: None, delay: 0.0 };
         let pic = "-pix_fmt yuv420p10le -fps_mode cfr -r 24000/1001";
         let t = strs(&s.sample_args(Some(12.5), 72)).join(" ");
         assert!(t.ends_with(&format!("-ss 12.500000 -i a.mkv -map 0:1 -an -sn -dn -vf scale=out_range=tv {pic} -frames:v 72 -f yuv4mpegpipe -strict -1 pipe:1")));

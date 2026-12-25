@@ -390,6 +390,21 @@ impl<'a> Runner<'a> {
         Ok(self.listed(src, index, from, limit, None)?.into_iter().filter(|p| !p.discard && !p.untimed).map(|p| (p.time, p.key)).collect())
     }
 
+    /// What an untrimmed encode of the track has to add to its times; see `trim::discontinuous`.
+    fn delay_of(&mut self, t: &Track) -> R<f64> {
+        if self.range.is_some() || self.host.is_some() || t.file.is_some() || self.job.media.matroska {
+            return Ok(0.0);
+        }
+        let src = self.track_src(t);
+        let said = probe::capture(&self.tools.ffmpeg, &["-hide_banner".as_ref(), "-i".as_ref(), src.as_os_str()]).map_err(Fail::msg)?;
+        if !trim::discontinuous(&said.stderr) {
+            return Ok(0.0);
+        }
+        // ffmpeg's zero is the first packet's time, even where a reordered picture is before it
+        let first = self.packet_times(&src, t.index, None, &["-frames", "16"])?.first().map_or(0.0, |p| p.0);
+        Ok(if first > 0.001 { first } else { 0.0 })
+    }
+
     fn begin_hold(&mut self, name: &str) {
         self.stages.hold = true;
         self.stages.name = name.to_string();
@@ -690,9 +705,11 @@ impl<'a> Runner<'a> {
     }
 
     /// The gain Normalize needs for what comes out of `af`; None when there is nothing to change.
-    fn measure_gain(&mut self, src: &Path, index: u32, af: &str, cut: Option<trim::Cut>, dur: f64) -> R<Option<f64>> {
+    fn measure_gain(&mut self, src: &Path, index: u32, af: &str, cut: Option<trim::Cut>, delay: f64, dur: f64) -> R<Option<f64>> {
         let ff = self.tools.ffmpeg.clone();
-        let p = self.run_tool("ffmpeg", &ff, &encode::peak_args(src, index, af, cut), Flavor::Ffmpeg, dur)?;
+        let mut args = encode::peak_args(src, index, af, cut);
+        encode::delay_input(&mut args, delay);
+        let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, dur)?;
         if !p.ok() {
             return Err(Fail::msg(p.error_line()));
         }
@@ -1171,7 +1188,8 @@ impl<'a> Runner<'a> {
                     self.unsure = self.range.is_some() && self.tagged(&t) != t.duration;
                     let seen = filter::decoded(&v, &o.filters);
                     let range = self.range_of(&t);
-                    let source = Source { path: &src, index: t.index, info: &seen, ten_bit: vo.ten_bit, fps, range };
+                    let delay = self.delay_of(&t)?;
+                    let source = Source { path: &src, index: t.index, info: &seen, ten_bit: vo.ten_bit, fps, range, delay };
                     let plan = match &engine {
                         Some(e) => {
                             let mut crop = None;
@@ -1428,6 +1446,7 @@ impl<'a> Runner<'a> {
                     let dur = self.length_of(&t);
                     self.unsure = self.range.is_some() && self.tagged(&t) != t.duration;
                     let cut = self.range.map(|r| r.cut(t.file.is_some()));
+                    let delay = self.delay_of(&t)?;
                     let count = if n_audio > 1 { format!(" {an}/{n_audio}") } else { String::new() };
                     let (gain, limit) = match o.volume {
                         Volume::Original => (None, false),
@@ -1435,7 +1454,7 @@ impl<'a> Runner<'a> {
                         Volume::Normalize => {
                             self.begin(&format!("Measuring audio{count}"));
                             let af = encode::audio_chain(codec, t.channels, o.stereo, mp4, None, false);
-                            (self.measure_gain(&src, t.index, &af, cut, dur)?, false)
+                            (self.measure_gain(&src, t.index, &af, cut, delay, dur)?, false)
                         }
                     };
                     let af = encode::audio_chain(codec, t.channels, o.stereo, mp4, gain, limit);
@@ -1445,7 +1464,8 @@ impl<'a> Runner<'a> {
                     let mut flac = None;
                     if codec == AudioCodec::Flac {
                         let exact16 = t.bits16 && gain.is_none() && channels == t.channels;
-                        let args = encode::flac_args(&src, t.index, &af, number, exact16, bits, &name, cut);
+                        let mut args = encode::flac_args(&src, t.index, &af, number, exact16, bits, &name, cut);
+                        encode::delay_input(&mut args, delay);
                         let p = self.run_tool("ffmpeg", &tl.ffmpeg, &args, Flavor::Ffmpeg, dur)?;
                         if !p.ok() {
                             return Err(Fail::msg(p.error_line()));
@@ -1453,7 +1473,8 @@ impl<'a> Runner<'a> {
                         self.check_written(&name, &p.name)?;
                         flac = Some(p);
                     } else {
-                        let dec = encode::audio_decoder_args(&src, t.index, &af, cut);
+                        let mut dec = encode::audio_decoder_args(&src, t.index, &af, cut);
+                        encode::delay_input(&mut dec, delay);
                         let kbps = encode::audio_bitrate(number, channels, codec);
                         let (exe, enc) = if codec == AudioCodec::Opus {
                             (tl.opusenc.clone(), encode::opus_args(rate, kbps, &o.opus_extra, &name))
@@ -1494,8 +1515,13 @@ impl<'a> Runner<'a> {
         let mut inputs: Vec<MuxInput> = Vec::new();
         let mut place_of: Vec<Option<(usize, u32)>> = vec![None; media.tracks.len()];
         let chapters = self.cut_inputs(&groups, &mut inputs, &mut place_of, want_attach)?;
-        for g in groups.iter().filter(|_| self.range.is_none()) {
-            let shift = if g.matroska && primary_enc && g.start > 0.0005 { Some(-((g.start * 1000.0).round() as i64)) } else { None };
+        // copied tracks whose place beside the encoded ones is to be checked: (input, tracks)
+        let mut late: Vec<(usize, Vec<usize>)> = Vec::new();
+        let beside = self.host.is_none() && !media.matroska && enc_files.iter().any(|x| media.tracks[x.0].file.is_none());
+        let whole = self.range.is_none();
+        for g in groups.iter().filter(|_| whole) {
+            // what ffmpeg remuxed of a source that is not Matroska is checked too, not shifted
+            let shift = if g.matroska && !(g.primary && !media.matroska) && primary_enc && g.start > 0.0005 { Some(-((g.start * 1000.0).round() as i64)) } else { None };
             let inp_idx = inputs.len();
             let mut tracks = Vec::new();
             for &(i, tid) in &g.tids {
@@ -1512,6 +1538,17 @@ impl<'a> Runner<'a> {
                     sync_ms: shift,
                 });
                 place_of[i] = Some((inp_idx, tid));
+            }
+            if beside && g.primary && !g.tids.is_empty() {
+                let mut first = f64::INFINITY;
+                for &(i, _) in &g.tids {
+                    let t = &media.tracks[i];
+                    first = self.packet_times(&self.track_src(t), t.index, None, &["-frames", "8"])?.into_iter().map(|p| p.0).fold(first, f64::min);
+                }
+                // mkvmerge starts such a source at the first packet it keeps
+                if first.is_finite() && first > 0.001 {
+                    late.push((inp_idx, g.tids.iter().map(|x| x.0).collect()));
+                }
             }
             inputs.push(MuxInput {
                 file: g.path.to_string_lossy().into_owned(),
@@ -1548,30 +1585,41 @@ impl<'a> Runner<'a> {
         if self.range.is_some() && order.is_empty() {
             return Err(Fail::msg("Trim: every kept track ends before the start"));
         }
-        let mut margs = encode::mux_args("out.mkv", &inputs, &order, if mp4 { Some(10000) } else { None });
-        if let Some(file) = chapters {
-            margs.splice(0..0, ["--chapters".to_string(), file.to_string()]);
-        }
-        // the @option file keeps odd characters and long lines safe
-        let json = format!("[{}]", margs.drain(..).map(|s| json_str(&s)).collect::<Vec<_>>().join(",\n"));
-        std::fs::write(self.tmp.join("opts.json"), json).map_err(|e| Fail::msg(format!("Cannot write the option file: {e}")))?;
-        self.begin("Muxing");
-        let mm = tl.mkvmerge.clone();
-        let p = self.run_tool("mkvmerge", &mm, &[os("@opts.json")], Flavor::Mkv, 0.0)?;
-        match p.code() {
-            Some(0) => {}
-            Some(1) => {
-                for wline in lock(&p.prog).warnings.iter() {
-                    let n = format!("mkvmerge: {wline}");
-                    if !self.notes.contains(&n) {
-                        self.notes.push(n);
+        let mkv = self.tmp.join("out.mkv");
+        let mut again = false;
+        loop {
+            let mut margs = encode::mux_args("out.mkv", &inputs, &order, if mp4 { Some(10000) } else { None });
+            if let Some(file) = chapters {
+                margs.splice(0..0, ["--chapters".to_string(), file.to_string()]);
+            }
+            // the @option file keeps odd characters and long lines safe
+            let json = format!("[{}]", margs.drain(..).map(|s| json_str(&s)).collect::<Vec<_>>().join(",\n"));
+            std::fs::write(self.tmp.join("opts.json"), json).map_err(|e| Fail::msg(format!("Cannot write the option file: {e}")))?;
+            if again {
+                self.begin_hold("Adjusting sync");
+            } else {
+                self.begin("Muxing");
+            }
+            let mm = tl.mkvmerge.clone();
+            let p = self.run_tool("mkvmerge", &mm, &[os("@opts.json")], Flavor::Mkv, 0.0)?;
+            match p.code() {
+                Some(0) => {}
+                Some(1) => {
+                    for wline in lock(&p.prog).warnings.iter() {
+                        let n = format!("mkvmerge: {wline}");
+                        if !self.notes.contains(&n) {
+                            self.notes.push(n);
+                        }
                     }
                 }
+                _ => return Err(Fail::msg(p.error_line())),
             }
-            _ => return Err(Fail::msg(p.error_line())),
+            self.verify_mkv(&mkv, &order, &frames, &place_of)?;
+            if again || !self.resync(&late, &mut inputs, &order, &place_of, &mkv)? {
+                break;
+            }
+            again = true;
         }
-        let mkv = self.tmp.join("out.mkv");
-        self.verify_mkv(&mkv, &order, &frames, &place_of)?;
         // copied sound is cut at packets: held to the range where the source's own end is known to reach it
         if let Some(r) = self.range {
             let made = probe::probe_any(&tl, &a(&mkv)).ok();
@@ -1604,6 +1652,33 @@ impl<'a> Runner<'a> {
         self.check_dovi(&result, &dovi);
         let placed = place(&result, &out_final).map_err(|e| Fail::msg(format!("Cannot write {}: {e}", out_final.display())))?;
         Ok(Outcome { output: placed, note: self.notes.join("; ") })
+    }
+
+    /// Holds the copied tracks of `late` against the source in the muxed file: sets their inputs' sync and says
+    /// whether to mux again.
+    fn resync(&mut self, late: &[(usize, Vec<usize>)], inputs: &mut [MuxInput], order: &[(usize, u32)], place_of: &[Option<(usize, u32)>], mkv: &Path) -> R<bool> {
+        let media = &self.job.media;
+        let mkv = a(mkv);
+        let mut moved = false;
+        for (input, tracks) in late {
+            let own: Vec<(usize, u32)> = tracks.iter().filter_map(|&i| Some((i, order.iter().position(|x| Some(*x) == place_of[i])? as u32))).collect();
+            // how much later the result has them than the source, each from its container's start
+            let apart = match self.same_packet(media, &own, &mkv)? {
+                Some(apart) => apart + media.start,
+                None => {
+                    let &(i, at) = own.iter().find(|x| media.tracks[x.0].kind == Kind::Audio).unwrap_or(&own[0]);
+                    let first = |p: Vec<trim::Packet>| p.into_iter().map(|p| p.time).reduce(f64::min);
+                    let there = first(self.listed(&mkv, at, None, &["-frames", "8"], None)?);
+                    let here = first(self.listed(&self.track_src(&media.tracks[i]), media.tracks[i].index, None, &["-frames", "8"], None)?);
+                    there.zip(here).map(|(there, here)| there + media.start - here).ok_or_else(|| Fail::msg("The tracks' times cannot be read"))?
+                }
+            };
+            if apart.abs() > 0.001 {
+                inputs[*input].tracks.iter_mut().for_each(|t| t.sync_ms = Some(-((apart * 1000.0).round() as i64)));
+                moved = true;
+            }
+        }
+        Ok(moved)
     }
 
     /// The finished MKV has every track and every frame sent.

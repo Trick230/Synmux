@@ -1863,8 +1863,9 @@ fn sync_case(name: &str, spec: Spec, v: VideoCodec, a: AudioCodec, cont: Contain
     let d = c.dir.join("out");
     let (out, note) = done(run(&c, &j, &opts(v, false, a, cont, &d), &[]));
     // an MP4 made by ffmpeg with a start offset has its audio about 22 ms (AAC priming) before the video: the first
-    // video frame then lands half a frame late and cfr repeats it, which the job reports
-    let skew = spec.container == "mp4" && spec.v_offset != 0.0;
+    // video frame then lands half a frame late and cfr repeats it, which the job reports; ffmpeg's TS is the same
+    // once its video keeps its delay (as from an MKV of it)
+    let skew = (spec.container == "mp4" && spec.v_offset != 0.0) || spec.container == "ts";
     if skew {
         assert!(note.is_empty() || note.starts_with("Frame rate converted: 1 frame(s) repeated"), "{name}: {note}");
     } else {
@@ -2228,7 +2229,7 @@ fn nvenc_throughput_over_the_pipe() {
     let mut rows = Vec::new();
     for round in 0..2 {
         // the decoder alone, to nowhere
-        let mut args = synmux::convert::encode::Source { path: &src, index: 0, info: &v, ten_bit: true, fps: v.fps.unwrap(), range: None }.decode_args();
+        let mut args = synmux::convert::encode::Source { path: &src, index: 0, info: &v, ten_bit: true, fps: v.fps.unwrap(), range: None, delay: 0.0 }.decode_args();
         let n = args.len();
         args.truncate(n - 5);
         args.extend(["-f", "null", "-"].iter().map(std::ffi::OsString::from));
@@ -6254,6 +6255,118 @@ fn trim_copy_flac_keeps_its_metadata() {
             eprintln!("FLAC {cont:?} {start}..{end}: off by {lag}, {length} s");
             assert!(lag.abs() < 0.005 && (length - (frame(last) - frame(first))).abs() < 0.1, "{cont:?} {start}..{end}: off by {lag} s, {length} s long");
             no_temp(&d);
+        }
+    }
+}
+
+/// Black with a beep's twin: the picture turns white at 0.2 s as the sound starts; one of the two starts `late`.
+fn late_source(c: &Ctx, ext: &str, (v, a): (f64, f64), frames: u32) -> PathBuf {
+    let out = c.dir.join(format!("{}{}.{ext}", (v * 10.0) as u32, (a * 10.0) as u32));
+    let (v, a, n) = (v.to_string(), a.to_string(), frames.to_string());
+    let d = (frames / 25).to_string();
+    let flash = "color=black:s=160x90:r=25,drawbox=c=white:t=fill:enable='gte(t,0.2)'";
+    let beep = format!("aevalsrc=0.8*sin(2*PI*1000*t)*gte(t\\,{BEEP_AT}):s=48000:d={d}");
+    ff(&c.t, &[&"-itsoffset", &v, &"-f", &"lavfi", &"-i", &flash, &"-itsoffset", &a, &"-f", &"lavfi", &"-i", &beep, &"-frames:v", &n, &"-c:v", &"libx264", &"-preset", &"ultrafast", &"-bf", &"2", &"-pix_fmt", &"yuv420p", &"-c:a", &"ac3", &out]);
+    out
+}
+
+/// When the picture turns white, after the sound starts.
+fn flash_after_beep(c: &Ctx, p: &Path) -> f64 {
+    let o = Command::new(&c.t.ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(p)
+        .args(["-map", "0:v:0", "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-", "-fps_mode", "passthrough", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    let mut at = 0.0;
+    for l in String::from_utf8_lossy(&o.stdout).lines() {
+        if let Some(t) = l.split("pts_time:").nth(1) {
+            at = t.trim().parse().unwrap();
+        } else if l.rsplit('=').next().and_then(|y| y.parse::<f64>().ok()).is_some_and(|y| y > 128.0) {
+            return at - onset(c, p);
+        }
+    }
+    panic!("no white picture in {}", p.display());
+}
+
+#[test]
+fn a_late_track_keeps_its_delay_when_one_or_both_are_encoded() {
+    let Some(c) = ctx("late_delay", &["x264", "opusenc"]) else { return };
+    let (x, copy) = (VideoCodec::X264, VideoCodec::Copy);
+    let mut bad = Vec::new();
+    for ext in ["mkv", "ts", "mp4", "mov", "vob"] {
+        for late in [(0.0, 0.48), (0.48, 0.0)] {
+            let src = late_source(&c, ext, late, 50);
+            let j = job(&c, &src);
+            for (v, a) in [(x, AudioCodec::Opus), (x, AudioCodec::Copy), (copy, AudioCodec::Opus)] {
+                // the VOB clip is only there for its way of reading
+                if ext == "vob" && v == copy {
+                    continue;
+                }
+                for cont in [Container::Mkv, Container::Mp4] {
+                    if cont == Container::Mp4 && !matches!(ext, "ts" | "mp4") {
+                        continue;
+                    }
+                    let d = c.dir.join("out");
+                    let (out, note) = done(run(&c, &j, &opts(v, false, a, cont, &d), &[]));
+                    let got = flash_after_beep(&c, &out);
+                    let want = late.0 - late.1;
+                    let line = format!("{ext} late {late:?} {v:?}+{a:?} {cont:?}: {got:.3} for {want:.3} ({note})");
+                    eprintln!("{line}");
+                    if (got - want).abs() > 0.015 {
+                        bad.push(line);
+                    }
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn only_a_late_copied_track_is_muxed_twice() {
+    let Some(c) = ctx("late_mux", &["x264", "opusenc"]) else { return };
+    for (ext, late, twice) in [("mp4", (0.0, 0.0), false), ("ts", (0.0, 0.0), false), ("mp4", (0.0, 0.48), true)] {
+        let j = job(&c, &late_source(&c, ext, late, 50));
+        let mut again = false;
+        let o = opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mkv, &c.dir.join("out"));
+        let (out, _) = done(run_job(&c.t, &j, &o, &[], &Control::new(), &mut |s, _, _| again |= s == "Adjusting sync"));
+        assert_eq!(again, twice, "{ext} {late:?}");
+        assert!((flash_after_beep(&c, &out) - (late.0 - late.1)).abs() < 0.015, "{ext} {late:?}");
+    }
+}
+
+#[test]
+fn chunks_of_a_late_video_in_a_ts() {
+    let Some(c) = ctx("chunks_late_ts", &["x264"]) else { return };
+    let j = job(&c, &late_source(&c, "ts", (0.48, 0.0), 1500));
+    let mut scanned = false;
+    let o = opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mkv, &c.dir.join("out"));
+    let (out, note) = done(run_job(&c.t, &j, &o, &[], &Control::new(), &mut |s, _, _| scanned |= s == "Analysing"));
+    assert!(scanned, "not scanned (little free memory?)");
+    let got = flash_after_beep(&c, &out);
+    eprintln!("chunks: {got:.3} ({note})");
+    assert!((got - 0.48).abs() < 0.015, "{got} {note}");
+}
+
+#[test]
+fn a_ts_cut_anywhere_keeps_its_sync() {
+    let Some(c) = ctx("cut_ts", &["x264", "opusenc"]) else { return };
+    let whole = c.dir.join("whole.ts");
+    let flash = "testsrc2=s=160x90:r=25,eq=brightness=-0.6,drawbox=c=white:t=fill:enable='gte(t,5)'";
+    let beep = "aevalsrc=0.8*sin(2*PI*1000*t)*gte(t\\,5):s=48000:d=8";
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &flash, &"-f", &"lavfi", &"-i", &beep, &"-frames:v", &"200", &"-c:v", &"libx264", &"-x264-params", &"open-gop=1:keyint=24:bframes=3:scenecut=0", &"-pix_fmt", &"yuv420p", &"-c:a", &"ac3", &whole]);
+    let bytes = std::fs::read(&whole).unwrap();
+    // each cut starts at another place among the reordered pictures
+    for part in [10, 13, 16, 19] {
+        let src = c.dir.join(format!("cut{part}.ts"));
+        std::fs::write(&src, &bytes[bytes.len() / 188 * part / 100 * 188..]).unwrap();
+        let before = flash_after_beep(&c, &src);
+        for a in [AudioCodec::Opus, AudioCodec::Copy] {
+            let (out, note) = done(run(&c, &job(&c, &src), &opts(VideoCodec::X264, false, a, Container::Mkv, &c.dir.join("out")), &[]));
+            let got = flash_after_beep(&c, &out);
+            eprintln!("{part}% {a:?}: {got:.3}, by hand {before:.3} ({note})");
+            assert!(got.abs() < 0.03, "{part}% {a:?}: {got:.3} ({note})");
         }
     }
 }

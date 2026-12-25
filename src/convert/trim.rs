@@ -95,10 +95,18 @@ pub fn check(asked: (f64, f64), duration: f64) -> Result<(f64, f64, bool), &'sta
     Ok((start, end.min(duration), end >= duration - 0.01))
 }
 
+fn container(said: &str) -> Option<&str> {
+    said.lines().find_map(|l| l.strip_prefix("Input #0, ")).and_then(|l| l.split(',').next())
+}
+
 /// Whether ffmpeg's "Input #0" line in `said` names a container that seeks exactly.
 pub fn seeks_exactly(said: &str) -> bool {
-    let name = said.lines().find_map(|l| l.strip_prefix("Input #0, ")).and_then(|l| l.split(',').next());
-    matches!(name, Some("matroska" | "mov" | "flv" | "asf" | "avi"))
+    matches!(container(said), Some("matroska" | "mov" | "flv" | "asf" | "avi"))
+}
+
+/// Whether it names one whose times may jump: there ffmpeg counts from the streams it uses, not from the container.
+pub fn discontinuous(said: &str) -> bool {
+    matches!(container(said), Some("mpegts" | "mpeg"))
 }
 
 /// One copied packet as ffmpeg's framecrc lists it.

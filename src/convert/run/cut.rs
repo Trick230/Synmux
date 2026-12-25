@@ -148,7 +148,7 @@ impl Runner<'_> {
     /// How much later `whole` times a packet than the source does, from the same packet found in both: the first
     /// packets of the two need not be the same one (mkvmerge keeps what an MP4 edit list hides). Pictures decide
     /// before sound; None: no track's packets are found once, unchanged.
-    fn same_packet(&mut self, media: &Media, own: &[(usize, u32)], whole: &Path) -> R<Option<f64>> {
+    pub(super) fn same_packet(&mut self, media: &Media, own: &[(usize, u32)], whole: &Path) -> R<Option<f64>> {
         for kind in [Kind::Video, Kind::Audio] {
             for &(i, tid) in own.iter().filter(|x| media.tracks[x.0].kind == kind) {
                 let t = &media.tracks[i];

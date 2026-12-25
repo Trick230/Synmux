@@ -22,7 +22,7 @@ impl<'a> Runner<'a> {
         }
         let engine = if req.filters.needs_engine() { Some(self.load_engine(&req.filters)?) } else { None };
         let seen = filter::decoded(v, &req.filters);
-        let source = Source { path: &path, index: req.index, info: &seen, ten_bit: req.ten_bit, fps, range: None };
+        let source = Source { path: &path, index: req.index, info: &seen, ten_bit: req.ten_bit, fps, range: None, delay: 0.0 };
         let planned = |r: &mut Runner| -> R<(Option<filter::Plan>, Option<Option<[u32; 4]>>)> {
             let mut crop = req.crop;
             let Some(e) = &engine else { return Ok((None, crop)) };
@@ -57,7 +57,7 @@ impl<'a> Runner<'a> {
                 return Ok(());
             }
             let info = VideoInfo { bwdif: false, ..turned.clone() };
-            let untouched = Source { path: &path, index: req.index, info: &info, ten_bit: req.ten_bit, fps, range: None };
+            let untouched = Source { path: &path, index: req.index, info: &info, ten_bit: req.ten_bit, fps, range: None, delay: 0.0 };
             // from the same seek as "after": another one can land on another source picture (late or VFR video)
             let (count, at) = (req.frame - first + 1, req.frame - first);
             let dec = untouched.sample_args(chunk::seek_to(first, 0.0, rate), count);
