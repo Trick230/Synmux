@@ -2,8 +2,8 @@
 // to, and "Apply to all".
 use std::path::{Path, PathBuf};
 
-use synmux::media::files;
-use synmux::media::model::{stem, Job, Kind, State, Track};
+use crate::media::files;
+use crate::media::model::{stem, Job, Kind, State, Track};
 
 /// What a Start runs: the sources that are waiting, failed or cancelled; when every one is done,
 /// all again. `None`: not readable (no job), never run.
@@ -81,7 +81,7 @@ pub fn apply_to_all(from: &Job, to: &mut Job) {
 mod tests {
     use super::*;
     use std::time::Instant;
-    use synmux::media::model::{AudioCodec, AudioPick, Media, RateMode};
+    use crate::media::model::{AudioCodec, AudioPick, Media, RateMode};
 
     fn track(kind: Kind, lang: &str, keep: bool, file: Option<&str>) -> Track {
         Track {
