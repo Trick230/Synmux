@@ -1,4 +1,5 @@
 // Conversion: the job runner, encoder arguments, chunks, automatic quality and scenes.
+pub mod burned;
 pub mod chunk;
 pub mod encode;
 pub mod quality;

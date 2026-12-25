@@ -1303,6 +1303,10 @@ impl<'a> Runner<'a> {
                         Some((e, p)) => self.tensorrt(e, p, &source, dur)?,
                         None => None,
                     };
+                    self.finish_burn(plan.as_ref(), &v, out).map_err(|e| match (e, burned) {
+                        (Fail::Msg(why), Some(i)) => Fail::msg(format!("Track {} cannot be burned in: {why}", i + 1)),
+                        (e, _) => e,
+                    })?;
                     let color = encode::effective_color(out);
                     let mut exe = match o.video {
                         VideoCodec::X264 => tl.x264.clone(),

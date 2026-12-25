@@ -2,6 +2,7 @@
 use std::ffi::OsString;
 use std::path::Path;
 
+use crate::convert::burned;
 use crate::convert::chunk;
 use crate::convert::trim::{Cut, Range};
 use crate::media::model::{AudioCodec, Color, Content, Kind, Mastering, RateMode, Rotate, Track, VideoCodec, VideoInfo, VideoOptions, Volume};
@@ -276,7 +277,7 @@ pub fn ffv1_args(out: &str) -> Vec<OsString> {
 }
 
 /// The subtitles drawn onto the pictures. The names are relative to the temporary folder, where the process runs.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Burn {
     pub file: String,
     /// The folder `fonts` holds the files' own fonts.
@@ -285,6 +286,16 @@ pub struct Burn {
     pub zero: f64,
     /// None: text.
     pub pictures: Option<Pictures>,
+    /// The picture before the crop and where the output is in it: width, height, x, y. None: the output itself.
+    pub full: Option<(u32, u32, u32, u32)>,
+    /// Styled text: burn.signs.ass is drawn on the full picture, before `file`.
+    pub signs: bool,
+    /// Styled text: `file` has no lines left.
+    pub only_signs: bool,
+    /// The video's transfer, when it is PQ or HLG.
+    pub hdr: Option<u8>,
+    /// Picture subtitles whose halves move apart: overlay's x and y for the upper, then the lower one.
+    pub moves: Option<[String; 4]>,
 }
 
 /// Subtitles that are pictures themselves. Times are in the subtitle file's own clock.
@@ -321,6 +332,13 @@ fn placed(canvas: Option<(u32, u32)>, width: u32, height: u32, dar: Option<(u32,
 }
 
 impl Burn {
+    /// The size picture subtitles made for `canvas` are drawn in on the output, and where.
+    pub fn drawn(&self, canvas: Option<(u32, u32)>, width: u32, height: u32, dar: Option<(u32, u32)>) -> (u32, u32, i32, i32) {
+        let Some((fw, fh, left, top)) = self.full else { return placed(canvas, width, height, dar) };
+        let (w, h, x, y) = placed(canvas, fw, fh, burned::full_dar(dar, (width, height), (fw, fh)));
+        (w, h, x - left as i32, y - top as i32)
+    }
+
     /// Draws on the pictures from stdin to stdout; `first`: the number of the first one in the encode. The times come
     /// from the pictures' numbers, so that a chunk or a sample gets what the whole encode gets.
     pub fn burn_args(&self, first: u64, fps: (u32, u32), color: &Color, width: u32, height: u32, dar: Option<(u32, u32)>, ten_bit: bool) -> Vec<OsString> {
@@ -348,10 +366,22 @@ impl Burn {
                 _ => "smpte170m",
             };
             let (pix, out) = if ten_bit { ("yuva420p10le", "yuv420p10") } else { ("yuva420p", "yuv420") };
-            let (w, h, x, y) = placed(p.canvas, width, height, dar);
+            let (w, h, x, y) = self.drawn(p.canvas, width, height, dar);
+            let hdr = self.hdr.map(burned::hdr_filters).unwrap_or_default();
+            let over = match &self.moves {
+                None => format!("[v][s]overlay={x}:{y}:eof_action=pass:format={out}"),
+                Some([ux, uy, lx, ly]) => {
+                    let half = h / 4 * 2;
+                    format!(
+                        "[s]split[a][b];[a]crop=iw:{half}:0:0[u];[b]crop=iw:{}:0:{half}[l];\
+                         [v][u]overlay={ux}:{uy}:eof_action=pass:format={out}[w];[w][l]overlay={lx}:{ly}:eof_action=pass:format={out}",
+                        h - half
+                    )
+                }
+            };
             let graph = format!(
-                "[0:v]{vf},setparams=colorspace={same}[v];[1:s]scale={w}:{h}:out_color_matrix={into}:out_range=tv,format={pix},setparams=colorspace={same}[s];\
-                 [v][s]overlay={x}:{y}:eof_action=pass:format={out},setpts=N*{den}/{num}/TB[o]"
+                "[0:v]{vf},setparams=colorspace={same}[v];[1:s]{hdr}scale={w}:{h}:out_color_matrix={into}:out_range=tv,format={pix},setparams=colorspace={same}[s];\
+                 {over},setpts=N*{den}/{num}/TB[o]"
             );
             push(&mut a, &["-copyts", "-i", &self.file, "-filter_complex", &graph, "-map", "[o]"]);
         } else {
@@ -359,6 +389,7 @@ impl Burn {
             if let Some(m) = color.matrix.and_then(matrix_name) {
                 vf += &format!(",setparams=colorspace={m}");
             }
+            let fonts = if self.fonts { ":fontsdir=fonts" } else { "" };
             // text without styles is in Matroska, which keeps its milliseconds; `ass` reads only scripts
             if self.file.ends_with(".mkv") {
                 vf += &format!(",subtitles={}", self.file);
@@ -366,11 +397,18 @@ impl Burn {
                 if let Some((n, d)) = dar {
                     vf += &format!(":original_size={}x{height}", (height as f64 * n as f64 / d as f64).round());
                 }
+                vf += fonts;
+                if let Some(t) = self.hdr {
+                    vf += &format!(":force_style='PrimaryColour=&H00{:06X}'", burned::hdr_bgr(0xff_ffff, t));
+                }
             } else {
-                vf += &format!(",ass={}", self.file);
-            }
-            if self.fonts {
-                vf += ":fontsdir=fonts";
+                // signs stay on what they label: drawn on the picture as it was before the crop
+                if let Some((fw, fh, x, y)) = self.full.filter(|_| self.signs) {
+                    vf += &format!(",pad={fw}:{fh}:{x}:{y},ass=burn.signs.ass{fonts},crop={width}:{height}:{x}:{y}");
+                }
+                if !self.only_signs {
+                    vf += &format!(",ass={}{fonts}", self.file);
+                }
             }
             vf += &format!(",setpts=N*{den}/{num}/TB");
             push(&mut a, &["-vf", &vf]);
@@ -1872,7 +1910,7 @@ mod tests {
     #[test]
     fn subtitles_are_timed_by_the_pictures_numbers() {
         let color = Color { matrix: Some(1), ..Color::default() };
-        let mut b = Burn { file: "burn.ass".into(), fonts: false, zero: 0.0, pictures: None };
+        let mut b = Burn { file: "burn.ass".into(), ..Default::default() };
         let graph = |b: &Burn, first, color: &Color| {
             let a = b.burn_args(first, (24000, 1001), color, 720, 576, Some((16, 9)), false);
             let at = a.iter().position(|x| x == "-vf").unwrap();
@@ -1884,7 +1922,7 @@ mod tests {
         let a = b.burn_args(0, (25, 1), &color, 320, 180, None, false);
         assert!(a.windows(2).any(|w| w[0] == "-loglevel" && w[1] == "info") && a.ends_with(&["pipe:1".into()]));
         assert!(a.windows(2).any(|w| w[0] == "-r" && w[1] == "25/1"));
-        let text = Burn { file: "burn.text.mkv".into(), fonts: false, zero: 0.0, pictures: None };
+        let text = Burn { file: "burn.text.mkv".into(), ..Default::default() };
         for (dar, drawn) in [(None, "subtitles=burn.text.mkv"), (Some((16, 9)), "subtitles=burn.text.mkv:original_size=1024x576")] {
             let a = text.burn_args(0, (25, 1), &Color::default(), 720, 576, dar, false);
             let at = a.iter().position(|x| x == "-vf").unwrap();
@@ -1907,7 +1945,7 @@ mod tests {
     fn picture_subtitles_are_laid_over_the_video() {
         let color = Color { matrix: Some(1), ..Color::default() };
         let pictures = Pictures { canvas: None, ntsc: false, first: 0.0, starts: vec![0.0, 10.0] };
-        let mut b = Burn { file: "burn.pic.mkv".into(), fonts: false, zero: 0.0, pictures: Some(pictures) };
+        let mut b = Burn { file: "burn.pic.mkv".into(), pictures: Some(pictures), ..Default::default() };
         let line = |b: &Burn, first, color: &Color, ten_bit| b.burn_args(first, (25, 1), color, 320, 180, None, ten_bit).iter().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
         assert_eq!(
             line(&b, 0, &color, false),
@@ -1925,6 +1963,35 @@ mod tests {
         b.pictures = Some(Pictures { canvas: None, ntsc: false, first: 0.0, starts: vec![0.0, 10.0005, 14.0007] });
         assert!(line(&b, 250, &color, false).contains("-ss 9.900500 -copyts"));
         assert!(line(&b, 350, &color, false).contains("-ss 9.900500 -copyts"));
+    }
+
+    #[test]
+    fn subtitles_on_a_cropped_or_hdr_picture() {
+        let line = |b: &Burn| b.burn_args(0, (25, 1), &Color::default(), 320, 140, None, false).iter().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+        let full = Some((320, 180, 0, 20));
+        let mut b = Burn { file: "burn.ass".into(), fonts: true, full, signs: true, ..Default::default() };
+        assert!(line(&b).contains("TB,pad=320:180:0:20,ass=burn.signs.ass:fontsdir=fonts,crop=320:140:0:20,ass=burn.ass:fontsdir=fonts,setpts="), "{}", line(&b));
+        b.only_signs = true;
+        assert!(line(&b).contains("crop=320:140:0:20,setpts="), "{}", line(&b));
+        (b.signs, b.only_signs, b.fonts) = (false, false, false);
+        assert!(line(&b).contains("TB,ass=burn.ass,setpts="), "{}", line(&b));
+        let text = Burn { file: "burn.text.mkv".into(), full, hdr: Some(16), ..Default::default() };
+        assert!(line(&text).contains(",subtitles=burn.text.mkv:force_style='PrimaryColour=&H00949494',setpts="), "{}", line(&text));
+        // made for 1280x720: drawn on the full picture, then the crop's offset is taken off
+        let pictures = Pictures { canvas: Some((1280, 720)), ntsc: false, first: 0.0, starts: Vec::new() };
+        let mut b = Burn { file: "burn.pic.mkv".into(), pictures: Some(pictures), full, ..Default::default() };
+        assert!(line(&b).contains("[1:s]scale=320:180:") && line(&b).contains("[v][s]overlay=0:-20:eof_action=pass"), "{}", line(&b));
+        b.hdr = Some(18);
+        b.moves = Some(["x=0".into(), "/y=burn.uy".into(), "x=0".into(), "y=60".into()]);
+        let got = line(&b);
+        assert!(got.contains(r"[1:s]format=gbrap16,lutrgb=r='65535*if(lte(val/65535\,.04045)\,") && got.contains(",scale=320:180:"), "{got}");
+        assert!(
+            got.contains(
+                "[s];[s]split[a][b];[a]crop=iw:90:0:0[u];[b]crop=iw:90:0:90[l];[v][u]overlay=x=0:/y=burn.uy:eof_action=pass:format=yuv420[w];\
+                 [w][l]overlay=x=0:y=60:eof_action=pass:format=yuv420,setpts=N*1/25/TB[o]"
+            ),
+            "{got}"
+        );
     }
 
     #[test]

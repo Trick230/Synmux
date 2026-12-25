@@ -1,6 +1,6 @@
 // Subtitles burned into the picture: the file the drawing step reads, and what is noted about it.
 use super::*;
-use crate::convert::retime;
+use crate::convert::{burned, retime};
 use std::collections::VecDeque;
 
 /// In the copy of the source's own picture tracks the container's start is here: room for a packet before it, none
@@ -49,6 +49,131 @@ impl Runner<'_> {
             let _ = std::fs::remove_file(self.tmp.join(name));
         }
         made
+    }
+
+    /// What the drawing step needs of a crop and of HDR, once it is known what the encoder gets: `out`, made of
+    /// `source` by `plan`.
+    pub(super) fn finish_burn(&mut self, plan: Option<&filter::Plan>, source: &VideoInfo, out: &VideoInfo) -> R<()> {
+        let Some(mut b) = self.burn.take() else { return Ok(()) };
+        let size = (out.width, out.height);
+        if let Some(p) = plan {
+            let t = filter::turned(source, self.o.filters.rotate);
+            let shape = |(w, h): (u32, u32), dar: Option<(u32, u32)>| dar.map_or(w as f64 / h as f64, |(n, d)| n as f64 / d as f64);
+            // the input's pixels are the source's
+            let before = shape(p.input, None) * shape((t.width & !1, t.height & !1), t.dar) / shape((t.width & !1, t.height & !1), None);
+            if self.o.filters.script.is_some() && (shape(size, out.dar) / before - 1.0).abs() > 0.01 {
+                self.note("The script changed the picture's shape: the burned-in subtitles are fitted to the new one".into());
+            } else {
+                let full = burned::full_picture(p.input, p.kept, size);
+                b.full = Some(full).filter(|&f| f != (size.0, size.1, 0, 0));
+            }
+        }
+        let transfer = encode::effective_color(out).transfer;
+        b.hdr = transfer.filter(|_| burned::is_hdr(transfer));
+        if b.pictures.is_some() {
+            self.fit_pictures(&mut b, out)?;
+        } else if b.file.ends_with(".mkv") {
+            if let Some(t) = b.hdr {
+                self.colour_text(&b.file, t)?;
+            }
+        } else if b.full.is_some() || b.hdr.is_some() {
+            let mut text = self.burn_text(&b.file)?;
+            if let Some(t) = b.hdr {
+                text = burned::ass_colours(&text, t);
+            }
+            if let Some(full) = b.full {
+                let (signs, lines) = burned::split_ass(&text, full, size);
+                (b.signs, b.only_signs) = (signs.is_some(), lines.is_none());
+                if let Some(signs) = signs {
+                    self.burn_write("burn.signs.ass", &signs)?;
+                }
+                text = lines.unwrap_or_default();
+            }
+            self.burn_write(&b.file, &text)?;
+        }
+        self.burn = Some(b);
+        Ok(())
+    }
+
+    fn burn_text(&self, name: &str) -> R<String> {
+        std::fs::read_to_string(self.tmp.join(name)).map_err(|e| Fail::msg(format!("Cannot read the subtitles: {e}")))
+    }
+
+    fn burn_write(&self, name: &str, text: &str) -> R<()> {
+        std::fs::write(self.tmp.join(name), text).map_err(|e| Fail::msg(format!("Cannot write the subtitles: {e}")))
+    }
+
+    fn burn_ffmpeg(&mut self, args: &[&str]) -> R<()> {
+        let args: Vec<OsString> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-progress", "pipe:2", "-nostats"].iter().chain(args).map(|s| os(s)).collect();
+        let ff = self.tools.ffmpeg.clone();
+        let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, self.job.media.duration)?;
+        if !p.ok() {
+            return Err(Fail::msg(p.error_line()));
+        }
+        Ok(())
+    }
+
+    /// Moves what picture subtitles would draw outside the picture into it.
+    fn fit_pictures(&mut self, b: &mut encode::Burn, out: &VideoInfo) -> R<()> {
+        let Some(p) = &b.pictures else { return Ok(()) };
+        let (w, h, x, y) = b.drawn(p.canvas, out.width, out.height, out.dar);
+        if (w, h, x, y) == (out.width, out.height, 0, 0) {
+            return Ok(());
+        }
+        self.begin_hold("Muxing");
+        let half = h / 4 * 2;
+        let part = |from: &str, rows: u32, top: u32, to: &str, pad: &str| format!("[{from}]crop=iw:{rows}:0:{top},bbox=min_val=1,metadata=print:file={to}[{pad}]");
+        // taking the alpha first is much faster, but fails if the decoder changes the size on the way (DVB: unknown at first)
+        let alpha = if p.canvas.is_some() { format!("alphaextract,scale={w}:{h}") } else { format!("scale={w}:{h},format=yuva420p,alphaextract") };
+        let graph = format!("[0:s]{alpha},split[a][b];{};{}", part("a", half, 0, "burn.up.txt", "x"), part("b", h - half, half, "burn.low.txt", "y"));
+        let mut args = vec!["-copyts"];
+        if p.ntsc {
+            args.extend(["-canvas_size", "720x480"]);
+        }
+        args.extend(["-i", &b.file, "-filter_complex", &graph, "-map", "[x]", "-f", "null", "-", "-map", "[y]", "-f", "null", "-"]);
+        self.burn_ffmpeg(&args)?;
+        let upper = burned::parse_boxes(&self.burn_text("burn.up.txt")?);
+        let lower = burned::parse_boxes(&self.burn_text("burn.low.txt")?);
+        for name in ["burn.up.txt", "burn.low.txt"] {
+            let _ = std::fs::remove_file(self.tmp.join(name));
+        }
+        let Some(steps) = burned::moves(&upper, &lower, half as i32, (x, y), (out.width, out.height)) else { return Ok(()) };
+        let mut said: [String; 4] = Default::default();
+        for (n, (option, base)) in [("x", x), ("y", y), ("x", x), ("y", y + half as i32)].into_iter().enumerate() {
+            let value = burned::step(base, &steps[n]);
+            said[n] = if value.contains("gte") {
+                // too long for a command line
+                let file = format!("burn.{}{option}", if n < 2 { 'u' } else { 'l' });
+                self.burn_write(&file, &value)?;
+                format!("/{option}={file}")
+            } else {
+                format!("{option}={value}")
+            };
+        }
+        b.moves = Some(said);
+        Ok(())
+    }
+
+    /// Rewrites the text without styles with its colours changed for HDR.
+    fn colour_text(&mut self, file: &str, transfer: u8) -> R<()> {
+        self.begin_hold("Muxing");
+        self.burn_ffmpeg(&["-copyts", "-i", file, "burn.srt", "-c:s", "copy", "burn.ass"])?;
+        let (text, cues) = burned::srt_colours(&self.burn_text("burn.srt")?, &self.burn_text("burn.ass")?, transfer);
+        self.burn_write("burn.srt", &text)?;
+        let output = ["-map", "0:s", "-c:s", "ass"];
+        let mut args = vec!["-copyts", "-i", "burn.srt"];
+        args.extend(output.iter().chain(&["burn.hdr.mkv"]));
+        args.extend(output.iter().chain(&["-f", "framecrc", "burn.crc"]));
+        self.burn_ffmpeg(&args)?;
+        let written = self.burn_text("burn.crc")?.lines().filter(|l| !l.starts_with('#')).count();
+        if written < cues {
+            self.note(format!("{} subtitle lines were lost changing their colour for HDR", cues - written));
+        }
+        std::fs::rename(self.tmp.join("burn.hdr.mkv"), self.tmp.join(file)).map_err(|e| Fail::msg(format!("Cannot write the subtitles: {e}")))?;
+        for name in ["burn.srt", "burn.ass", "burn.crc"] {
+            let _ = std::fs::remove_file(self.tmp.join(name));
+        }
+        Ok(())
     }
 
     /// The encode's time 0 and the range that is kept, in a subtitle file's clock in which the encode starts at `zero`.
@@ -120,7 +245,7 @@ impl Runner<'_> {
             return Ok(None);
         }
         let pictures = encode::Pictures { canvas, ntsc, first, starts };
-        Ok(Some(encode::Burn { file: "burn.pic.mkv".into(), fonts: false, zero, pictures: Some(pictures) }))
+        Ok(Some(encode::Burn { file: "burn.pic.mkv".into(), zero, pictures: Some(pictures), ..Default::default() }))
     }
 
     fn burn_file(&mut self, i: usize) -> R<Option<encode::Burn>> {
@@ -186,7 +311,7 @@ impl Runner<'_> {
             let _ = std::fs::remove_file(self.tmp.join("burn.ass"));
         }
         let file = if styled { "burn.ass" } else { "burn.text.mkv" };
-        Ok(Some(encode::Burn { file: file.into(), fonts: fonts > 0, zero, pictures: None }))
+        Ok(Some(encode::Burn { file: file.into(), fonts: fonts > 0, zero, ..Default::default() }))
     }
 }
 
