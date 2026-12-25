@@ -482,7 +482,7 @@ ask for an engine choice, **Start** does not run.
 | Denoise | DFTTest, NLMeans, BM3D, SMDegrain | SMDegrain cleans using neighbouring pictures: best for real footage with grain, and slow. Strength below |
 | Dehalo | FineDehalo | Strength below |
 | Anti-aliasing | NNEDI3, EEDI3 | Works on the luma only, along the edges |
-| AI model | An `.onnx` file of your own, or two | Enlarges or restores the picture. See [AI model](#ai-model) |
+| AI model | An `.onnx`, `.pth`, `.pt` or `.safetensors` file of your own, or two | Enlarges or restores the picture. See [AI model](#ai-model) |
 | Resize | A height of 2160, 1440, 1080, 900, 720, 576, 540 or 480 | Enlarges only after an AI model that enlarges; else the height is a maximum. Pixels become square. Kernel: Neutral (Spline36), Soft (Hermite) or Sharp (Lanczos). Before an AI model the final height can exceed the choice (see the order above) |
 | Sharpen | FineSharp | Makes edges and detail crisper; high values make coloured specks. Strength below |
 | Deband | f3kdb | Strength below |
@@ -536,8 +536,9 @@ note says so. The video is encoded again, so with **Copy** it has no effect.
 
 ### AI model
 
-**Add filter**, **AI model** asks for an `.onnx` file and adds its row once one is picked; **Choose...** picks
-another. No model comes with Synmux, and no other format is taken.
+**Add filter**, **AI model** asks for an `.onnx`, `.pth`, `.pt` or `.safetensors` file and adds its row once one
+is picked; **Choose...** picks another. No model comes with Synmux, and no other format is taken. The last
+three need [PyTorch models](#pytorch-models).
 
 With one model in use, **Add filter** also offers **AI model 2**, which runs after it. Two models can restore
 a picture at its size and then enlarge it, or enlarge it twice. Put **Resize** between them to shrink the
@@ -570,6 +571,21 @@ malicious file.
 - Most models are made for SDR video; an HDR source gets a note.
 - Slow. One measured example, the model alone on the RTX 4060 with DirectML: a light x2 model ran at about 7 fps from
   1080p to 4K.
+
+#### PyTorch models
+
+**PyTorch models** in Settings, optional, installs PyTorch (for the processor), spandrel, ONNX and what they need
+from PyPI into `<tools folder>/pytorch`: 170 MB downloaded, about 500 MB on disk. It needs the filter engine.
+
+- A `.pth`, `.pt` or `.safetensors` model is converted to ONNX once, when first used (**Start**, the preview or
+  **Save as script...**), on the processor. The file is at most 1 GB. The conversion uses at most half of the
+  computer's memory (at least 4, at most 8 GB) and 10 minutes.
+- Files are opened as weights only: one that carries code, and a TorchScript file, are refused. spandrel must
+  recognise the model's architecture.
+- The converted model is used only if the graphics card gives about the same picture as PyTorch. Some
+  architectures are drawn wrong by DirectML, and are refused.
+- Converted models are kept in the `models` folder beside the tools folder. It can be deleted: they are made
+  again when needed. Saved scripts use the files in it, and stop working without them.
 
 **TensorRT (optional, NVIDIA)**
 
@@ -654,6 +670,19 @@ clip.set_output()
 | The script is gone: NAME | The chosen script is not there any more. Choose another or remove it |
 | The model is gone: NAME | The chosen model is not there any more. Choose another or remove it |
 | Update the filter engine in Settings | The engine was installed without the ONNX plugin |
+| Install PyTorch models in Settings to use NAME | A `.pth`, `.pt` or `.safetensors` model needs [PyTorch models](#pytorch-models) |
+| NAME carries code or is damaged and was not opened | The file is not only weights, or cannot be read |
+| NAME is a TorchScript file, which is not supported | Use a file with the weights only |
+| NAME is not a model Synmux knows | Not a picture model that spandrel recognises |
+| NAME needs picture sizes Synmux does not give | The architecture needs square, larger or other multiple picture sizes |
+| NAME needs too much memory to convert | The conversion reached its memory limit |
+| NAME is over 1 GB once converted | Its weights, or the ONNX file made of them, are over 1 GB |
+| NAME could not be converted | The conversion failed or took over 10 minutes |
+| NAME is over 1 GB | The model file is too large |
+| There is not enough free disk space to convert NAME | It needs three times the file's size and 200 MB more |
+| Filters: AI model: The graphics card draws this model wrong | The card's picture is not PyTorch's: the converted model is not used |
+| Filters: AI model: The graphics card cannot run this model | DirectML cannot load or run the converted model |
+| Filters: AI model: The converted model is damaged. Delete the models folder beside the tools folder | A kept file is not whole |
 | The graphics card failed in the filters. The processor was used. | The filters failed on the card and were run again on the processor. The job goes on, only slower |
 | TensorRT could not be used with this model: REASON. DirectML was used. | See [AI model](#ai-model). The job goes on, only slower |
 | The picture after the AI model would be over 16384 pixels a side. Put Resize before the model or choose one that enlarges less. | A model would give a picture that large. The job or preview fails |

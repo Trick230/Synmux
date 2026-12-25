@@ -13,6 +13,7 @@ KEEP = 64  # pictures behind the newest one that a filter may still ask for
 LENGTH = 120120000  # the real length is only known when the input ends; 2^6*3*5^4*7*11*13 divides by the usual rate changes
 NOT_IMAGE = "Not an image model (3 colour channels in and out, any picture size)"
 NO_MEMORY = "Not enough graphics card memory for this model"
+WRONG = "The graphics card draws this model wrong"
 step = "start"
 assumed = False  # a script changed the size without saying what shape its pixels are
 modelled = False  # an AI model is in the graph: it takes few pictures at a time
@@ -361,8 +362,35 @@ def texture(n, f):
     return out
 
 
-def check_model(path):
-    """Tries the model on one picture: how many times it enlarges, whether half precision will do, and its tile."""
+def compare(want, path, factor, tile):
+    """Raises unless the card gives, within 0.02, PyTorch's answer for the picture in `want`: a 3x128x192 picture,
+    then its 3x(128*factor)x(192*factor) answer, float32."""
+    import numpy
+    import vapoursynth as vs
+    from vapoursynth import core
+    data = numpy.fromfile(want, "<f4")
+    size = 3 * 128 * 192
+    if data.size != size * (1 + factor * factor):
+        raise RuntimeError("The converted model is damaged. Delete the models folder beside the tools folder")
+
+    def fill(n, f):
+        out = f.copy()
+        for p, plane in enumerate(data[:size].reshape(3, 128, 192)):
+            numpy.asarray(out[p])[:] = plane
+        return out
+
+    blank = core.std.BlankClip(width=192, height=128, format=vs.RGBS, length=1)
+    out = enlarge(blank.std.ModifyFrame(blank, fill), path, False, tile)[0]
+    with out.get_frame(0) as f:
+        got = numpy.stack([numpy.asarray(f[p]) for p in range(3)])
+    # written so that NaN fails
+    if got.shape != (3, 128 * factor, 192 * factor) or not numpy.abs(got.ravel() - data[size:]).max() <= 0.02:
+        raise RuntimeError(WRONG)
+
+
+def check_model(path, want=None):
+    """Tries the model on one picture: how many times it enlarges, whether half precision will do, and its tile.
+    `want`: the .check file of a converted model, see compare()."""
     global step
     step = "AI model"
     import numpy
@@ -394,6 +422,8 @@ def check_model(path):
         if not tile:
             raise
         factor, full = run(False, tile)
+    if want:
+        compare(want, path, factor, tile)
     if not numpy.isfinite(full).all():
         raise RuntimeError(NOT_IMAGE)
     try:
@@ -980,7 +1010,7 @@ def main():
         if opt("fit"):
             fit(opt("check"), opt("fit"), opt("model_run"), opt("held") and (opt("held"), opt("held_fit"), opt("held_run")))
             return
-        factor, half, tile = check_model(opt("check"))
+        factor, half, tile = check_model(opt("check"), opt("want"))
         OUT.write(f"{factor} {half:d} {tile}\n".encode())
         OUT.flush()
         return
@@ -1056,6 +1086,9 @@ if __name__ == "__main__":  # multiprocessing in a script imports this file agai
         text = " ".join(text.split()) or type(e).__name__
         if modelled and ("ortapi->" in text or not trt and "operator ()" in text):
             step, text = "AI model", model_error(text)
+            # a converted model that PyTorch ran: the card is what cannot
+            if any(a.startswith("want=") for a in sys.argv) and text not in (NO_MEMORY, "No DirectX 12 graphics card", "The model file cannot be read"):
+                text = "The graphics card cannot run this model"
         failure = f"\nFilters: {step}: {text}"
     for stream in (sys.__stdout__, sys.__stderr__, sys.stdout, sys.stderr):
         try:

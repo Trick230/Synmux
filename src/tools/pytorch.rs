@@ -231,6 +231,14 @@ fn python(engine: &Engine, dir: &Path) -> Command {
     c
 }
 
+/// pytorch.py's `convert` on the install, without its arguments.
+pub(crate) fn converter(engine: &Engine, install: &PyTorch) -> Result<Command, Error> {
+    let root = install.dir.parent().unwrap_or(&install.dir);
+    let mut c = python(engine, &install.dir);
+    c.arg(write_scripts(root, NOUN, &[("pytorch.py", SCRIPT)])?.join("pytorch.py")).arg("convert");
+    Ok(c)
+}
+
 /// Downloads, unpacks and tests PyTorch. `progress` gets the stage and a fraction 0..1.
 pub fn install(tools: &Tools, control: &Control, progress: &mut dyn FnMut(String, f32)) -> Result<Outcome, Error> {
     install_with(&Real, tools, control, progress)

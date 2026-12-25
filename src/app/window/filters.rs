@@ -98,6 +98,8 @@ pub struct Filters {
     pub script_gone: bool,
     /// The AI models' files that were not there.
     pub model_gone: Vec<PathBuf>,
+    /// Those that need PyTorch models, which were not there.
+    pub model_no_pytorch: Vec<PathBuf>,
     /// What there is of TensorRT; None: not offered, or not looked at yet.
     pub tensorrt: Option<tensorrt::State>,
     /// Like `note`, for TensorRT.
@@ -123,6 +125,7 @@ impl Filters {
             script_error: None,
             script_gone: false,
             model_gone: Vec::new(),
+            model_no_pytorch: Vec::new(),
             tensorrt: None,
             tensorrt_note: None,
             pytorch: None,
@@ -359,17 +362,22 @@ impl MainWindow {
         }
     }
 
-    /// Looks whether the chosen AI models are still there, like `check_script`.
+    /// Looks whether the chosen AI models are still there and can be opened, like `check_script`.
     pub(super) fn check_model_file(&mut self, cx: &mut Context<Self>) {
         let f = &self.options.filters;
         for path in [&f.model, &f.model2].into_iter().flatten().cloned().collect::<Vec<_>>() {
+            let tools = self.tools.clone();
             cx.spawn(async move |this, cx| {
                 let at = path.clone();
-                let gone = cx.background_executor().spawn(async move { !at.is_file() }).await;
+                let (gone, unopened) = cx.background_executor().spawn(async move { (!at.is_file(), run::pytorch_ready(&tools, &at).is_err()) }).await;
                 this.update(cx, |t, cx| {
                     let f = &t.options.filters;
                     if [&f.model, &f.model2].into_iter().flatten().any(|p| *p == path) {
                         t.filters.model_gone.retain(|p| *p != path);
+                        t.filters.model_no_pytorch.retain(|p| *p != path);
+                        if unopened {
+                            t.filters.model_no_pytorch.push(path.clone());
+                        }
                         if gone {
                             t.filters.model_gone.push(path);
                         }
@@ -385,7 +393,7 @@ impl MainWindow {
     pub(super) fn forget_model_gone(&mut self) {
         let f = &self.options.filters;
         self.filters.model_gone.retain(|p| [&f.model, &f.model2].into_iter().flatten().any(|m| m == p));
-        if self.message.starts_with("The model is gone") {
+        if self.message.starts_with("The model is gone") || self.message.starts_with("Install PyTorch models") {
             self.message.clear();
         }
     }
@@ -537,6 +545,9 @@ impl MainWindow {
             }
             if self.settings {
                 self.read_tensorrt(cx);
+            }
+            if op.pytorch() {
+                self.check_model_file(cx);
             }
         }
         if let Some((_, now)) = end {
