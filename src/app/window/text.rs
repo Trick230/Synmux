@@ -297,6 +297,7 @@ pub fn in_use(f: &Filters) -> Vec<&'static str> {
         (rows && f.deband != Deband::Off, "Deband"),
         (rows && f.grain, "Grain"),
         (!rows, "Script"),
+        (f.sdr, "HDR to SDR"),
     ]
     .into_iter()
     .filter_map(|(on, name)| on.then_some(name))
@@ -462,6 +463,11 @@ mod tests {
         assert_eq!(in_use(&f), ["Deinterlace", "Denoise", "AI model", "Resize", "Grain"]);
         f.script = Some(PathBuf::from("a.vpy"));
         assert_eq!(in_use(&f), ["Deinterlace", "Script"]);
+        f.sdr = true;
+        assert_eq!(in_use(&f), ["Deinterlace", "Script", "HDR to SDR"]);
+        f.script = None;
+        assert_eq!(in_use(&f), ["Deinterlace", "Denoise", "AI model", "Resize", "Grain", "HDR to SDR"]);
+        assert!(!Filters { sdr: true, ..Filters::default() }.needs_engine());
     }
 
     #[test]

@@ -54,6 +54,42 @@ pub fn effective_color(v: &VideoInfo) -> Color {
     c
 }
 
+/// The same once HDR was made SDR.
+pub fn sdr_color() -> Color {
+    Color { primaries: Some(1), transfer: Some(1), matrix: Some(1), ..Color::default() }
+}
+
+/// Makes PQ or HLG pictures of `color` BT.709 with white at 203 nits, on the graphics card (`card`) or the processor;
+/// `ten_bit`: what comes out.
+pub fn tone_filters(card: bool, color: &Color, ten_bit: bool) -> String {
+    // y4m does not carry them
+    let matrix = match color.matrix {
+        Some(0 | 11 | 12) => None, // the filters refuse these
+        Some(10) if !card => None, // and zscale this one
+        n => n.and_then(matrix_name),
+    };
+    let matrix = matrix.unwrap_or("bt2020nc");
+    let primaries = color.primaries.and_then(prim_name).unwrap_or("bt2020");
+    let transfer = color.transfer.and_then(transfer_name).unwrap_or("smpte2084");
+    let pix = if ten_bit { "yuv420p10" } else { "yuv420p" };
+    let to = if card {
+        format!("libplacebo=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format={pix}:tonemapping=mobius")
+    } else {
+        // the peak is 1000 nits over 203: brighter is clipped, and the curve is near the card's
+        format!("zscale=t=linear:npl=203,format=gbrpf32le,zscale=p=bt709,tonemap=mobius:desat=0:peak=4.93,zscale=t=bt709:m=bt709:r=tv:d=error_diffusion,format={pix}")
+    };
+    format!("setparams=colorspace={matrix}:color_primaries={primaries}:color_trc={transfer}:range=tv,{to}")
+}
+
+/// Puts the pictures from stdin through `filters` to stdout.
+pub fn tone_args(filters: &str, (num, den): (u32, u32)) -> Vec<OsString> {
+    let mut a = Vec::new();
+    push(&mut a, &["-hide_banner", "-loglevel", "error", "-nostdin", "-progress", "pipe:2", "-nostats", "-f", "yuv4mpegpipe", "-i", "pipe:0"]);
+    push(&mut a, &["-vf", filters, "-r", &format!("{num}/{den}")]);
+    push(&mut a, Y4M);
+    a
+}
+
 /// The filters every reading of a track goes through, so that all of them see the same pictures.
 fn filters(v: &VideoInfo) -> Vec<String> {
     let mut vf: Vec<String> = Vec::new();
@@ -296,6 +332,8 @@ pub struct Burn {
     pub hdr: Option<u8>,
     /// Picture subtitles whose halves move apart: overlay's x and y for the upper, then the lower one.
     pub moves: Option<[String; 4]>,
+    /// `tone_filters` that the video goes through first.
+    pub tone: Option<String>,
 }
 
 /// Subtitles that are pictures themselves. Times are in the subtitle file's own clock.
@@ -345,6 +383,10 @@ impl Burn {
         let (num, den) = fps;
         let shift = if self.pictures.is_some() { PICTURE_SHIFT } else { 0.0002 };
         let mut vf = format!("settb=1/90000,setpts=((N+{first})*{den}/{num}+{shift}+{:.6})/TB", self.zero);
+        if let Some(tone) = &self.tone {
+            // before the times are changed: libplacebo fails on large ones
+            vf = format!("{tone},{vf}");
+        }
         let mut a = Vec::new();
         // only at this level does libass say which font it used
         push(&mut a, &["-hide_banner", "-loglevel", "info", "-nostdin", "-progress", "pipe:2", "-nostats", "-f", "yuv4mpegpipe", "-i", "pipe:0"]);
@@ -1992,6 +2034,35 @@ mod tests {
             ),
             "{got}"
         );
+    }
+
+    #[test]
+    fn hdr_is_made_sdr_before_the_subtitles() {
+        let hdr = |transfer| Color { primaries: Some(9), transfer: Some(transfer), matrix: Some(9), ..Color::default() };
+        let card = "setparams=colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084:range=tv,\
+                    libplacebo=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=yuv420p10:tonemapping=mobius";
+        assert_eq!(tone_filters(true, &hdr(16), true), card);
+        assert_eq!(tone_filters(true, &Color { transfer: Some(16), ..Color::default() }, true), card);
+        assert_eq!(
+            tone_filters(false, &hdr(18), false),
+            "setparams=colorspace=bt2020nc:color_primaries=bt2020:color_trc=arib-std-b67:range=tv,\
+             zscale=t=linear:npl=203,format=gbrpf32le,zscale=p=bt709,tonemap=mobius:desat=0:peak=4.93,zscale=t=bt709:m=bt709:r=tv:d=error_diffusion,format=yuv420p"
+        );
+        let matrix = |card, n| tone_filters(card, &Color { matrix: Some(n), ..hdr(16) }, true).split(':').next().unwrap().to_string();
+        for n in [0, 11, 12] {
+            assert_eq!([matrix(true, n), matrix(false, n)], ["setparams=colorspace=bt2020nc"; 2], "{n}");
+        }
+        assert_eq!([matrix(true, 10), matrix(false, 10)], ["setparams=colorspace=bt2020c", "setparams=colorspace=bt2020nc"]);
+        assert_eq!(
+            strs(&tone_args("x", (24000, 1001))).join(" "),
+            "-hide_banner -loglevel error -nostdin -progress pipe:2 -nostats -f yuv4mpegpipe -i pipe:0 -vf x -r 24000/1001 -f yuv4mpegpipe -strict -1 pipe:1"
+        );
+        let line = |b: Burn| strs(&b.burn_args(0, (25, 1), &sdr_color(), 320, 180, None, false)).join(" ");
+        let text = Burn { file: "burn.ass".into(), tone: Some("x".into()), ..Default::default() };
+        assert!(line(text).contains("-vf x,settb=1/90000,setpts=((N+0)*1/25+0.0002+0.000000)/TB,setparams=colorspace=bt709,ass=burn.ass,"));
+        let pictures = Some(Pictures { canvas: None, ntsc: false, first: 0.0, starts: Vec::new() });
+        let pictures = Burn { file: "burn.pic.mkv".into(), pictures, tone: Some("x".into()), ..Default::default() };
+        assert!(line(pictures).contains("[0:v]x,settb=1/90000,setpts=((N+0)*1/25+0.0006+0.000000)/TB,setparams=colorspace=bt709[v];"));
     }
 
     #[test]

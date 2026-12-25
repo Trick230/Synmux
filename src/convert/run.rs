@@ -35,6 +35,7 @@ mod prepared;
 mod preview;
 mod process;
 mod search;
+mod tone;
 
 pub(crate) use cards::encoder_trial;
 pub(crate) use dynamic::{count_rpus, count_scenes};
@@ -51,6 +52,7 @@ pub(crate) use process::{capture_scoped, Fail};
 use cards::{program_choice, rigaya_exe, rigaya_works, Choice};
 use prepared::Prepared;
 use search::{converted, DAMAGED, WHOLE};
+use tone::Tone;
 
 /// Why a job (and a Start) with filters cannot run without the engine.
 pub const NO_ENGINE: &str = "The filters need VapourSynth: install it in Settings";
@@ -230,6 +232,10 @@ struct Runner<'a> {
     key: Option<trim::Packet>,
     /// The subtitles drawn on the current video track.
     burn: Option<encode::Burn>,
+    /// The current video track is made SDR.
+    tone: Option<Tone>,
+    /// Whether the graphics card can do that, once tried.
+    card: Option<bool>,
 }
 
 #[derive(Default)]
@@ -607,7 +613,7 @@ impl<'a> Runner<'a> {
         let mut encp = self.start(&exe_name(enc.0), enc.0, &enc.1, Flavor::Plain, r, None)?;
         // an early return drops what was started, which kills it
         let mut drawp = match lines {
-            Some((args, input, output)) => Some(self.start("Subtitles", &self.tools.ffmpeg, args, Flavor::Ffmpeg, input, Some(output))?),
+            Some((args, input, output)) => Some(self.start(self.drawer().0, &self.tools.ffmpeg, args, Flavor::Ffmpeg, input, Some(output))?),
             None => None,
         };
         let mut midp = match (mid, ends) {
@@ -705,7 +711,7 @@ impl<'a> Runner<'a> {
             let drawn = lock(&p.prog).frames;
             if drawn != frames {
                 *draw_failed = true;
-                return Err(Fail::msg(format!("The subtitles' step lost pictures ({drawn} of {frames})")));
+                return Err(Fail::msg(format!("The {} step lost pictures ({drawn} of {frames})", self.drawer().1)));
             }
             self.note_fonts(p);
         }
@@ -1099,7 +1105,7 @@ impl<'a> Runner<'a> {
 
         if let Some(asked) = job.trim {
             let video = kept.iter().find(|&&i| act[i] != Act::Skip && media.tracks[i].kind == Kind::Video).map(|&i| &media.tracks[i]);
-            let range = self.find_range(asked, video, engine.as_ref(), vo.ten_bit)?;
+            let range = self.find_range(asked, video, engine.as_ref(), vo.ten_bit || video.and_then(|t| t.video.as_ref()).is_some_and(|v| self.tones(v)))?;
             for &i in &kept {
                 let own = self.tagged(&media.tracks[i]);
                 // subtitles are judged by their lines
@@ -1146,12 +1152,14 @@ impl<'a> Runner<'a> {
                     let t = &media.tracks[i];
                     let v = t.video.clone().unwrap_or_default();
                     let dur = self.length_of(t);
+                    let tones = self.tones(&v);
                     let whole = chunk::needs_whole_file(o.video, &vo.extra);
                     let data = dynamic::choose(&dynamic::Case {
                         codec: o.video,
                         ten_bit: vo.ten_bit,
                         source_codec: &t.codec,
                         video: &v,
+                        sdr: tones,
                         script: self.host.is_some() || o.filters.script.is_some(),
                         extra: &vo.extra,
                         rate_changes: o.filters.deint == Deint::Ivtc && v.fps.is_some_and(filter::telecined),
@@ -1171,7 +1179,7 @@ impl<'a> Runner<'a> {
                         && !(o.video == VideoCodec::SvtAv1 && data.0.any())
                         && dur > chunk::WORTH
                         && chunk::workers(v.width, v.height, chunk::free_ram()) > 1;
-                    let skip = quality::skip_reason(o.video, &encode::effective_color(&v), dur, &vo.extra)
+                    let skip = quality::skip_reason(o.video, &if tones { encode::sdr_color() } else { encode::effective_color(&v) }, dur, &vo.extra)
                         .or(whole.then_some("the extra arguments need the whole file"));
                     let mut left = 90.0 / n_video.max(1) as f32;
                     if scan {
@@ -1189,8 +1197,8 @@ impl<'a> Runner<'a> {
                     }
                     if o.auto_quality && skip.is_none() {
                         let part = left * (60.0 / (60.0 + dur)) as f32;
-                        if engine.is_some() || self.host.is_some() || (burn.is_some() && ways.is_empty()) {
-                            // the samples are filtered first (a script's: read first, subtitles: drawn first)
+                        if engine.is_some() || self.host.is_some() || (burn.is_some() && ways.is_empty()) || tones {
+                            // the samples are filtered first (a script's: read first, subtitles: drawn first, HDR: made SDR first)
                             w.push(part * 0.3);
                             w.push(part * 0.7);
                         } else {
@@ -1267,7 +1275,7 @@ impl<'a> Runner<'a> {
                         b
                     });
                     let delay = self.delay_of(&t)?;
-                    let source = Source { path: &src, index: t.index, info: &seen, ten_bit: vo.ten_bit, fps, range, delay };
+                    let source = Source { path: &src, index: t.index, info: &seen, ten_bit: vo.ten_bit || self.tones(&v), fps, range, delay };
                     let plan = match &engine {
                         Some(e) => {
                             let mut crop = None;
@@ -1279,7 +1287,7 @@ impl<'a> Runner<'a> {
                                     self.notes.push("Automatic crop skipped: the length is unknown".into());
                                 }
                             }
-                            Some(self.plan(e, &v, fps, &o.filters, crop, vo.ten_bit, None)?)
+                            Some(self.plan(e, &v, fps, &o.filters, crop, source.ten_bit, None)?)
                         }
                         None => None,
                     };
@@ -1295,6 +1303,8 @@ impl<'a> Runner<'a> {
                     let dec = Source { info: plan.as_ref().map_or(&seen, |p| &p.decoded), ..source }.decode_args();
                     // what the encoder gets
                     let (out, out_fps) = plan.as_ref().map_or((&seen, fps), |p| (&p.info, p.fps));
+                    self.find_tone(out, vo.ten_bit)?;
+                    let out = &self.toned(out);
                     // the most a graphics card's encoder takes
                     let limit = match o.video {
                         VideoCodec::NvencH264 | VideoCodec::AmfH264 | VideoCodec::QsvH264 => 4096,
@@ -1371,7 +1381,7 @@ impl<'a> Runner<'a> {
                                 self.begin("Finding quality");
                                 match (&script, &plan) {
                                     (Some(f), Some(p)) => self.find_filtered_quality(&source, f, p, &vo, &exe, &starts)?,
-                                    _ if self.host.is_some() || self.burn.is_some() => self.find_script_quality(&source, &vo, &exe, &starts)?,
+                                    _ if self.host.is_some() || self.burn.is_some() || self.tone.is_some() => self.find_script_quality(&source, &vo, &exe, &starts)?,
                                     _ => self.find_quality(&source, &vo, &exe, &starts)?,
                                 }
                             }
@@ -1434,7 +1444,7 @@ impl<'a> Runner<'a> {
                             limits.extend(scenes::cap_args(c, vo.quality));
                         }
                         let before = self.notes.len();
-                        let draw = self.drawing(0, out_fps, out, vo.ten_bit);
+                        let mut draw = self.drawing(0, out_fps, out, vo.ten_bit);
                         if range.is_some_and(|r| !r.seeks) {
                             self.pictures = source.limit().unwrap_or((dur * fps.0 as f64 / fps.1 as f64).round() as u64);
                         }
@@ -1446,6 +1456,19 @@ impl<'a> Runner<'a> {
                             self.seen.args = vec![enc.clone()];
                             let mut draw_failed = false;
                             match self.pipeline((&tl.ffmpeg, dec.clone()), script.as_ref(), draw.as_deref(), (&exe, enc), &name, dur, &mut draw_failed) {
+                                // the graphics card may be what failed: once more on the processor
+                                Err(Fail::Msg(_)) if draw_failed && self.tone.is_some() && self.card == Some(true) => {
+                                    self.check()?;
+                                    self.notes.truncate(before);
+                                    self.card = Some(false);
+                                    self.find_tone(plan.as_ref().map_or(&seen, |p| &p.info), vo.ten_bit)?;
+                                    if let Some(b) = &mut self.burn {
+                                        b.tone = self.tone.as_ref().map(|t| t.filters.clone());
+                                    }
+                                    draw = self.drawing(0, out_fps, out, vo.ten_bit);
+                                    let _ = std::fs::remove_file(self.tmp.join(&name));
+                                    self.stages.restart();
+                                }
                                 // an AV1 encoder given the HDR data may be what refuses it: once more without
                                 Err(Fail::Msg(_)) if !data.is_empty() && !draw_failed => {
                                     self.check()?;
@@ -1519,7 +1542,7 @@ impl<'a> Runner<'a> {
                     }
                     frames.push((i, p.frames));
                     enc_files.push((i, name, Some(out_fps)));
-                    filtered.push((i, plan.map_or(seen, |p| p.info)));
+                    filtered.push((i, out.clone()));
                     self.burn = None;
                 }
                 Act::Audio => {
@@ -1990,7 +2013,7 @@ pub fn real_range(tools: &Tools, job: &Job, o: &Options, control: &Control) -> R
     }
     let tmp = make_tmp(&std::env::temp_dir()).map_err(|e| format!("Cannot make a temporary folder: {e}"))?;
     let mut report = |_: String, _: f32, _: Speed| {};
-    let mut r = Runner { tools, job, o, ctl: control, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None };
+    let mut r = Runner { tools, job, o, ctl: control, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.find_range(asked, video, None, o.vo().ten_bit)));
     remove_tmp(&tmp);
     match res {
@@ -2028,7 +2051,7 @@ fn run_inner(tools: &Tools, job: &Job, o: &Options, taken: &[PathBuf], ctl: &Con
             return Err(if ctl.cancelled() { Fail::Cancelled } else { Fail::Msg(e) });
         }
     };
-    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None };
+    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
     let res = match o.mode {
         Mode::Convert => r.convert(taken),
         Mode::Extract => r.extract(),

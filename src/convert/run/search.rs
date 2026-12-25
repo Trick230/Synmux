@@ -114,7 +114,7 @@ impl<'a> Runner<'a> {
     }
 
     /// Auto quality on a filtered track: every sample goes through the filters once, into a lossless file that the
-    /// search then reads like a source; subtitles are drawn into it here.
+    /// search then reads like a source; subtitles are drawn into it here, and HDR is made SDR.
     pub(super) fn find_filtered_quality(&mut self, s: &Source, script: &Script, plan: &filter::Plan, vo: &VideoOptions, exe: &Path, starts: &[f64]) -> R<Result<i32, String>> {
         let ff = self.tools.ffmpeg.clone();
         let name = |i: usize| format!("f{i}.mkv");
@@ -158,8 +158,9 @@ impl<'a> Runner<'a> {
         self.begin("Finding quality");
         let found = match made {
             Ok(()) => {
+                let (info, ten_bit) = (self.toned(&plan.info), self.depth(s.ten_bit));
                 let files: Vec<PathBuf> = (0..starts.len()).map(|i| self.tmp.join(name(i))).collect();
-                let sample = |i: usize| Source { path: &files[i], index: 0, info: &plan.info, ten_bit: s.ten_bit, fps: plan.fps, range: None, delay: 0.0 };
+                let sample = |i: usize| Source { path: &files[i], index: 0, info: &info, ten_bit, fps: plan.fps, range: None, delay: 0.0 };
                 let decs = (0..files.len()).map(|i| sample(i).sample_args(None, frames)).collect();
                 let r = self.search_quality(&sample(0), decs, vo, exe);
                 self.measured(r)
@@ -173,7 +174,7 @@ impl<'a> Runner<'a> {
     }
 
     /// Auto quality on a script: seeking in one runs it again, so every sample is read once into a lossless file that
-    /// the search then reads like a source. Also with subtitles to draw: the sample then holds them.
+    /// the search then reads like a source. Also with subtitles to draw or HDR to make SDR: the sample then holds that.
     pub(super) fn find_script_quality(&mut self, s: &Source, vo: &VideoOptions, exe: &Path, starts: &[f64]) -> R<Result<i32, String>> {
         let ff = self.tools.ffmpeg.clone();
         let name = |i: usize| format!("f{i}.mkv");
@@ -203,11 +204,12 @@ impl<'a> Runner<'a> {
                     bwdif: false,
                     unmark: false,
                     turn: Rotate::Off, // the sample is already turned
-                    color: encode::effective_color(s.info),
+                    color: encode::effective_color(&self.toned(s.info)),
                     ..s.info.clone()
                 };
+                let ten_bit = self.depth(s.ten_bit);
                 let files: Vec<PathBuf> = (0..starts.len()).map(|i| self.tmp.join(name(i))).collect();
-                let sample = |i: usize| Source { path: &files[i], index: 0, info: &info, ten_bit: s.ten_bit, fps: s.fps, range: None, delay: 0.0 };
+                let sample = |i: usize| Source { path: &files[i], index: 0, info: &info, ten_bit, fps: s.fps, range: None, delay: 0.0 };
                 let decs = (0..files.len()).map(|i| sample(i).sample_args(None, frames)).collect();
                 let r = self.search_quality(&sample(0), decs, vo, exe);
                 self.measured(r)
@@ -231,7 +233,7 @@ impl<'a> Runner<'a> {
         };
         let enc = self.start(&exe_name(&j.exe), &j.exe, &j.enc, Flavor::Plain, r, None)?;
         let draw = match lines {
-            Some((args, input, output)) => Some(self.start("Subtitles", &self.tools.ffmpeg, args, Flavor::Ffmpeg, input, Some(output))?),
+            Some((args, input, output)) => Some(self.start(self.drawer().0, &self.tools.ffmpeg, args, Flavor::Ffmpeg, input, Some(output))?),
             None => None,
         };
         let dec = self.start("ffmpeg", &self.tools.ffmpeg, &j.dec, Flavor::Ffmpeg, Stdio::null(), Some(w))?;
@@ -300,7 +302,7 @@ impl<'a> Runner<'a> {
                     }
                     if let Some(p) = &x.draw {
                         if lock(&p.prog).frames != frames {
-                            return Err(Stop::Pictures("the subtitles' step lost pictures".into()));
+                            return Err(Stop::Pictures(format!("the {} step lost pictures", self.drawer().1)));
                         }
                         self.note_fonts(p);
                     }
@@ -407,7 +409,7 @@ impl<'a> Runner<'a> {
         if codec == VideoCodec::X264 {
             share.push("--stitchable".into()); // the same headers whatever the pictures are
         }
-        let color = encode::effective_color(s.info);
+        let color = encode::effective_color(&self.toned(s.info));
         let name = |k: usize| format!("c{k}.{}", encode::video_ext(codec));
         let jobs: Vec<Pair> = plan
             .iter()

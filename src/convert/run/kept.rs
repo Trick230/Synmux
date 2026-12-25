@@ -134,13 +134,13 @@ impl Kept {
         let Some(made) = made else { return Ok(None) };
         let y4m = made.ok_or_else(|| Fail::msg(preview::NO_PICTURE))?;
         let ff = &r.tools.ffmpeg.clone();
-        let bgra = preview::bgra_args(0, matrix, "after.raw");
+        let bgra = preview::bgra_args(0, r.matrix(matrix), "after.raw");
         let (mut p, mut drawp) = match draw {
             None => (r.start("ffmpeg", ff, &bgra, Flavor::Plain, Stdio::piped(), None)?, None),
             Some(args) => {
                 let (from, to) = make_pipe().map_err(|e| Fail::msg(format!("Cannot make a pipe: {e}")))?;
                 let p = r.start("ffmpeg", ff, &bgra, Flavor::Plain, from, None)?;
-                (p, Some(r.start("Subtitles", ff, args, Flavor::Ffmpeg, Stdio::piped(), Some(to))?))
+                (p, Some(r.start(r.drawer().0, ff, args, Flavor::Ffmpeg, Stdio::piped(), Some(to))?))
             }
         };
         // when ffmpeg leaves early its exit code tells
@@ -159,7 +159,8 @@ impl Kept {
         r.check()?;
         if let Some(why) = undrawn {
             // not the filters' failure: the engine is not started again for it
-            r.note(format!("Subtitles not drawn: {why}"));
+            r.note(format!("{} not drawn: {why}", r.drawer().0));
+            let bgra = preview::bgra_args(0, matrix, "after.raw");
             p = r.start("ffmpeg", ff, &bgra, Flavor::Plain, Stdio::piped(), None)?;
             let _ = p.child.stdin.take().map(|mut i| i.write_all(&y4m));
             while !p.poll()? {

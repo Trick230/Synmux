@@ -669,6 +669,8 @@ pub struct Filters {
     pub script: Option<PathBuf>,
     /// Its text as read at Start or for the preview; not saved.
     pub script_text: Option<Arc<[u8]>>,
+    /// HDR is made SDR, after all the others.
+    pub sdr: bool,
 }
 
 impl Default for Filters {
@@ -698,6 +700,7 @@ impl Default for Filters {
             model: None,
             script: None,
             script_text: None,
+            sdr: false,
         }
     }
 }

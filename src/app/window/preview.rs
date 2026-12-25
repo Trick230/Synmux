@@ -575,7 +575,7 @@ impl PreviewWindow {
                     kept: shown.kept,
                     dar_before: turned.dar,
                     notes: shown.notes,
-                    unfiltered: request.filters.rotate == Rotate::Off && !request.filters.needs_engine() && !filter::decoded(v, &request.filters).bwdif && request.burn.is_none(),
+                    unfiltered: request.filters.rotate == Rotate::Off && !request.filters.needs_engine() && !filter::decoded(v, &request.filters).bwdif && request.burn.is_none() && !request.filters.sdr,
                 });
                 if self.deint == Some(request.filters.deint) {
                     self.crop = shown.crop;

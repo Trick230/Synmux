@@ -1098,7 +1098,7 @@ impl MainWindow {
         let script = f.script.clone();
         let saving = self.filters.script_saving;
 
-        // what is not in use and can be taken; a script leaves only the first four
+        // what is not in use and can be taken; a script leaves only the first four and the last
         let rows_free = script.is_none();
         let add: Vec<&'static str> = [
             ("Crop", engine),
@@ -1113,6 +1113,7 @@ impl MainWindow {
             ("Sharpen", engine && rows_free),
             ("Deband", engine && rows_free),
             ("Grain", engine && rows_free),
+            ("HDR to SDR", true),
         ]
         .into_iter()
         .filter_map(|(name, can)| (can && !used.contains(&name)).then_some(name))
@@ -1158,6 +1159,7 @@ impl MainWindow {
                                 f.deband = Deband::F3k;
                                 f.deband_strength = Deband::F3k.strength().profiles[1];
                             }
+                            "HDR to SDR" => f.sdr = true,
                             _ => {
                                 f.grain = true;
                                 f.grain_strength = Strength::GRAIN.profiles[1];
@@ -1306,6 +1308,10 @@ impl MainWindow {
             let ids = ("grain-profile", "grain-strength");
             let grain = strength(method("Grain", "Gaussian"), ids, Strength::GRAIN, f.grain_strength, free && engine, this, |f, v| f.grain_strength = v);
             panel = panel.child(remove(grain, "filter-remove-grain", "Remove Grain", |t: &mut MainWindow| t.options.filters.grain = false));
+        }
+
+        if used.contains(&"HDR to SDR") {
+            panel = panel.child(remove(row("HDR to SDR"), "filter-remove-sdr", "Remove HDR to SDR", |t: &mut MainWindow| t.options.filters.sdr = false));
         }
 
         // the user's own script, in place of the rows from denoise on
