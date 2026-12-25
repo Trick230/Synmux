@@ -6,6 +6,7 @@ encoder is driven, the notes a job can show, and the test suite.
 - [Adding files](#adding-files)
 - [Tracks](#tracks)
 - [Convert](#convert)
+- [Trim](#trim)
 - [Profiles](#profiles)
 - [Extract](#extract)
 - [Video options](#video-options)
@@ -90,6 +91,33 @@ both on Copy, nothing is encoded and the job is a remux.
 - A running row shows its stage, how much of the job is done, the frame rate and the time left
   ("estimating time left" until there is a speed to go by). With more files waiting, the footer adds
   the time left for all of them; it is approximate, since a waiting file may be harder to encode.
+
+## Trim
+
+In Convert, **Start** and **End** at the top of the **Tracks** tab keep only that part of the selected
+source. An empty box means the file's own start or end. A time is typed as `83.4`, `1:23` or
+`0:01:23.456`, and at least 1 second must be kept. In the [Preview](#preview), **Set** puts the
+picture on screen in either box: as the first one kept or the last one kept. The source file is never
+changed. The times belong to one source: **Apply to all** does not copy them, they are not saved in the
+settings or profiles, and Extract ignores them.
+
+- **Encoded video** starts and ends on the exact picture. Encoded audio is cut to match.
+- **Copied video** can only be cut at key pictures: it starts at the one at or before the start, and
+  ends at the one at or after the end. The tab shows the real times ("Starts at ... (key pictures)"),
+  and the other tracks follow them.
+- **Copied audio** is cut at whole packets.
+- **Text subtitles and chapters** are cut and moved with the video.
+- **HDR10+ and Dolby Vision** data is cut with the video.
+
+What to expect from some files:
+
+- Copied H.264 that refreshes its picture gradually, without key pictures, is refused in some
+  containers, such as TS. Re-encode it.
+- Copied H.264 in an MPG file may keep much more than asked, up to the whole file; a note says so.
+- Copied TTA audio can run up to about 0.4 s past the end.
+- A second video track can start one picture off.
+- An encoded WMV whose sound starts later than its H.264 or MPEG-4 video loses the pictures before
+  the sound, with or without a trim.
 
 ## Profiles
 
@@ -319,6 +347,8 @@ A finished job can carry a note about what was changed or left out.
 | Auto quality: ... | The number that was chosen |
 | Auto quality not used (...) | The reason, and the number used instead |
 | Encoded in one piece (...) | Chunks were not possible for this track |
+| Track ...: cut at ... s, the nearest key picture found | The trim of a copied video is further from the asked time than usual |
+| Track ... left out: it has no lines in the range | A subtitle track with nothing in the trimmed part |
 | Source damaged or incomplete | The source could not be read in full; check the result |
 | Frame rate converted: ... | Variable frame rate made constant; frames repeated and dropped |
 | Frame rate unknown, 25 fps assumed | The source does not say its rate |
@@ -754,6 +784,33 @@ message, and nothing is saved over it.
 | `SYNMUX_SCHEME` | `light` or `dark`; otherwise the system's theme |
 | `SYNMUX_TOOLCHAIN` | Build only: the toolchain folder used by `build.ps1` |
 | `HTTPS_PROXY` | Read by `curl.exe` and pip, for the filter engine's and the tool updates' downloads behind a proxy |
+
+### Tools layout
+
+Synmux looks for the tools in the first of these: `$SYNMUX_TOOLS`, a `tools` folder next to the exe,
+or `runtime/tools` in any parent folder of the exe.
+
+```text
+tools/
+├── ffmpeg/ffmpeg.exe
+├── mkvtoolnix/mkvmerge.exe, mkvextract.exe
+├── x264/x264.exe
+├── x265/x265.exe
+├── svtav1/SvtAv1EncApp.exe
+├── nvencc/NVEncC64.exe          optional, for NVIDIA graphics
+├── vceencc/VCEEncC64.exe        optional, for AMD graphics
+├── qsvencc/QSVEncC64.exe        optional, for Intel graphics
+├── qaac/qaac64.exe, QTfiles64/  QTfiles64 holds Apple's files
+├── opus/opusenc.exe
+├── dovi_tool/dovi_tool.exe      optional, to keep Dolby Vision
+├── hdr10plus_tool/hdr10plus_tool.exe  optional, to keep HDR10+
+├── avisynth/AviSynth.dll        optional, for .avs scripts
+├── bestsource/BestSource.dll    optional, so that .avs scripts can open videos
+├── scripts/                 made by the app while it reads a .avs script
+└── filters/                 the optional filter engine, installed from Settings
+```
+
+The older layout (`mkvtools`, `Video`, `Audio`, `updates`) still works.
 
 ## Testing
 
