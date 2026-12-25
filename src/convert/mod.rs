@@ -4,3 +4,4 @@ pub mod encode;
 pub mod quality;
 pub mod run;
 pub mod scenes;
+pub mod trim;

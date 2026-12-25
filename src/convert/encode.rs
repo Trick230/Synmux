@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use crate::convert::chunk;
+use crate::convert::trim::{Cut, Range};
 use crate::media::model::{AudioCodec, Color, Content, Kind, Mastering, RateMode, Rotate, Track, VideoCodec, VideoInfo, VideoOptions, Volume};
 use crate::convert::quality;
 
@@ -98,17 +99,80 @@ pub struct Source<'a> {
     pub info: &'a VideoInfo,
     pub ten_bit: bool,
     pub fps: (u32, u32),
+    /// The kept part; seek times then count from its first picture.
+    pub range: Option<Range>,
 }
 
 impl Source<'_> {
     fn input(&self, seek: Option<f64>) -> Vec<OsString> {
+        let Some(r) = self.range else { return self.opened(seek, false) };
+        match seek {
+            None if !r.seeks => self.opened(None, true),
+            t => {
+                let at = r.seek(self.fps, t.unwrap_or(0.0)).0;
+                self.opened((at > 1e-9).then_some(at), false)
+            }
+        }
+    }
+
+    fn opened(&self, seek: Option<f64>, copyts: bool) -> Vec<OsString> {
         let mut a: Vec<OsString> = Vec::new();
         push(&mut a, &["-hide_banner", "-loglevel", "error", "-nostdin", "-progress", "pipe:2", "-nostats"]);
         if let Some(t) = seek {
             push(&mut a, &["-ss", &format!("{t:.6}")]);
         }
+        if copyts {
+            push(&mut a, &["-copyts"]);
+        }
         push(&mut a, &["-i"]);
         a.push(self.path.as_os_str().to_owned());
+        a
+    }
+
+    /// The filters that make the range's first picture the one at time 0; `seek` as for `input`.
+    fn cut_filters(&self, seek: Option<f64>) -> Vec<String> {
+        let Some(r) = self.range else { return Vec::new() };
+        let t = seek.unwrap_or(0.0);
+        let (at, offset) = r.seek(self.fps, t);
+        // a picture held over the start is the one at time 0
+        let zero = |x: f64| if t == 0.0 && r.held > 0.0 { format!("setpts=max(PTS-{x:.6}/TB\\,0)") } else { format!("setpts=PTS-{x:.6}/TB") };
+        if seek.is_none() && !r.seeks {
+            vec![format!("trim=start={:.6}", r.origin + at), zero(r.origin + r.start)]
+        } else {
+            vec![zero(offset)]
+        }
+    }
+
+    fn picture_filters(&self, seek: Option<f64>) -> Vec<String> {
+        let mut vf = self.cut_filters(seek);
+        vf.extend(filters(self.info));
+        vf
+    }
+
+    /// How many pictures the range has; None: no limit.
+    pub fn limit(&self) -> Option<u64> {
+        self.range.and_then(|r| r.frames(self.fps))
+    }
+
+    /// `frames`, but no more than the range has from `seek` on.
+    fn inside(&self, seek: f64, frames: u64) -> u64 {
+        let skipped = (seek * self.fps.0 as f64 / self.fps.1 as f64).round() as u64;
+        self.limit().map_or(frames, |n| frames.min(n.saturating_sub(skipped).max(1)))
+    }
+
+    /// The seek for the picture `first`, as a scan with `phase` counted it.
+    pub fn seek_of(&self, first: u64, phase: f64) -> Option<f64> {
+        let fps = self.fps.0 as f64 / self.fps.1 as f64;
+        match self.range {
+            Some(_) => (first > 0).then(|| first as f64 / fps),
+            None => chunk::seek_to(first, phase, fps),
+        }
+    }
+
+    /// The whole track, or its range, to stdout.
+    pub fn decode_args(&self) -> Vec<OsString> {
+        let mut a = self.input(None);
+        self.output(&mut a, &self.picture_filters(None), self.limit(), Y4M);
         a
     }
 
@@ -128,14 +192,15 @@ impl Source<'_> {
     /// `frames` pictures from `seek` on (None: from the start) to stdout.
     pub fn sample_args(&self, seek: Option<f64>, frames: u64) -> Vec<OsString> {
         let mut a = self.input(seek);
-        self.output(&mut a, &filters(self.info), Some(frames), Y4M);
+        let frames = self.inside(seek.unwrap_or(0.0), frames);
+        self.output(&mut a, &self.picture_filters(seek), Some(frames), Y4M);
         a
     }
 
     /// A chunk's filters. `seek` is `chunk::LEAD` of a frame before its first picture: that is taken off again.
     fn chunk_filters(&self, seek: Option<f64>) -> Vec<String> {
-        let mut vf = filters(self.info);
-        if seek.is_some() {
+        let mut vf = self.picture_filters(seek);
+        if seek.is_some() && self.range.is_none() {
             vf.push(format!("setpts=PTS-{}*{}/{}/TB", chunk::LEAD, self.fps.1, self.fps.0));
         }
         vf
@@ -161,37 +226,36 @@ impl Source<'_> {
     /// picture in `cuts`, from a small copy that leaves the checksummed pictures alone.
     pub fn scan_args(&self, crc: &str, cuts: &str) -> Vec<OsString> {
         let mut a = self.input(None);
-        self.output(&mut a, &filters(self.info), None, &["-c:v", "rawvideo", "-f", "framecrc", crc]);
+        self.output(&mut a, &self.picture_filters(None), self.limit(), &["-c:v", "rawvideo", "-f", "framecrc", crc]);
         push(&mut a, &["-map", &format!("0:{}", self.index), "-an", "-sn", "-dn", "-vf"]);
-        push(&mut a, &[&format!("scale=640:-2,scdet,metadata=mode=print:file={cuts}"), "-fps_mode", "passthrough", "-f", "null", "-"]);
+        let mut vf = self.cut_filters(None);
+        vf.push(format!("scale=640:-2,scdet,metadata=mode=print:file={cuts}"));
+        push(&mut a, &[&vf.join(","), "-fps_mode", "passthrough"]);
+        if let Some(n) = self.limit() {
+            push(&mut a, &["-frames:v", &n.to_string()]);
+        }
+        push(&mut a, &["-f", "null", "-"]);
         a
     }
 
     /// The black borders of 24 pictures from `seek` on, as metadata in the file `to`.
     pub fn crop_args(&self, seek: f64, to: &str) -> Vec<OsString> {
         let mut a = self.input(Some(seek));
-        let mut vf = filters(self.info);
+        let mut vf = self.picture_filters(Some(seek));
         vf.push(format!("cropdetect=limit=0.094:round=2:reset=0,metadata=mode=print:file={to}"));
-        push(&mut a, &["-map", &format!("0:{}", self.index), "-an", "-sn", "-dn", "-vf", &vf.join(","), "-frames:v", "24", "-f", "null", "-"]);
+        push(&mut a, &["-map", &format!("0:{}", self.index), "-an", "-sn", "-dn", "-vf", &vf.join(","), "-frames:v", &self.inside(seek, 24).to_string(), "-f", "null", "-"]);
         a
     }
 
     /// The time and size of each of the track's packets in the file `to`; nothing is decoded.
     pub fn packet_args(&self, to: &str) -> Vec<OsString> {
-        let mut a = self.input(None);
+        let mut a = self.opened(None, self.range.is_some());
         push(&mut a, &["-map", &format!("0:{}", self.index), "-c", "copy", "-f", "framecrc", to]);
         a
     }
 }
 
 const Y4M: &[&str] = &["-f", "yuv4mpegpipe", "-strict", "-1", "pipe:1"];
-
-pub fn decoder_args(src: &Path, index: u32, v: &VideoInfo, ten_bit: bool, fps: (u32, u32)) -> Vec<OsString> {
-    let s = Source { path: src, index, info: v, ten_bit, fps };
-    let mut a = s.input(None);
-    s.output(&mut a, &filters(v), None, Y4M);
-    a
-}
 
 /// Stores the pictures arriving on stdin losslessly in `out`.
 pub fn ffv1_args(out: &str) -> Vec<OsString> {
@@ -803,29 +867,34 @@ pub fn audio_chain(codec: AudioCodec, channels: u32, stereo: bool, mp4: bool, vo
 /// The track is decoded to plain samples first and filtered from there. When it changes its channels or its rate
 /// midway, ffmpeg starts the filters of the first step over: with `af` there, first_pts would pad the start again.
 /// setts only keeps the null output from complaining about sources whose times overlap.
-fn audio_input_args(src: &Path, index: u32, level: &str, af: &str) -> Vec<OsString> {
-    let mut a: Vec<OsString> = ["-hide_banner", "-loglevel", level, "-nostdin", "-progress", "pipe:2", "-nostats", "-i"]
+fn audio_input_args(src: &Path, index: u32, level: &str, af: &str, cut: Option<Cut>) -> Vec<OsString> {
+    let mut a: Vec<OsString> = ["-hide_banner", "-loglevel", level, "-nostdin", "-progress", "pipe:2", "-nostats"]
         .iter()
         .map(|s| os(s))
         .collect();
+    if cut.is_some_and(|c| c.origin.is_some()) {
+        push(&mut a, &["-copyts"]);
+    }
+    push(&mut a, &["-i"]);
+    let af = cut.map_or_else(|| af.to_string(), |c| c.filters(af));
     a.push(src.as_os_str().to_owned());
     push(&mut a, &["-map", &format!("0:{index}"), "-c:a", "pcm_f32le", "-bsf:a", "setts=ts=N", "-f", "null", "-"]);
     push(&mut a, &["-dec", "0:0", "-filter_complex", &format!("[dec:0]{af}[a]"), "-map", "[a]"]);
     a
 }
 
-pub fn audio_decoder_args(src: &Path, index: u32, af: &str) -> Vec<OsString> {
-    let mut a = audio_input_args(src, index, "error", af);
+pub fn audio_decoder_args(src: &Path, index: u32, af: &str, cut: Option<Cut>) -> Vec<OsString> {
+    let mut a = audio_input_args(src, index, "error", af, cut);
     push(&mut a, &["-c:a", "pcm_f32le", "-f", "wav", "pipe:1"]);
     a
 }
 
 /// `exact16`: the samples come out of `af` as the 16 bits they are in the source. `bits` is one of FLAC_BITS; the
 /// source's are 16 where `exact16`, else 24.
-pub fn flac_args(src: &Path, index: u32, af: &str, level: u32, exact16: bool, bits: u32, out: &str) -> Vec<OsString> {
+pub fn flac_args(src: &Path, index: u32, af: &str, level: u32, exact16: bool, bits: u32, out: &str, cut: Option<Cut>) -> Vec<OsString> {
     // cutting samples to 16 bits without dither distorts quiet sound
     let dither = if bits == 16 && !exact16 { ",aresample=out_sample_fmt=s16:dither_method=triangular" } else { "" };
-    let mut a = audio_input_args(src, index, "error", &format!("{af}{dither}"));
+    let mut a = audio_input_args(src, index, "error", &format!("{af}{dither}"), cut);
     push(&mut a, &["-map_metadata", "-1", "-map_chapters", "-1", "-c:a", "flac", "-compression_level", &level.to_string()]);
     if bits == 16 || (exact16 && bits == 0) {
         push(&mut a, &["-sample_fmt", "s16"]);
@@ -837,9 +906,9 @@ pub fn flac_args(src: &Path, index: u32, af: &str, level: u32, exact16: bool, bi
 }
 
 /// Measures the peak of what comes out of `af`, for Normalize.
-pub fn peak_args(src: &Path, index: u32, af: &str) -> Vec<OsString> {
+pub fn peak_args(src: &Path, index: u32, af: &str, cut: Option<Cut>) -> Vec<OsString> {
     let af = format!("{af},aformat=sample_fmts=flt,astats=measure_overall=Peak_level:measure_perchannel=none");
-    let mut a = audio_input_args(src, index, "info", &af);
+    let mut a = audio_input_args(src, index, "info", &af, cut);
     push(&mut a, &["-f", "null", "-"]);
     a
 }
@@ -1134,6 +1203,10 @@ pub fn extract_name(stem: &str, t: &Track) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode(path: &Path, index: u32, info: &VideoInfo, ten_bit: bool, fps: (u32, u32)) -> Vec<OsString> {
+        Source { path, index, info, ten_bit, fps, range: None }.decode_args()
+    }
     use crate::media::model::{Options, VideoCodec as VC, VideoInfo};
     use std::path::PathBuf;
 
@@ -1171,15 +1244,15 @@ mod tests {
     #[test]
     fn decoder_filters() {
         let v = VideoInfo { width: 1919, height: 1080, bwdif: true, color: Color { full_range: true, ..Default::default() }, ..Default::default() };
-        let a = strs(&decoder_args(Path::new("a b.mkv"), 2, &v, true, (24000, 1001)));
+        let a = strs(&decode(Path::new("a b.mkv"), 2, &v, true, (24000, 1001)));
         let s = a.join(" ");
         assert!(s.contains("-i a b.mkv -map 0:2 -an -sn -dn -vf bwdif=mode=send_frame:deint=all,crop=trunc(iw/2)*2:trunc(ih/2)*2,scale=out_range=tv "));
         assert!(s.ends_with("-pix_fmt yuv420p10le -fps_mode cfr -r 24000/1001 -f yuv4mpegpipe -strict -1 pipe:1"));
         let v = VideoInfo { width: 640, height: 480, color: Color { rgb: true, ..Default::default() }, ..Default::default() };
-        let s = strs(&decoder_args(Path::new("a.mkv"), 0, &v, false, (25, 1))).join(" ");
+        let s = strs(&decode(Path::new("a.mkv"), 0, &v, false, (25, 1))).join(" ");
         assert!(s.contains("-vf scale=out_color_matrix=bt709:out_range=tv -pix_fmt yuv420p "));
         let v = VideoInfo { width: 640, height: 480, ..Default::default() };
-        assert!(!strs(&decoder_args(Path::new("a.mkv"), 0, &v, false, (25, 1))).contains(&"-vf".to_string()));
+        assert!(!strs(&decode(Path::new("a.mkv"), 0, &v, false, (25, 1))).contains(&"-vf".to_string()));
     }
 
     #[test]
@@ -1205,7 +1278,7 @@ mod tests {
             (Rotate::FlipV, "vflip"),
         ] {
             v.turn = turn;
-            let s = strs(&decoder_args(Path::new("a.mkv"), 0, &v, false, (25, 1))).join(" ");
+            let s = strs(&decode(Path::new("a.mkv"), 0, &v, false, (25, 1))).join(" ");
             let chain = format!("-vf bwdif=mode=send_frame:deint=all,crop=trunc(iw/2)*2:trunc(ih/2)*2,{expected},scale=out_range=tv ");
             assert!(s.contains(&chain), "{s}");
         }
@@ -1419,7 +1492,7 @@ mod tests {
     #[test]
     fn clip_lines() {
         let v = VideoInfo { width: 1920, height: 1080, color: Color { full_range: true, ..Default::default() }, ..Default::default() };
-        let s = Source { path: Path::new("a.mkv"), index: 1, info: &v, ten_bit: true, fps: FPS };
+        let s = Source { path: Path::new("a.mkv"), index: 1, info: &v, ten_bit: true, fps: FPS, range: None };
         let pic = "-pix_fmt yuv420p10le -fps_mode cfr -r 24000/1001";
         let t = strs(&s.sample_args(Some(12.5), 72)).join(" ");
         assert!(t.ends_with(&format!("-ss 12.500000 -i a.mkv -map 0:1 -an -sn -dn -vf scale=out_range=tv {pic} -frames:v 72 -f yuv4mpegpipe -strict -1 pipe:1")));
@@ -1456,19 +1529,19 @@ mod tests {
         for codec in [AudioCodec::Opus, AudioCodec::Aac] {
             let af = audio_chain(codec, 6, false, true, None, false);
             assert_eq!(
-                strs(&audio_decoder_args(Path::new("s.mkv"), 1, &af)).join(" "),
+                strs(&audio_decoder_args(Path::new("s.mkv"), 1, &af, None)).join(" "),
                 "-hide_banner -loglevel error -nostdin -progress pipe:2 -nostats -i s.mkv -map 0:1 -c:a pcm_f32le \
                  -bsf:a setts=ts=N -f null - -dec 0:0 \
                  -filter_complex [dec:0]aresample=async=1:first_pts=0,aformat=channel_layouts=5.1[a] -map [a] -c:a pcm_f32le -f wav pipe:1"
             );
         }
-        let s = strs(&flac_args(Path::new("s.mkv"), 1, "x", 8, true, 0, "a.flac")).join(" ");
+        let s = strs(&flac_args(Path::new("s.mkv"), 1, "x", 8, true, 0, "a.flac", None)).join(" ");
         assert!(s.ends_with("[dec:0]x[a] -map [a] -map_metadata -1 -map_chapters -1 -c:a flac -compression_level 8 -sample_fmt s16 a.flac"), "{s}");
-        let s = strs(&flac_args(Path::new("s.mkv"), 1, "x", 10, true, 24, "a.flac")).join(" ");
+        let s = strs(&flac_args(Path::new("s.mkv"), 1, "x", 10, true, 24, "a.flac", None)).join(" ");
         assert!(s.contains("[dec:0]x[a]") && s.ends_with("-compression_level 10 -sample_fmt s32 -bits_per_raw_sample 24 a.flac"), "{s}");
-        let s = strs(&flac_args(Path::new("s.mkv"), 1, "x", 5, false, 16, "a.flac")).join(" ");
+        let s = strs(&flac_args(Path::new("s.mkv"), 1, "x", 5, false, 16, "a.flac", None)).join(" ");
         assert!(s.contains("[dec:0]x,aresample=out_sample_fmt=s16:dither_method=triangular[a]") && s.ends_with("-compression_level 5 -sample_fmt s16 a.flac"), "{s}");
-        let s = strs(&peak_args(Path::new("s.mkv"), 1, "x")).join(" ");
+        let s = strs(&peak_args(Path::new("s.mkv"), 1, "x", None)).join(" ");
         assert!(s.contains("-loglevel info") && s.ends_with("[dec:0]x,aformat=sample_fmts=flt,astats=measure_overall=Peak_level:measure_perchannel=none[a] -map [a] -f null -"), "{s}");
     }
 

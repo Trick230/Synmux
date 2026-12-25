@@ -826,6 +826,8 @@ pub struct Job {
     pub media: Media, // external tracks are appended to media.tracks, with `file` set
     pub keep_chapters: bool,
     pub keep_attachments: bool,
+    /// Seconds from the source's start between which it is kept; None: all of it.
+    pub trim: Option<(f64, f64)>,
 }
 
 /// Where a job is. The pipeline writes it, the window reads it.

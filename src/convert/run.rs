@@ -19,6 +19,7 @@ use crate::filters::preview::{Before, Picture, Request, Shown};
 use crate::media::probe::{self, MkAttachment};
 use crate::convert::quality;
 use crate::convert::scenes;
+use crate::convert::trim;
 use crate::media::script::{self, Host};
 use crate::tools::{self, Tools};
 use crate::tools::updates::{self, NO_SVT};
@@ -215,6 +216,14 @@ struct Runner<'a> {
     trt: Option<Prepared>,
     /// The filters failed on the graphics card: the rest of the job filters on the processor.
     processor: bool,
+    /// The kept part of a trimmed job.
+    range: Option<trim::Range>,
+    /// The pictures of an encode whose progress has no usable time; 0: none.
+    pictures: u64,
+    /// The track being made had its tagged length discarded: ending early says nothing.
+    unsure: bool,
+    /// (index, gap, held) at the start, for each video track whose pictures did not decide it.
+    holds: Vec<(u32, f64, f64)>,
 }
 
 #[derive(Default)]
@@ -254,6 +263,144 @@ fn os(s: &str) -> OsString {
 }
 
 impl<'a> Runner<'a> {
+    /// The seconds the job makes; 0 when unknown.
+    fn duration(&self) -> f64 {
+        self.range.map_or(self.job.media.duration, |r| r.length())
+    }
+
+    /// The range as this video track is read for it. Matroska seeks by its first video track's key pictures,
+    /// so any other is decoded whole.
+    fn range_of(&self, t: &Track) -> Option<trim::Range> {
+        let media = &self.job.media;
+        let first = media.tracks.iter().find(|x| x.kind == Kind::Video && x.file.is_none());
+        let other = media.matroska && self.host.is_none() && first.is_some_and(|x| x.index != t.index);
+        let (mut r, own) = (self.range?, self.holds.iter().find(|h| h.0 == t.index));
+        (r.gap, r.held) = own.map_or((r.gap, r.held), |h| (h.1, h.2));
+        Some(trim::Range { seeks: r.seeks && !other, ..r })
+    }
+
+    /// Whether ffmpeg says `line` only because it sought into the middle of an open GOP.
+    fn seek_noise(&self, line: &str) -> bool {
+        self.range.is_some_and(|r| r.seeks) && line.contains("mmco: unref short failure")
+    }
+
+    /// A track's tagged length as a trimmed job may trust it; 0: unknown. In a Matroska file that starts late the
+    /// tag may be a length or an end time.
+    fn tagged(&self, t: &Track) -> f64 {
+        let media = &self.job.media;
+        if media.matroska && t.file.is_none() && media.start > 0.1 { 0.0 } else { t.duration }
+    }
+
+    /// The seconds of a track that are used; 0 when unknown.
+    fn length_of(&self, t: &Track) -> f64 {
+        match self.range {
+            Some(r) => r.expected(self.tagged(t)),
+            None if t.duration > 0.0 => t.duration,
+            None => self.job.media.duration,
+        }
+    }
+
+    /// Where the trimmed job starts and ends. `video`: the track whose pictures decide it, when one is encoded.
+    fn find_range(&mut self, asked: (f64, f64), video: Option<&Track>, engine: Option<&Engine>, ten_bit: bool) -> R<trim::Range> {
+        let media = &self.job.media;
+        let (start, end, to_end) = trim::check(asked, media.duration).map_err(Fail::msg)?;
+        let mut r = trim::Range { start, end, to_end, gap: f64::INFINITY, held: 0.0, first: 0, origin: media.start, seeks: true };
+        if self.host.is_none() {
+            self.begin_hold("Analysing");
+            let path = a(&self.job.media.path);
+            let said = probe::capture(&self.tools.ffmpeg, &["-hide_banner".as_ref(), "-i".as_ref(), path.as_os_str()]).map_err(Fail::msg)?;
+            r.seeks = trim::seeks_exactly(&said.stderr);
+        }
+        let Some(t) = video else { return Ok(r) };
+        let v = t.video.clone().unwrap_or_default();
+        let fps = v.fps.unwrap_or((25, 1));
+        let script = self.o.filters.script.is_some() && engine.is_some();
+        // IVTC and a user's script keep their groups of pictures
+        let mut group = if self.o.filters.deint == Deint::Ivtc && v.fps.is_some_and(filter::telecined) { 5 } else { 1 };
+        if let Some(e) = engine.filter(|_| script) {
+            let notes = self.notes.len();
+            let to = self.plan(e, &v, fps, &self.o.filters, None, ten_bit, None)?.fps;
+            self.notes.truncate(notes);
+            group = filter::reduced(to.0 as u64 * fps.1 as u64, to.1 as u64 * fps.0 as u64).1 as u64;
+        }
+        let rate = fps.0 as f64 / fps.1 as f64;
+        let src = self.track_src(t);
+        if self.host.is_some() {
+            // a script's pictures are evenly spaced from 0
+            let n = trim::number(start, fps, group);
+            (r.first, r.start, r.gap) = (n, n as f64 / rate, 1.0 / rate);
+            return Ok(r);
+        }
+        (r.start, r.gap, r.held) = self.picture_at(&src, t.index, start, fps)?;
+        if group > 1 || script {
+            // numbered from the container's start, as in an untrimmed job
+            r.first = trim::number(r.start, fps, group);
+            if group > 1 {
+                (r.start, r.gap, r.held) = self.picture_at(&src, t.index, r.first as f64 / rate, fps)?;
+            }
+        }
+        if r.end - r.start <= 1.0 / rate {
+            return Err(Fail::msg("Trim: keep at least 1 second"));
+        }
+        Ok(r)
+    }
+
+    /// Whether a track whose DURATION tag is not past `start` really ends before it: the tag may be only its length.
+    fn ends_before(&mut self, t: &Track, start: f64) -> R<bool> {
+        let external = t.file.is_some();
+        if external && t.duration > 0.0 {
+            return Ok(true);
+        }
+        // an external file is listed whole (its seek may only guess), and its times are its own
+        let packets = self.packet_times(&self.track_src(t), t.index, (start > 0.0 && !external).then_some(start), &[])?;
+        let shift = if external { self.job.media.start } else { 0.0 };
+        Ok(!packets.iter().any(|p| p.0 + shift >= start - 0.001))
+    }
+
+    /// Where a range asked to start at `asked` starts, as `trim::place` gives it.
+    fn picture_at(&mut self, src: &Path, index: u32, asked: f64, fps: (u32, u32)) -> R<(f64, f64, f64)> {
+        let to = format!("{:.6}", self.job.media.start + asked + 60.0);
+        let mut packets = Vec::new();
+        for back in [10.0, 40.0, 160.0, f64::INFINITY] {
+            let from = (asked - back > 0.0).then_some(asked - back);
+            packets = self.packet_times(src, index, from, &["-to", &to])?;
+            if from.is_none() || trim::reaches(&packets, asked) {
+                // the next picture may be more than a minute on
+                if !packets.iter().any(|p| p.0 > asked) {
+                    packets = self.packet_times(src, index, from, &[])?;
+                }
+                break;
+            }
+        }
+        if packets.is_empty() {
+            return Err(Fail::msg("Trim: the pictures' times cannot be read"));
+        }
+        trim::place(&packets, asked, fps).ok_or_else(|| Fail::msg("Trim: the start is past the video's last picture"))
+    }
+
+    /// The times, from the container's start, of the track's packets from `from` on.
+    fn packet_times(&mut self, src: &Path, index: u32, from: Option<f64>, limit: &[&str]) -> R<Vec<(f64, bool)>> {
+        const LIST: &str = "trim.crc";
+        let mut args: Vec<OsString> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y"].iter().map(|s| os(s)).collect();
+        if let Some(t) = from {
+            args.extend([os("-ss"), os(&format!("{t:.6}"))]);
+        }
+        args.extend([os("-copyts"), os("-i"), src.as_os_str().to_owned()]);
+        args.extend([os("-map"), os(&format!("0:{index}")), os("-c"), os("copy"), os("-copyinkf")]);
+        args.extend(limit.iter().map(|s| os(s)));
+        args.extend([os("-f"), os("framecrc"), os(LIST)]);
+        let ff = self.tools.ffmpeg.clone();
+        let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, 0.0)?;
+        if !p.ok() {
+            return Err(Fail::msg(p.error_line()));
+        }
+        let list = self.tmp.join(LIST);
+        let found = std::fs::File::open(&list).map(|f| trim::parse_times(BufReader::new(f))).unwrap_or_default();
+        let _ = std::fs::remove_file(&list);
+        let zero = self.job.media.start;
+        Ok(found.into_iter().map(|(t, key)| (t - zero, key)).collect())
+    }
+
     fn begin_hold(&mut self, name: &str) {
         self.stages.hold = true;
         self.stages.name = name.to_string();
@@ -267,14 +414,14 @@ impl<'a> Runner<'a> {
         self.stages.name = name.to_string();
         self.stages.est = Default::default();
         let v = self.stages.overall(0.0);
-        let left = self.stages.left(Instant::now(), 0.0, self.job.media.duration);
+        let left = self.stages.left(Instant::now(), 0.0, self.duration());
         (self.report)(name.to_string(), v, Speed { fps: 0.0, left });
     }
 
     fn tick(&mut self, frac: f32, fps: f32) {
         let frac = self.span.0 + self.span.1 * frac.clamp(0.0, 1.0);
         let v = self.stages.overall(frac);
-        let left = self.stages.left(Instant::now(), frac, self.job.media.duration);
+        let left = self.stages.left(Instant::now(), frac, self.duration());
         (self.report)(self.stages.name.clone(), v, Speed { fps, left });
     }
 
@@ -368,6 +515,7 @@ impl<'a> Runner<'a> {
                 let p = &procs[main];
                 let g = lock(&p.prog);
                 let f = match p.flavor {
+                    Flavor::Ffmpeg if self.pictures > 0 => g.frames as f32 / self.pictures as f32,
                     Flavor::Ffmpeg if dur > 0.0 => (g.out_us as f64 / 1e6 / dur) as f32,
                     Flavor::Mkv => g.pct / 100.0,
                     _ => 0.0,
@@ -540,24 +688,30 @@ impl<'a> Runner<'a> {
 
     /// Notes a source that ended short of `dur` or that its decoder complained about.
     fn note_damage(&mut self, dec: &Proc, out_us: i64, dur: f64) {
-        let short = dur > 0.0 && (dur - out_us as f64 / 1e6) > 1.0;
+        // with -copyts the progress has no usable time: there the pictures and the sound's length are checked instead
+        let timed = self.range.is_none_or(|r| r.seeks) && self.pictures == 0;
+        let short = timed && !self.unsure && dur > 0.0 && (dur - out_us as f64 / 1e6) > 1.0;
         let n = DAMAGED.to_string();
         // the ffmpeg of an .avs also carries what the script prints
         // the FLAC encoder warns about layouts that the MKV keeps
-        let said = dec.hosted.is_none() && lock(&dec.tail).iter().any(|l| !l.contains("Channel layout not supported by Flac"));
+        let said = dec.hosted.is_none() && lock(&dec.tail).iter().any(|l| !l.contains("Channel layout not supported by Flac") && !self.seek_noise(l));
         if (short || said) && !self.notes.contains(&n) {
             self.notes.push(n);
         }
     }
 
     /// The gain Normalize needs for what comes out of `af`; None when there is nothing to change.
-    fn measure_gain(&mut self, src: &Path, index: u32, af: &str, dur: f64) -> R<Option<f64>> {
+    fn measure_gain(&mut self, src: &Path, index: u32, af: &str, cut: Option<trim::Cut>, dur: f64) -> R<Option<f64>> {
         let ff = self.tools.ffmpeg.clone();
-        let p = self.run_tool("ffmpeg", &ff, &encode::peak_args(src, index, af), Flavor::Ffmpeg, dur)?;
+        let p = self.run_tool("ffmpeg", &ff, &encode::peak_args(src, index, af, cut), Flavor::Ffmpeg, dur)?;
         if !p.ok() {
             return Err(Fail::msg(p.error_line()));
         }
         let peak = lock(&p.prog).peak;
+        // a range may have no sound at all: the encode tells
+        if peak.is_none() && self.range.is_some() {
+            return Ok(None);
+        }
         let peak = peak.ok_or_else(|| Fail::msg("Cannot measure the audio level"))?;
         Ok(encode::normalize_gain(peak))
     }
@@ -865,6 +1019,41 @@ impl<'a> Runner<'a> {
         // held for the whole job: its folder cannot be removed meanwhile
         let engine = if o.filters.needs_engine() && act.contains(&Act::Video) { Some(self.load_engine(&o.filters)?) } else { None };
 
+        if let Some(asked) = job.trim {
+            if kept.iter().any(|&i| act[i] == Act::Copy) {
+                return Err(Fail::msg("Trim needs every kept track re-encoded (copied tracks cannot be trimmed yet)"));
+            }
+            if want_chapters {
+                return Err(Fail::msg("Trim needs the chapters left out (they cannot be trimmed yet)"));
+            }
+            let video = kept.iter().find(|&&i| act[i] == Act::Video).map(|&i| &media.tracks[i]);
+            let range = self.find_range(asked, video, engine.as_ref(), vo.ten_bit)?;
+            for &i in &kept {
+                let own = self.tagged(&media.tracks[i]);
+                if act[i] != Act::Skip && range.start > 0.0 && own <= range.start && self.ends_before(&media.tracks[i], range.start)? {
+                    act[i] = Act::Skip;
+                    self.notes.push(format!("Track {} left out: it ends before the start", i + 1));
+                }
+            }
+            if act.iter().all(|x| matches!(x, Act::Skip)) {
+                return Err(Fail::msg("Trim: every kept track ends before the start"));
+            }
+            for &i in &kept {
+                let t = &media.tracks[i];
+                if act[i] != Act::Video || self.host.is_some() || video.is_some_and(|v| v.index == t.index) {
+                    continue;
+                }
+                let fps = t.video.as_ref().and_then(|v| v.fps).unwrap_or((25, 1));
+                match self.picture_at(&self.track_src(t), t.index, range.start, fps) {
+                    Ok((_, gap, held)) => self.holds.push((t.index, gap, held)),
+                    // no picture left at the start: read as the deciding track is
+                    Err(Fail::Msg(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            self.range = Some(range);
+        }
+
         // stage weights: video 90, each audio 3 (and 1 to measure it), the remux steps 1, muxing 3, MP4 2
         let n_video = kept.iter().filter(|&&i| act[i] == Act::Video).count();
         let n_audio = kept.iter().filter(|&&i| act[i] == Act::Audio).count();
@@ -878,7 +1067,7 @@ impl<'a> Runner<'a> {
                 Act::Video => {
                     let t = &media.tracks[i];
                     let v = t.video.clone().unwrap_or_default();
-                    let dur = if t.duration > 0.0 { t.duration } else { media.duration };
+                    let dur = self.length_of(t);
                     let whole = chunk::needs_whole_file(o.video, &vo.extra);
                     let data = dynamic::choose(&dynamic::Case {
                         codec: o.video,
@@ -891,10 +1080,23 @@ impl<'a> Runner<'a> {
                         dovi_tool: tl.dovi_tool.exists(),
                         hdr10plus_tool: tl.hdr10plus_tool.exists(),
                     });
+                    // a trimmed job's data would not match its pictures
+                    let data = if self.range.is_some() && data.0.any() {
+                        let mut notes = data.1;
+                        for (there, what) in [(data.0.dv.is_some(), "Dolby Vision"), (data.0.plus, "HDR10+")] {
+                            if there {
+                                notes.push(format!("{what} dropped: the video is trimmed"));
+                            }
+                        }
+                        (dynamic::Keep::default(), notes)
+                    } else {
+                        data
+                    };
                     // a deinterlacer looks at the pictures before the first one, which a chunk does not have
                     // every worker would load a script again
                     let scan = engine.is_none()
                         && self.host.is_none()
+                        && self.range_of(t).is_none_or(|r| r.seeks && r.held == 0.0)
                         && !o.video.hardware()
                         && !v.interlaced
                         && !filter::decoded(&v, &o.filters).bwdif
@@ -989,9 +1191,11 @@ impl<'a> Runner<'a> {
                     let name = format!("v{vn}.{}", encode::video_ext(o.video));
                     let (scan, skip, (planned, dropped)) = ways[vn].clone();
                     vn += 1;
-                    let dur = if t.duration > 0.0 { t.duration } else { media.duration };
+                    let dur = self.length_of(&t);
+                    self.unsure = self.range.is_some() && self.tagged(&t) != t.duration;
                     let seen = filter::decoded(&v, &o.filters);
-                    let source = Source { path: &src, index: t.index, info: &seen, ten_bit: vo.ten_bit, fps };
+                    let range = self.range_of(&t);
+                    let source = Source { path: &src, index: t.index, info: &seen, ten_bit: vo.ten_bit, fps, range };
                     let plan = match &engine {
                         Some(e) => {
                             let mut crop = None;
@@ -1007,8 +1211,16 @@ impl<'a> Runner<'a> {
                         }
                         None => None,
                     };
-                    let script = engine.as_ref().zip(plan.as_ref()).map(|(e, p)| Script { engine: e, args: p.args.clone(), rates: (fps, p.fps), start: 0 });
-                    let dec = encode::decoder_args(&src, t.index, plan.as_ref().map_or(&seen, |p| &p.decoded), vo.ten_bit, fps);
+                    let script = engine.as_ref().zip(plan.as_ref()).map(|(e, p)| {
+                        // the user's script keeps the source's picture numbers
+                        let start = range.filter(|_| o.filters.script.is_some()).map_or(0, |r| r.first);
+                        let mut args = p.args.clone();
+                        if start > 0 {
+                            args.push(format!("start={start}"));
+                        }
+                        Script { engine: e, args, rates: (fps, p.fps), start }
+                    });
+                    let dec = Source { info: plan.as_ref().map_or(&seen, |p| &p.decoded), ..source }.decode_args();
                     // what the encoder gets
                     let (out, out_fps) = plan.as_ref().map_or((&seen, fps), |p| (&p.info, p.fps));
                     // the most a graphics card's encoder takes
@@ -1144,6 +1356,9 @@ impl<'a> Runner<'a> {
                             limits.extend(scenes::cap_args(c, vo.quality));
                         }
                         let before = self.notes.len();
+                        if range.is_some_and(|r| !r.seeks) {
+                            self.pictures = source.limit().unwrap_or((dur * fps.0 as f64 / fps.1 as f64).round() as u64);
+                        }
                         p = loop {
                             let data = keep.encoder_args(o.video, vn - 1);
                             let mut all = limits.clone();
@@ -1167,6 +1382,7 @@ impl<'a> Runner<'a> {
                                 r => break r?,
                             }
                         };
+                        self.pictures = 0;
                     }
                     if planned.any() {
                         if dynamic::hevc(o.video) {
@@ -1208,6 +1424,19 @@ impl<'a> Runner<'a> {
                     if p.dup > 0 || p.drop > 0 {
                         self.notes.push(format!("Frame rate converted: {} frame(s) repeated, {} dropped", p.dup, p.drop));
                     }
+                    if let Some(n) = source.limit() {
+                        let sent = |n: u64| script.as_ref().map_or(n, |s| converted(s.start + n, s.rates.0, s.rates.1) - converted(s.start, s.rates.0, s.rates.1));
+                        let (all, own) = (sent(n), sent((dur * fps.0 as f64 / fps.1 as f64).round() as u64));
+                        if p.frames != all {
+                            // only a video known to reach the end can have lost them; a shorter one just ends
+                            if range.is_some_and(|r| self.tagged(&t) >= r.end) {
+                                return Err(Fail::msg(format!("Trim failed: {} of {all} pictures", p.frames)));
+                            }
+                            if self.tagged(&t) <= 0.0 || p.frames + 1 < own {
+                                self.notes.push(format!("Track {}: the video ends early ({} of {all} pictures)", i + 1, p.frames));
+                            }
+                        }
+                    }
                     frames.push((i, p.frames));
                     enc_files.push((i, name, Some(out_fps)));
                     filtered.push((i, plan.map_or(seen, |p| p.info)));
@@ -1218,7 +1447,9 @@ impl<'a> Runner<'a> {
                     let rate = rate.unwrap_or(RateMode::Vbr); // only Opus and AAC use it
                     let ext = encode::audio_ext(codec);
                     let name = format!("a{}.{ext}", an - 1);
-                    let dur = if t.duration > 0.0 { t.duration } else { media.duration };
+                    let dur = self.length_of(&t);
+                    self.unsure = self.range.is_some() && self.tagged(&t) != t.duration;
+                    let cut = self.range.map(|r| r.cut(t.file.is_some()));
                     let count = if n_audio > 1 { format!(" {an}/{n_audio}") } else { String::new() };
                     let (gain, limit) = match o.volume {
                         Volume::Original => (None, false),
@@ -1226,24 +1457,25 @@ impl<'a> Runner<'a> {
                         Volume::Normalize => {
                             self.begin(&format!("Measuring audio{count}"));
                             let af = encode::audio_chain(codec, t.channels, o.stereo, mp4, None, false);
-                            (self.measure_gain(&src, t.index, &af, dur)?, false)
+                            (self.measure_gain(&src, t.index, &af, cut, dur)?, false)
                         }
                     };
                     let af = encode::audio_chain(codec, t.channels, o.stereo, mp4, gain, limit);
                     let channels = encode::out_channels(t.channels, o.stereo);
                     self.begin(&format!("Audio{count}"));
+                    let noted = self.notes.len();
+                    let mut flac = None;
                     if codec == AudioCodec::Flac {
                         let exact16 = t.bits16 && gain.is_none() && channels == t.channels;
-                        let args = encode::flac_args(&src, t.index, &af, number, exact16, bits, &name);
+                        let args = encode::flac_args(&src, t.index, &af, number, exact16, bits, &name, cut);
                         let p = self.run_tool("ffmpeg", &tl.ffmpeg, &args, Flavor::Ffmpeg, dur)?;
                         if !p.ok() {
                             return Err(Fail::msg(p.error_line()));
                         }
                         self.check_written(&name, &p.name)?;
-                        let out_us = lock(&p.prog).out_us;
-                        self.note_damage(&p, out_us, dur);
+                        flac = Some(p);
                     } else {
-                        let dec = encode::audio_decoder_args(&src, t.index, &af);
+                        let dec = encode::audio_decoder_args(&src, t.index, &af, cut);
                         let kbps = encode::audio_bitrate(number, channels, codec);
                         let (exe, enc) = if codec == AudioCodec::Opus {
                             (tl.opusenc.clone(), encode::opus_args(rate, kbps, &o.opus_extra, &name))
@@ -1254,12 +1486,31 @@ impl<'a> Runner<'a> {
                         };
                         self.pipeline((&tl.ffmpeg, dec), None, (&exe, enc), &name, dur)?;
                     }
+                    let made = self.range.and_then(|_| probe::probe_any(&tl, &self.tmp.join(&name)).ok()).map(|m| m.duration);
+                    // an empty Opus file still lasts its pre-skip
+                    if made.is_some_and(|s| s < 0.05) {
+                        self.notes.truncate(noted);
+                        self.notes.push(format!("Track {} left out: it ends before the start", i + 1));
+                        continue;
+                    }
+                    if let Some(p) = flac {
+                        let out_us = lock(&p.prog).out_us;
+                        self.note_damage(&p, out_us, dur);
+                    }
+                    if let Some(made) = made.filter(|_| self.tagged(&t) > 0.0 && dur > 0.0) {
+                        if dur - made > 0.1 {
+                            self.notes.push(format!("Track {}: the sound lasts {made:.1} s instead of {dur:.1} s", i + 1));
+                        }
+                    }
                     enc_files.push((i, name, None));
                 }
                 _ => {}
             }
         }
         self.check()?;
+        if self.range.is_some() && enc_files.is_empty() {
+            return Err(Fail::msg("Trim: every kept track ends before the start"));
+        }
 
         // mux
         let mut inputs: Vec<MuxInput> = Vec::new();
@@ -1584,7 +1835,7 @@ fn run_inner(tools: &Tools, job: &Job, o: &Options, taken: &[PathBuf], ctl: &Con
             return Err(if ctl.cancelled() { Fail::Cancelled } else { Fail::Msg(e) });
         }
     };
-    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false };
+    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: None, processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new() };
     let res = match o.mode {
         Mode::Convert => r.convert(taken),
         Mode::Extract => r.extract(),

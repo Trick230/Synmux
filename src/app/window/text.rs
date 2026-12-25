@@ -452,7 +452,7 @@ mod tests {
         let mut v = track(Kind::Video, "hevc", "und");
         v.video = Some(VideoInfo { width: 20, height: 10, ..VideoInfo::default() });
         let media = Media { path: PathBuf::new(), matroska: true, duration: 3., start: 0., tracks: vec![v], attachments: 0, chapters: 0 };
-        let mut job = Job { media, keep_chapters: true, keep_attachments: true };
+        let mut job = Job { media, keep_chapters: true, keep_attachments: true, trim: None };
         assert_eq!(cost(Some(&job)), 600.);
         job.media.tracks[0].keep = false;
         assert_eq!(cost(Some(&job)), 0.);

@@ -492,7 +492,7 @@ impl MainWindow {
         let mut l = self.list.lock().unwrap();
         let Some(e) = l.iter_mut().find(|e| e.id == id) else { return };
         match found {
-            Ok(media) => e.job = Some(Job { media, keep_chapters: true, keep_attachments: true }),
+            Ok(media) => e.job = Some(Job { media, keep_chapters: true, keep_attachments: true, trim: None }),
             Err(error) => {
                 e.error = Some(error);
                 e.queued = false;
