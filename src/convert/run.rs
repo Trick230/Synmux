@@ -14,7 +14,7 @@ use crate::convert::chunk;
 use crate::convert::encode::{self, EncodedVideo, MuxInput, MuxTrack, Program, Source};
 use crate::tools::engine::{self, Engine};
 use crate::filters::filter;
-use crate::media::model::{AudioCodec, AudioPick, Color, Container, Content, Crop, Deint, Filters, Job, Kind, Media, Mode, Options, RateMode, Rotate, State, Track, VideoCodec, VideoInfo, VideoOptions, Volume};
+use crate::media::model::{AudioCodec, AudioPick, Color, Container, Content, Crop, Deint, Filters, Job, Kind, Media, Mode, Options, Rate, RateMode, Rotate, State, Track, VideoCodec, VideoInfo, VideoOptions, Volume};
 use crate::filters::preview::{Before, Picture, Request, Shown};
 use crate::media::probe::{self, MkAttachment};
 use crate::convert::quality;
@@ -61,6 +61,17 @@ pub const NO_ORT: &str = "Update the filter engine in Settings";
 const TOO_BIG: &str = "The enlarged picture is too big for this encoder. Add Resize or choose another encoder.";
 const DOVI_5: &str = "Dolby Vision profile 5 cannot be re-encoded without wrong colours";
 const FPS_ASSUMED: &str = "Frame rate unknown, 25 fps assumed";
+
+/// The rate an encoded video track is converted to; None: it keeps its own.
+fn new_rate(o: &Options, v: &VideoInfo) -> Option<(u32, u32)> {
+    let ivtc = o.filters.deint == Deint::Ivtc && v.fps.is_some_and(filter::telecined);
+    let asked = o.rate == Rate::Convert && o.video != VideoCodec::Copy && !ivtc;
+    (asked && v.fps.is_none_or(|f| other_rate(f, o.rate_to))).then_some(o.rate_to)
+}
+
+fn other_rate(a: (u32, u32), b: (u32, u32)) -> bool {
+    a.0 as u64 * b.1 as u64 != b.0 as u64 * a.1 as u64
+}
 
 /// Writes the rows as a script of the user's own to `path`, which is replaced.
 pub fn write_script(tools: &Tools, filters: &Filters, path: &Path) -> Result<(), String> {
@@ -332,26 +343,34 @@ impl<'a> Runner<'a> {
         let script = self.o.filters.script.is_some() && engine.is_some();
         // IVTC and a user's script keep their groups of pictures
         let mut group = if self.o.filters.deint == Deint::Ivtc && v.fps.is_some_and(filter::telecined) { 5 } else { 1 };
+        // a converted track's pictures are counted at the new rate
+        let new = new_rate(self.o, &v).filter(|_| script);
+        let counted = new.unwrap_or(fps);
         if let Some(e) = engine.filter(|_| script) {
             let notes = self.notes.len();
-            let to = self.plan(e, &v, fps, &self.o.filters, None, ten_bit, None)?.fps;
+            let mut filters = self.o.filters.clone();
+            if new.is_some() && filters.deint == Deint::Ivtc {
+                filters.deint = Deint::Off;
+            }
+            let to = self.plan(e, &v, counted, &filters, None, ten_bit, None)?.fps;
             self.notes.truncate(notes);
-            group = filter::reduced(to.0 as u64 * fps.1 as u64, to.1 as u64 * fps.0 as u64).1 as u64;
+            group = filter::reduced(to.0 as u64 * counted.1 as u64, to.1 as u64 * counted.0 as u64).1 as u64;
         }
         let rate = fps.0 as f64 / fps.1 as f64;
+        let each = counted.0 as f64 / counted.1 as f64;
         let src = self.track_src(t);
         if self.host.is_some() {
             // a script's pictures are evenly spaced from 0
-            let n = trim::number(start, fps, group);
-            (r.first, r.start, r.gap) = (n, n as f64 / rate, 1.0 / rate);
+            let n = trim::number(start, counted, group);
+            (r.first, r.start, r.gap) = (n, n as f64 / each, 1.0 / rate);
             return Ok(r);
         }
         (r.start, r.gap, r.held) = self.picture_at(&src, t.index, start, fps)?;
         if group > 1 || script {
             // numbered from the container's start, as in an untrimmed job
-            r.first = trim::number(r.start, fps, group);
+            r.first = trim::number(r.start, counted, group);
             if group > 1 {
-                (r.start, r.gap, r.held) = self.picture_at(&src, t.index, r.first as f64 / rate, fps)?;
+                (r.start, r.gap, r.held) = self.picture_at(&src, t.index, r.first as f64 / each, fps)?;
             }
         }
         if r.end - r.start <= 1.0 / rate {
@@ -978,6 +997,22 @@ impl<'a> Runner<'a> {
         vo.ten_bit &= o.video.ten_bit_ok();
         let enc_video = o.video != VideoCodec::Copy;
 
+        // Change speed: everything lasts `stretch` times as long
+        let mut stretch = None;
+        if o.rate == Rate::Speed {
+            match kept.iter().map(|&i| &media.tracks[i]).find(|t| t.kind == Kind::Video) {
+                Some(t) => {
+                    let fps = t.video.as_ref().and_then(|v| v.fps).ok_or_else(|| Fail::msg("Change speed: the video's frame rate is unknown"))?;
+                    stretch = encode::stretch(o, fps);
+                }
+                None => self.notes.push("Speed not changed: no video track is kept".into()),
+            }
+        }
+        let differs = |t: &Track| t.kind == Kind::Video && t.video.as_ref().and_then(|v| v.fps).is_none_or(|f| other_rate(f, o.rate_to));
+        if o.rate == Rate::Convert && !enc_video && kept.iter().any(|&i| differs(&media.tracks[i])) {
+            self.notes.push("Frame rate not converted: the video is copied".into());
+        }
+
         // what each kept track becomes
         #[derive(Clone, Copy, PartialEq)]
         enum Act {
@@ -1002,6 +1037,8 @@ impl<'a> Runner<'a> {
             }
             act[i] = match t.kind {
                 Kind::Video if enc_video => Act::Video,
+                // only an encode can stretch the sound itself
+                Kind::Audio if stretch.is_some() && o.audio_for(t).codec != AudioCodec::Copy => Act::Audio,
                 Kind::Audio if encode::audio_reencodes(&t.codec, t.channels, o.audio_for(t).codec, o.stereo, o.volume) => Act::Audio,
                 // a FLAC of another depth than the one asked for
                 Kind::Audio if matches!((o.audio_for(t).bits, t.bits16), (16, false) | (24, true)) => Act::Audio,
@@ -1133,6 +1170,10 @@ impl<'a> Runner<'a> {
             self.range = Some(range);
         }
 
+        if stretch.is_some() && kept.iter().any(|&i| act[i] == Act::Copy && media.tracks[i].kind == Kind::Audio) {
+            self.notes.push("Copied sound was not resampled: it may click or drift at the new speed".into());
+        }
+
         let mut burn = match burned {
             Some(i) => self.prepare_burn(i, None)?,
             None => None,
@@ -1142,8 +1183,9 @@ impl<'a> Runner<'a> {
         let n_video = kept.iter().filter(|&&i| act[i] == Act::Video).count();
         let n_audio = kept.iter().filter(|&&i| act[i] == Act::Audio).count();
         let copied: Vec<usize> = kept.iter().copied().filter(|&i| act[i] == Act::Copy).collect();
-        // how each video track is done: (scanned for chunks, why its quality cannot be measured, its HDR data)
-        let mut ways: Vec<(bool, Option<&str>, (dynamic::Keep, Vec<String>))> = Vec::new();
+        // how each video track is done: (scanned for chunks, why its quality cannot be measured, its HDR data,
+        // chunks declined because the rate is converted)
+        let mut ways: Vec<(bool, Option<&str>, (dynamic::Keep, Vec<String>), bool)> = Vec::new();
         // in the order the encodes will run
         let mut w: Vec<f32> = Vec::new();
         for &i in &kept {
@@ -1162,7 +1204,7 @@ impl<'a> Runner<'a> {
                         sdr: tones,
                         script: self.host.is_some() || o.filters.script.is_some(),
                         extra: &vo.extra,
-                        rate_changes: o.filters.deint == Deint::Ivtc && v.fps.is_some_and(filter::telecined),
+                        rate_changes: o.filters.deint == Deint::Ivtc && v.fps.is_some_and(filter::telecined) || new_rate(o, &v).is_some(),
                         dovi_tool: tl.dovi_tool.exists(),
                         hdr10plus_tool: tl.hdr10plus_tool.exists(),
                     });
@@ -1179,6 +1221,9 @@ impl<'a> Runner<'a> {
                         && !(o.video == VideoCodec::SvtAv1 && data.0.any())
                         && dur > chunk::WORTH
                         && chunk::workers(v.width, v.height, chunk::free_ram()) > 1;
+                    // a chunk's seek counts the source's pictures
+                    let declined = scan && new_rate(o, &v).is_some();
+                    let scan = scan && !declined;
                     let skip = quality::skip_reason(o.video, &if tones { encode::sdr_color() } else { encode::effective_color(&v) }, dur, &vo.extra)
                         .or(whole.then_some("the extra arguments need the whole file"));
                     let mut left = 90.0 / n_video.max(1) as f32;
@@ -1217,7 +1262,7 @@ impl<'a> Runner<'a> {
                         }
                     }
                     w.push(left);
-                    ways.push((scan, skip, data));
+                    ways.push((scan, skip, data, declined));
                 }
                 Act::Audio => {
                     if o.volume == Volume::Normalize {
@@ -1229,6 +1274,9 @@ impl<'a> Runner<'a> {
             }
         }
         w.push(3.0);
+        if stretch.is_some() {
+            w.push(3.0);
+        }
         if mp4 {
             w.push(2.0);
         }
@@ -1259,11 +1307,25 @@ impl<'a> Runner<'a> {
                         Some(f) => (f, false),
                         None => ((25, 1), true),
                     };
-                    if assumed {
+                    let new = new_rate(o, &v);
+                    if assumed && new.is_none() {
                         self.notes.push(FPS_ASSUMED.into());
                     }
+                    // inverse telecine's 4/5 may be the rate asked for
+                    let other = |f: (u32, u32)| filter::telecined(f) && other_rate((f.0 * 4, f.1 * 5), o.rate_to);
+                    if o.rate == Rate::Convert && o.filters.deint == Deint::Ivtc && v.fps.is_some_and(other) {
+                        self.note("Frame rate not converted: inverse telecine sets it".into());
+                    }
+                    // from here on the track is one of the new rate
+                    let fps = new.unwrap_or(fps);
+                    let mut filters = o.filters.clone();
+                    if new.is_some() && filters.deint == Deint::Ivtc {
+                        // the new rate must not pass for a telecined source
+                        filters.deint = Deint::Off;
+                        self.note("Inverse telecine skipped: the source is not 29.97 fps".into());
+                    }
                     let name = format!("v{vn}.{}", encode::video_ext(o.video));
-                    let (scan, skip, (planned, dropped)) = ways[vn].clone();
+                    let (scan, skip, (planned, dropped), declined) = ways[vn].clone();
                     vn += 1;
                     let dur = self.length_of(&t);
                     self.unsure = self.range.is_some() && self.tagged(&t) != t.duration;
@@ -1287,7 +1349,7 @@ impl<'a> Runner<'a> {
                                     self.notes.push("Automatic crop skipped: the length is unknown".into());
                                 }
                             }
-                            Some(self.plan(e, &v, fps, &o.filters, crop, source.ten_bit, None)?)
+                            Some(self.plan(e, &v, fps, &filters, crop, source.ten_bit, None)?)
                         }
                         None => None,
                     };
@@ -1300,7 +1362,10 @@ impl<'a> Runner<'a> {
                         }
                         Script { engine: e, args, rates: (fps, p.fps), start }
                     });
-                    let dec = Source { info: plan.as_ref().map_or(&seen, |p| &p.decoded), ..source }.decode_args();
+                    let mut dec = Source { info: plan.as_ref().map_or(&seen, |p| &p.decoded), ..source }.decode_args();
+                    if new.is_some() {
+                        encode::end_exactly(&mut dec, fps);
+                    }
                     // what the encoder gets
                     let (out, out_fps) = plan.as_ref().map_or((&seen, fps), |p| (&p.info, p.fps));
                     self.find_tone(out, vo.ten_bit)?;
@@ -1414,6 +1479,9 @@ impl<'a> Runner<'a> {
                     self.begin("Video");
                     let mut p = Prog::default();
                     let mut chunked = false;
+                    if declined {
+                        self.note("Encoded in one piece (the frame rate is converted)".into());
+                    }
                     if let Some(scan) = scan {
                         let done = match scan {
                             Ok(sc) => self.chunks(&source, &sc, &vo, &exe, &name)?.map(|()| sc),
@@ -1552,6 +1620,8 @@ impl<'a> Runner<'a> {
                     let ext = encode::audio_ext(codec);
                     let name = format!("a{}.{ext}", an - 1);
                     let dur = self.length_of(&t);
+                    // how long it lasts once encoded
+                    let long = stretch.map_or(dur, |(n, d)| dur * n as f64 / d as f64);
                     self.unsure = self.range.is_some() && self.tagged(&t) != t.duration;
                     let cut = self.range.map(|r| r.cut(t.file.is_some()));
                     let delay = self.delay_of(&t)?;
@@ -1565,16 +1635,19 @@ impl<'a> Runner<'a> {
                             (self.measure_gain(&src, t.index, &af, cut, delay, dur)?, false)
                         }
                     };
-                    let af = encode::audio_chain(codec, t.channels, o.stereo, mp4, gain, limit);
+                    let mut af = encode::audio_chain(codec, t.channels, o.stereo, mp4, gain, limit);
+                    if let Some(r) = stretch {
+                        af = format!("{af},{}", encode::speed_filter(r, t.hz, o.rate_pitch));
+                    }
                     let channels = encode::out_channels(t.channels, o.stereo);
                     self.begin(&format!("Audio{count}"));
                     let noted = self.notes.len();
                     let mut flac = None;
                     if codec == AudioCodec::Flac {
-                        let exact16 = t.bits16 && gain.is_none() && channels == t.channels;
+                        let exact16 = t.bits16 && gain.is_none() && channels == t.channels && stretch.is_none();
                         let mut args = encode::flac_args(&src, t.index, &af, number, exact16, bits, &name, cut);
                         encode::delay_input(&mut args, delay);
-                        let p = self.run_tool("ffmpeg", &tl.ffmpeg, &args, Flavor::Ffmpeg, dur)?;
+                        let p = self.run_tool("ffmpeg", &tl.ffmpeg, &args, Flavor::Ffmpeg, long)?;
                         if !p.ok() {
                             return Err(Fail::msg(p.error_line()));
                         }
@@ -1591,7 +1664,7 @@ impl<'a> Runner<'a> {
                             let n = if rate == RateMode::Vbr { number } else { kbps };
                             (tl.qaac.clone(), encode::qaac_args(rate, n, &o.qaac_extra, &name))
                         };
-                        self.pipeline((&tl.ffmpeg, dec), None, None, (&exe, enc), &name, dur, &mut false)?;
+                        self.pipeline((&tl.ffmpeg, dec), None, None, (&exe, enc), &name, long, &mut false)?;
                     }
                     let made = self.range.and_then(|_| probe::probe_any(&tl, &self.tmp.join(&name)).ok()).map(|m| m.duration);
                     // an empty Opus file still lasts its pre-skip
@@ -1602,11 +1675,11 @@ impl<'a> Runner<'a> {
                     }
                     if let Some(p) = flac {
                         let out_us = lock(&p.prog).out_us;
-                        self.note_damage(&p, out_us, dur);
+                        self.note_damage(&p, out_us, long);
                     }
                     if let Some(made) = made.filter(|_| self.tagged(&t) > 0.0 && dur > 0.0) {
-                        if dur - made > 0.1 {
-                            self.notes.push(format!("Track {}: the sound lasts {made:.1} s instead of {dur:.1} s", i + 1));
+                        if long - made > 0.1 {
+                            self.notes.push(format!("Track {}: the sound lasts {made:.1} s instead of {long:.1} s", i + 1));
                         }
                     }
                     enc_files.push((i, name, None));
@@ -1700,28 +1773,12 @@ impl<'a> Runner<'a> {
             if let Some(file) = chapters {
                 margs.splice(0..0, ["--chapters".to_string(), file.to_string()]);
             }
-            // the @option file keeps odd characters and long lines safe
-            let json = format!("[{}]", margs.drain(..).map(|s| json_str(&s)).collect::<Vec<_>>().join(",\n"));
-            std::fs::write(self.tmp.join("opts.json"), json).map_err(|e| Fail::msg(format!("Cannot write the option file: {e}")))?;
             if again {
                 self.begin_hold("Adjusting sync");
             } else {
                 self.begin("Muxing");
             }
-            let mm = tl.mkvmerge.clone();
-            let p = self.run_tool("mkvmerge", &mm, &[os("@opts.json")], Flavor::Mkv, 0.0)?;
-            match p.code() {
-                Some(0) => {}
-                Some(1) => {
-                    for wline in lock(&p.prog).warnings.iter() {
-                        let n = format!("mkvmerge: {wline}");
-                        if !self.notes.contains(&n) {
-                            self.notes.push(n);
-                        }
-                    }
-                }
-                _ => return Err(Fail::msg(p.error_line())),
-            }
+            self.mkvmerge_opts(margs)?;
             self.verify_mkv(&mkv, &order, &frames, &place_of)?;
             if again || !self.resync(&late, &mut inputs, &order, &place_of, &mkv)? {
                 break;
@@ -1745,6 +1802,30 @@ impl<'a> Runner<'a> {
                 if length > 0.0 && (got - r.length()).abs() > 0.1 {
                     self.notes.push(format!("Track {}: the sound ends at {got:.1} s instead of {:.1} s", i + 1, r.length()));
                 }
+            }
+        }
+
+        if let Some(r) = stretch {
+            let tracks: Vec<encode::Retime> = order
+                .iter()
+                .map(|x| {
+                    let i = place_of.iter().position(|p| *p == Some(*x)).unwrap_or(0);
+                    match act[i] {
+                        Act::Video => enc_files.iter().find(|e| e.0 == i).and_then(|e| e.2).map_or(encode::Retime::Times, |f| encode::Retime::Rate(encode::retimed(f, r))),
+                        Act::Audio => encode::Retime::Kept,
+                        _ => encode::Retime::Times,
+                    }
+                })
+                .collect();
+            self.begin("Muxing");
+            let chaptered = chapters.is_some() || inputs.iter().any(|x| x.primary && x.chapters);
+            self.mkvmerge_opts(encode::speed_args("fast.mkv", "out.mkv", &tracks, chaptered, r, if mp4 { Some(10000) } else { None }))?;
+            let fast = self.tmp.join("fast.mkv");
+            self.verify_mkv(&fast, &order, &frames, &place_of)?;
+            // over out.mkv, in the job's own folder
+            std::fs::rename(&fast, &mkv).map_err(|e| Fail::msg(format!("Cannot replace the muxed file: {e}")))?;
+            for e in &mut enc_files {
+                e.2 = e.2.map(|f| encode::retimed(f, r));
             }
         }
 
@@ -1808,6 +1889,28 @@ impl<'a> Runner<'a> {
                 Some(n) => return Err(Fail::msg(format!("Video incomplete: {n} of {sent} frames reached the file"))),
                 None => return Err(Fail::msg("Cannot verify the video frame count")),
             }
+        }
+        Ok(())
+    }
+
+    /// One mkvmerge run with its options in a file; its warnings become notes.
+    fn mkvmerge_opts(&mut self, margs: Vec<String>) -> R<()> {
+        // the @option file keeps odd characters and long lines safe
+        let json = format!("[{}]", margs.iter().map(|s| json_str(s)).collect::<Vec<_>>().join(",\n"));
+        std::fs::write(self.tmp.join("opts.json"), json).map_err(|e| Fail::msg(format!("Cannot write the option file: {e}")))?;
+        let mm = self.tools.mkvmerge.clone();
+        let p = self.run_tool("mkvmerge", &mm, &[os("@opts.json")], Flavor::Mkv, 0.0)?;
+        match p.code() {
+            Some(0) => {}
+            Some(1) => {
+                for wline in lock(&p.prog).warnings.iter() {
+                    let n = format!("mkvmerge: {wline}");
+                    if !self.notes.contains(&n) {
+                        self.notes.push(n);
+                    }
+                }
+            }
+            _ => return Err(Fail::msg(p.error_line())),
         }
         Ok(())
     }
@@ -2077,6 +2180,20 @@ fn open_script(tools: &Tools, job: &Job, tmp: &Path, ctl: &Control) -> Result<Ho
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What every argument that differs hangs on: with Keep there is no new rate and no stretch.
+    #[test]
+    fn keep_changes_nothing() {
+        let mut o = Options { video: VideoCodec::X264, rate_to: (60, 1), rate_pitch: true, ..Options::default() };
+        for fps in [Some((25, 1)), Some((30000, 1001)), None] {
+            let v = VideoInfo { fps, ..Default::default() };
+            assert_eq!(new_rate(&o, &v), None);
+            assert_eq!(encode::stretch(&o, fps.unwrap_or((25, 1))), None);
+        }
+        o.rate = Rate::Convert;
+        assert_eq!(new_rate(&o, &VideoInfo { fps: Some((25, 1)), ..Default::default() }), Some((60, 1)));
+        assert_eq!(new_rate(&o, &VideoInfo { fps: Some((60000, 1000)), ..Default::default() }), None);
+    }
 
     #[test]
     fn a_picture_a_model_made_bigger_is_not_held_to_the_source() {

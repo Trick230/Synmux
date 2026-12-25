@@ -72,6 +72,8 @@ pub struct Track {
     pub lang: String,  // ISO 639-2 or BCP 47, "und" when unknown
     pub title: String,
     pub channels: u32, // audio only, else 0
+    /// An audio track's sample rate, 0 when unknown.
+    pub hz: u32,
     /// An audio track whose samples have 16 bits or fewer.
     pub bits16: bool,
     pub default: bool,
@@ -181,6 +183,20 @@ impl Volume {
             Volume::Gain(db) => format!("{db:+} dB"),
         }
     }
+}
+
+/// The frame rates that can be asked for, as exact fractions.
+pub const FRAME_RATES: [(u32, u32); 8] =
+    [(24000, 1001), (24, 1), (25, 1), (30000, 1001), (30, 1), (50, 1), (60000, 1001), (60, 1)];
+
+/// What happens to the frame rate (Convert mode only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rate {
+    Keep,
+    /// The same length, with pictures repeated or dropped.
+    Convert,
+    /// The same pictures with new times.
+    Speed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -748,6 +764,10 @@ pub struct Options {
     pub opus_extra: String,
     pub qaac_extra: String,
     pub container: Container,
+    pub rate: Rate,
+    pub rate_to: (u32, u32), // one of FRAME_RATES
+    /// Change speed: the sound keeps its pitch instead of following the speed.
+    pub rate_pitch: bool,
     pub out_dir: String, // empty: next to each source
 }
 
@@ -773,6 +793,9 @@ impl Default for Options {
             opus_extra: String::new(),
             qaac_extra: String::new(),
             container: Container::Mkv,
+            rate: Rate::Keep,
+            rate_to: FRAME_RATES[0],
+            rate_pitch: false,
             out_dir: String::new(),
         }
     }
@@ -894,6 +917,7 @@ mod tests {
             lang: "jpn".into(),
             title: String::new(),
             channels: 2,
+            hz: 48000,
             bits16: false,
             default: false,
             forced: false,

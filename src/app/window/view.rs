@@ -11,8 +11,8 @@ use synmux::tools::engine;
 use synmux::tools::tensorrt;
 use synmux::tools::updates::{cpu, Cpu, Kind as Updates, Status, Tool, NO_SVT};
 use synmux::media::model::{
-    Aa, AudioCodec, AudioPick, Container, Content, Crop, Deband, Deint, Denoise, Field, Job, Kind, Kernel, Mode, Options, RateMode, Rotate, State, Strength, Track, VideoCodec,
-    Volume, CROP_MAX, FLAC_BITS, HEIGHTS,
+    Aa, AudioCodec, AudioPick, Container, Content, Crop, Deband, Deint, Denoise, Field, Job, Kind, Kernel, Mode, Options, Rate, RateMode, Rotate, State, Strength, Track, VideoCodec,
+    Volume, CROP_MAX, FLAC_BITS, FRAME_RATES, HEIGHTS,
 };
 
 use super::filters::{status_text, summary, Op};
@@ -216,7 +216,7 @@ impl MainWindow {
             let (summary, summary_warn) = match (&e.job, &e.error) {
                 (Some(j), _) => match text::bad_trim(j, self.options.mode) {
                     Some(why) => (why.to_string(), true),
-                    None => (text::summary(&j.media, text::trimmed(j, self.options.mode)), false),
+                    None => (text::summary(&j.media, text::trimmed(j, self.options.mode), text::stretch(j, &self.options)), false),
                 },
                 (None, Some(err)) => (err.lines().next().unwrap_or("").to_string(), true),
                 (None, None) => ("Reading...".to_string(), false),
@@ -937,6 +937,48 @@ impl MainWindow {
                         )
                     }),
             );
+        }
+        if convert {
+            let at = match o.rate {
+                Rate::Keep => 0,
+                Rate::Convert => 1,
+                Rate::Speed => 2,
+            };
+            let rates: Vec<SharedString> = FRAME_RATES.iter().map(|&r| SharedString::from(text::rate(r))).collect();
+            panel = panel.child(
+                row()
+                    .child(lead("Frame rate"))
+                    .child(
+                        Dropdown::new("frame-rate", "Frame rate", vec!["Keep".into(), "Convert".into(), "Change speed".into()], at)
+                            .width(160.)
+                            .enabled(!running)
+                            .on_select(act1(this, |t, i: usize, _, _| t.options.rate = [Rate::Keep, Rate::Convert, Rate::Speed][i])),
+                    )
+                    .when(o.rate != Rate::Keep, |d| {
+                        d.child(cap("New rate")).child(
+                            Dropdown::new("new-rate", "New rate", rates, FRAME_RATES.iter().position(|r| *r == o.rate_to).unwrap_or(0))
+                                .width(100.)
+                                .enabled(!running)
+                                .on_select(act1(this, |t, i: usize, _, _| t.options.rate_to = FRAME_RATES[i])),
+                        )
+                    })
+                    .when(o.rate == Rate::Speed, |d| {
+                        d.child(cap("Sound")).child(
+                            Dropdown::new("rate-sound", "Sound", vec!["Follows the speed".into(), "Keeps its pitch".into()], usize::from(o.rate_pitch))
+                                .width(170.)
+                                .enabled(!running)
+                                .on_select(act1(this, |t, i: usize, _, _| t.options.rate_pitch = i == 1)),
+                        )
+                    }),
+            );
+            let hint = match o.rate {
+                Rate::Convert if !encoding => Some("Convert needs an encoder"),
+                Rate::Speed if o.audio == AudioCodec::Copy => Some("Copied sound is not resampled: it may click or drift at the new speed"),
+                _ => None,
+            };
+            if let Some(hint) = hint {
+                panel = panel.child(div().text_color(c.warn).child(hint));
+            }
         }
         self.out_box.update(cx, |t, _| t.configure("Output folder".into(), "Next to each source".into(), !running));
         panel = panel.child(
