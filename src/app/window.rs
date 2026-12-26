@@ -74,6 +74,11 @@ impl Entry {
     fn runs(&self) -> Option<&State> {
         (self.job.is_some() || self.later).then_some(&self.state)
     }
+
+    /// The saved record it still stands for: no job yet, and nothing in it unknown here.
+    fn saved_row(&self) -> Option<&Arc<serde_json::Value>> {
+        self.saved.as_ref().filter(|_| self.job.is_none() && self.error.as_deref() != Some(saving::UNKNOWN))
+    }
 }
 
 /// The key pictures a copied, trimmed source is cut at.
@@ -624,6 +629,8 @@ impl MainWindow {
         let mut new = vec![];
         for path in videos {
             if self.list.lock().unwrap().iter().any(|e| e.path == path) {
+                // a saved one that could not be read is read again
+                self.read_later(|e| e.path == path && e.error.is_some(), cx);
                 continue;
             }
             if self.watching.as_ref().is_some_and(|w| queue::lies_in(&path, &w.dir)) {
@@ -690,7 +697,7 @@ impl MainWindow {
                 Work::Video { .. } => true,
                 // not before its video is read (or has gone, or cannot be read)
                 Work::Extra { to, .. } => {
-                    self.list.lock().unwrap().iter().find(|e| to.takes(e)).map_or(true, |e| e.job.is_some() || e.error.is_some())
+                    self.list.lock().unwrap().iter().filter(|e| to.takes(e)).all(|e| e.job.is_some() || e.error.is_some())
                 }
                 Work::Watched { .. } | Work::Saved { .. } => true,
             };
@@ -715,7 +722,13 @@ impl MainWindow {
                     .detach();
                 }
                 Work::Extra { to, path } => {
-                    let video = self.list.lock().unwrap().iter().find(|e| to.takes(e)).and_then(|e| e.job.as_ref().map(|_| e.path.clone()));
+                    // a saved source that could not be read keeps the file in its record
+                    for e in self.list.lock().unwrap().iter_mut().filter(|e| to.takes(e)) {
+                        if let Some(raw) = e.saved_row() {
+                            e.saved = Some(Arc::new(saved::edited(raw, &e.options, &e.trim, std::slice::from_ref(&path))));
+                        }
+                    }
+                    let video = self.list.lock().unwrap().iter().find(|e| to.takes(e) && e.job.is_some()).map(|e| e.path.clone());
                     let Some(video) = video else { continue };
                     self.probing += 1;
                     let tools = self.tools.clone();
@@ -1570,6 +1583,8 @@ impl MainWindow {
         self.save_on_state(cx);
         if over || sig != self.sig {
             self.sig = sig;
+            // progress is not saved; a change of state was, above
+            self.saving.quiet = !over;
             // the watch's worker drops sources
             let l = self.list.lock().unwrap();
             let order: Vec<u64> = l.iter().map(|e| e.id).collect();
