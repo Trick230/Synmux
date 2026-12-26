@@ -43,15 +43,18 @@ pub struct Model {
     pub half: bool,
     /// The most pixels a side of the pieces the picture is cut into may have, 0 for the whole picture.
     pub tile: u32,
+    /// How many pictures it reads for each one it gives.
+    pub pictures: u32,
     /// The file that was checked: `len:time`.
     pub stamp: String,
 }
 
-/// `factor half tile`.
+/// `factor half tile`, then the pictures it reads when it says so.
 pub fn parse_model(text: &str, stamp: &str) -> Option<Model> {
     let mut words = text.split_whitespace().map(|w| w.parse::<u32>().ok());
     let (factor, half, tile) = (words.next()??, words.next()??, words.next()??);
-    (factor > 0).then(|| Model { factor, half: half == 1, tile, stamp: stamp.into() })
+    let pictures = words.next().flatten().unwrap_or(1);
+    (factor > 0).then(|| Model { factor, half: half == 1, tile, pictures, stamp: stamp.into() })
 }
 
 /// `WxH@num:den par=n:d`, then `assumed` and `enlarged`, each when it is so.
@@ -430,6 +433,14 @@ mod tests {
         let p = plan(&v, FILM, &f, None, false, &[], Some(&same), &mut Vec::new()).unwrap();
         assert_eq!(p.info.dar, Some((64, 27)));
         assert!(parse_answer("").is_none() && parse_answer("640x360 par=1:1").is_none());
+    }
+
+    #[test]
+    fn the_check_says_how_many_pictures_a_model_reads() {
+        let read = |t: &str| parse_model(t, "1:1").map(|m| (m.factor, m.half, m.tile, m.pictures));
+        assert_eq!(read("2 1 0"), Some((2, true, 0, 1)));
+        assert_eq!(read("1 0 256 9"), Some((1, false, 256, 9)));
+        assert_eq!(read("2 1"), None);
     }
 
     #[test]

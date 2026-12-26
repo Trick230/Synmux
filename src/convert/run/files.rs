@@ -360,6 +360,9 @@ impl<'a> Runner<'a> {
                 for &(row, path) in &run {
                     models.push(named(row, check_model(e, &self.tmp, self.ctl, path, &kept_models))?);
                 }
+                for (m, (row, _)) in models.iter().zip(&run).filter(|(m, _)| m.pictures > 1) {
+                    self.notes.push(format!("{}: reads {} pictures for each one", row.label(), m.pictures));
+                }
                 let sizes = fit_sizes(v, fps, &f, crop, e.gpu, &models)?;
                 if too_big(&sizes, &models) {
                     return Err(Fail::msg("The picture after the AI model would be over 16384 pixels a side. Put Resize before the model or choose one that enlarges less."));

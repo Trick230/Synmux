@@ -3972,6 +3972,28 @@ fn fixed_model() -> Vec<u8> {
     onnx(&nodes, &[pb_floats("s", &[1.0, 1.0, 2.0, 2.0]), shape], (3, [64, 64]), (3, [128, 128]))
 }
 
+/// Reads `count` pictures and doubles number `given`; `apart`: they have a dimension of their own.
+fn several_model(count: u64, apart: bool, given: i64) -> Vec<u8> {
+    let picked = if apart { vec![given] } else { (given * 3..given * 3 + 3).collect() };
+    let raw: Vec<u8> = picked.iter().flat_map(|n| n.to_le_bytes()).collect();
+    let size = if apart { Vec::new() } else { pb_int(1, 3) }; // a single number takes its dimension away
+    let which = [size, pb_int(2, 7), pb(8, "n"), pb(9, raw)].concat();
+    let axis = pb(5, [pb(1, "axis"), pb_int(3, 1), pb_int(20, 2)].concat());
+    let nodes = [pb_node("Gather", &["x", "n"], "z", &axis), resize_node("z")];
+    let weights = [pb_floats("s", &[1.0, 1.0, 2.0, 2.0]), which];
+    if !apart {
+        return onnx(&nodes, &weights, (count * 3, [0, 0]), (3, [0, 0]));
+    }
+    let shape: Vec<u8> = [pb_int(1, 1), pb_int(1, count), pb_int(1, 3), pb(2, "h"), pb(2, "w")].iter().flat_map(|d| pb(1, d)).collect();
+    let input = [pb(1, "x"), pb(2, pb(1, [pb_int(1, 1), pb(2, shape)].concat()))].concat();
+    let mut graph: Vec<u8> = nodes.iter().flat_map(|n| pb(1, n)).collect();
+    graph.extend(pb(2, "g"));
+    graph.extend(weights.iter().flat_map(|w| pb(5, w)));
+    graph.extend(pb(11, input));
+    graph.extend(pb(12, pb_picture("y", 3, [0, 0])));
+    [pb_int(1, 8), pb(7, graph), pb(8, pb_int(2, 13))].concat()
+}
+
 /// The picture as it is in full precision; infinite on the way in half.
 fn overflowing_model() -> Vec<u8> {
     let nodes = [("Mul", "x", "a"), ("Mul", "a", "b"), ("Div", "b", "d"), ("Div", "d", "y")].map(|(op, i, o)| pb_node(op, &[i, "c"], o, &[]));
@@ -4122,6 +4144,52 @@ fn ai_fixed_size_model_converts_without_seams() {
     let (out, _) = done(run(&c, &job(&c, &video), &filter_opts(&d, Filters { model: Some(fixed), ..Default::default() }), &[]));
     let v = video_of(&c, &out);
     assert_eq!((v.width, v.height, frames_of(&c, &out)), (640, 480, 24));
+    no_temp(&d);
+}
+
+#[test]
+fn ai_model_that_reads_several_pictures_gives_the_middle_one() {
+    let Some(c) = ai_ctx("ai_several") else { return };
+    let src = y4m_clip(&c);
+    let image = "Filters: AI model: Not an image model (3 colour channels in and out, any picture size)";
+    let middle = "Filters: AI model: The model does not give the middle one of the pictures it reads";
+    for (count, apart, given, expected) in [
+        (3, false, 1, "2 1 0 3"),
+        (9, false, 4, "2 1 0 9"),
+        (5, true, 2, "2 1 0 5"),
+        (9, true, 4, "2 1 0 9"),
+        (15, true, 7, "2 1 0 15"),
+        (5, true, 3, middle),
+        (5, false, 0, middle),
+        (4, false, 1, image),
+        (4, true, 1, image),
+        (17, true, 8, image),
+    ] {
+        let said = checked_model(&c, &src, &model_file(&c, "several.onnx", &several_model(count, apart, given)));
+        assert_eq!(said, expected, "{count} {apart} {given}");
+    }
+    // the pictures of a model that reads one, in the same places
+    let of = |data: &[u8], run: &str| {
+        let model = model_file(&c, "run.onnx", data);
+        let (code, out, err) = filter_py(&c, &src, &[format!("model={}", model.display()), format!("model_run={run}")]);
+        assert_eq!(code, 0, "{err}");
+        out
+    };
+    let one = of(&enlarging(2, 2, 3), "2:1:0");
+    for (apart, run) in [(false, "2:1:0"), (true, "2:1:0"), (true, "2:0:0"), (true, "2:1:256")] {
+        let several = of(&several_model(9, apart, 4), run);
+        let (a, b) = (y4m(&one), y4m(&several));
+        assert_eq!((&a.0, a.1.len()), (&b.0, b.1.len()));
+        let most = a.1.iter().zip(&b.1).flat_map(|(a, b)| a.iter().zip(*b)).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(most <= 1, "{apart} {run}: off by {most}");
+    }
+    let video = filter_clip(&c, "testsrc2=size=320x240:rate=24:duration=1", &[]);
+    let model = model_file(&c, "convert.onnx", &several_model(9, true, 4));
+    let d = c.dir.join("out");
+    let (out, note) = done(run(&c, &job(&c, &video), &filter_opts(&d, Filters { model: Some(model), ..Default::default() }), &[]));
+    let v = video_of(&c, &out);
+    assert_eq!((v.width, v.height, frames_of(&c, &out)), (640, 480, 24));
+    assert!(note.contains("AI model: reads 9 pictures for each one"), "{note}");
     no_temp(&d);
 }
 
@@ -8655,8 +8723,8 @@ fn pytorch_files_that_are_refused_leave_nothing() {
         ("oldcode.pth", damaged),
         ("patch.pth", damaged),
         ("cut.pth", damaged),
-        ("text.pth", "is not a model Synmux knows"),
-        ("unknown.pth", "is not a model Synmux knows"),
+        ("text.pth", "is not a model Synmux knows. If its author has an .onnx file of it, choose that one"),
+        ("unknown.pth", "is not a model Synmux knows. If its author has an .onnx file of it, choose that one"),
         ("script.pt", "is a TorchScript file, which is not supported"),
     ] {
         assert_eq!(p.save(name, "a.vpy"), Err(format!("{name} {why}")));

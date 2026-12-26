@@ -11,6 +11,8 @@ from fractions import Fraction
 
 KEEP = 64  # pictures behind the newest one that a filter may still ask for
 LENGTH = 120120000  # the real length is only known when the input ends; 2^6*3*5^4*7*11*13 divides by the usual rate changes
+MOST = 15  # pictures an AI model may read for one: the preview runs 8 on each side of the one it shows, fewer than two models of over 9 look at
+SCENE = 0.1  # the mean change of the luma, of 1, that starts a scene
 NOT_IMAGE = "Not an image model (3 colour channels in and out, any picture size)"
 NO_MEMORY = "Not enough graphics card memory for this model"
 WRONG = "The graphics card draws this model wrong"
@@ -215,8 +217,44 @@ def layout(path, w, h, tile):
     return w, h, list(sides), [overlap if own or s < n else 0 for s, n in zip(sides, (w, h))]
 
 
-def enlarge(rgb, path, half, tile, row="model"):
-    """The model's output for an RGBS clip, and the size the clip was padded to (mirrored) before it."""
+def around(rgb, count, luma=None):
+    """The `count` clips a model reads for each picture, from the earliest to the latest, with the picture itself in the
+    middle. Past an end, and with `luma` past a change of scene, the nearest picture of the scene is given again."""
+    from vapoursynth import core
+    half = count // 2
+
+    def moved(clip, by):
+        if by < 0:
+            return clip.std.DuplicateFrames([0] * -by)[:by]
+        if clip.num_frames <= by:
+            return clip[-1] * clip.num_frames
+        return clip[by:] + clip[-1] * by if by else clip
+
+    clips = {by: moved(rgb, by) for by in range(-half, half + 1)}
+    if luma is None:
+        return list(clips.values())
+    stats = luma.std.PlaneStats(moved(luma, -1))
+    cuts = {by: moved(stats, by) for by in range(1 - half, half + 1)}  # whether the picture `by` away starts a scene
+
+    def within(by):
+        way = 1 if by > 0 else -1
+        between = range(1, by + 1) if by > 0 else range(0, by, -1)
+
+        def pick(n, f):
+            for at, one in zip(between, f if isinstance(f, list) else [f]):
+                if one.props["PlaneStatsDiff"] > SCENE:
+                    return clips[at - 1 if way > 0 else at]
+            return clips[by]
+
+        near = [clips[at] for at in range(0, by + way, way)]
+        return core.std.FrameEval(rgb, pick, prop_src=[cuts[at] for at in between], clip_src=near)
+
+    return [within(by) if by else rgb for by in clips]
+
+
+def enlarge(rgb, path, half, tile, row="model", luma=None):
+    """The model's output for an RGBS clip, and the size the clip was padded to (mirrored) before it. `luma`: where a
+    model that reads several pictures sees the changes of scene."""
     from vapoursynth import core
     global modelled
     modelled = True
@@ -228,11 +266,15 @@ def enlarge(rgb, path, half, tile, row="model"):
     if (w, h) != (rgb.width, rgb.height):
         rgb = rgb.resize.Point(w, h, src_width=w, src_height=h)
     tiles = {"tilesize": sides, "overlap": overlap} if tile else {}
+    count, apart = pictures(path)
+    clips = around(rgb, count, luma) if count > 1 else [rgb]
     if (path, row) in trt:
         engine, device = trt[path, row]
         libraries(engine)
-        return core.trt.Model([rgb], engine, num_streams=1, device_id=device, **tiles), w, h
-    return core.ort.Model([rgb], path, provider="DML", fp16=half, device_id=card(), **tiles), w, h
+        return core.trt.Model(clips, engine, num_streams=1, device_id=device, **tiles), w, h
+    if apart:
+        return core.ort.Model(clips, stacked(path, count, *sides), provider="DML", fp16=half, device_id=card(), path_is_serialization=1, **tiles), w, h
+    return core.ort.Model(clips, path, provider="DML", fp16=half, device_id=card(), **tiles), w, h
 
 
 def libraries(engine):
@@ -277,13 +319,18 @@ def ai_model(clip, path, factor, half, tile, matrix, row="model"):
     if matrix == 14:
         raise RuntimeError("AI models cannot take ICtCp video")
     rgb = clip.resize.Bicubic(format=vs.RGBS, matrix_in=matrix).std.Expr("x 0 max 1 min")
-    out, w, h = enlarge(rgb, path, half, tile, row)
+    count = pictures(path)[0] if os.path.isfile(path) else 1
+    several = count > 1
+    if several:  # the pictures around are kept, or what comes before the model makes them again
+        need = 1024 + 3 * count * (rgb.width * rgb.height * 12 >> 20)
+        vs.core.max_cache_size = max(vs.core.max_cache_size, min(need, 4096))  # MB
+    out, w, h = enlarge(rgb, path, half, tile, row, clip.std.ShufflePlanes(0, vs.GRAY) if several else None)
     if (out.width, out.height) != (w * factor, h * factor):
         raise RuntimeError(f"The model does not enlarge {factor} times")
     out = out.std.Crop(right=out.width - clip.width * factor, bottom=out.height - clip.height * factor)
     # the plugin's frames say RGB
     out = out.resize.Bicubic(format=vs.YUV420P16, matrix=matrix)
-    return (out if windows else unrepeated(clip, out)).std.CopyFrameProps(clip)
+    return (out if windows or several else unrepeated(clip, out)).std.CopyFrameProps(clip)
 
 
 def fields(data, at, end):
@@ -319,8 +366,8 @@ def fields(data, at, end):
             raise ValueError
 
 
-def input_side(path):
-    """The side of the square picture the model's input declares, 0 if it declares none of a usable size."""
+def input_dims(path):
+    """The sizes the model's input declares, None for a free one; nothing when they cannot be read."""
     import mmap
     with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
         left = 1_000_000  # fields read in all: a file made of tiny ones must not use up the memory
@@ -344,12 +391,71 @@ def input_side(path):
                         continue
                     dims = [dict(read(d)).get(1) for t in inner(value, 2) for tensor in inner(t, 1)
                             for shape in inner(tensor, 2) for d in inner(shape, 1)]
-                    if len(dims) == 4 and dims[2] == dims[3] and isinstance(dims[2], int) and 64 <= dims[2] <= 1024:
-                        return dims[2]
-                    return 0
+                    return [n if isinstance(n, int) else None for n in dims]
         except ValueError:
             pass
+    return []
+
+
+def input_side(path):
+    """The side of the square picture the model's input declares, 0 if it declares none of a usable size."""
+    dims = input_dims(path)
+    if len(dims) in (4, 5) and dims[-1] == dims[-2] and dims[-1] and 64 <= dims[-1] <= 1024:
+        return dims[-1]
     return 0
+
+
+def pictures(path):
+    """How many pictures the model reads for each one it gives, and whether they have a dimension of their own
+    (1, pictures, 3, height, width) instead of following one another as channels."""
+    dims = input_dims(path) if os.path.getsize(path) else []
+    if len(dims) == 5 and dims[2] == 3:
+        count, apart = dims[1], True
+    elif len(dims) == 4 and dims[1] and dims[1] % 3 == 0:
+        count, apart = dims[1] // 3, False
+    else:
+        return 1, False
+    return (count, apart) if count and count % 2 and 3 <= count <= MOST else (1, False)
+
+
+def stacked(path, count, w, h):
+    """The bytes of a model whose `count` pictures have a dimension of their own, taking `w`x`h` ones as channels: the
+    plugins know no other way."""
+
+    def number(n):
+        out = bytearray()
+        while n > 127:
+            out.append(n & 127 | 128)
+            n >>= 7
+        return bytes(out + bytes([n]))
+
+    def field(k, v):
+        return number(k << 3) + number(v) if isinstance(v, int) else number(k << 3 | 2) + number(len(v)) + v
+
+    with open(path, "rb") as f:
+        data = f.read()
+
+    def parts(span):
+        return [(k, v if isinstance(v, int) else data[slice(*v)], v) for k, v in fields(data, *span)]
+
+    def first(span, k):
+        return next(v for n, _, v in parts(span) if n == k)
+
+    def graph(span):
+        inside = parts(span)
+        weights = {data[slice(*first(v, 8))] for k, _, v in inside if k == 5}
+        value = next(v for k, _, v in inside if k == 11 and data[slice(*first(v, 1))] not in weights)
+        kind = first(first(first(value, 2), 1), 1)
+        shape = b"".join(field(1, field(1, n)) for n in (1, 3 * count, h, w))
+        given = field(1, b"synmux/channels") + field(2, field(1, field(1, kind) + field(2, shape)))
+        sizes = b"".join(n.to_bytes(8, "little") for n in (1, count, 3, h, w))
+        apart = field(1, 5) + field(2, 7) + field(8, b"synmux/shape") + field(9, sizes)
+        node = field(1, b"synmux/channels") + field(1, b"synmux/shape") + field(2, data[slice(*first(value, 1))])
+        node += field(3, b"synmux/Reshape") + field(4, b"Reshape")
+        # its node goes first: they are listed in the order they run
+        return field(1, node) + field(5, apart) + b"".join(field(k, given if v == value else raw) for k, raw, v in inside)
+
+    return b"".join(field(k, graph(v) if k == 7 else raw) for k, raw, v in parts((0, len(data))))
 
 
 def texture(n, f):
@@ -388,8 +494,28 @@ def compare(want, path, factor, tile):
         raise RuntimeError(WRONG)
 
 
+def check_middle(path, count, factor, tile):
+    """Raises unless a model that reads `count` pictures gives the middle one: another would move the video in time.
+    Each picture is dark with a bright bar in a place of its own."""
+    import numpy
+    import vapoursynth as vs
+    from vapoursynth import core
+    wide = 192 // count
+    bars = []
+    for n in range(count):
+        sides = [core.std.BlankClip(width=w, height=64, format=vs.RGBS, length=1, color=[c] * 3)
+                 for w, c in ((n * wide, 0.25), (wide, 0.75), (192 - (n + 1) * wide, 0.25)) if w]
+        bars.append(core.std.StackHorizontal(sides))
+    with enlarge(core.std.Splice(bars), path, False, tile)[0].get_frame(count // 2) as f:
+        made = numpy.mean([numpy.asarray(f[p]) for p in range(3)], axis=0)[:64 * factor, :192 * factor]
+    bright = [made[:, n * wide * factor:(n + 1) * wide * factor].mean() for n in range(count)]
+    if int(numpy.argmax(bright)) != count // 2:
+        raise RuntimeError("The model does not give the middle one of the pictures it reads")
+
+
 def check_model(path, want=None):
-    """Tries the model on one picture: how many times it enlarges, whether half precision will do, and its tile.
+    """Tries the model on one picture: how many times it enlarges, whether half precision will do, its tile and how many
+    pictures it reads for each one.
     `want`: the .check file of a converted model, see compare()."""
     global step
     step = "AI model"
@@ -426,12 +552,15 @@ def check_model(path, want=None):
         compare(want, path, factor, tile)
     if not numpy.isfinite(full).all():
         raise RuntimeError(NOT_IMAGE)
+    count = pictures(path)[0]
+    if count > 1:
+        check_middle(path, count, factor, tile)
     try:
         halved = run(True, tile)[1]
         half = bool(numpy.isfinite(halved).all() and numpy.abs(halved - full).mean() < 0.01)
     except Exception:
         half = False
-    return factor, half, tile
+    return factor, half, tile, count
 
 
 def fit(path, size, run, held=None):
@@ -504,6 +633,9 @@ def prepare(path, w, h, half, digest):
         data = f.read()
     if hashlib.sha256(data).hexdigest() != digest:
         raise RuntimeError("The model changed")
+    count, apart = pictures(path)
+    if apart:
+        data = stacked(path, count, w, h)
     if half:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # the engine's ._pth leaves it off
         from half import convert
@@ -525,9 +657,9 @@ def prepare(path, w, h, half, digest):
         raise Refused("TensorRT cannot read it: " + " | ".join(str(parser.get_error(i)) for i in range(parser.num_errors)))
     del data
     given = network.get_input(0)
-    if len(given.shape) != 4 or any(n not in (-1, want) for n, want in zip(given.shape, (1, 3, h, w))):
+    if len(given.shape) != 4 or any(n not in (-1, want) for n, want in zip(given.shape, (1, 3 * count, h, w))):
         raise RuntimeError(f"The model does not take {w}x{h} pictures")
-    given.shape = (1, 3, h, w)
+    given.shape = (1, 3 * count, h, w)
     config = builder.create_builder_config()
     config.builder_optimization_level = 5
     if not half:  # such a model is touchy: TF32, on by default, rounds its products to 10 bits
@@ -616,7 +748,7 @@ def model_error(text):
         return "No DirectX 12 graphics card"
     if "parse" in low:
         return "The model file cannot be read"
-    if any(s in low for s in ("input planes", "shape", "dimension", "80070057")):
+    if any(s in low for s in ("input planes", "4-d io", "shape", "dimension", "80070057")):
         return NOT_IMAGE
     return "ONNX Runtime cannot run this model"
 
@@ -1010,8 +1142,8 @@ def main():
         if opt("fit"):
             fit(opt("check"), opt("fit"), opt("model_run"), opt("held") and (opt("held"), opt("held_fit"), opt("held_run")))
             return
-        factor, half, tile = check_model(opt("check"), opt("want"))
-        OUT.write(f"{factor} {half:d} {tile}\n".encode())
+        factor, half, tile, count = check_model(opt("check"), opt("want"))
+        OUT.write(f"{factor} {half:d} {tile}{f' {count}' if count > 1 else ''}\n".encode())
         OUT.flush()
         return
     if opt("keep"):

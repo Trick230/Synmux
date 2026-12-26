@@ -774,10 +774,16 @@ malicious file.
 - The model takes 3 colour channels and gives 3, and enlarges by a whole factor (1 keeps the size). A model
   made for one fixed square size runs in overlapping tiles. The file is at most 1 GB and keeps all its
   data in itself.
+- A model can read several pictures for each one it gives: an odd number, 3 to 15, stacked as channels
+  (`1, 3 x pictures, height, width`) or in a dimension of their own (`1, pictures, 3, height, width`). It must
+  give the middle one; another is refused, since it would move the video in time. At the ends of the video and
+  at a change of scene the nearest picture of the same scene is given again. Only `.onnx` files: the
+  conversion of `.pth` files does not know these architectures.
 - When a picture does not fit the graphics card's memory, Synmux cuts it into overlapping pieces, as
   large as fit (at most 1024, 768, 512 or 256 pixels a side). Small ones are slower.
 - A picture that is exactly the one before it is not enlarged again, which helps with screen recordings and
   a variable frame rate. After lossy compression held drawings are rarely exactly equal.
+  A model that reads several pictures runs for every picture.
 - With a model, **Resize** comes after it by default. After a model that enlarges it gives the chosen height,
   shrinking or enlarging the model's picture. After a model of factor 1 it is "at most", as without a model.
   Moved before the model, it shrinks the source first and the model enlarges that.
@@ -891,13 +897,15 @@ clip.set_output()
 | Install PyTorch models in Settings to use NAME | A `.pth`, `.pt` or `.safetensors` model needs [PyTorch models](#pytorch-models) |
 | NAME carries code or is damaged and was not opened | The file is not only weights, or cannot be read |
 | NAME is a TorchScript file, which is not supported | Use a file with the weights only |
-| NAME is not a model Synmux knows | Not a picture model that spandrel recognises |
+| NAME is not a model Synmux knows. If its author has an .onnx file of it, choose that one | Not a picture model that spandrel recognises. Those that read several pictures are among them |
 | NAME needs picture sizes Synmux does not give | The architecture needs square, larger or other multiple picture sizes |
 | NAME needs too much memory to convert | The conversion reached its memory limit |
 | NAME is over 1 GB once converted | Its weights, or the ONNX file made of them, are over 1 GB |
 | NAME could not be converted | The conversion failed or took over 10 minutes |
 | NAME is over 1 GB | The model file is too large |
 | There is not enough free disk space to convert NAME | It needs three times the file's size and 200 MB more |
+| Filters: AI model: The model does not give the middle one of the pictures it reads | It would move the video in time: the model is refused |
+| AI model: reads N pictures for each one | The model also looks at the pictures around the one it gives |
 | Filters: AI model: The graphics card draws this model wrong | The card's picture is not PyTorch's: the converted model is not used |
 | Filters: AI model: The graphics card cannot run this model | DirectML cannot load or run the converted model |
 | Filters: AI model: The converted model is damaged. Delete the models folder beside the tools folder | A kept file is not whole |

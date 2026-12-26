@@ -98,7 +98,7 @@ fn refusal(word: Option<&str>, file: &str) -> String {
     match word {
         Some("code") => format!("{file} carries code or is damaged and was not opened"),
         Some("torchscript") => format!("{file} is a TorchScript file, which is not supported"),
-        Some("unknown") => format!("{file} is not a model Synmux knows"),
+        Some("unknown") => format!("{file} is not a model Synmux knows. If its author has an .onnx file of it, choose that one"),
         Some("sizes") => format!("{file} needs picture sizes Synmux does not give"),
         Some("memory") => format!("{file} needs too much memory to convert"),
         Some("large") => format!("{file} is over 1 GB once converted"),
@@ -268,7 +268,7 @@ mod tests {
         let of = |w| refusal(w, "x.pth");
         assert_eq!(of(Some("code")), "x.pth carries code or is damaged and was not opened");
         assert_eq!(of(Some("torchscript")), "x.pth is a TorchScript file, which is not supported");
-        assert_eq!(of(Some("unknown")), "x.pth is not a model Synmux knows");
+        assert_eq!(of(Some("unknown")), "x.pth is not a model Synmux knows. If its author has an .onnx file of it, choose that one");
         assert_eq!(of(Some("sizes")), "x.pth needs picture sizes Synmux does not give");
         assert_eq!(of(Some("memory")), "x.pth needs too much memory to convert");
         assert_eq!(of(Some("large")), "x.pth is over 1 GB once converted");
