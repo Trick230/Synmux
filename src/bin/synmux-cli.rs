@@ -18,12 +18,14 @@ use synmux::tools::{engine::Engine, Tools};
 
 const HELP: &str = "synmux-cli [options] <file or folder>...
 synmux-cli [options] --watch FOLDER
+synmux-cli --join -o RESULT.mkv <file> <file>...
   -p, --profile NAME     use a saved profile
   -o, --out FOLDER       where the results go (made if missing)
       --skip-existing    leave out a source whose result is already there
       --dry-run          say what would be done, do nothing
       --watch FOLDER     convert the videos that appear in the folder, until Ctrl+C
       --profiles         list the saved profiles
+      --join             join matching files into one MKV, in the order given, without re-encoding
   -q, --quiet            no progress
   -h, --help
   -V, --version
@@ -32,6 +34,8 @@ synmux-cli [options] --watch FOLDER
 Without --profile: the options the window last saved. With it: the profile alone, on top of the
 defaults, and the results beside each source unless --out. A folder needs an output folder.
 --watch converts, needs an output folder other than the watched one, and skips existing results.
+--join takes files that match (codecs, size, frame rate, tracks); -o is the result, a .mkv file;
+an existing name gets \" (2)\". Only -q goes with it.
 Exit code: 0 done, 1 a source failed, 2 nothing was started, 130 cancelled.";
 
 static CONTROL: OnceLock<Control> = OnceLock::new();
@@ -179,6 +183,9 @@ fn run(a: Args, screen: &mut Screen) -> Result<i32, String> {
     let missing = tools.missing_required();
     if !missing.is_empty() {
         return Err(format!("missing tools: {}", missing.join(", ")));
+    }
+    if a.join {
+        return join(&tools, &a, screen);
     }
     let (settings_file, profiles_file) = settings::read_paths();
     let (mut options, named) = plan::options(a.profile.as_deref(), settings_file.as_deref(), profiles_file.as_deref())?;
@@ -364,6 +371,55 @@ fn watch_folder(tools: &Tools, mut watch: Watch, options: &Options, quiet: bool,
     }
     screen.say(last);
     130
+}
+
+/// Joins the files, in the order given. Err: nothing was started; else the exit code.
+fn join(tools: &Tools, a: &Args, screen: &mut Screen) -> Result<i32, String> {
+    let paths: Vec<&Path> = a.paths.iter().map(Path::new).collect();
+    for p in &paths {
+        if !p.is_file() {
+            return Err(format!("{} is not a file", p.display()));
+        }
+        if files::script_format(p).is_some() {
+            return Err(format!("{}: a script cannot be joined", p.display()));
+        }
+    }
+    let result = PathBuf::from(a.out.clone().unwrap_or_default());
+    if result.is_dir() {
+        return Err("with --join, -o is a file, not a folder".into());
+    }
+    let control = CONTROL.get_or_init(Control::new);
+    let ended = |screen: &mut Screen, code: i32, why: String| {
+        screen.clear();
+        screen.say(why);
+        code
+    };
+    let mut parts = Vec::new();
+    for p in &paths {
+        let read = synmux::media::probe::probe(tools, p);
+        if control.cancelled() {
+            return Ok(ended(screen, 130, "Cancelled".into()));
+        }
+        match read {
+            Ok(media) => parts.push(media),
+            Err(error) => return Ok(ended(screen, 1, format!("Failed: {}: {error}", file_name(p)))),
+        }
+    }
+    RUNNING.store(true, Ordering::SeqCst);
+    let state = run::join(tools, &parts, &result, control, &mut |stage, progress, _| {
+        if !a.quiet {
+            screen.progress(|| format!("Joining  {stage}  {}%", (progress * 100.) as u32));
+        }
+    });
+    RUNNING.store(false, Ordering::SeqCst);
+    Ok(match state {
+        State::Done { output, seconds, note } => {
+            say_done(screen, a.quiet, "", seconds.into(), &note, &output);
+            0
+        }
+        State::Failed { error } => ended(screen, 1, format!("Failed: {error}")),
+        _ => ended(screen, 130, "Cancelled".into()),
+    })
 }
 
 /// One source at a time, each read right before its turn. The exit code.

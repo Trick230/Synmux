@@ -35,6 +35,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 - **Burned-in subtitles.** Draw one subtitle track into the picture, from text or picture subtitles, with ASS styles and fonts kept.
 - **Scripts as sources.** Convert `.vpy` and `.avs` scripts like any video, with VapourSynth from the filter engine and optional AviSynth+.
 - **Tools kept current.** Updates FFmpeg, MKVToolNix and the encoders from their sources, each new version tested before use; your own files are never changed.
+- **Joining.** `synmux-cli --join` puts matching parts into one MKV without re-encoding, and checks every join by decoding it: [Joining files](docs/GUIDE.md#joining-files).
 - **Command line.** `synmux-cli` runs the same conversions from a script or a scheduled task, with a saved profile or the options last used.
 
 ## Status

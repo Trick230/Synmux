@@ -41,6 +41,11 @@ pub struct VideoInfo {
     pub fps: Option<(u32, u32)>, // exact, 24000/1001 for 23.98
     pub dar: Option<(u32, u32)>, // only when the pixels are not square
     pub interlaced: bool,
+    /// ffmpeg's names, "" when it says none.
+    pub pix_fmt: String,
+    pub profile: String,
+    /// The angle the container turns the pictures by, in degrees.
+    pub angle: i32,
     /// ffmpeg's bwdif is still to run.
     pub bwdif: bool,
     /// The pictures' interlaced mark is to be taken off: it would be wrong, or x264 would refuse the height.
