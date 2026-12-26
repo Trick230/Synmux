@@ -7,12 +7,12 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use synmux::batch::args::{self, Args, Parsed};
-use synmux::batch::plan::{self, Source};
+use synmux::batch::plan::{self, file_name, read, Source};
 use synmux::batch::profiles::Profiles;
 use synmux::batch::settings;
 use synmux::convert::run::{self, Control};
-use synmux::media::model::{Job, Mode, Options, State, VideoCodec};
-use synmux::media::{files, probe};
+use synmux::media::files;
+use synmux::media::model::{Mode, Options, State, VideoCodec};
 use synmux::tools::{engine::Engine, Tools};
 
 const HELP: &str = "synmux-cli [options] <file or folder>...
@@ -132,54 +132,11 @@ fn handle_ctrl() {
 #[cfg(not(windows))]
 fn handle_ctrl() {}
 
-/// Whether another program has the file open for writing.
-#[cfg(windows)]
-fn being_written(path: &Path) -> bool {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
-    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
-    let opened = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path);
-    opened.is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32))
-}
-
-#[cfg(not(windows))]
-fn being_written(_: &Path) -> bool {
-    false
-}
-
-fn file_name(p: &Path) -> String {
-    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-}
-
 fn clock(seconds: u64) -> String {
     match seconds / 3600 {
         0 => format!("{}:{:02}", seconds / 60, seconds % 60),
         h => format!("{h}:{:02}:{:02}", seconds / 60 % 60, seconds % 60),
     }
-}
-
-/// The source read as the window reads it when it is added, its extra files with it.
-fn read(tools: &Tools, source: &Source, control: &Control) -> Result<Job, String> {
-    let busy = |p: &Path| being_written(p).then(|| format!("{} is still being written", file_name(p)));
-    if let Some(e) = busy(&source.path) {
-        return Err(e);
-    }
-    let media = probe::probe_with(tools, &source.path, control)?;
-    let mut job = Job { media, keep_chapters: true, keep_attachments: true, trim: None };
-    for path in &source.extras {
-        if control.cancelled() {
-            break;
-        }
-        if let Some(e) = busy(path) {
-            return Err(e);
-        }
-        let lang = files::lang_of(&source.path, path);
-        let mut track = probe::probe_external(tools, path, lang).map_err(|e| format!("{}: {e}", file_name(path)))?;
-        track.file = Some(path.clone());
-        track.keep = true;
-        job.media.tracks.push(track);
-    }
-    Ok(job)
 }
 
 /// Says when a folder the results go to has temporary folders of an earlier run; they are left alone.

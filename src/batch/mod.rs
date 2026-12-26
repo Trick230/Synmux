@@ -4,3 +4,4 @@ pub mod plan;
 pub mod profiles;
 pub mod queue;
 pub mod settings;
+pub mod watch;
