@@ -1,9 +1,9 @@
 // The list's rules, without any GUI: which sources a Start runs, which video an extra file belongs
 // to, and "Apply to all".
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::media::files;
-use crate::media::model::{stem, Job, Kind, State, Track};
+use crate::media::model::{Job, Kind, State, Track};
 
 /// What a Start runs: the sources that are waiting, failed or cancelled; when every one is done,
 /// all again. `None`: not readable (no job), never run.
@@ -31,14 +31,14 @@ pub fn failed(states: &[Option<&State>]) -> Vec<usize> {
 }
 
 /// Moves the picked rows one place up or down, as far as the end; their order stays. The pinned rows keep
-/// their places and are passed over.
-pub fn step_rows<T>(rows: &mut Vec<T>, picked: impl Fn(&T) -> bool, pinned: impl Fn(&T) -> bool, up: bool) {
+/// their places and are passed over. A row passes only one it is `together` with.
+pub fn step_rows<T>(rows: &mut Vec<T>, picked: impl Fn(&T) -> bool, pinned: impl Fn(&T) -> bool, together: impl Fn(&T, &T) -> bool, up: bool) {
     let (mut free, stay) = take_pinned(rows, pinned);
     if !up {
         free.reverse();
     }
     for i in 1..free.len() {
-        if picked(&free[i]) && !picked(&free[i - 1]) {
+        if picked(&free[i]) && !picked(&free[i - 1]) && together(&free[i - 1], &free[i]) {
             free.swap(i - 1, i);
         }
     }
@@ -71,6 +71,27 @@ pub fn drop_rows<T>(rows: &mut Vec<T>, picked: impl Fn(&T) -> bool, pinned: impl
     *rows = free;
 }
 
+/// The first row from `at` on that is not hidden, else the nearest one before it.
+pub fn next_shown(hidden: &[bool], at: usize) -> Option<usize> {
+    (at..hidden.len()).chain((0..at.min(hidden.len())).rev()).find(|&i| !hidden[i])
+}
+
+/// Puts the rows of one key together, the groups in the order each first appears and the rows of each in the
+/// order they had. The pinned rows keep their places.
+pub fn regroup<T, K: PartialEq>(rows: &mut Vec<T>, key: impl Fn(&T) -> K, pinned: impl Fn(&T) -> bool) {
+    let (free, stay) = take_pinned(rows, pinned);
+    let mut groups: Vec<(K, Vec<T>)> = vec![];
+    for r in free {
+        let k = key(&r);
+        match groups.iter_mut().find(|g| g.0 == k) {
+            Some(g) => g.1.push(r),
+            None => groups.push((k, vec![r])),
+        }
+    }
+    rows.extend(groups.into_iter().flat_map(|g| g.1));
+    put_back(rows, stay);
+}
+
 /// The other rows, and the pinned ones with their places.
 fn take_pinned<T>(rows: &mut Vec<T>, pinned: impl Fn(&T) -> bool) -> (Vec<T>, Vec<(usize, T)>) {
     let (mut free, mut stay) = (vec![], vec![]);
@@ -98,11 +119,6 @@ pub fn lies_in(path: &Path, dir: &Path) -> bool {
 /// Whether a listed source keeps a watch of `dir` from being turned on: one directly in it that is not done.
 pub fn in_the_way<'a>(mut sources: impl Iterator<Item = (&'a Path, &'a State)>, dir: &Path) -> bool {
     sources.any(|(p, s)| !matches!(s, State::Done { .. }) && lies_in(p, dir))
-}
-
-/// The listed video an extra file (audio or subtitles) goes with: the longest name that matches.
-pub fn best_match(videos: &[PathBuf], extra: &Path) -> Option<usize> {
-    videos.iter().enumerate().filter(|(_, v)| files::matches(v, extra)).max_by_key(|(_, v)| stem(v).len()).map(|(i, _)| i)
 }
 
 pub(super) type Key = (Kind, String, usize);
@@ -161,6 +177,7 @@ pub fn apply_to_all(from: &Job, to: &mut Job) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::time::Instant;
     use crate::media::model::{AudioCodec, AudioPick, Media, RateMode};
 
@@ -245,13 +262,6 @@ mod tests {
     }
 
     #[test]
-    fn the_longest_matching_name_wins() {
-        let videos = [PathBuf::from("d/Show.mkv"), PathBuf::from("d/Show - 01.mkv"), PathBuf::from("d/Show - 02.mkv")];
-        assert_eq!(best_match(&videos, Path::new("d/Show - 01.eng.srt")), Some(1));
-        assert_eq!(best_match(&videos, Path::new("d/Other.eng.srt")), None);
-    }
-
-    #[test]
     fn apply_to_all_follows_kind_language_and_ordinal() {
         let mut from = job(
             vec![
@@ -328,8 +338,47 @@ mod tests {
     /// The rows are letters; the capital ones are picked, `#` is pinned.
     fn stepped(rows: &str, up: bool) -> String {
         let mut r: Vec<char> = rows.chars().collect();
-        step_rows(&mut r, |c| c.is_uppercase(), |c| *c == '#', up);
+        step_rows(&mut r, |c| c.is_uppercase(), |c| *c == '#', |_, _| true, up);
         r.into_iter().collect()
+    }
+
+    /// The key of a row is its letter, either case; `#` is pinned.
+    fn regrouped(rows: &str) -> String {
+        let mut r: Vec<char> = rows.chars().collect();
+        regroup(&mut r, |c| c.to_ascii_lowercase(), |c| *c == '#');
+        r.into_iter().collect()
+    }
+
+    #[test]
+    fn rows_are_grouped_by_key_in_order_of_first_appearance() {
+        assert_eq!(regrouped("abAcBa"), "aAabBc");
+        assert_eq!(regrouped("aAabBc"), "aAabBc");
+        assert_eq!(regrouped("a#bA#B"), "a#Ab#B");
+        assert_eq!(regrouped("#ba#"), "#ba#");
+        assert_eq!(regrouped(""), "");
+    }
+
+    #[test]
+    fn the_next_row_shown_is_below_or_else_above() {
+        let hidden = [false, true, true, false, true];
+        assert_eq!(next_shown(&hidden, 0), Some(0));
+        assert_eq!(next_shown(&hidden, 1), Some(3));
+        assert_eq!(next_shown(&hidden, 4), Some(3));
+        assert_eq!(next_shown(&hidden, 5), Some(3));
+        assert_eq!(next_shown(&[true, true], 1), None);
+    }
+
+    #[test]
+    fn a_step_stays_inside_its_group() {
+        let step = |rows: &str, up| {
+            let mut r: Vec<char> = rows.chars().collect();
+            let group = |c: &char| c.to_ascii_lowercase();
+            step_rows(&mut r, |c| c.is_uppercase(), |c| *c == '#', |a, b| group(a) == group(b), up);
+            r.into_iter().collect::<String>()
+        };
+        assert_eq!(step("aaBbb", true), "aaBbb");
+        assert_eq!(step("aaBbb", false), "aabBb");
+        assert_eq!(step("aAbb", false), "aAbb");
     }
 
     fn dropped(rows: &str, from: usize, to: usize) -> String {

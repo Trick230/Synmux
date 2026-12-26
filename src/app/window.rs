@@ -14,6 +14,7 @@ use gpui_platform::application;
 use synmux::batch::profiles::{self, Profiles};
 use synmux::batch::watch::{Ready, Watch};
 use synmux::batch::select::Selection;
+use synmux::batch::pairs::{self, How, Pair, Unused};
 use synmux::batch::{queue, saved, settings};
 use synmux::batch::saved::Saver;
 use synmux::media::files;
@@ -70,6 +71,9 @@ struct Entry {
     later: bool,                           // a saved script, not asked to be read yet
     stamp: Option<saved::Stamp>,           // the file's length and time when it was read
     note: Option<&'static str>,            // said on the row
+    profile: Option<String>,               // the last chosen for it, or the one shown when it was added
+    pairs: Vec<Pair>,                      // how its external tracks got there
+    held: bool,                            // the worker leaves it: an extra file is on its way, or may yet be
 }
 
 impl Entry {
@@ -81,6 +85,12 @@ impl Entry {
     /// The saved record it still stands for: no job yet, and nothing in it unknown here.
     fn saved_row(&self) -> Option<&Arc<serde_json::Value>> {
         self.saved.as_ref().filter(|_| self.job.is_none() && self.error.as_deref() != Some(saving::UNKNOWN))
+    }
+
+    /// Whether it has that external file, as a track or in its saved record.
+    fn has(&self, file: &Path) -> bool {
+        self.job.iter().flat_map(|j| &j.media.tracks).any(|t| t.file.as_deref() == Some(file))
+            || self.saved_row().into_iter().flat_map(|r| saved::externals(r)).any(|v| v["path"].as_str().is_some_and(|p| Path::new(p) == file))
     }
 }
 
@@ -117,7 +127,7 @@ impl Drop for Done {
 enum Work {
     Video { id: u64, path: PathBuf },
     /// An audio or subtitle file; it waits until its source is read.
-    Extra { to: To, path: PathBuf },
+    Extra { to: To, extra: saved::Extra },
     /// A source the watch found, with its extra files.
     Watched { id: u64 },
     /// A source of the saved list.
@@ -125,6 +135,7 @@ enum Work {
 }
 
 /// The sources an extra file is for.
+#[derive(Clone, PartialEq)]
 enum To {
     One(u64),       // chosen with "Add track"
     Every(PathBuf), // matched by its name: every source of this video
@@ -192,7 +203,12 @@ struct MainWindow {
     ran: Arc<AtomicBool>,                   // and the run gave one at least to be converted
     ending: Ending,
     work: Vec<Work>,
-    probing: usize, // reads in flight
+    reading: Vec<(To, saved::Extra)>,   // extra files being read
+    unused: Vec<Unused>,                // extra files no video took
+    borrowed: Vec<Unused>,              // taken from `unused`, on their way to a row
+    given: HashSet<(u64, PathBuf)>,     // copies of a finished row's files, so that one removed stays so
+    collapsed: HashSet<Option<String>>, // the profiles whose rows are hidden
+    probing: usize,                     // reads in flight
     adding: usize,  // folders being walked
     browsing: bool, // a file dialog is open
     message: String,
@@ -261,6 +277,61 @@ fn stale(e: &mut Entry, live: bool) {
 
 fn running(e: &Entry) -> bool {
     matches!(e.state, State::Running { .. })
+}
+
+/// Puts the rows of each profile together; the running one and the watch's own stay where they are.
+fn regroup(l: &mut Vec<Entry>) {
+    queue::regroup(l, |e| e.profile.clone(), |e| running(e) || e.watched.is_some());
+}
+
+/// Marks the rows the worker is to leave for now: `pending`, the extra files waiting to be read or being
+/// read, go to them or may yet be matched to them.
+fn hold(l: &mut [Entry], pending: &[(&To, How)]) {
+    let pending: Vec<_> = pending.iter().filter(|(to, _)| l.iter().any(|e| to.takes(e))).collect();
+    // one paired for want of a better video may move to any row
+    let loose = pending.iter().any(|(to, how)| matches!(to, To::Every(_)) && pairs::retried(*how, false));
+    // and a row's own such pair may move to a video still being read
+    let reading = l.iter().any(|e| e.job.is_none() && e.error.is_none() && !e.later && e.watched.is_none());
+    for e in l.iter_mut() {
+        let taken = pending.iter().any(|(to, _)| to.takes(e));
+        let unsettled = reading && e.pairs.iter().any(|p| pairs::retried(p.how, p.fine));
+        e.held = e.watched.is_none() && (taken || loose || unsettled);
+    }
+}
+
+/// Whether the list shows a header before the rows of each profile.
+fn grouped(l: &[Entry]) -> bool {
+    l.len() > 1 && l.iter().any(|e| e.profile.is_some())
+}
+
+/// Gives those rows that are not running what `new` makes of their options and, when one is named, that
+/// profile: rows whose profile changed join its group.
+fn change_in(l: &mut Vec<Entry>, ids: &[u64], new: impl Fn(&Options) -> Options, profile: Option<&Option<String>>, live: bool) {
+    let ids: HashSet<u64> = ids.iter().copied().collect();
+    // rows mostly have the same options: those are worked out once
+    let mut last: Option<(Options, Options, bool)> = None;
+    let mut moved = false;
+    for e in l.iter_mut().filter(|e| ids.contains(&e.id) && !running(e)) {
+        let (_, o, differs) = match last.take().filter(|(from, ..)| *from == e.options) {
+            Some(known) => last.insert(known),
+            None => {
+                let o = new(&e.options);
+                let differs = !settings::same_result(&o, &e.options);
+                last.insert((e.options.clone(), o, differs))
+            }
+        };
+        e.options.clone_from(o);
+        if *differs {
+            stale(e, live);
+        }
+        if let Some(p) = profile.filter(|&p| *p != e.profile) {
+            e.profile.clone_from(p);
+            moved = true;
+        }
+    }
+    if moved {
+        regroup(l);
+    }
 }
 
 impl MainWindow {
@@ -391,6 +462,11 @@ impl MainWindow {
             ran: Arc::default(),
             ending: Ending::default(),
             work: vec![],
+            reading: vec![],
+            unused: vec![],
+            collapsed: HashSet::new(),
+            borrowed: vec![],
+            given: HashSet::new(),
             probing: 0,
             adding: 0,
             browsing: false,
@@ -542,24 +618,7 @@ impl MainWindow {
     /// Gives those rows that are not running what `new` makes of their options.
     fn change_rows(&mut self, ids: &[u64], new: impl Fn(&Options) -> Options) {
         let live = self.live();
-        let ids: HashSet<u64> = ids.iter().copied().collect();
-        // rows mostly have the same options: those are worked out once
-        let mut last: Option<(Options, Options, bool)> = None;
-        let mut l = self.list.lock().unwrap();
-        for e in l.iter_mut().filter(|e| ids.contains(&e.id) && !running(e)) {
-            let (_, o, differs) = match last.take().filter(|(from, ..)| *from == e.options) {
-                Some(known) => last.insert(known),
-                None => {
-                    let o = new(&e.options);
-                    let differs = !settings::same_result(&o, &e.options);
-                    last.insert((e.options.clone(), o, differs))
-                }
-            };
-            e.options.clone_from(o);
-            if *differs {
-                stale(e, live);
-            }
-        }
+        change_in(&mut self.list.lock().unwrap(), ids, new, None, live);
     }
 
     /// The tabs and their boxes show the main source's options: brought over here, before the window is drawn.
@@ -568,8 +627,13 @@ impl MainWindow {
         if std::mem::replace(&mut self.opts_for, main) == main {
             return;
         }
-        let found = main.and_then(|id| self.list.lock().unwrap().iter().find(|e| e.id == id).map(|e| e.options.clone()));
-        let Some(mut options) = found else { return };
+        let found = main.and_then(|id| self.list.lock().unwrap().iter().find(|e| e.id == id).map(|e| (e.options.clone(), e.profile.clone())));
+        let Some((mut options, profile)) = found else { return };
+        // the row's own profile is the one named, changed since or not
+        let own = profile.and_then(|n| self.profiles.get(&n).map(|(n, _)| n.to_string()));
+        if own.is_some() {
+            self.profile.clone_from(&own);
+        }
         options.auto_update = self.shown.auto_update;
         let differs = options != self.shown;
         self.shown = options;
@@ -591,7 +655,7 @@ impl MainWindow {
             self.check_script(cx);
             self.check_model_file(cx);
             let fits = |n: &str| self.profiles.get(n).is_some_and(|(_, text)| settings::matches_profile(text, &self.shown));
-            if !self.profile.as_deref().is_some_and(fits) {
+            if own.is_none() && !self.profile.as_deref().is_some_and(fits) {
                 self.profile = self.profiles.names().into_iter().find(|n| fits(n)).map(String::from);
             }
         }
@@ -635,6 +699,7 @@ impl MainWindow {
 
     fn added(&mut self, videos: Vec<PathBuf>, extras: Vec<PathBuf>, cx: &mut Context<Self>) {
         let mut new = vec![];
+        let mut fresh = vec![];
         for path in videos {
             if self.list.lock().unwrap().iter().any(|e| e.path == path) {
                 // a saved one that could not be read is read again
@@ -666,36 +731,186 @@ impl MainWindow {
                 later: false,
                 stamp: None,
                 note: None,
+                profile: self.profile.clone(),
+                pairs: vec![],
+                held: false,
             });
+            fresh.push(path.clone());
             self.work.push(Work::Video { id, path });
             new.push(id);
         }
         // added together, selected together
         if !new.is_empty() {
+            self.collapsed.remove(&self.profile);
+            regroup(&mut self.list.lock().unwrap());
             self.sel.set(new);
         }
-        for extra in extras {
-            self.attach(extra, cx);
-        }
+        self.pair_unused(&fresh, cx);
+        self.attach(extras, cx);
+        self.settle_only();
         self.pump(cx);
         cx.notify();
     }
 
-    /// Queues an extra file for the listed video it matches best; with a single source, for that one.
-    fn attach(&mut self, extra: PathBuf, cx: &mut Context<Self>) {
-        let videos: Vec<PathBuf> = self.list.lock().unwrap().iter().map(|e| e.path.clone()).collect();
-        // a video listed more than once is still a single one
-        let at = queue::best_match(&videos, &extra).or_else(|| videos.iter().all(|v| *v == videos[0]).then_some(0));
-        match at.and_then(|i| videos.get(i)) {
-            Some(video) => {
-                self.work.push(Work::Extra { to: To::Every(video.clone()), path: extra });
-                self.read_later(|e| e.path == *video, cx);
+    /// The files no video took are tried again with the videos just added.
+    fn pair_unused(&mut self, added: &[PathBuf], cx: &mut Context<Self>) {
+        if added.is_empty() || self.unused.is_empty() {
+            return;
+        }
+        let videos = pairs::Videos::new(added);
+        let mut found = vec![];
+        let borrowed = &mut self.borrowed;
+        self.unused.retain(|u| match (!u.hand).then(|| videos.find(&u.path, false)).flatten() {
+            Some((i, how)) => {
+                borrowed.push(Unused { path: u.path.clone(), hand: u.hand });
+                found.push((added[i].clone(), u.path.clone(), how));
+                false
             }
-            None => {
-                let name = extra.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                self.message = format!("No video matches {name}");
+            None => true,
+        });
+        for (video, path, how) in found {
+            self.queue_extra(video, path, how, cx);
+        }
+    }
+
+    /// Queues each extra file for the listed video it goes with, and keeps the others as unused.
+    fn attach(&mut self, extras: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if extras.is_empty() {
+            return;
+        }
+        // a video listed more than once is still a single one
+        let mut listed: Vec<PathBuf> = self.list.lock().unwrap().iter().map(|e| e.path.clone()).collect();
+        let mut seen = HashSet::new();
+        listed.retain(|p| seen.insert(p.clone()));
+        let videos = pairs::Videos::new(&listed);
+        for path in extras {
+            if self.holds(&path) {
+                continue;
+            }
+            match videos.find(&path, true) {
+                Some((i, how)) => self.queue_extra(listed[i].clone(), path, how, cx),
+                None => self.unused.push(Unused { path, hand: false }),
             }
         }
+    }
+
+    /// Whether that extra file is on a row, on its way to one, or unused.
+    fn holds(&self, file: &Path) -> bool {
+        let l = self.list.lock().unwrap();
+        let taken = |to: &To| l.iter().any(|e| to.takes(e));
+        l.iter().any(|e| e.has(file))
+            || self.unused.iter().any(|u| u.path == file)
+            || self.reading.iter().any(|(to, x)| x.path == file && taken(to))
+            || self.work.iter().any(|w| matches!(w, Work::Extra { to, extra } if extra.path == file && taken(to)))
+    }
+
+    fn queue_extra(&mut self, video: PathBuf, path: PathBuf, how: How, cx: &mut Context<Self>) {
+        let lang = pairs::lang(&video, &path, how);
+        self.work.push(Work::Extra { to: To::Every(video.clone()), extra: saved::Extra { path, how, lang } });
+        self.read_later(|e| e.path == video, cx);
+    }
+
+    /// The files chosen with "Add track" for one source.
+    fn add_tracks(&mut self, id: u64, picked: Vec<PathBuf>) {
+        let video = self.list.lock().unwrap().iter().find(|e| e.id == id).map(|e| e.path.clone());
+        let Some(video) = video else { return };
+        for path in picked {
+            if let Some(i) = self.unused.iter().position(|u| u.path == path) {
+                self.borrowed.push(self.unused.remove(i));
+            }
+            let lang = pairs::lang(&video, &path, How::Hand);
+            self.work.push(Work::Extra { to: To::One(id), extra: saved::Extra { path, how: How::Hand, lang } });
+        }
+    }
+
+    /// A file paired for its video being the only one, or doubtfully, is matched again when there are more: it
+    /// moves to the video it names, with its choices. A finished or running row keeps its own, and the other
+    /// video gets a copy.
+    fn settle_only(&mut self) {
+        let open = |e: &Entry| !running(e) && e.watched.is_none() && !matches!(e.state, State::Done { .. });
+        let loose = |p: &&Pair| pairs::retried(p.how, p.fine);
+        let (videos, only) = {
+            let l = self.list.lock().unwrap();
+            let only: Vec<(PathBuf, PathBuf, How)> =
+                l.iter().flat_map(|e| e.pairs.iter().filter(loose).map(|p| (e.path.clone(), p.path.clone(), p.how))).collect();
+            if only.is_empty() {
+                return;
+            }
+            let mut videos: Vec<PathBuf> = l.iter().map(|e| e.path.clone()).collect();
+            let mut seen = HashSet::new();
+            videos.retain(|p| seen.insert(p.clone()));
+            (videos, only)
+        };
+        if videos.len() < 2 {
+            return;
+        }
+        let known = pairs::Videos::new(&videos);
+        let found: Vec<_> = only
+            .iter()
+            .filter_map(|(from, file, old)| {
+                let (i, how) = known.find(file, false).filter(|f| pairs::moves(*old, f.1))?;
+                Some((from, &videos[i], file, how))
+            })
+            .collect();
+        if found.is_empty() {
+            return;
+        }
+        let live = self.live();
+        let mut l = self.list.lock().unwrap();
+        for (from, to, file, how) in found {
+            // not before the other video can take it
+            if !l.iter().any(|e| e.path == *to && e.job.is_some() && open(e)) {
+                continue;
+            }
+            let mut moved = None;
+            let mut left = false;
+            for e in l.iter_mut().filter(|e| e.path == *from) {
+                let Some(k) = e.pairs.iter().position(|p| p.path == *file && loose(&p)) else { continue };
+                let free = open(e);
+                if from == to {
+                    if free {
+                        e.pairs[k].how = how;
+                    }
+                    continue;
+                }
+                let Some(job) = &mut e.job else { continue };
+                let Some(t) = job.media.tracks.iter().position(|t| t.file.as_ref() == Some(file)) else { continue };
+                if !free {
+                    moved.get_or_insert_with(|| (job.media.tracks[t].clone(), e.pairs[k].clone()));
+                    continue;
+                }
+                let taken = (job.media.tracks.remove(t), e.pairs.remove(k));
+                moved.get_or_insert(taken);
+                left = true;
+                stale(e, live);
+            }
+            let Some((track, pair)) = moved else { continue };
+            for e in l.iter_mut().filter(|e| e.path == *to && open(e)) {
+                if e.has(file) || (!left && !self.given.insert((e.id, file.clone()))) {
+                    continue;
+                }
+                let Some(job) = &mut e.job else { continue };
+                let mut track = track.clone();
+                track.burn &= !job.media.tracks.iter().any(|t| t.burn);
+                if track.lang == "und" {
+                    track.lang = pairs::lang(to, file, how);
+                }
+                job.media.tracks.push(track);
+                e.pairs.retain(|p| p.path != *file);
+                e.pairs.push(Pair { how, ..pair.clone() });
+                stale(e, live);
+            }
+        }
+    }
+
+    /// Marks again the rows the worker is to leave for now.
+    fn hold_rows(&mut self) {
+        let waiting = self.work.iter().filter_map(|w| match w {
+            Work::Extra { to, extra } => Some((to, extra.how)),
+            _ => None,
+        });
+        let pending: Vec<(&To, How)> = waiting.chain(self.reading.iter().map(|(to, extra)| (to, extra.how))).collect();
+        hold(&mut self.list.lock().unwrap(), &pending);
     }
 
     /// Starts the reads that can start, at most PROBES at a time, in order.
@@ -729,24 +944,39 @@ impl MainWindow {
                     })
                     .detach();
                 }
-                Work::Extra { to, path } => {
-                    // a saved source that could not be read keeps the file in its record
-                    for e in self.list.lock().unwrap().iter_mut().filter(|e| to.takes(e)) {
-                        if let Some(raw) = e.saved_row() {
-                            e.saved = Some(Arc::new(saved::edited(raw, &e.options, &e.trim, std::slice::from_ref(&path))));
+                Work::Extra { to, extra } => {
+                    {
+                        let mut l = self.list.lock().unwrap();
+                        // a saved source that could not be read keeps the file in its record
+                        let mut kept = false;
+                        for e in l.iter_mut().filter(|e| to.takes(e)) {
+                            if let Some(raw) = e.saved_row() {
+                                let profile = e.profile.as_deref();
+                                e.saved = Some(Arc::new(saved::edited(raw, &e.options, &e.trim, profile, std::slice::from_ref(&extra))));
+                                kept = true;
+                            }
+                        }
+                        if !l.iter().any(|e| to.takes(e) && e.job.is_some()) {
+                            // its video cannot be read: a file paired on its own waits for another
+                            let back = self.borrowed.iter().position(|u| u.path == extra.path).map(|i| self.borrowed.remove(i));
+                            if !kept && (back.is_some() || matches!(to, To::Every(_)) && l.iter().any(|e| to.takes(e))) {
+                                self.unused.push(back.unwrap_or(Unused { path: extra.path, hand: false }));
+                            }
+                            continue;
                         }
                     }
-                    let video = self.list.lock().unwrap().iter().find(|e| to.takes(e) && e.job.is_some()).map(|e| e.path.clone());
-                    let Some(video) = video else { continue };
                     self.probing += 1;
+                    self.reading.push((to.clone(), extra.clone()));
                     let tools = self.tools.clone();
                     cx.spawn(async move |this, cx| {
-                        let lang = files::lang_of(&video, &path);
-                        let file = path.clone();
-                        let found = cx.background_executor().spawn(async move { probe::probe_external(&tools, &file, lang) }).await;
+                        let (file, lang) = (extra.path.clone(), extra.lang.clone());
+                        let found = cx.background_executor().spawn(async move { probe::probe_external_timed(&tools, &file, lang) }).await;
                         this.update(cx, |t, cx| {
                             t.probing -= 1;
-                            t.extra_probed(&to, &path, found);
+                            if let Some(i) = t.reading.iter().position(|r| r.0 == to && r.1 == extra) {
+                                t.reading.remove(i);
+                            }
+                            t.extra_probed(&to, &extra, found);
                             t.pump(cx);
                             cx.notify();
                         })
@@ -758,6 +988,7 @@ impl MainWindow {
                 Work::Saved { id } => self.read_saved(id, cx),
             }
         }
+        self.hold_rows();
     }
 
     fn probed(&mut self, id: u64, stamp: Option<saved::Stamp>, found: Result<synmux::media::model::Media, String>) {
@@ -765,21 +996,36 @@ impl MainWindow {
         let Some(e) = l.iter_mut().find(|e| e.id == id) else { return };
         e.stamp = stamp;
         match found {
-            Ok(media) => e.job = Some(Job { media, keep_chapters: true, keep_attachments: true, trim: None }),
+            // held until the files that may be its own are settled: `pump` follows
+            Ok(media) => (e.job, e.held) = (Some(Job { media, keep_chapters: true, keep_attachments: true, trim: None }), true),
             Err(error) => {
                 e.error = Some(error);
                 e.queued = false;
             }
         }
+        drop(l);
+        self.settle_only();
     }
 
-    fn extra_probed(&mut self, to: &To, path: &Path, found: Result<Track, String>) {
+    fn extra_probed(&mut self, to: &To, extra: &saved::Extra, found: Result<(Track, f64), String>) {
         let live = self.live();
+        let path = extra.path.as_path();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut l = self.list.lock().unwrap();
+        // its video left while it was read and is listed again: it waits for that one
+        if l.iter().any(|e| to.takes(e)) && !l.iter().any(|e| to.takes(e) && e.job.is_some()) {
+            drop(l);
+            self.work.push(Work::Extra { to: to.clone(), extra: extra.clone() });
+            return;
+        }
+        // one that cannot be read, or whose video has gone, goes back to where it was
+        let back = self.borrowed.iter().position(|u| u.path == path).map(|i| self.borrowed.remove(i));
+        if found.is_err() || !l.iter().any(|e| to.takes(e)) {
+            self.unused.extend(back);
+        }
         for e in l.iter_mut().filter(|e| to.takes(e)) {
             match &found {
-                Ok(track) => {
+                Ok((track, length)) => {
                     let Some(job) = &mut e.job else { continue };
                     if job.media.tracks.iter().any(|t| t.file.as_deref() == Some(path)) {
                         continue;
@@ -788,11 +1034,15 @@ impl MainWindow {
                     track.file = Some(path.to_path_buf());
                     track.keep = true;
                     job.media.tracks.push(track);
+                    e.pairs.retain(|p| p.path != path);
+                    e.pairs.push(Pair { path: path.to_path_buf(), how: extra.how, length: *length, fine: false });
                     stale(e, live);
                 }
                 Err(error) => self.message = format!("{name}: {error}"),
             }
         }
+        drop(l);
+        self.settle_only();
     }
 
     fn browse(&mut self, what: Dialog, window: &mut Window, cx: &mut Context<Self>) {
@@ -848,7 +1098,7 @@ impl MainWindow {
                 match what {
                     Dialog::Files | Dialog::Folder => t.add_paths(picked, cx),
                     Dialog::Track(id) => {
-                        t.work.extend(picked.into_iter().map(|path| Work::Extra { to: To::One(id), path }));
+                        t.add_tracks(id, picked);
                         t.pump(cx);
                     }
                     Dialog::Output => {
@@ -918,8 +1168,10 @@ impl MainWindow {
         self.forget_script_gone();
         self.forget_model_gone();
         // whole, to each of them: not only what differs from what the tabs show
-        let ids = self.asked().ids;
-        self.change_rows(&ids, |o| settings::apply_profile(&text, o));
+        let (ids, live) = (self.asked().ids, self.live());
+        let chosen = Some(name.clone());
+        change_in(&mut self.list.lock().unwrap(), &ids, |o| settings::apply_profile(&text, o), Some(&chosen), live);
+        self.collapsed.remove(&chosen);
         self.shown = settings::apply_profile(&text, &self.shown);
         self.sync_extra(window, cx);
         let (opus, qaac) = (self.shown.opus_extra.clone(), self.shown.qaac_extra.clone());
@@ -970,6 +1222,11 @@ impl MainWindow {
         match self.profiles.save(&path, name, &settings::render_profile(&self.shown)) {
             Ok(true) => {
                 self.profile = Some(name.to_string());
+                if !self.locked() {
+                    let (ids, live) = (self.asked().ids, self.live());
+                    change_in(&mut self.list.lock().unwrap(), &ids, Options::clone, Some(&self.profile), live);
+                    self.collapsed.remove(&self.profile);
+                }
                 self.close_profile_row(window, cx);
             }
             // it turned up in the file: the list has it now and the button says Replace
@@ -997,9 +1254,21 @@ impl MainWindow {
         let Some(path) = &self.profiles_path else { return };
         match self.profiles.delete(path, &name) {
             Ok(()) => {
-                if self.profile.as_deref().is_some_and(|p| p.to_lowercase() == name.to_lowercase()) {
+                let gone = |p: &Option<String>| p.as_deref().is_some_and(|p| p.to_lowercase() == name.to_lowercase());
+                if gone(&self.profile) {
                     self.profile = None;
                 }
+                let mut l = self.list.lock().unwrap();
+                let mut left = false;
+                for e in l.iter_mut().filter(|e| gone(&e.profile)) {
+                    e.profile = None;
+                    left = true;
+                }
+                if left {
+                    regroup(&mut l);
+                    self.collapsed.remove(&None);
+                }
+                drop(l);
                 self.close_profile_row(window, cx);
             }
             Err(e) => self.profile_error = Some(e),
@@ -1037,15 +1306,43 @@ impl MainWindow {
         cx.notify();
     }
 
-    fn step(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
-        let order = self.ids();
-        if order.is_empty() {
-            return;
+    /// A group's header: its rows are the selection.
+    fn select_group(&mut self, ids: Vec<u64>, cx: &mut Context<Self>) {
+        self.sel.set(ids);
+        cx.notify();
+    }
+
+    /// Hides the rows of a profile's group, or shows them.
+    fn collapse(&mut self, profile: &Option<String>, on: bool, cx: &mut Context<Self>) {
+        if on {
+            self.collapsed.insert(profile.clone());
+        } else {
+            self.collapsed.remove(profile);
         }
+        cx.notify();
+    }
+
+    /// The rows' ids, and which of them a collapsed group hides.
+    fn rows_hidden(&self, l: &[Entry]) -> (Vec<u64>, Vec<bool>) {
+        let grouped = grouped(l);
+        l.iter().map(|e| (e.id, grouped && self.collapsed.contains(&e.profile))).unzip()
+    }
+
+    fn step(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
+        // the rows of a collapsed group are passed over
+        let (order, hidden) = self.rows_hidden(&self.list.lock().unwrap());
+        let shown = |i: &usize| !hidden[*i];
         let at = self.sel.main().and_then(|id| order.iter().position(|&i| i == id));
         let to = match at {
-            Some(i) => (i as isize + delta).clamp(0, order.len() as isize - 1) as usize,
-            None => 0,
+            Some(i) => {
+                let n = delta.unsigned_abs();
+                let found = if delta < 0 { (0..i).rev().filter(shown).take(n).last() } else { (i + 1..order.len()).filter(shown).take(n).last() };
+                found.unwrap_or(i)
+            }
+            None => match (0..order.len()).find(shown) {
+                Some(i) => i,
+                None => return,
+            },
         };
         if extend {
             self.sel.range(&order, order[to]);
@@ -1090,6 +1387,9 @@ impl MainWindow {
                     later: false,
                     stamp: e.stamp,
                     note: e.note,
+                    profile: e.profile.clone(),
+                    pairs: e.pairs.clone(),
+                    held: e.held,
                 };
                 // the first becomes the main one: the copy of the main row
                 let at = if self.sel.main() == Some(e.id) { 0 } else { copies.len() };
@@ -1114,8 +1414,10 @@ impl MainWindow {
             return;
         }
         l.remove(i).read.cancel();
-        let order: Vec<u64> = l.iter().map(|e| e.id).collect();
-        self.sel.retain(&order, l.get(i).or(l.last()).map(|e| e.id));
+        let (order, hidden) = self.rows_hidden(&l);
+        self.sel.retain(&order, queue::next_shown(&hidden, i).map(|i| order[i]));
+        drop(l);
+        self.hold_rows();
         cx.notify();
     }
 
@@ -1131,8 +1433,10 @@ impl MainWindow {
             }
             !gone
         });
-        let order: Vec<u64> = l.iter().map(|e| e.id).collect();
-        self.sel.retain(&order, l.get(at).or(l.last()).map(|e| e.id));
+        let (order, hidden) = self.rows_hidden(&l);
+        self.sel.retain(&order, queue::next_shown(&hidden, at).map(|i| order[i]));
+        drop(l);
+        self.hold_rows();
         cx.notify();
     }
 
@@ -1145,6 +1449,12 @@ impl MainWindow {
             Some(e) => self.sel.click(e.id),
             None => self.sel = Selection::default(),
         }
+        drop(l);
+        self.unused.clear();
+        self.borrowed.clear();
+        self.given.clear();
+        self.collapsed.clear();
+        self.hold_rows();
         self.message.clear();
         self.join_note = None;
         cx.notify();
@@ -1286,6 +1596,10 @@ impl MainWindow {
                 j.media.tracks.remove(track);
             }
         });
+        if let Some(e) = self.list.lock().unwrap().iter_mut().find(|e| e.id == id) {
+            let job = &e.job;
+            e.pairs.retain(|p| job.iter().flat_map(|j| &j.media.tracks).any(|t| t.file.as_ref() == Some(&p.path)));
+        }
     }
 
     /// The selected source's choices and options for every other source that is not running.
@@ -1293,7 +1607,8 @@ impl MainWindow {
         let Some(id) = self.sel.main() else { return };
         let live = self.live();
         let mut l = self.list.lock().unwrap();
-        let Some((from, options)) = l.iter().find(|e| e.id == id).and_then(|e| Some((e.job.clone()?, e.options.clone()))) else { return };
+        let found = l.iter().find(|e| e.id == id).and_then(|e| Some((e.job.clone()?, e.options.clone(), e.profile.clone())));
+        let Some((from, options, profile)) = found else { return };
         for e in l.iter_mut().filter(|e| e.id != id && !running(e)) {
             let changed = match &mut e.job {
                 Some(job) => {
@@ -1307,10 +1622,10 @@ impl MainWindow {
                 stale(e, live);
             }
         }
-        let others: Vec<u64> = l.iter().map(|e| e.id).filter(|&i| i != id).collect();
-        drop(l);
         if self.watching.is_none() {
-            self.change_rows(&others, |_| options.clone());
+            let others: Vec<u64> = l.iter().map(|e| e.id).filter(|&i| i != id).collect();
+            change_in(&mut l, &others, |_| options.clone(), Some(&profile), live);
+            self.collapsed.remove(&profile);
         }
     }
 
@@ -1346,19 +1661,37 @@ impl MainWindow {
         self.read_later(|e| e.queued, cx);
     }
 
-    /// Moves the selected sources one place up or down; the running one stays.
+    /// Moves the selected sources one place up or down, inside their group; the running one stays.
     fn move_selected(&mut self, up: bool, cx: &mut Context<Self>) {
-        queue::step_rows(&mut self.list.lock().unwrap(), |e| self.sel.contains(e.id), running, up);
+        queue::step_rows(&mut self.list.lock().unwrap(), |e| self.sel.contains(e.id), running, |a, b| a.profile == b.profile, up);
         cx.notify();
     }
 
     /// The source `from` was dragged onto `to`: the selected ones go with a selected one.
+    /// Onto a row of another profile's group they take that profile, as when it is chosen.
     fn drop_source(&mut self, from: u64, to: u64) {
+        let (live, watching) = (self.live(), self.watching.is_some());
         let mut l = self.list.lock().unwrap();
         let at = |id| l.iter().position(|e| e.id == id);
         let (Some(i), Some(j)) = (at(from), at(to)) else { return };
         let moved = if self.sel.contains(from) { self.sel.ids().to_vec() } else { vec![from] };
+        let target = l[j].profile.clone();
+        let others: Vec<u64> = l.iter().filter(|e| moved.contains(&e.id) && !running(e) && e.profile != target).map(|e| e.id).collect();
+        let text = if others.is_empty() {
+            None
+        } else {
+            let text = target.as_deref().and_then(|n| self.profiles.get(n)).map(|(_, t)| t.to_string());
+            // a group without a profile takes none, and a watch keeps its options
+            let Some(text) = text.filter(|_| !watching) else { return };
+            Some(text)
+        };
         queue::drop_rows(&mut l, |e| moved.contains(&e.id), running, i, j);
+        if let Some(text) = text {
+            change_in(&mut l, &others, |o| settings::apply_profile(&text, o), Some(&target), live);
+            self.collapsed.remove(&target);
+            // the tabs may show one of them
+            self.opts_for = None;
+        }
     }
 
     /// The options of this moment made ready for a watch; None: they cannot be, and the message says why.

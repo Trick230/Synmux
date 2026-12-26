@@ -4,11 +4,11 @@ use std::path::Path;
 use std::time::Instant;
 
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, relative, size, App, Bounds, Context, Div, ElementId, Entity, ExternalPaths, FontWeight, IntoElement, KeyDownEvent, LineCap, LineJoin,
+    canvas, div, fill, point, prelude::*, px, relative, size, AnyElement, App, Bounds, Context, Div, ElementId, Entity, ExternalPaths, FontWeight, IntoElement, KeyDownEvent, LineCap, LineJoin,
     MouseButton, PathBuilder, PathStyle, Render, Rgba, Role, SharedString, StrokeOptions, TextRun, Window,
 };
 use super::ending::Then;
-use synmux::batch::{profiles, settings};
+use synmux::batch::{pairs, profiles, settings};
 use synmux::convert::run;
 use synmux::tools::apple_dir;
 use synmux::tools::engine;
@@ -21,7 +21,7 @@ use synmux::media::model::{
 };
 
 use super::filters::{status_text, summary, Op};
-use super::{text, Dialog, MainWindow, Pane, ProfileRow, Tab, TabPrev};
+use super::{grouped, text, Dialog, MainWindow, Pane, ProfileRow, Tab, TabPrev};
 use crate::app::theme::{self, Colors};
 use crate::app::widgets::{self, Btn, CheckBox, Dropdown, IconButton, Radios, ScrollView, Section, Stepper, Tabs, TextBox};
 
@@ -190,6 +190,10 @@ struct Row {
     running: bool,
     selected: bool,
     copies: bool, // it has the Duplicate button
+    profile: Option<String>,
+    info: String, // what a row of one line says after the name
+    info_warn: bool,
+    check: bool, // it is to be checked
 }
 
 /// The selected source, for the Tracks tab.
@@ -213,6 +217,7 @@ struct Snap {
     total: Option<u64>, // seconds until a live run ends
     own_codecs: Vec<AudioCodec>, // the formats other than Copy that kept audio tracks have of their own
     burned: bool,                // some kept subtitle track is burned in
+    grouped: bool,               // a header stands before the rows of each profile
 }
 
 impl MainWindow {
@@ -220,10 +225,21 @@ impl MainWindow {
         let now = self.run_control().map_or_else(Instant::now, |c| c.now());
         let paused = self.paused();
         let l = self.list.lock().unwrap();
-        let mut snap = Snap { rows: vec![], picked: None, runs: 0, done: 0, failed: 0, retry: false, overall: 0., total: None, own_codecs: vec![], burned: false };
+        let mut snap =
+            Snap { rows: vec![], picked: None, runs: 0, done: 0, failed: 0, retry: false, overall: 0., total: None, own_codecs: vec![], burned: false, grouped: grouped(&l) };
         let mut sum = 0.;
         let mut timed = vec![];
-        for e in l.iter() {
+        let several = l.iter().any(|e| e.path != l[0].path);
+        let judged: Vec<Option<pairs::Checked>> = l
+            .iter()
+            .map(|e| {
+                let job = e.job.as_ref().filter(|_| e.watched.is_none())?;
+                Some(pairs::Checked { profile: e.profile.as_deref(), video_len: job.media.duration, tracks: &job.media.tracks, pairs: &e.pairs })
+            })
+            .collect();
+        // a file is not missed while files are still being read
+        let problems = pairs::to_check(&judged, several, !self.busy());
+        for (e, found) in l.iter().zip(&problems) {
             if let Some(j) = &e.job {
                 snap.burned |= j.media.tracks.iter().any(|t| t.keep && t.kind == Kind::Subtitle && t.burn);
                 for c in j.media.tracks.iter().filter(|t| t.keep).filter_map(|t| t.audio).map(|a| a.codec) {
@@ -238,6 +254,10 @@ impl MainWindow {
                     Some(why) => (why.to_string(), true),
                     None => {
                         let mut line = text::summary(&j.media, text::trimmed(j, e.options.mode), text::stretch(j, &e.options));
+                        let extras = text::extras(j);
+                        if !extras.is_empty() {
+                            line = format!("{line}{}{extras}", text::GAP);
+                        }
                         // last, so that a narrow row cuts it before the file's facts
                         let does = text::job_summary(j, &e.options);
                         if !does.is_empty() {
@@ -250,6 +270,19 @@ impl MainWindow {
                 (None, None) if e.later => ("Click to read the script".to_string(), false),
                 (None, None) => ("Reading...".to_string(), false),
             };
+            let why = text::problems(found);
+            let (info, info_warn) = match (&e.job, e.note) {
+                (_, Some(note)) => (note.to_string(), true),
+                (None, None) => (summary.clone(), summary_warn),
+                (Some(j), None) => match text::bad_trim(j, e.options.mode) {
+                    Some(bad) => (bad.to_string(), true),
+                    None if why.is_empty() => (text::extras(j), false),
+                    None => (why.clone(), true),
+                },
+            };
+            if !why.is_empty() {
+                (summary, summary_warn) = (format!("{why}{}{summary}", text::GAP), true);
+            }
             if let Some(note) = e.note {
                 (summary, summary_warn) = (format!("{note}{}{summary}", text::GAP), true);
             }
@@ -303,6 +336,10 @@ impl MainWindow {
                 running: progress.is_some(),
                 selected,
                 copies: self.can_copy(e),
+                profile: e.profile.clone(),
+                info,
+                info_warn,
+                check: !found.is_empty(),
             });
         }
         if snap.runs > 0 {
@@ -315,8 +352,117 @@ impl MainWindow {
     }
 }
 
-fn file_row(r: Row, pos: usize, total: usize, c: Colors, this: &Me) -> impl IntoElement {
+/// The line before the rows of one profile: a click selects them, the chevron hides or shows them.
+#[allow(clippy::too_many_arguments)]
+fn group_header(profile: Option<String>, nth: usize, ids: Vec<u64>, check: usize, closed: bool, selected: bool, first: bool, c: Colors, this: &Me, window: &mut Window, cx: &mut App) -> AnyElement {
+    let name = profile.clone().unwrap_or_else(|| "No profile".into());
+    let title = match &profile {
+        Some(_) => format!("{name} \u{b7} {} file{}", ids.len(), if ids.len() == 1 { "" } else { "s" }),
+        None => name,
+    };
+    let note = if check > 0 { format!("{check} to check") } else { String::new() };
+    let said = if check > 0 { format!("{title}, {note}") } else { title.clone() };
+    let id = ElementId::from(SharedString::from(format!("group-{nth}-{profile:?}")));
+    let focus = window.use_keyed_state(id.clone(), cx, |_, cx| cx.focus_handle().tab_stop(true)).read(cx).clone();
+    let ring = focus.is_focused(window) && widgets::keyboard(cx);
+    let (select, keys, fold) = (this.downgrade(), this.downgrade(), this.downgrade());
+    let (clicked, pressed, key) = (ids.clone(), ids, profile.clone());
+    div()
+        .id(id)
+        .track_focus(&focus)
+        .relative()
+        .flex_none()
+        .h(px(26.))
+        .px(px(12.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(c.dim)
+        .role(Role::Button)
+        .aria_label(SharedString::from(said))
+        .aria_expanded(!closed)
+        .when(first, |d| d.rounded_t(px(theme::RADIUS)))
+        .when(!selected, |d| d.hover(|s| s.bg(c.ctl_hover)))
+        // selected rows hidden by it show here
+        .when(selected, |d| d.bg(c.pick))
+        .child(div().absolute().left_0().right_0().bottom_0().h(px(1.)).bg(c.panel_line))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| widgets::set_keyboard(false, cx))
+        .on_click(move |e, window, cx| {
+            if !e.is_keyboard() {
+                select
+                    .update(cx, |t, cx| {
+                        t.select_group(clicked.clone(), cx);
+                        window.focus(&t.list_focus, cx);
+                    })
+                    .ok();
+            }
+        })
+        .on_key_down(move |e: &KeyDownEvent, _, cx| {
+            widgets::set_keyboard(true, cx);
+            match e.keystroke.key.as_str() {
+                "enter" | "space" => keys.update(cx, |t, cx| t.select_group(pressed.clone(), cx)).ok(),
+                "left" => keys.update(cx, |t, cx| t.collapse(&key, true, cx)).ok(),
+                "right" => keys.update(cx, |t, cx| t.collapse(&key, false, cx)).ok(),
+                _ => return,
+            };
+            cx.stop_propagation();
+        })
+        .child(
+            div()
+                .id("chevron")
+                .flex_none()
+                .size(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(chevron(closed, c.dim))
+                .on_click(move |e, _, cx| {
+                    // or the click would reach the header and select the group
+                    cx.stop_propagation();
+                    if !e.is_keyboard() {
+                        fold.update(cx, |t, cx| t.collapse(&profile, !closed, cx)).ok();
+                    }
+                }),
+        )
+        .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
+        .child(div().flex_none().text_color(c.warn).child(note))
+        .when(ring, |d| d.child(div().absolute().inset_0().border_2().border_color(c.accent)))
+        .into_any_element()
+}
+
+/// Points right when its group is closed, down when it is open.
+fn chevron(closed: bool, color: Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let at = |x: f32, y: f32| b.origin + point(px(x), px(y));
+            let mut path = PathBuilder::stroke(px(1.5)).with_style(PathStyle::Stroke(StrokeOptions {
+                line_width: 1.5,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..StrokeOptions::default()
+            }));
+            let [a, m, z] = if closed { [(3., 1.5), (7., 5.), (3., 8.5)] } else { [(1.5, 3.), (5., 7.), (8.5, 3.)] };
+            path.move_to(at(a.0, a.1));
+            path.line_to(at(m.0, m.1));
+            path.line_to(at(z.0, z.1));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(10.))
+    .h(px(10.))
+}
+
+fn file_row(r: Row, pos: usize, total: usize, headed: bool, c: Colors, this: &Me) -> impl IntoElement {
     let id = r.id;
+    // a long list takes one line for each
+    let compact = total > 4;
+    let small = move |b: IconButton| if compact { b.with(|d| d.h(px(26.))) } else { b };
     // duplicates share a name: the summary tells them apart
     let said = format!("{}, {}", r.name, r.summary);
     let select = this.downgrade();
@@ -337,7 +483,7 @@ fn file_row(r: Row, pos: usize, total: usize, c: Colors, this: &Me) -> impl Into
         .id(ElementId::from(SharedString::from(format!("source-{id}"))))
         .relative()
         .flex_none()
-        .h(px(48.))
+        .h(px(if compact { 28. } else { 48. }))
         .px(px(12.))
         .flex()
         .flex_row()
@@ -349,7 +495,7 @@ fn file_row(r: Row, pos: usize, total: usize, c: Colors, this: &Me) -> impl Into
         .aria_position_in_set(pos + 1)
         .aria_size_of_set(total)
         // the first one stays inside the frame's corners
-        .when(pos == 0, |d| d.rounded_t(px(theme::RADIUS)))
+        .when(pos == 0 && !headed, |d| d.rounded_t(px(theme::RADIUS)))
         .when(!r.selected, |d| d.hover(|s| s.bg(c.ctl_hover)))
         .when(r.selected, |d| d.bg(c.pick))
         .child(div().absolute().left_0().right_0().bottom_0().h(px(1.)).bg(c.panel_line))
@@ -366,7 +512,27 @@ fn file_row(r: Row, pos: usize, total: usize, c: Colors, this: &Me) -> impl Into
             std::cmp::Ordering::Equal => s,
         })
         .on_drop(act_on(this, move |t, from: &SourceDrag| t.drop_source(from.id, id)))
-        .child(
+        .child(if compact {
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::SEMIBOLD).child(r.name.clone()))
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w(px(300.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.))
+                        .text_color(if r.info_warn { c.warn } else { c.dim })
+                        .child(r.info),
+                )
+        } else {
             div()
                 .flex_1()
                 .min_w(px(0.))
@@ -381,8 +547,8 @@ fn file_row(r: Row, pos: usize, total: usize, c: Colors, this: &Me) -> impl Into
                         .text_size(px(12.))
                         .text_color(if r.summary_warn { c.warn } else { c.dim })
                         .child(r.summary),
-                ),
-        )
+                )
+        })
         .when(!r.status.is_empty(), |d| {
             d.child(
                 div()
@@ -396,14 +562,14 @@ fn file_row(r: Row, pos: usize, total: usize, c: Colors, this: &Me) -> impl Into
             )
         })
         .when(r.copies, |d| {
-            d.child(IconButton::new(format!("duplicate-{id}"), format!("Duplicate {said}")).glyph(two_pages(c.dim)).on_click(duplicate))
+            d.child(small(IconButton::new(format!("duplicate-{id}"), format!("Duplicate {said}")).glyph(two_pages(c.dim)).on_click(duplicate)))
         })
         .when(!r.running, |d| {
-            d.child(
+            d.child(small(
                 IconButton::new(format!("remove-{id}"), format!("Remove {said}"))
                     .glyph(cross(c.dim))
                     .on_click(remove),
-            )
+            ))
         })
         .when_some(r.progress, |d, p| {
             d.child(
@@ -1767,6 +1933,8 @@ impl Render for MainWindow {
         self.sync_trim(window, cx);
         self.sync_real(cx);
         let snap = self.snapshot();
+        let to_check = snap.rows.iter().filter(|r| r.check).count();
+        let unused = self.unused.len();
         let locked = self.locked();
         // above the panel of the options, when a change does not go only to what it shows
         let selected = self.sel.ids().len();
@@ -1822,7 +1990,7 @@ impl Render for MainWindow {
                     },
                 )))
                 .when(snap.retry, |d| d.child(Btn::new("retry", "Retry failed").enabled(self.can_retry()).on_click(act(&this, |t, _, cx| t.retry_failed(cx)))))
-                .when(sources > 0, |d| {
+                .when(sources > 0 || unused > 0, |d| {
                     d.child(Btn::new("clear", "Clear").on_click(act(&this, |t, w, cx| {
                         t.clear(cx);
                         w.focus(&t.focus, cx);
@@ -1852,7 +2020,29 @@ impl Render for MainWindow {
                     .child("Drop videos or folders here")
                     .into_any_element()
             } else {
-                let rows = snap.rows.into_iter().enumerate().map(|(i, r)| file_row(r, i, sources, c, &this));
+                let headed = snap.grouped;
+                let mut rows: Vec<AnyElement> = vec![];
+                let mut seen: Vec<Option<String>> = vec![];
+                let mut left = snap.rows.into_iter().enumerate().peekable();
+                while let Some(first) = left.next() {
+                    let profile = first.1.profile.clone();
+                    let mut run = vec![first];
+                    while let Some(next) = left.next_if(|(_, r)| !headed || r.profile == profile) {
+                        run.push(next);
+                    }
+                    let closed = headed && self.collapsed.contains(&profile);
+                    if headed {
+                        // the running row, which stays put, can split a group in two
+                        let nth = seen.iter().filter(|p| **p == profile).count();
+                        seen.push(profile.clone());
+                        let ids = run.iter().map(|(_, r)| r.id).collect();
+                        let check = run.iter().filter(|(_, r)| r.check).count();
+                        rows.push(group_header(profile, nth, ids, check, closed, closed && run.iter().any(|(_, r)| r.selected), run[0].0 == 0, c, &this, window, cx));
+                    }
+                    if !closed {
+                        rows.extend(run.into_iter().map(|(i, r)| file_row(r, i, sources, headed, c, &this).into_any_element()));
+                    }
+                }
                 ScrollView::new("sources").child(div().flex().flex_col().children(rows)).into_any_element()
             };
             let pick = c.pick;
@@ -1970,6 +2160,9 @@ impl Render for MainWindow {
             if snap.failed > 0 {
                 s.push_str(&format!(", {} failed", snap.failed));
             }
+            if unused > 0 {
+                s.push_str(&format!(", {unused} not used"));
+            }
             if paused {
                 s = format!("Paused{}{s}", text::GAP);
             }
@@ -1985,6 +2178,8 @@ impl Render for MainWindow {
         } else if self.settings_off.is_some() || self.profiles_off.is_some() {
             let off: Vec<&str> = self.settings_off.iter().chain(&self.profiles_off).map(String::as_str).collect();
             (off.join("; "), true)
+        } else if to_check > 0 || unused > 0 {
+            (text::list_note(good, to_check, unused), false)
         } else if good > 0 {
             let l = self.list.lock().unwrap();
             let rows: Vec<&Options> = l.iter().filter(|e| e.error.is_none()).map(|e| &e.options).collect();

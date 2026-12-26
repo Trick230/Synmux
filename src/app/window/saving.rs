@@ -26,6 +26,7 @@ impl MainWindow {
             self.message = message;
         }
         let mut scripts = vec![];
+        self.unused = opened.read.unused;
         for row in opened.read.rows {
             let id = self.next_id;
             self.next_id += 1;
@@ -58,6 +59,9 @@ impl MainWindow {
                 later: script && !row.unknown,
                 stamp: None,
                 note: None,
+                profile: row.profile,
+                pairs: vec![],
+                held: false,
             });
         }
         if !scripts.is_empty() {
@@ -138,10 +142,15 @@ impl MainWindow {
             if e.watched.is_some() || matches!(e.state, State::Done { .. }) {
                 continue;
             }
-            let extras = self.work.iter().filter_map(|w| match w {
-                Work::Extra { to, path } if e.job.is_none() && to.takes(e) => Some(path.clone()),
+            // those still waiting or being read, until they are attached
+            let waiting = self.work.iter().filter_map(|w| match w {
+                Work::Extra { to, extra } => Some((to, extra)),
                 _ => None,
             });
+            let extras = waiting
+                .chain(self.reading.iter().map(|(to, extra)| (to, extra)))
+                .filter(|(to, x)| to.takes(e) && !e.job.iter().flat_map(|j| &j.media.tracks).any(|t| t.file.as_ref() == Some(&x.path)))
+                .map(|(_, x)| x.clone());
             let built = saved::Built {
                 path: e.path.clone(),
                 stamp: e.stamp,
@@ -153,6 +162,8 @@ impl MainWindow {
                     _ => saved::Saved::Waiting,
                 },
                 job: e.job.clone(),
+                profile: e.profile.clone(),
+                pairs: e.pairs.clone(),
                 extras: extras.collect(),
             };
             let savable = built.savable();
@@ -166,7 +177,9 @@ impl MainWindow {
         }
         let mut temps = self.saving.temps.clone();
         temps.extend(self.run_control().and_then(|c| c.temp()));
-        (saved::Snapshot { rows, temps }, left_out)
+        let unused: Vec<Unused> = self.unused.iter().filter(|u| u.path.to_str().is_some()).cloned().collect();
+        left_out |= unused.len() < self.unused.len();
+        (saved::Snapshot { rows, temps, unused }, left_out)
     }
 
     fn save_list(&mut self, cx: &mut Context<Self>) {
@@ -266,13 +279,18 @@ impl MainWindow {
         let mut l = self.list.lock().unwrap();
         let Some(e) = l.iter_mut().find(|e| e.id == id) else { return };
         match found {
-            Ok(saved::Rebuilt { mut job, stamp, changed }) => {
+            Ok(saved::Rebuilt { mut job, pairs, stamp, changed }) => {
+                e.pairs = pairs;
                 if changed {
                     e.trim = Default::default();
                     e.note = Some("File changed: tracks and trim reset");
                 }
                 job.trim = text::trim_of(&e.trim, job.media.duration);
                 (e.job, e.stamp, e.saved) = (Some(job), stamp, None);
+                // held until the retried pairs are settled: `pump` follows
+                e.held = true;
+                drop(l);
+                self.settle_only();
             }
             // the row keeps what was saved of it
             Err(error) => {

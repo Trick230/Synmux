@@ -69,7 +69,7 @@ fn work_with(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLoc
             let mut found = None;
             for e in l.iter_mut().filter(|e| e.queued) {
                 match &e.job {
-                    Some(_) if e.edited.is_some_and(|at| at.elapsed() < SETTLE) => waiting = true,
+                    Some(_) if e.held || e.edited.is_some_and(|at| at.elapsed() < SETTLE) => waiting = true,
                     Some(job) => {
                         // told to stop after the job before, since the loop looked
                         let Some(ctl) = control.job(e.id) else { break };
@@ -177,7 +177,8 @@ mod tests {
     use std::sync::Arc;
     use synmux::media::model::Media;
 
-    use super::super::Entry;
+    use super::super::{hold, Entry, To};
+    use synmux::batch::pairs::{How, Pair};
 
     fn entry(id: u64) -> Entry {
         let path = PathBuf::from(format!("{id}.mkv"));
@@ -199,6 +200,9 @@ mod tests {
             later: false,
             stamp: None,
             note: None,
+            profile: None,
+            pairs: vec![],
+            held: false,
         }
     }
 
@@ -258,6 +262,40 @@ mod tests {
             done()
         }));
         assert_eq!(states(&list), [("cancelled", false), ("done", false)]);
+    }
+
+    #[test]
+    fn a_held_row_is_waited_for() {
+        let (list, control) = (two(), Control::new());
+        list.lock().unwrap()[0].held = true;
+        let mut seen = vec![];
+        assert!(drive(&list, &control, &mut |job, _, _, _, _| {
+            seen.push(id(job));
+            list.lock().unwrap()[0].held = false;
+            done()
+        }));
+        assert_eq!(seen, [2, 1]);
+    }
+
+    #[test]
+    fn a_row_is_held_while_an_extra_file_may_be_its_own() {
+        let held = |l: &mut [Entry], pending: &[(&To, How)]| {
+            hold(l, pending);
+            l.iter().map(|e| e.held).collect::<Vec<_>>()
+        };
+        let mut l = [entry(1), entry(2)];
+        let (one, every, gone) = (To::One(1), To::Every("2.mkv".into()), To::Every("3.mkv".into()));
+        assert_eq!(held(&mut l, &[(&one, How::Hand)]), [true, false]);
+        assert_eq!(held(&mut l, &[(&every, How::Name)]), [false, true]);
+        // ended: attached or failed; its video removed
+        assert_eq!(held(&mut l, &[]), [false, false]);
+        assert_eq!(held(&mut l, &[(&gone, How::Only)]), [false, false]);
+        assert_eq!(held(&mut l, &[(&every, How::Only)]), [true, true]);
+        // a pair that may yet move, while a video is read
+        l[0].pairs = vec![Pair { path: "1.srt".into(), how: How::Only, length: 0., fine: false }];
+        assert_eq!(held(&mut l, &[]), [false, false]);
+        l[1].job = None;
+        assert_eq!(held(&mut l, &[]), [true, false]);
     }
 
     #[test]

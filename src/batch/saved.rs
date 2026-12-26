@@ -8,11 +8,12 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
+use super::pairs::{self, How, Pair, Unused};
 use super::queue::{keys, Key};
 use super::settings;
 use crate::convert::run::{move_noreplace, Control, Temp, MARKER};
 use crate::media::model::{AudioCodec, AudioPick, Job, Kind, Options, RateMode, Track};
-use crate::media::{files, probe};
+use crate::media::probe;
 use crate::tools::Tools;
 
 const VERSION: u64 = 1;
@@ -23,6 +24,8 @@ const NOTES: usize = 32;
 const KINDS: [(Kind, &str); 3] = [(Kind::Video, "video"), (Kind::Audio, "audio"), (Kind::Subtitle, "subtitle")];
 const CODECS: [(AudioCodec, &str); 4] = [(AudioCodec::Copy, "copy"), (AudioCodec::Opus, "opus"), (AudioCodec::Aac, "aac"), (AudioCodec::Flac, "flac")];
 const RATES: [(RateMode, &str); 4] = [(RateMode::Vbr, "vbr"), (RateMode::Cvbr, "cvbr"), (RateMode::Abr, "abr"), (RateMode::Cbr, "cbr")];
+const HOWS: [(How, &str); 6] =
+    [(How::Name, "name"), (How::Episode, "episode"), (How::Doubtful, "doubtful"), (How::Only, "only"), (How::Hand, "hand"), (How::Order, "order")];
 
 fn name<T: PartialEq>(all: &[(T, &'static str)], v: T) -> &'static str {
     all.iter().find(|(x, _)| *x == v).map_or("", |(_, k)| *k)
@@ -58,7 +61,23 @@ pub struct Built {
     pub trim: [String; 2],
     pub state: Saved,
     pub job: Option<Job>,
-    pub extras: Vec<PathBuf>, // still to be read into the job
+    pub profile: Option<String>,
+    pub pairs: Vec<Pair>,  // of the job's external tracks
+    pub extras: Vec<Extra>, // still to be read into the job
+}
+
+/// An extra file on its way to a row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Extra {
+    pub path: PathBuf,
+    pub how: How,
+    pub lang: String,
+}
+
+impl Extra {
+    fn record(&self) -> Value {
+        json!({"path": self.path.to_string_lossy(), "how": name(&HOWS, self.how), "lang": self.lang})
+    }
 }
 
 impl Built {
@@ -67,7 +86,7 @@ impl Built {
         let tracks = self.job.iter().flat_map(|j| j.media.tracks.iter().filter_map(|t| t.file.as_deref()));
         let o = &self.options.filters;
         let used = [o.model.as_deref(), o.model2.as_deref(), o.script.as_deref()];
-        std::iter::once(self.path.as_path()).chain(tracks).chain(self.extras.iter().map(PathBuf::as_path)).chain(used.into_iter().flatten()).all(|p| p.to_str().is_some())
+        std::iter::once(self.path.as_path()).chain(tracks).chain(self.extras.iter().map(|x| x.path.as_path())).chain(used.into_iter().flatten()).all(|p| p.to_str().is_some())
     }
 }
 
@@ -84,6 +103,7 @@ pub enum Row {
 pub struct Snapshot {
     pub rows: Vec<Row>,
     pub temps: Vec<Temp>,
+    pub unused: Vec<Unused>,
 }
 
 /// The options without what belongs to the app.
@@ -117,6 +137,9 @@ fn built(b: &Built) -> Value {
     if let Some(e) = error {
         row["error"] = e.as_str().into();
     }
+    if let Some(p) = &b.profile {
+        row["profile"] = p.as_str().into();
+    }
     let mut external = vec![];
     if let Some(job) = &b.job {
         let mut own = vec![];
@@ -132,6 +155,12 @@ fn built(b: &Built) -> Value {
                 (None, Some(file)) => {
                     m.insert("path".into(), file.to_string_lossy().into_owned().into());
                     m.insert("lang".into(), t.lang.clone().into());
+                    if let Some(p) = b.pairs.iter().find(|p| &p.path == file) {
+                        m.insert("how".into(), name(&HOWS, p.how).into());
+                        if p.fine {
+                            m.insert("fine".into(), true.into());
+                        }
+                    }
                     external.push(Value::Object(m));
                 }
                 (None, None) => {}
@@ -141,21 +170,26 @@ fn built(b: &Built) -> Value {
         row["chapters"] = job.keep_chapters.into();
         row["attachments"] = job.keep_attachments.into();
     }
-    external.extend(b.extras.iter().map(|p| json!({"path": p.to_string_lossy()})));
+    external.extend(b.extras.iter().map(Extra::record));
     row["external"] = external.into();
     row
 }
 
-/// A record as read, with the options and the trim of now and the files added since.
-pub fn edited(raw: &Value, options: &Options, trim: &[String; 2], extras: &[PathBuf]) -> Value {
+/// A record as read, with the options, the trim and the profile of now and the files added since.
+pub fn edited(raw: &Value, options: &Options, trim: &[String; 2], profile: Option<&str>, extras: &[Extra]) -> Value {
     let mut row = raw.clone();
     row["options"] = options_text(options).into();
     row["trim"] = json!(trim);
+    if let Some(p) = profile {
+        row["profile"] = p.into();
+    } else if let Some(row) = row.as_object_mut() {
+        row.remove("profile");
+    }
     let mut external: Vec<Value> = externals(raw).cloned().collect();
-    for p in extras {
-        let p = p.to_string_lossy();
+    for x in extras {
+        let p = x.path.to_string_lossy();
         if !external.iter().any(|v| v["path"].as_str() == Some(&*p)) {
-            external.push(json!({"path": p}));
+            external.push(x.record());
         }
     }
     row["external"] = external.into();
@@ -166,13 +200,14 @@ pub fn edited(raw: &Value, options: &Options, trim: &[String; 2], extras: &[Path
 pub fn render(s: &Snapshot) -> String {
     let sources: Vec<Value> = s.rows.iter().map(|r| match r {
         Row::Raw(v) => Value::clone(v),
-        Row::Edited(v, b) => edited(v, &b.options, &b.trim, &b.extras),
+        Row::Edited(v, b) => edited(v, &b.options, &b.trim, b.profile.as_deref(), &b.extras),
         Row::Built(b) => built(b),
     })
     .collect();
     let newest = &s.temps[s.temps.len().saturating_sub(NOTES)..];
     let temps: Vec<Value> = newest.iter().map(|t| json!({"dir": t.dir.to_str(), "path": t.path.to_str(), "token": t.token})).collect();
-    json!({"version": VERSION, "temp": temps, "sources": sources}).to_string()
+    let unused = |hand| -> Vec<Option<&str>> { s.unused.iter().filter(|u| u.hand == hand).map(|u| u.path.to_str()).collect() };
+    json!({"version": VERSION, "temp": temps, "sources": sources, "unused": unused(false), "unused_hand": unused(true)}).to_string()
 }
 
 /// A row as read.
@@ -182,6 +217,7 @@ pub struct Loaded {
     pub options: Options,
     pub trim: [String; 2],
     pub state: Saved,
+    pub profile: Option<String>,
     /// Something in it is not known here: it stays as it is.
     pub unknown: bool,
 }
@@ -190,6 +226,7 @@ pub struct Loaded {
 pub struct Read {
     pub rows: Vec<Loaded>,
     pub temps: Vec<Temp>,
+    pub unused: Vec<Unused>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -244,7 +281,8 @@ fn row(v: &Value) -> Option<Loaded> {
     // an external file still to be read has only its path
     let known_external = list(&v["external"]).is_some_and(|l| l.iter().all(|t| t["path"].is_string() && (t["keep"].is_null() || choice(t).is_some())));
     let unknown = !(known_options && known_tracks && known_external && trim.is_some() && state.is_some());
-    Some(Loaded { raw: Arc::new(v.clone()), path, options, trim: trim.unwrap_or_default(), state: state.unwrap_or(Saved::Waiting), unknown })
+    let profile = v["profile"].as_str().map(String::from);
+    Some(Loaded { raw: Arc::new(v.clone()), path, options, trim: trim.unwrap_or_default(), state: state.unwrap_or(Saved::Waiting), profile, unknown })
 }
 
 pub fn parse(text: &str) -> Result<Read, Bad> {
@@ -257,11 +295,15 @@ pub fn parse(text: &str) -> Result<Read, Bad> {
     let rows = v["sources"].as_array().ok_or(Bad::Broken)?.iter().map(row).collect::<Option<Vec<_>>>().ok_or(Bad::Broken)?;
     let temps = list(&v["temp"]).ok_or(Bad::Broken)?;
     let temp = |t: &Value| Some(Temp { dir: t["dir"].as_str()?.into(), path: t["path"].as_str()?.into(), token: t["token"].as_str()?.to_string() });
-    Ok(Read { rows, temps: temps.iter().filter_map(temp).collect() })
+    let unused = |key: &str, hand| {
+        v[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(move |p| Unused { path: p.into(), hand })
+    };
+    let unused = unused("unused", false).chain(unused("unused_hand", true)).collect();
+    Ok(Read { rows, temps: temps.iter().filter_map(temp).collect(), unused })
 }
 
 /// The files an entry's row asks for besides its video.
-fn externals(raw: &Value) -> impl Iterator<Item = &Value> {
+pub fn externals(raw: &Value) -> impl Iterator<Item = &Value> {
     list(&raw["external"]).unwrap_or_default().iter()
 }
 
@@ -297,6 +339,7 @@ pub const MISSING: &str = "The file is missing";
 
 pub struct Rebuilt {
     pub job: Job,
+    pub pairs: Vec<Pair>,
     pub stamp: Option<Stamp>,
     /// The file is not the one the row was saved for.
     pub changed: bool,
@@ -311,20 +354,25 @@ pub fn rebuild(tools: &Tools, raw: &Value, control: &Control) -> Result<Rebuilt,
     let changed = was.is_some_and(|was| was != now);
     let media = probe::probe_with(tools, &path, control)?;
     let mut job = Job { media, keep_chapters: true, keep_attachments: true, trim: None };
+    let mut found = vec![];
     for v in externals(raw) {
         let file = PathBuf::from(v["path"].as_str().unwrap_or_default());
         let called = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
         if !file.is_file() {
             return Err(format!("{called} is missing"));
         }
-        let lang = files::lang_of(&path, &file);
-        let mut track = probe::probe_external(tools, &file, lang).map_err(|e| format!("{called}: {e}"))?;
+        let how = named(&HOWS, &v["how"]).unwrap_or_else(|| pairs::unsaid(&path, &file));
+        // one still to be read has no choices: its language is kept; a track's own comes back in apply()
+        let lang = v["lang"].as_str().filter(|_| v["keep"].is_null());
+        let lang = lang.map_or_else(|| pairs::lang(&path, &file, how), String::from);
+        let (mut track, length) = probe::probe_external_timed(tools, &file, lang).map_err(|e| format!("{called}: {e}"))?;
+        found.push(Pair { path: file.clone(), how, length, fine: v["fine"].as_bool().unwrap_or(false) });
         track.file = Some(file);
         track.keep = true;
         job.media.tracks.push(track);
     }
     apply(raw, &mut job, changed);
-    Ok(Rebuilt { job, stamp: Some(now), changed })
+    Ok(Rebuilt { job, pairs: found, stamp: Some(now), changed })
 }
 
 // ---------- the file ----------

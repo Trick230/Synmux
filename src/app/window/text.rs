@@ -1,6 +1,7 @@
 // The texts the list and the track boxes show, made from the model: no GUI code in here.
 use std::time::Instant;
 
+use synmux::batch::pairs::{How, Problem};
 use synmux::convert::{encode, trim};
 use synmux::media::model::{AudioCodec, Container, Crop, Deband, Deint, Filters, Job, Kind, Media, Mode, Options, RateMode, Rotate, Row, State, Track, VideoCodec, Volume};
 
@@ -471,6 +472,48 @@ pub fn ready_all(rows: &[&Options], own_audio: bool, burned: bool) -> String {
     }
 }
 
+/// What a job has from files beside its video: "+1 audio +1 subtitle".
+pub fn extras(job: &Job) -> String {
+    let parts = [(Kind::Audio, "audio"), (Kind::Subtitle, "subtitle")].iter().filter_map(|&(kind, name)| {
+        let n = job.media.tracks.iter().filter(|t| t.file.is_some() && t.kind == kind).count();
+        (n > 0).then(|| format!("+{n} {name}"))
+    });
+    parts.collect::<Vec<_>>().join(" ")
+}
+
+/// Why a row is to be checked, each reason once; empty when it is not.
+pub fn problems(found: &[Problem]) -> String {
+    let mut parts: Vec<String> = vec![];
+    for p in found {
+        let said = match p {
+            Problem::Unsure(How::Only) => "only video?".to_string(),
+            Problem::Unsure(How::Order) => "paired in order".to_string(),
+            Problem::Unsure(_) => "other name".to_string(),
+            Problem::Length(d) => format!("{} {}", clock(d.abs().round() as u64), if *d > 0. { "longer" } else { "shorter" }),
+            Problem::Missing(kind, lang) => format!("missing {} ({lang})", if *kind == Kind::Audio { "audio" } else { "subtitle" }),
+        };
+        if !parts.contains(&said) {
+            parts.push(said);
+        }
+    }
+    parts.join(", ")
+}
+
+/// "50 files, 2 to check, 1 not used"; a part that counts none is left out.
+pub fn list_note(files: usize, check: usize, unused: usize) -> String {
+    let mut parts = vec![];
+    if files > 0 {
+        parts.push(format!("{files} file{}", if files == 1 { "" } else { "s" }));
+    }
+    if check > 0 {
+        parts.push(format!("{check} to check"));
+    }
+    if unused > 0 {
+        parts.push(format!("{unused} not used"));
+    }
+    parts.join(", ")
+}
+
 /// The row a key moves `row` past: the one above or below it among those in use.
 pub fn neighbour(rows: &[Row], row: Row, up: bool) -> Option<Row> {
     let at = rows.iter().position(|r| *r == row)?;
@@ -483,6 +526,31 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
     use synmux::media::model::{Color, Denoise, VideoInfo};
+
+    #[test]
+    fn what_the_list_says_of_extra_files() {
+        let mut media = Media { path: "a.mkv".into(), matroska: true, duration: 1., start: 0., tracks: vec![], attachments: 0, chapters: 0 };
+        media.tracks = vec![track(Kind::Audio, "aac", "jpn"), track(Kind::Audio, "aac", "eng"), track(Kind::Subtitle, "ass", "por")];
+        media.tracks[1].file = Some("b.aac".into());
+        media.tracks[2].file = Some("a.ass".into());
+        assert_eq!(extras(&Job { media, keep_chapters: true, keep_attachments: true, trim: None }), "+1 audio +1 subtitle");
+
+        let found = [
+            Problem::Unsure(How::Only),
+            Problem::Unsure(How::Only),
+            Problem::Unsure(How::Order),
+            Problem::Unsure(How::Doubtful),
+            Problem::Length(190.2),
+            Problem::Length(-31.),
+            Problem::Missing(Kind::Subtitle, "por".into()),
+        ];
+        assert_eq!(problems(&found), "only video?, paired in order, other name, 3:10 longer, 0:31 shorter, missing subtitle (por)");
+        assert_eq!(problems(&[]), "");
+
+        assert_eq!(list_note(50, 2, 1), "50 files, 2 to check, 1 not used");
+        assert_eq!(list_note(1, 0, 0), "1 file");
+        assert_eq!(list_note(0, 0, 3), "3 not used");
+    }
 
     fn track(kind: Kind, codec: &str, lang: &str) -> Track {
         Track {

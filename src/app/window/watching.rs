@@ -166,6 +166,9 @@ impl MainWindow {
             later: false,
             stamp: None,
             note: None,
+            profile: None,
+            pairs: vec![],
+            held: false,
         };
         match replaced(&listed, |i| matches!(l[i].state, State::Done { .. })) {
             Some(i) => {

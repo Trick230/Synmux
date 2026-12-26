@@ -94,12 +94,55 @@ fn built_row(job: Option<Job>) -> Built {
         trim: ["1".into(), "0:09".into()],
         state: Saved::Failed("no\n\"space\"".into()),
         job,
+        profile: None,
+        pairs: vec![],
         extras: vec![],
     }
 }
 
 fn one(b: Built) -> Snapshot {
-    Snapshot { rows: vec![Row::Built(Box::new(b))], temps: vec![] }
+    Snapshot { rows: vec![Row::Built(Box::new(b))], ..Snapshot::default() }
+}
+
+fn extra(path: &str) -> Extra {
+    Extra { path: path.into(), how: How::Episode, lang: "por".into() }
+}
+
+#[test]
+fn profiles_pairs_and_unused_files_survive_a_round_trip() {
+    let mut b = built_row(Some(job()));
+    b.profile = Some("Anime".into());
+    b.pairs = vec![Pair { path: "D:\\a.srt".into(), how: How::Order, length: 5., fine: true }];
+    b.extras = vec![extra("D:\\b.srt")];
+    let mut s = one(b);
+    s.unused = vec![Unused { path: "D:\\x.srt".into(), hand: false }, Unused { path: "D:\\y.srt".into(), hand: true }];
+    let text = render(&s);
+    let read = parse(&text).unwrap();
+    assert_eq!(read.unused, s.unused);
+    let r = &read.rows[0];
+    assert!(!r.unknown);
+    assert_eq!(r.profile.as_deref(), Some("Anime"));
+    let external = &r.raw["external"];
+    assert_eq!((&external[0]["how"], &external[0]["fine"]), (&json!("order"), &json!(true)));
+    assert_eq!(external[1], json!({"path": "D:\\b.srt", "how": "episode", "lang": "por"}));
+    // the profile of now, and none when it has none
+    assert_eq!(edited(&r.raw, &r.options, &r.trim, Some("Other"), &[])["profile"], json!("Other"));
+    assert!(edited(&r.raw, &r.options, &r.trim, None, &[]).get("profile").is_none());
+
+    // new keys that are wrong are as if absent
+    let mut v: Value = serde_json::from_str(&text).unwrap();
+    v["unused"] = json!("x");
+    v["unused_hand"] = json!([1, "D:\\y.srt"]);
+    v["sources"][0]["profile"] = json!(5);
+    v["sources"][0]["external"][0]["how"] = json!("guess");
+    v["sources"][0]["external"][0]["fine"] = json!("yes");
+    let read = parse(&v.to_string()).unwrap();
+    assert!(!read.rows[0].unknown && read.rows[0].profile.is_none());
+    assert_eq!(read.unused, [Unused { path: "D:\\y.srt".into(), hand: true }]);
+
+    // a list without them loads as before
+    let old = parse(r#"{"version":1,"sources":[]}"#).unwrap();
+    assert!(old.unused.is_empty());
 }
 
 #[test]
@@ -127,7 +170,7 @@ fn every_option_and_choice_survives_a_round_trip() {
     apply(&r.raw, &mut changed, true);
     assert_eq!(changed, job());
     // a row not built again is written as it was
-    let again = render(&Snapshot { rows: vec![Row::Raw(r.raw.clone())], temps: vec![] });
+    let again = render(&Snapshot { rows: vec![Row::Raw(r.raw.clone())], ..Snapshot::default() });
     assert_eq!(*parse(&again).unwrap().rows[0].raw, *r.raw);
 }
 
@@ -190,7 +233,7 @@ fn a_second_owner_neither_reads_nor_saves() {
 fn a_thousand_entries() {
     let dir = folder("thousand");
     let path = dir.join("queue.json");
-    let s = Snapshot { rows: (0..1000).map(|_| Row::Built(Box::new(built_row(Some(job()))))).collect(), temps: vec![] };
+    let s = Snapshot { rows: (0..1000).map(|_| Row::Built(Box::new(built_row(Some(job()))))).collect(), ..Snapshot::default() };
     let from = Instant::now();
     write(&path, &render(&s)).unwrap();
     let saved = from.elapsed();
@@ -214,8 +257,8 @@ fn a_record_takes_the_options_trim_and_files_of_now() {
     let was = parse(&render(&one(built_row(Some(job()))))).unwrap().rows.remove(0).raw;
     let now = Options { video: VideoCodec::X264, ..options() };
     let mut b = built_row(None);
-    (b.options, b.trim, b.extras) = (now.clone(), ["2".into(), "3".into()], vec!["D:\\a.srt".into(), "D:\\b.srt".into()]);
-    let read = parse(&render(&Snapshot { rows: vec![Row::Edited(was.clone(), Box::new(b))], temps: vec![] })).unwrap();
+    (b.options, b.trim, b.extras) = (now.clone(), ["2".into(), "3".into()], vec![extra("D:\\a.srt"), extra("D:\\b.srt")]);
+    let read = parse(&render(&Snapshot { rows: vec![Row::Edited(was.clone(), Box::new(b))], ..Snapshot::default() })).unwrap();
     let r = &read.rows[0];
     assert!(!r.unknown);
     assert_eq!((&r.options, &r.trim), (&now, &["2".to_string(), "3".to_string()]));
