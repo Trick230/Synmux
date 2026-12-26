@@ -190,7 +190,7 @@ impl<'a> Runner<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn prepared(&mut self, e: &Engine, row: Row, model: &Path, args: &[String], s: &Source, dur: f64, install: TensorRt) -> R<Result<Prepared, String>> {
-        let started = Instant::now();
+        let started = self.ctl.now();
         let line = match self.ask(e, "key", args, PROBE_LIMIT, None)? {
             (Some(0), line, _) => line,
             (code, _, said) => return Ok(Err(failure(code, said))),
@@ -235,7 +235,7 @@ impl<'a> Runner<'a> {
             lease = install.busy().map_err(|e| Fail::Msg(e.to_string()))?;
             if lease.is_none() {
                 self.check()?;
-                if started.elapsed() >= LIMIT {
+                if self.ctl.now().duration_since(started) >= LIMIT {
                     return Ok(Err("another window is preparing one".into()));
                 }
                 self.elapsed(started);
@@ -358,7 +358,7 @@ impl<'a> Runner<'a> {
 
     /// Shows how long preparing takes, once a second.
     fn elapsed(&mut self, started: Instant) {
-        let s = started.elapsed().as_secs();
+        let s = self.ctl.now().duration_since(started).as_secs();
         let name = format!("{STAGE} ({}:{:02})", s / 60, s % 60);
         if self.stages.name != name {
             self.begin_hold(&name);

@@ -172,6 +172,7 @@ struct MainWindow {
     message: String,
     slot: Slot,
     running: bool,
+    resuming: bool,             // a resume waits for the preview to end
     watching: Option<Watching>, // the live run is a watch
     joining: Option<Joining>,   // the join page is shown; a live run is then its join
     join_note: Option<String>,  // what the last join noted about its result
@@ -367,6 +368,7 @@ impl MainWindow {
             message: String::new(),
             slot,
             running: false,
+            resuming: false,
             watching: None,
             joining: None,
             join_note: None,
@@ -1265,7 +1267,41 @@ impl MainWindow {
             return;
         }
         self.profile_row = None;
-        self.launch(None, cx);
+        self.launch(None, queue::runnable, cx);
+    }
+
+    fn can_retry(&self) -> bool {
+        self.live() || (!self.running && !self.blocked && !self.busy() && !self.filters.clicked() && !self.bad_trims(queue::failed))
+    }
+
+    /// Queues every failed source: in the live run, or in a run of their own.
+    fn retry_failed(&mut self, cx: &mut Context<Self>) {
+        if !self.can_retry() {
+            return;
+        }
+        if !self.running {
+            self.profile_row = None;
+            self.launch(None, queue::failed, cx);
+            return;
+        }
+        for e in self.list.lock().unwrap().iter_mut().filter(|e| e.job.is_some() && matches!(e.state, State::Failed { .. })) {
+            (e.state, e.queued, e.in_run, e.edited) = (State::Waiting, true, true, None);
+        }
+    }
+
+    /// Moves the selected sources one place up or down; the running one stays.
+    fn move_selected(&mut self, up: bool, cx: &mut Context<Self>) {
+        queue::step_rows(&mut self.list.lock().unwrap(), |e| self.sel.contains(e.id), running, up);
+        cx.notify();
+    }
+
+    /// The source `from` was dragged onto `to`: the selected ones go with a selected one.
+    fn drop_source(&mut self, from: u64, to: u64) {
+        let mut l = self.list.lock().unwrap();
+        let at = |id| l.iter().position(|e| e.id == id);
+        let (Some(i), Some(j)) = (at(from), at(to)) else { return };
+        let moved = if self.sel.contains(from) { self.sel.ids().to_vec() } else { vec![from] };
+        queue::drop_rows(&mut l, |e| moved.contains(&e.id), running, i, j);
     }
 
     /// The options of this moment made ready for a watch; None: they cannot be, and the message says why.
@@ -1295,16 +1331,12 @@ impl MainWindow {
     }
 
     /// Queues the sources and starts the worker; with a watch, the looking at its folder too.
-    fn launch(&mut self, watch: Option<(Watch, Options)>, cx: &mut Context<Self>) {
+    fn launch(&mut self, watch: Option<(Watch, Options)>, pick: fn(&[Option<&State>]) -> Vec<usize>, cx: &mut Context<Self>) {
         {
             let mut l = self.list.lock().unwrap();
             let todo = {
                 let states: Vec<Option<&State>> = l.iter().map(|e| e.job.as_ref().map(|_| &e.state)).collect();
-                if watch.is_some() {
-                    queue::watchable(&states)
-                } else {
-                    queue::runnable(&states)
-                }
+                pick(&states)
             };
             for e in l.iter_mut() {
                 e.queued = false;
@@ -1379,10 +1411,63 @@ impl MainWindow {
         }
     }
 
+    /// The Control of the run that is live or was the last one.
+    fn run_control(&self) -> Option<Control> {
+        self.slot.lock().unwrap().as_ref().map(|r| r.control.clone())
+    }
+
+    fn paused(&self) -> bool {
+        self.running && self.run_control().is_some_and(|c| c.paused())
+    }
+
+    /// Paused and not being resumed: the preview may run.
+    fn holding(&self) -> bool {
+        !self.resuming && self.paused()
+    }
+
+    fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+        let Some(control) = self.run_control().filter(|_| !self.resuming) else { return };
+        self.message.clear();
+        if !control.paused() {
+            if let Err(e) = control.pause() {
+                self.message = format!("Cannot pause: {e}");
+            }
+            return;
+        }
+        // the preview ends first
+        self.resuming = true;
+        preview::end_kept(&self.kept, &self.preview_slot);
+        let slot = self.preview_slot.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().spawn(async move { shutdown(&slot, Duration::from_secs(10)) }).await;
+            this.update(cx, |t, cx| {
+                control.resume();
+                t.resuming = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The job the run is at is cancelled; the run goes on.
+    fn skip(&self) {
+        if let Some(c) = self.run_control() {
+            c.skip();
+        }
+    }
+
+    fn toggle_stop_after(&self) {
+        if let Some(c) = self.run_control() {
+            c.set_stop_after(!c.stop_after());
+        }
+    }
+
     /// What the worker did in the list, as one number: the window changes only when it changes.
     fn signature(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        let now = self.run_control().map_or_else(Instant::now, |c| c.now());
         for e in self.list.lock().unwrap().iter() {
             e.id.hash(&mut h);
             e.queued.hash(&mut h);
@@ -1395,7 +1480,7 @@ impl MainWindow {
                     (*fps as u32).hash(&mut h);
                     left.map(|l| l.round() as u64).hash(&mut h);
                     // the total time left changes with the clock
-                    started.elapsed().as_secs().hash(&mut h);
+                    now.duration_since(*started).as_secs().hash(&mut h);
                 }
                 State::Done { .. } => 2u8.hash(&mut h),
                 State::Failed { .. } => 3u8.hash(&mut h),

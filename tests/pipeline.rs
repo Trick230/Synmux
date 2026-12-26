@@ -2088,6 +2088,55 @@ fn cancel_mid_encode_leaves_nothing() {
     assert!(matches!(run_job(&c.t, &j, &o, &[], &ctl, &mut |_, _, _| {}), State::Cancelled));
 }
 
+#[cfg(windows)]
+#[test]
+fn a_paused_encode_stands_still_and_ends_like_any_other() {
+    let Some(c) = ctx("pause", &["x265"]) else { return };
+    let src = make(&c, "long.mkv", &Spec { frames: 400, size: (1280, 720), subs: false, chapters: false, ..Default::default() });
+    let j = job(&c, &src);
+    let d = c.dir.join("out");
+    let mut o = opts(VideoCodec::X265, true, AudioCodec::Copy, Container::Mkv, &d);
+    o.vo_mut().preset = 2;
+    let start = |ctl: &Control| {
+        let (t, j, o, ctl) = (c.t.clone(), j.clone(), o.clone(), ctl.clone());
+        let h = std::thread::spawn(move || run_job(&t, &j, &o, &[], &ctl, &mut |_, _, _| {}));
+        let since = std::time::Instant::now();
+        while !children_running().contains(&"x265.exe".to_string()) && since.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        h
+    };
+    let cpu = || {
+        let o = Command::new("powershell").args(["-NoProfile", "-Command", "(Get-Process x265).CPU"]).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    let video = |p: &Path| Command::new(&c.t.ffmpeg).args(["-v", "error", "-nostdin", "-i"]).arg(p).args(["-map", "0:v:0", "-f", "md5", "-"]).output().unwrap().stdout;
+    let plain = done(run_job(&c.t, &j, &o, &[], &Control::new(), &mut |_, _, _| {})).0;
+
+    let ctl = Control::new();
+    let h = start(&ctl);
+    ctl.pause().unwrap();
+    let held = cpu();
+    assert!(!held.is_empty(), "no encoder to watch");
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert_eq!(cpu(), held, "the encoder went on");
+    ctl.resume();
+    let paused = done(h.join().unwrap()).0;
+    assert_eq!(video(&paused), video(&plain));
+
+    // a cancel while paused leaves nothing behind
+    let ctl = Control::new();
+    let h = start(&ctl);
+    ctl.pause().unwrap();
+    ctl.cancel();
+    let st = h.join().unwrap();
+    assert!(matches!(st, State::Cancelled), "{st:?}");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(children_running(), Vec::<String>::new(), "children still running");
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2, "only the two finished files");
+    no_temp(&d);
+}
+
 #[test]
 fn corrupt_sources_fail_cleanly() {
     let Some(c) = ctx("corrupt", &["x264"]) else { return };

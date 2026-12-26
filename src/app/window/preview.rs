@@ -375,7 +375,7 @@ impl PreviewWindow {
         }
         let main = self.main.read(cx);
         let paused = self.paused;
-        self.paused = if main.running {
+        self.paused = if main.running && !main.holding() {
             Some(if main.idle_watch() {
                 "Paused while watching a folder"
             } else if main.joining.is_some() {
@@ -493,6 +493,10 @@ impl PreviewWindow {
         self.keeping |= keeps(&request);
 
         let control = Control::new();
+        // a paused conversion still holds the card's memory: what fits now says nothing about later
+        if self.main.read(cx).holding() {
+            control.set_aside();
+        }
         let finished = Arc::new(AtomicBool::new(false));
         let handle = RunHandle { control: control.clone(), finished: finished.clone() };
         *self.slot.lock().unwrap() = Some(handle.clone());

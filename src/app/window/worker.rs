@@ -47,13 +47,13 @@ fn check_all(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLoc
 }
 
 /// The worker: takes the queued sources in list order, one at a time, until none is left (or a
-/// cancel). A source is read from the list when its turn comes, so late track changes count.
-/// With a watch it waits for more until it is cancelled.
+/// cancel, or the job it was told to stop after). A source is read from the list when its turn comes,
+/// so late track changes count. With a watch it waits for more until then.
 /// True: it ran out of sources. One queued since then is still marked, for the window to see.
 pub fn work(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLock<String>, control: &Control, watch: Option<&Mutex<Watch>>) -> bool {
     check_all(list, tools, engine, problem, control);
     let mut taken: Vec<PathBuf> = vec![];
-    while !control.cancelled() {
+    while !control.cancelled() && !control.stop_after() {
         let mut waiting = false;
         let next = {
             let mut l = list.lock().unwrap();
@@ -63,9 +63,10 @@ pub fn work(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLock
                     Some(_) if e.edited.is_some_and(|at| at.elapsed() < SETTLE) => waiting = true,
                     Some(job) => {
                         e.queued = false;
-                        let started = Instant::now();
+                        let ctl = control.job();
+                        let started = ctl.now();
                         e.state = State::Running { stage: "Starting".into(), progress: 0., fps: 0., left: None, started };
-                        found = Some((e.id, job.clone(), e.options.clone(), started, e.watched.clone()));
+                        found = Some((e.id, job.clone(), e.options.clone(), started, e.watched.clone(), ctl));
                         break;
                     }
                     None if e.error.is_some() => e.queued = false,
@@ -74,7 +75,7 @@ pub fn work(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLock
             }
             found
         };
-        let Some((id, job, mut options, started, watched)) = next else {
+        let Some((id, job, mut options, started, watched, ctl)) = next else {
             if !waiting && watch.is_none() {
                 break;
             }
@@ -110,7 +111,7 @@ pub fn work(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLock
                 continue;
             }
         }
-        let mut state = run::run_job(tools, &job, &options, &taken, control, &mut |stage: String, progress: f32, run::Speed { fps, left }| {
+        let mut state = run::run_job(tools, &job, &options, &taken, &ctl, &mut |stage: String, progress: f32, run::Speed { fps, left }| {
             if let Some(e) = list.lock().unwrap().iter_mut().find(|e| e.id == id) {
                 e.state = State::Running { stage, progress, fps, left, started };
             }
@@ -135,8 +136,8 @@ pub fn work(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLock
             w.lock().unwrap().ended(&r, how);
         }
     }
-    // after a cancel the rest stay waiting
-    if control.cancelled() {
+    // after a cancel, or a stop after a job, the rest stay waiting
+    if control.cancelled() || control.stop_after() {
         for e in list.lock().unwrap().iter_mut() {
             e.queued = false;
         }

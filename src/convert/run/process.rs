@@ -8,7 +8,18 @@ pub(super) mod winjob {
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
         QueryInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        IsProcessInJob, JobObjectBasicProcessIdList, JOBOBJECT_BASIC_PROCESS_ID_LIST,
     };
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, HANDLE};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME};
+
+    const STATUS_PROCESS_IS_TERMINATING: i32 = 0xC000_010A_u32 as i32;
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtSuspendProcess(process: HANDLE) -> i32;
+        fn NtResumeProcess(process: HANDLE) -> i32;
+    }
 
     /// The handle is not inheritable (no security attributes): a child never holds the job open.
     pub struct Job(OwnedHandle);
@@ -81,6 +92,86 @@ pub(super) mod winjob {
                 TerminateJobObject(self.0.as_raw_handle() as _, 1);
             }
         }
+
+        /// The ids of the processes in it, those of the jobs nested in it too.
+        fn pids(&self) -> Result<Vec<u32>, std::io::Error> {
+            // words, for the alignment; far more room than a job's processes need
+            let mut buf = vec![0usize; 1024];
+            // SAFETY: the job's own handle and a buffer of the size given; the ids lie within it, as many as it says.
+            unsafe {
+                let ok = QueryInformationJobObject(
+                    self.0.as_raw_handle() as _,
+                    JobObjectBasicProcessIdList,
+                    buf.as_mut_ptr() as *mut _,
+                    std::mem::size_of_val(&buf[..]) as u32,
+                    std::ptr::null_mut(),
+                );
+                if ok == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let list = buf.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST;
+                let first = std::ptr::addr_of!((*list).ProcessIdList) as *const usize;
+                Ok(std::slice::from_raw_parts(first, (*list).NumberOfProcessIdsInList as usize).iter().map(|p| *p as u32).collect())
+            }
+        }
+
+        /// Suspends every process in it, those started meanwhile too, and returns what resumes them. When one
+        /// cannot be suspended, the others go on.
+        pub fn suspend(&self) -> Result<Vec<OwnedHandle>, std::io::Error> {
+            let (mut seen, mut held) = (Vec::new(), Vec::new());
+            loop {
+                let new: Vec<u32> = match self.pids() {
+                    Ok(p) => p.into_iter().filter(|p| !seen.contains(p)).collect(),
+                    Err(e) => {
+                        resume(&mut held);
+                        return Err(e);
+                    }
+                };
+                if new.is_empty() {
+                    return Ok(held);
+                }
+                for pid in new {
+                    seen.push(pid);
+                    // SAFETY: plain Win32 calls on a handle opened here, which OwnedHandle closes.
+                    unsafe {
+                        let h = OpenProcess(PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                        if h.is_null() {
+                            let e = std::io::Error::last_os_error();
+                            // it is gone already
+                            if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                                continue;
+                            }
+                            resume(&mut held);
+                            return Err(e);
+                        }
+                        let process = OwnedHandle::from_raw_handle(h as _);
+                        let mut inside = 0;
+                        // the id may be another process's by now
+                        if IsProcessInJob(h, self.0.as_raw_handle() as _, &mut inside) == 0 || inside == 0 {
+                            continue;
+                        }
+                        let status = NtSuspendProcess(h);
+                        if status == STATUS_PROCESS_IS_TERMINATING {
+                            continue;
+                        }
+                        if status < 0 {
+                            resume(&mut held);
+                            return Err(std::io::Error::other(format!("status {status:#010x}")));
+                        }
+                        held.push(process);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn resume(held: &mut Vec<OwnedHandle>) {
+        for h in held.drain(..) {
+            // SAFETY: a handle opened for this, still owned.
+            unsafe {
+                NtResumeProcess(h.as_raw_handle() as _);
+            }
+        }
     }
 }
 
@@ -116,11 +207,18 @@ struct Guard {
     job: Option<winjob::Job>,
     #[cfg(not(windows))]
     pids: Vec<u32>,
+    paused: Option<Instant>, // since when
+    lost: Duration,          // the pauses that are over
+    #[cfg(windows)]
+    held: Vec<std::os::windows::io::OwnedHandle>, // the suspended processes
+    current: Option<Control>, // of a run: the job it is at
+    stop_after: bool,         // of a run: no other job is taken
+    aside: bool,              // nothing it finds is kept for later
 }
 
-/// Cancels a running job from another thread. One per queue run; clones share it.
+/// Cancels and pauses from another thread. One per queue run, and one per job of it; clones share it.
 #[derive(Clone)]
-pub struct Control(Arc<Mutex<Guard>>);
+pub struct Control(Arc<(Mutex<Guard>, Condvar)>);
 
 impl Default for Control {
     fn default() -> Self {
@@ -130,24 +228,42 @@ impl Default for Control {
 
 impl Control {
     pub fn new() -> Control {
-        Control(Arc::new(Mutex::new(Guard {
-            cancelled: false,
-            #[cfg(windows)]
-            job: winjob::Job::new().ok(),
-            #[cfg(not(windows))]
-            pids: Vec::new(),
-        })))
+        Control(Arc::new((
+            Mutex::new(Guard {
+                cancelled: false,
+                #[cfg(windows)]
+                job: winjob::Job::new().ok(),
+                #[cfg(not(windows))]
+                pids: Vec::new(),
+                paused: None,
+                lost: Duration::ZERO,
+                #[cfg(windows)]
+                held: Vec::new(),
+                current: None,
+                stop_after: false,
+                aside: false,
+            }),
+            Condvar::new(),
+        )))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Guard> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.0 .0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits on `g` until there is no pause, or a cancel.
+    fn unpaused<'a>(&self, g: std::sync::MutexGuard<'a, Guard>) -> std::sync::MutexGuard<'a, Guard> {
+        self.0 .1.wait_while(g, |g| g.paused.is_some() && !g.cancelled).unwrap_or_else(|e| e.into_inner())
     }
 
     /// Sets the flag and kills every child, under the lock that also guards spawning: a child cannot slip
-    /// in between the two.
+    /// in between the two. The job a run is at is cancelled with it.
     pub fn cancel(&self) {
         let mut g = self.lock();
         g.cancelled = true;
+        if let Some(c) = &g.current {
+            c.cancel();
+        }
         #[cfg(windows)]
         if let Some(j) = &g.job {
             j.terminate();
@@ -156,6 +272,111 @@ impl Control {
         for p in g.pids.drain(..) {
             let _ = Command::new("kill").arg("-9").arg(p.to_string()).status();
         }
+        #[cfg(windows)]
+        g.held.clear();
+        if let Some(since) = g.paused.take() {
+            g.lost += since.elapsed();
+        }
+        self.0 .1.notify_all();
+    }
+
+    /// The Control of a run's next job: cancelled or paused already when the run is, and its clock is the run's.
+    /// The run's lock is held: a cancel cannot fall between two jobs.
+    pub fn job(&self) -> Control {
+        let mut g = self.lock();
+        let job = Control::new();
+        {
+            let mut j = job.lock();
+            (j.cancelled, j.paused, j.lost) = (g.cancelled, g.paused, g.lost);
+        }
+        g.current = Some(job.clone());
+        job
+    }
+
+    /// Cancels the job a run is at; the run goes on.
+    pub fn skip(&self) {
+        let g = self.lock();
+        if let Some(c) = &g.current {
+            c.cancel();
+        }
+    }
+
+    pub fn stop_after(&self) -> bool {
+        self.lock().stop_after
+    }
+
+    pub fn set_stop_after(&self, on: bool) {
+        self.lock().stop_after = on;
+    }
+
+    pub fn is_aside(&self) -> bool {
+        self.lock().aside
+    }
+
+    pub fn set_aside(&self) {
+        self.lock().aside = true;
+    }
+
+    pub fn paused(&self) -> bool {
+        self.lock().paused.is_some()
+    }
+
+    /// Suspends the children and stops the clock; new children wait. An error leaves all as it was.
+    pub fn pause(&self) -> Result<(), String> {
+        let mut g = self.lock();
+        if g.cancelled || g.paused.is_some() {
+            return Ok(());
+        }
+        let at = Instant::now();
+        if let Some(c) = &g.current {
+            c.pause()?;
+        }
+        #[cfg(windows)]
+        if let Some(j) = &g.job {
+            let held = j.suspend().map_err(|e| e.to_string());
+            match held {
+                Ok(held) => g.held = held,
+                Err(e) => {
+                    if let Some(c) = &g.current {
+                        c.resume();
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        for p in &g.pids {
+            let _ = Command::new("kill").arg("-STOP").arg(p.to_string()).status();
+        }
+        g.paused = Some(at);
+        Ok(())
+    }
+
+    pub fn resume(&self) {
+        let mut g = self.lock();
+        let Some(since) = g.paused.take() else { return };
+        if let Some(c) = &g.current {
+            c.resume();
+        }
+        #[cfg(windows)]
+        winjob::resume(&mut g.held);
+        #[cfg(not(windows))]
+        for p in &g.pids {
+            let _ = Command::new("kill").arg("-CONT").arg(p.to_string()).status();
+        }
+        g.lost += since.elapsed();
+        self.0 .1.notify_all();
+    }
+
+    /// The time without the pauses: it stands still while paused. For what is timed while a job runs.
+    pub fn now(&self) -> Instant {
+        let g = self.lock();
+        g.paused.unwrap_or_else(Instant::now) - g.lost
+    }
+
+    /// Work of our own waits here while paused.
+    pub(crate) fn wait_unpaused(&self) {
+        drop(self.unpaused(self.lock()));
     }
 
     /// try_wait under the lock, so a pid leaves the list before cancel() could see it reused.
@@ -188,7 +409,7 @@ impl Control {
     /// the parent's copies of the pipe ends are closed and EOF can come.
     pub(crate) fn spawn(&self, mut cmd: Command, name: &str) -> Result<Child, Fail> {
         #[allow(unused_mut)]
-        let mut g = self.lock();
+        let mut g = self.unpaused(self.lock());
         if g.cancelled {
             return Err(Fail::Cancelled);
         }
@@ -470,8 +691,8 @@ fn closing_error(line: &str) -> bool {
 }
 
 /// They can say it and then never exit: true once it has stood for 2 s.
-fn hung(seen: &mut Option<Instant>, said: bool) -> bool {
-    said && seen.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2)
+fn hung(seen: &mut Option<Instant>, said: bool, now: Instant) -> bool {
+    said && now.duration_since(*seen.get_or_insert(now)) >= Duration::from_secs(2)
 }
 
 /// Said of a program that ended with STATUS_ILLEGAL_INSTRUCTION.
@@ -595,7 +816,7 @@ impl Proc {
         };
         if self.status.is_none() {
             let rigaya = self.name.starts_with("VCEEncC") || self.name.starts_with("QSVEncC");
-            if rigaya && hung(&mut self.closing, lock(&self.tail).iter().any(|l| closing_error(l))) {
+            if rigaya && hung(&mut self.closing, lock(&self.tail).iter().any(|l| closing_error(l)), self.ctl.now()) {
                 self.ctl.kill_wait(&mut self.child);
             }
             self.status = self.ctl.try_wait(&mut self.child).map_err(|e| Fail::msg(format!("{}: {e}", self.name)))?;
@@ -605,7 +826,8 @@ impl Proc {
         }
         // ffmpeg ended without waiting for the pictures' end; the script may be long at the next one
         if let (false, true, Some(f)) = (fed, self.status.is_some(), &mut self.feeder) {
-            if self.enough.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(2) {
+            let now = self.ctl.now();
+            if now.duration_since(*self.enough.get_or_insert(now)) < Duration::from_secs(2) {
                 return Ok(false);
             }
             f.kill();
@@ -673,12 +895,12 @@ pub(super) fn run_task_limited(ctl: &Control, mut cmd: Command, answer: &Path, l
     };
     let tail = Arc::new(Mutex::new(VecDeque::new()));
     let mut readers: Vec<_> = child.stderr.take().map(|e| reader(e, Flavor::Ffmpeg, tail.clone(), Default::default())).into_iter().collect();
-    let started = Instant::now();
+    let started = ctl.now();
     let status = loop {
         match ctl.try_wait(&mut child) {
             Ok(Some(s)) => break Ok(s),
             Ok(None) if ctl.cancelled() => break Err(Fail::Cancelled),
-            Ok(None) if started.elapsed() >= limit => break Err(Fail::msg(format!("Filters: script: took longer than {} s and was stopped", limit.as_secs()))),
+            Ok(None) if ctl.now().duration_since(started) >= limit => break Err(Fail::msg(format!("Filters: script: took longer than {} s and was stopped", limit.as_secs()))),
             Ok(None) => {
                 tick();
                 std::thread::sleep(Duration::from_millis(30));
@@ -745,13 +967,13 @@ pub(super) fn capture_within(ctl: &Control, mut cmd: Command, limit: Duration, r
     };
     let closing = Arc::new(AtomicBool::new(false));
     let (out, err) = (child.stdout.take().map(|s| drain(s, closing.clone())), child.stderr.take().map(|s| drain(s, closing.clone())));
-    let (started, mut seen) = (Instant::now(), None);
+    let (started, mut seen) = (ctl.now(), None);
     let status = loop {
         match ctl.try_wait(&mut child) {
             Ok(Some(s)) => break Ok(s),
             Ok(None) if ctl.cancelled() => break Err(cancelled()),
-            Ok(None) if started.elapsed() >= limit => break Err("took too long".to_string()),
-            Ok(None) if rigaya && hung(&mut seen, closing.load(Ordering::Relaxed)) => ctl.kill_wait(&mut child),
+            Ok(None) if ctl.now().duration_since(started) >= limit => break Err("took too long".to_string()),
+            Ok(None) if rigaya && hung(&mut seen, closing.load(Ordering::Relaxed), ctl.now()) => ctl.kill_wait(&mut child),
             Ok(None) => std::thread::sleep(Duration::from_millis(30)),
             Err(e) => break Err(format!("Script: {e}")),
         }
@@ -862,6 +1084,49 @@ mod tests {
         let query = "Get-CimInstance Win32_Process -Filter \"Name='PING.EXE'\" | Where-Object CommandLine -like '*-n 47 *' | ForEach-Object Name";
         let left = Command::new("powershell").args(["-NoProfile", "-Command", query]).output().unwrap();
         assert!(left.status.success() && left.stdout.is_empty(), "{}", String::from_utf8_lossy(&left.stdout));
+        remove_tmp(&dir);
+    }
+
+    #[test]
+    fn a_pause_is_left_out_of_the_clock() {
+        let run = Control::new();
+        let job = run.job();
+        let before = run.now();
+        run.pause().unwrap();
+        let at = (run.now(), job.now());
+        assert!(job.paused());
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!((run.now(), job.now()), at);
+        run.resume();
+        assert!(!run.paused() && !job.paused());
+        // a job started afterwards reads the same clock
+        let next = run.job();
+        for c in [&run, &job, &next] {
+            assert!(c.now().duration_since(before) < Duration::from_millis(200));
+        }
+        // a cancel reaches the job at hand and every later one
+        run.pause().unwrap();
+        run.cancel();
+        assert!(next.cancelled() && !next.paused() && run.job().cancelled());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_paused_task_does_not_run_out_of_time() {
+        let dir = make_tmp(&std::env::temp_dir()).unwrap();
+        let mut cmd = tools::command(Path::new("cmd.exe"));
+        cmd.args(["/c", "ping", "-n", "4", "127.0.0.1"]);
+        let ctl = Control::new();
+        let other = ctl.clone();
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            other.pause().unwrap();
+            std::thread::sleep(Duration::from_secs(5));
+            other.resume();
+        });
+        let e = run_task(&ctl, cmd, &dir.join("answer.txt"), Duration::from_secs(6));
+        held.join().unwrap();
+        assert!(matches!(&e, Ok((Some(0), ..))), "{e:?}");
         remove_tmp(&dir);
     }
 
