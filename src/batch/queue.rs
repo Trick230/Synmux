@@ -19,6 +19,22 @@ pub fn runnable(states: &[Option<&State>]) -> Vec<usize> {
     }
 }
 
+/// What a watch queues when it is turned on: as `runnable`, but never a source that is done.
+pub fn watchable(states: &[Option<&State>]) -> Vec<usize> {
+    let waits = |s: &State| matches!(s, State::Waiting | State::Failed { .. } | State::Cancelled);
+    states.iter().enumerate().filter(|(_, s)| s.is_some_and(waits)).map(|(i, _)| i).collect()
+}
+
+/// Whether the file lies directly in `dir`.
+pub fn lies_in(path: &Path, dir: &Path) -> bool {
+    std::path::absolute(path).ok().as_deref().and_then(Path::parent).is_some_and(|p| files::same_path(p, dir))
+}
+
+/// Whether a listed source keeps a watch of `dir` from being turned on: one directly in it that is not done.
+pub fn in_the_way<'a>(mut sources: impl Iterator<Item = (&'a Path, &'a State)>, dir: &Path) -> bool {
+    sources.any(|(p, s)| !matches!(s, State::Done { .. }) && lies_in(p, dir))
+}
+
 /// The listed video an extra file (audio or subtitles) goes with: the longest name that matches.
 pub fn best_match(videos: &[PathBuf], extra: &Path) -> Option<usize> {
     videos.iter().enumerate().filter(|(_, v)| files::matches(v, extra)).max_by_key(|(_, v)| stem(v).len()).map(|(i, _)| i)
@@ -136,6 +152,25 @@ mod tests {
         assert_eq!(runnable(&[Some(&done), None, Some(&done)]), vec![0, 2]);
         assert!(runnable(&[None]).is_empty());
         assert!(runnable(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_watch_queues_what_is_not_done() {
+        let done = State::Done { output: PathBuf::new(), seconds: 1, note: String::new() };
+        let failed = State::Failed { error: String::new() };
+        assert_eq!(watchable(&[Some(&done), Some(&State::Waiting), None, Some(&failed), Some(&State::Cancelled)]), [1, 3, 4]);
+        assert!(watchable(&[Some(&done)]).is_empty());
+    }
+
+    #[test]
+    fn a_source_of_the_folder_keeps_a_watch_off() {
+        let done = State::Done { output: PathBuf::new(), seconds: 1, note: String::new() };
+        let dir = std::path::absolute("in").unwrap();
+        let (own, deeper) = (dir.join("a.mkv"), dir.join("sub").join("a.mkv"));
+        assert!(lies_in(&own, &dir) && lies_in(Path::new("in/a.mkv"), &dir) && !lies_in(&deeper, &dir));
+        let blocks = |path: &Path, state: &State| in_the_way([(path, state)].into_iter(), &dir);
+        assert!(blocks(&own, &State::Waiting) && blocks(&own, &State::Cancelled));
+        assert!(!blocks(&own, &done) && !blocks(&deeper, &State::Waiting));
     }
 
     #[test]

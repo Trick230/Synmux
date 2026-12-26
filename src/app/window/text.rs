@@ -340,6 +340,27 @@ pub fn more_set(o: &Options, used: &[AudioCodec]) -> Vec<String> {
     set
 }
 
+/// What the watch row says after the folder; all empty while a source is converted.
+pub fn watching(converting: bool, unreadable: bool, copying: usize, done: usize, note: Option<&str>, notes: usize) -> (String, String) {
+    if converting {
+        return Default::default();
+    }
+    let mut state = match (unreadable, copying) {
+        (true, _) => "- cannot be read, trying again".to_string(),
+        (false, 0) => "- waiting for new videos".to_string(),
+        (false, n) => format!("- {n} still being copied"),
+    };
+    if done > 0 {
+        state.push_str(&format!("{GAP}{done} already done"));
+    }
+    let note = match note {
+        Some(n) if notes > 1 => format!("{n} and {} more", notes - 1),
+        Some(n) => n.to_string(),
+        None => String::new(),
+    };
+    (state, note)
+}
+
 /// The footer's line when there are sources and nothing else to say: what Start would do.
 pub fn ready(files: usize, o: &Options, own_audio: bool, burned: bool) -> String {
     let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
@@ -534,6 +555,17 @@ mod tests {
         let running = |left| State::Running { stage: "Video".into(), progress: 0.5, fps: 24., left, started: Instant::now() };
         assert_eq!(status(&running(Some(64.6))), "Video 50%\u{2003}24 fps\u{2003}1:05 left");
         assert_eq!(status(&running(None)), "Video 50%\u{2003}24 fps\u{2003}estimating time left");
+    }
+
+    #[test]
+    fn what_the_watch_row_says() {
+        let said = |unreadable, copying, done| watching(false, unreadable, copying, done, None, 0).0;
+        assert_eq!(said(false, 0, 0), "- waiting for new videos");
+        assert_eq!(said(false, 1, 2), "- 1 still being copied\u{2003}2 already done");
+        assert_eq!(said(true, 1, 0), "- cannot be read, trying again");
+        assert_eq!(watching(false, false, 0, 0, Some("b is left out"), 1).1, "b is left out");
+        assert_eq!(watching(false, false, 0, 0, Some("c is left out"), 3).1, "c is left out and 2 more");
+        assert_eq!(watching(true, false, 1, 2, Some("b is left out"), 1), (String::new(), String::new()));
     }
 
     #[test]

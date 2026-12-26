@@ -11,6 +11,7 @@ use gpui::{
 };
 use gpui_platform::application;
 use synmux::batch::profiles::{self, Profiles};
+use synmux::batch::watch::{Ready, Watch};
 use synmux::batch::{queue, settings};
 use synmux::media::files;
 use synmux::media::model::{AudioPick, Job, Kind, Mode, Options, Row, State, Track, VideoCodec};
@@ -22,12 +23,14 @@ use synmux::tools::Tools;
 use crate::app::theme::{self, Theme};
 use crate::app::widgets::{self, TextBox, TextBoxEvent};
 use filters::Filters;
+use watching::Watching;
 use worker::{shutdown, work};
 
 mod filters;
 mod preview;
 mod text;
 mod view;
+mod watching;
 mod worker;
 
 actions!(synmux, [Tab, TabPrev]);
@@ -50,6 +53,7 @@ struct Entry {
     in_run: bool, // part of the current or the last run: what the footer counts
     read: Control, // cancelled when the source leaves the list: a script's reading ends with it
     trim: [String; 2], // the typed start and end of the kept part; the job's trim comes from them
+    watched: Option<Ready>, // added by the live watch: its files as it found them
 }
 
 /// The key pictures a copied, trimmed source is cut at.
@@ -86,6 +90,8 @@ enum Work {
     Video { id: u64, path: PathBuf },
     /// An audio or subtitle file for the source `id`; it waits until that one is read.
     Extra { id: u64, path: PathBuf },
+    /// A source the watch found, with its extra files.
+    Watched { id: u64 },
 }
 
 #[derive(Clone, Copy)]
@@ -96,6 +102,7 @@ enum Dialog {
     Track(u64),
     Script,
     SaveScript,
+    Watch,
     /// Whose model is asked for.
     Model(Row),
 }
@@ -133,6 +140,7 @@ struct MainWindow {
     message: String,
     slot: Slot,
     running: bool,
+    watching: Option<Watching>, // the live run is a watch
     filters: Filters,
     tab: Pane,          // of the panel under the list
     settings: bool,     // the settings page is shown
@@ -309,6 +317,7 @@ impl MainWindow {
             message: String::new(),
             slot,
             running: false,
+            watching: None,
             sig: 0,
             poll: None,
             focus,
@@ -386,14 +395,14 @@ impl MainWindow {
     }
 
     fn can_start(&self) -> bool {
-        !self.running && !self.blocked && !self.busy() && !self.filters.clicked() && self.todo() > 0 && !self.bad_trims()
+        !self.running && !self.blocked && !self.busy() && !self.filters.clicked() && self.todo() > 0 && !self.bad_trims(queue::runnable)
     }
 
-    /// A source a Start would run has a trim it cannot run with.
-    fn bad_trims(&self) -> bool {
+    /// A source a run would take has a trim it cannot run with.
+    fn bad_trims(&self, pick: fn(&[Option<&State>]) -> Vec<usize>) -> bool {
         let l = self.list.lock().unwrap();
         let states: Vec<Option<&State>> = l.iter().map(|e| e.job.as_ref().map(|_| &e.state)).collect();
-        queue::runnable(&states).into_iter().any(|i| l[i].job.as_ref().is_some_and(|j| text::bad_trim(j, self.options.mode).is_some()))
+        pick(&states).into_iter().any(|i| l[i].job.as_ref().is_some_and(|j| text::bad_trim(j, self.options.mode).is_some()))
     }
 
     // ---- adding and reading
@@ -433,6 +442,10 @@ impl MainWindow {
             if self.list.lock().unwrap().iter().any(|e| e.path == path) {
                 continue;
             }
+            if self.watching.as_ref().is_some_and(|w| queue::lies_in(&path, &w.dir)) {
+                self.message = "The watch adds its own videos".into();
+                continue;
+            }
             let id = self.next_id;
             self.next_id += 1;
             // a source added while a run is live joins it
@@ -447,6 +460,7 @@ impl MainWindow {
                 in_run: live,
                 read: Control::new(),
                 trim: Default::default(),
+                watched: None,
             });
             self.work.push(Work::Video { id, path });
             if self.selected.is_none() {
@@ -485,6 +499,7 @@ impl MainWindow {
                 Work::Extra { id, .. } => {
                     self.list.lock().unwrap().iter().find(|e| e.id == *id).map_or(true, |e| e.job.is_some() || e.error.is_some())
                 }
+                Work::Watched { .. } => true,
             };
             let Some(at) = self.work.iter().position(ready) else { break };
             match self.work.remove(at) {
@@ -524,6 +539,7 @@ impl MainWindow {
                     })
                     .detach();
                 }
+                Work::Watched { id } => self.read_watched(id, cx),
             }
         }
     }
@@ -565,9 +581,10 @@ impl MainWindow {
         }
         // scripted UI runs answer the script and model dialogs themselves (`pick:PATH`)
         #[cfg(feature = "drive")]
-        if matches!(what, Dialog::Script | Dialog::SaveScript | Dialog::Model(_)) {
+        if matches!(what, Dialog::Script | Dialog::SaveScript | Dialog::Watch | Dialog::Model(_)) {
             if let Some(path) = crate::app::drive::PICK.lock().unwrap().take() {
                 return match what {
+                    Dialog::Watch => self.watch_folder(path, cx),
                     Dialog::Model(row) => self.picked_model(row, path, cx),
                     _ => self.picked_script(what, path, cx),
                 };
@@ -585,7 +602,7 @@ impl MainWindow {
                     let exts: Vec<&str> = files::EXTRA_EXT.iter().copied().collect();
                     dialog.add_filter("Audio and subtitles", &exts[..]).add_filter("All files", &["*"]).pick_files().await
                 }
-                Dialog::Folder | Dialog::Output => dialog.pick_folder().await.map(|f| vec![f]),
+                Dialog::Folder | Dialog::Output | Dialog::Watch => dialog.pick_folder().await.map(|f| vec![f]),
                 Dialog::Script => dialog.add_filter("VapourSynth script", &["vpy"]).pick_file().await.map(|f| vec![f]),
                 Dialog::SaveScript => dialog.add_filter("VapourSynth script", &["vpy"]).save_file().await.map(|f| vec![f]),
                 Dialog::Model(_) => dialog
@@ -615,6 +632,11 @@ impl MainWindow {
                     Dialog::Script | Dialog::SaveScript => {
                         if let Some(p) = picked.into_iter().next() {
                             t.picked_script(what, p, cx);
+                        }
+                    }
+                    Dialog::Watch => {
+                        if let Some(p) = picked.into_iter().next() {
+                            t.watch_folder(p, cx);
                         }
                     }
                     Dialog::Model(row) => {
@@ -951,6 +973,13 @@ impl MainWindow {
             return;
         }
         self.profile_row = None;
+        if let Some(options) = self.run_options(cx) {
+            self.launch(options, None, cx);
+        }
+    }
+
+    /// The options of this moment made ready for a run; None: they cannot be, and the message says why.
+    fn run_options(&mut self, cx: &mut Context<Self>) -> Option<Options> {
         // the script's text is read once, for the whole batch
         let mut options = self.options.clone();
         let ready = run::make_ready(&self.tools, &mut options, self.filters.installed.as_ref().map(|e| e.ort));
@@ -969,18 +998,28 @@ impl MainWindow {
                     self.filters.script_gone = true;
                 }
                 self.message = e.message().into();
-                return;
+                return None;
             }
         }
+        Some(options)
+    }
+
+    /// Queues the sources and starts the worker; with a watch, the looking at its folder too.
+    fn launch(&mut self, options: Options, watch: Option<Watch>, cx: &mut Context<Self>) {
         {
             let mut l = self.list.lock().unwrap();
             let todo = {
                 let states: Vec<Option<&State>> = l.iter().map(|e| e.job.as_ref().map(|_| &e.state)).collect();
-                queue::runnable(&states)
+                if watch.is_some() {
+                    queue::watchable(&states)
+                } else {
+                    queue::runnable(&states)
+                }
             };
             for e in l.iter_mut() {
                 e.queued = false;
                 e.in_run = false;
+                e.watched = None;
             }
             for i in todo {
                 l[i].state = State::Waiting;
@@ -999,10 +1038,12 @@ impl MainWindow {
         let finished = Arc::new(AtomicBool::new(false));
         *self.slot.lock().unwrap() = Some(RunHandle { control: control.clone(), finished: finished.clone() });
         let (list, tools, kept) = (self.list.clone(), self.tools.clone(), self.kept.clone());
+        self.watching = watch.map(|w| Watching::new(w, control.clone(), cx));
+        let watch = self.watching.as_ref().map(|w| w.watch.clone());
         std::thread::spawn(move || {
             let _done = Done(finished);
             kept.end();
-            work(&list, &tools, &options, &control);
+            work(&list, &tools, &options, &control, watch.as_deref());
         });
         self.running = true;
         self.sig = self.signature();
@@ -1055,10 +1096,16 @@ impl MainWindow {
         let sig = self.signature();
         if over {
             self.running = false;
+            self.watching = None;
             self.auto_check(cx);
         }
         if over || sig != self.sig {
             self.sig = sig;
+            // the watch's worker drops sources
+            let l = self.list.lock().unwrap();
+            if self.selected.is_some_and(|id| !l.iter().any(|e| e.id == id)) {
+                self.selected = l.first().map(|e| e.id);
+            }
             cx.notify();
         }
         !over
