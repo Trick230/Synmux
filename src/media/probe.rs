@@ -1,6 +1,9 @@
 // What a file holds. There is no ffprobe, so ffmpeg's `-i` text (stderr) and mkvmerge's `-J` JSON are read;
 // the parsers are pure functions over text.
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
 use crate::media::files;
 use crate::filters::filter;
@@ -39,6 +42,8 @@ pub struct FfInfo {
     pub streams: Vec<FfStream>,
     pub attachments: usize,
     pub chapters: usize,
+    /// `duration` is only a guess from the bitrate.
+    pub estimated: bool,
 }
 
 /// Splits at commas outside () and [].
@@ -256,6 +261,7 @@ pub fn parse_ffmpeg(text: &str) -> FfInfo {
         if t.starts_with("Input #0") {
             info.opened = true;
         }
+        info.estimated |= t.contains("Estimating duration from bitrate");
         if indent <= 2 {
             sec = Sec::None;
             cur = None;
@@ -908,6 +914,59 @@ fn probe_media(tools: &Tools, path: &Path, need_video: bool, ctl: &Control) -> R
 
 /// An external audio or subtitle file: its first such track. `lang` (from the file name) wins unless it is "und".
 pub fn probe_external(tools: &Tools, path: &Path, lang: impl AsRef<str>) -> Result<Track, String> {
+    external(tools, path, lang.as_ref()).map(|(t, _)| t)
+}
+
+/// `probe_external` with the file's length in seconds: the track's own, else the container's; 0 when unknown.
+pub fn probe_external_timed(tools: &Tools, path: &Path, lang: impl AsRef<str>) -> Result<(Track, f64), String> {
+    let (t, ff) = external(tools, path, lang.as_ref())?;
+    let seconds = match &t.file {
+        _ if t.duration > 0.0 => t.duration,
+        _ if ff.estimated => 0.0,
+        _ if ff.duration > 0.0 => ff.duration,
+        // ffmpeg gives a subtitle file no duration: its packets do
+        Some(file) if t.kind == Kind::Subtitle => last_end(tools, file, t.index),
+        _ => 0.0,
+    };
+    Ok((t, seconds))
+}
+
+/// When the last packet of a stream ends, in seconds; 0 when it cannot be read, or not in 15 s.
+fn last_end(tools: &Tools, path: &Path, index: u32) -> f64 {
+    let map = format!("0:{index}");
+    let mut c = tools::command(&tools.ffmpeg);
+    c.args(["-hide_banner", "-nostdin", "-i"]).arg(path).args(["-map", map.as_str(), "-c", "copy", "-f", "framecrc", "-"]);
+    let Ok(mut child) = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return 0.0 };
+    let Some(out) = child.stdout.take() else { return 0.0 };
+    let (send, end) = std::sync::mpsc::channel();
+    std::thread::spawn(move || send.send(framecrc_end(BufReader::new(out).lines().map_while(Result::ok))));
+    let end = end.recv_timeout(Duration::from_secs(15));
+    if end.is_err() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    end.unwrap_or(0.0)
+}
+
+/// framecrc lines are "stream, dts, pts, duration, size, crc", after "#tb 0: num/den".
+fn framecrc_end(lines: impl Iterator<Item = impl AsRef<str>>) -> f64 {
+    let mut tb = 0.0;
+    let mut end = 0i64;
+    for l in lines {
+        let l = l.as_ref();
+        if let Some(r) = l.strip_prefix("#tb 0:") {
+            tb = r.trim().split_once('/').and_then(|(n, d)| Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?)).unwrap_or(0.0);
+        } else if !l.starts_with('#') {
+            let mut f = l.split(',').skip(2).map(|x| x.trim().parse::<i64>().ok());
+            if let (Some(Some(pts)), Some(Some(duration))) = (f.next(), f.next()) {
+                end = end.max(pts.saturating_add(duration.max(0)));
+            }
+        }
+    }
+    end as f64 * tb
+}
+
+fn external(tools: &Tools, path: &Path, lang: &str) -> Result<(Track, FfInfo), String> {
     if !path.is_file() {
         return Err("File not found".into());
     }
@@ -928,11 +987,11 @@ pub fn probe_external(tools: &Tools, path: &Path, lang: impl AsRef<str>) -> Resu
     let ids = mkv_pairs(kind, &same, &mk);
     let id = ids[same.iter().position(|s| s.index == first.index).unwrap_or(0)];
     let mut t = build_track(first, id, &mk, Some(path));
-    let l = clean_lang(lang.as_ref());
+    let l = clean_lang(lang);
     if l != "und" {
         t.lang = l;
     }
-    Ok(t)
+    Ok((t, ff))
 }
 
 #[cfg(test)]
@@ -1004,6 +1063,29 @@ At least one output file must be specified
         assert_eq!(i.streams[1].channels, 1);
         assert!(!i.streams[1].default);
         assert!(i.streams[2].default && i.streams[2].forced);
+    }
+
+    #[test]
+    fn guessed_lengths() {
+        let said = "[in#0/aac @ 000001b5] Estimating duration from bitrate, this may be inaccurate
+Input #0, aac, from 'a.aac':
+  Duration: 00:00:04.16, bitrate: 68 kb/s
+";
+        assert!(parse_ffmpeg(said).estimated);
+        assert!(!parse_ffmpeg(HDR).estimated);
+    }
+
+    #[test]
+    fn packets_end() {
+        let said = "#software: Lavf
+#tb 0: 1/1000
+#codec_id 0: subrip
+0,       1000,       1000,     2000,        2, 0x013900d1
+0,       5000,       5000,    85500,        3, 0x027d0140
+0,      10000,      10000,     1000,        1, 0x00780078
+";
+        assert_eq!(framecrc_end(said.lines()), 90.5);
+        assert_eq!(framecrc_end("".lines()), 0.0);
     }
 
     #[test]

@@ -105,7 +105,7 @@ fn lower_stem(p: &Path) -> String {
 }
 
 /// What follows the video's stem in the extra's stem, when the extra belongs to that video.
-fn tail<'a>(vs: &str, es: &'a str) -> Option<&'a str> {
+pub(crate) fn tail<'a>(vs: &str, es: &'a str) -> Option<&'a str> {
     let rest = es.strip_prefix(vs)?;
     match rest.chars().next() {
         None => Some(rest),
@@ -122,7 +122,7 @@ pub fn matches(video: &Path, extra: &Path) -> bool {
 }
 
 // (ISO 639-2/B code, ISO 639-1 code, ISO 639-2/T code, English name)
-const LANGS: &[(&str, &str, &str, &str)] = &[
+pub(crate) const LANGS: &[(&str, &str, &str, &str)] = &[
     ("eng", "en", "eng", "english"),
     ("jpn", "ja", "jpn", "japanese"),
     ("spa", "es", "spa", "spanish"),
