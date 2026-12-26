@@ -317,7 +317,7 @@ impl<'a> Runner<'a> {
                 }
                 now += frames.min(jobs[x.k].frames);
                 if !dec_over {
-                    fps += rate;
+                    fps += x.dec.fps(rate, frames);
                 }
                 i += 1;
             }

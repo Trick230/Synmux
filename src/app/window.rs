@@ -1487,16 +1487,16 @@ impl MainWindow {
         .detach();
     }
 
-    /// The job the run is at is cancelled; the run goes on.
-    fn skip(&self) {
+    /// The job of source `id` is cancelled, if the run is still at it; the run goes on.
+    fn skip(&self, id: u64) {
         if let Some(c) = self.run_control() {
-            c.skip();
+            c.skip(id);
         }
     }
 
-    fn toggle_stop_after(&self) {
+    fn toggle_stop_after(&self, id: u64) {
         if let Some(c) = self.run_control() {
-            c.set_stop_after(!c.stop_after());
+            c.toggle_stop_after(id);
         }
     }
 
@@ -1543,13 +1543,20 @@ impl MainWindow {
             cx.notify();
         }
         if over {
+            // cancelled, or told to stop, since the worker ended: no other one
+            let old = self.run_control().filter(|c| !c.cancelled() && !c.stop_after());
             let mut l = self.list.lock().unwrap();
             // changed or added after the worker had found nothing more to do: another takes it
-            if self.drained.load(Ordering::SeqCst) && l.iter().any(|e| e.queued) {
+            if let Some(old) = old.filter(|_| self.drained.load(Ordering::SeqCst) && l.iter().any(|e| e.queued)) {
                 drop(l);
+                let paused = old.paused() && !self.resuming;
                 let message = std::mem::take(&mut self.message);
                 let (control, finished) = self.new_run();
                 self.message = message;
+                if paused {
+                    // nothing runs yet: it cannot fail
+                    let _ = control.pause();
+                }
                 self.spawn_worker(control, finished, cx);
                 return false;
             }

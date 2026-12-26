@@ -5,7 +5,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use synmux::batch::watch::{settle, End, Watch};
-use synmux::media::model::{Options, State};
+use synmux::media::model::{Job, Options, State};
 use synmux::convert::run::{self, Control};
 use synmux::tools::Tools;
 
@@ -51,6 +51,13 @@ fn check_all(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLoc
 /// so late track changes count. With a watch it waits for more until then.
 /// True: it ran out of sources. One queued since then is still marked, for the window to see.
 pub fn work(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLock<String>, control: &Control, watch: Option<&Mutex<Watch>>) -> bool {
+    work_with(list, tools, engine, problem, control, watch, &mut |job, options, taken, ctl, report| run::run_job(tools, job, options, taken, ctl, report))
+}
+
+/// What converts one source: `run::run_job`, or a test's stand-in.
+type Convert<'a> = dyn FnMut(&Job, &Options, &[PathBuf], &Control, &mut dyn FnMut(String, f32, run::Speed)) -> State + 'a;
+
+fn work_with(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLock<String>, control: &Control, watch: Option<&Mutex<Watch>>, convert: &mut Convert) -> bool {
     check_all(list, tools, engine, problem, control);
     let mut taken: Vec<PathBuf> = vec![];
     while !control.cancelled() && !control.stop_after() {
@@ -62,8 +69,9 @@ pub fn work(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLock
                 match &e.job {
                     Some(_) if e.edited.is_some_and(|at| at.elapsed() < SETTLE) => waiting = true,
                     Some(job) => {
+                        // told to stop after the job before, since the loop looked
+                        let Some(ctl) = control.job(e.id) else { break };
                         e.queued = false;
-                        let ctl = control.job();
                         let started = ctl.now();
                         e.state = State::Running { stage: "Starting".into(), progress: 0., fps: 0., left: None, started };
                         found = Some((e.id, job.clone(), e.options.clone(), started, e.watched.clone(), ctl));
@@ -111,7 +119,7 @@ pub fn work(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLock
                 continue;
             }
         }
-        let mut state = run::run_job(tools, &job, &options, &taken, &ctl, &mut |stage: String, progress: f32, run::Speed { fps, left }| {
+        let mut state = convert(&job, &options, &taken, &ctl, &mut |stage: String, progress: f32, run::Speed { fps, left }| {
             if let Some(e) = list.lock().unwrap().iter_mut().find(|e| e.id == id) {
                 e.state = State::Running { stage, progress, fps, left, started };
             }
@@ -157,5 +165,128 @@ pub fn shutdown(slot: &Slot, wait: Duration) {
     let end = Instant::now() + wait;
     while !r.finished.load(Ordering::SeqCst) && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use synmux::media::model::Media;
+
+    use super::super::Entry;
+
+    fn entry(id: u64) -> Entry {
+        let path = PathBuf::from(format!("{id}.mkv"));
+        let media = Media { path: path.clone(), matroska: true, duration: 1., start: 0., tracks: vec![], attachments: 0, chapters: 0 };
+        Entry {
+            id,
+            path,
+            job: Some(Job { media, keep_chapters: true, keep_attachments: true, trim: None }),
+            error: None,
+            state: State::Waiting,
+            queued: true,
+            in_run: true,
+            read: Control::new(),
+            trim: Default::default(),
+            watched: None,
+            options: Options::default(),
+            edited: None,
+            saved: None,
+            later: false,
+            stamp: None,
+            note: None,
+        }
+    }
+
+    fn done() -> State {
+        State::Done { output: PathBuf::from("out.mkv"), seconds: 0, note: String::new() }
+    }
+
+    fn drive(list: &List, control: &Control, convert: &mut Convert) -> bool {
+        work_with(list, &Tools::at(Path::new("tools")), None, &OnceLock::new(), control, None, convert)
+    }
+
+    /// The source of a job, by the file it was made with.
+    fn id(job: &Job) -> u64 {
+        job.media.path.file_stem().unwrap().to_str().unwrap().parse().unwrap()
+    }
+
+    fn states(list: &List) -> Vec<(&'static str, bool)> {
+        let name = |s: &State| match s {
+            State::Waiting => "waiting",
+            State::Running { .. } => "running",
+            State::Done { .. } => "done",
+            State::Failed { .. } => "failed",
+            State::Cancelled => "cancelled",
+        };
+        list.lock().unwrap().iter().map(|e| (name(&e.state), e.queued)).collect()
+    }
+
+    fn two() -> List {
+        Arc::new(Mutex::new(vec![entry(1), entry(2)]))
+    }
+
+    #[test]
+    fn a_skip_goes_on_to_the_next_and_only_hits_the_job_it_names() {
+        let (list, control) = (two(), Control::new());
+        assert!(drive(&list, &control, &mut |job, _, _, ctl, _| {
+            // the other one's id: a menu opened on a job that has ended
+            control.skip(3 - id(job));
+            assert!(!ctl.cancelled());
+            if id(job) == 1 {
+                control.skip(1);
+                assert!(ctl.cancelled());
+                return State::Cancelled;
+            }
+            done()
+        }));
+        assert_eq!(states(&list), [("cancelled", false), ("done", false)]);
+    }
+
+    #[test]
+    fn stop_after_leaves_the_rest_waiting() {
+        let (list, control) = (two(), Control::new());
+        assert!(!drive(&list, &control, &mut |job, _, _, _, _| {
+            assert_eq!(id(job), 1);
+            control.toggle_stop_after(2);
+            assert!(!control.stop_after());
+            control.toggle_stop_after(1);
+            assert!(control.stop_after() && control.job(2).is_none());
+            done()
+        }));
+        assert_eq!(states(&list), [("done", false), ("waiting", false)]);
+    }
+
+    #[test]
+    fn a_job_made_while_paused_starts_paused() {
+        let (list, control) = (two(), Control::new());
+        control.pause().unwrap();
+        assert!(drive(&list, &control, &mut |job, _, _, ctl, _| {
+            assert_eq!(ctl.paused(), id(job) == 1);
+            control.resume();
+            assert!(!ctl.paused());
+            done()
+        }));
+    }
+
+    #[test]
+    fn a_retry_during_the_run_is_picked_up() {
+        let (list, control) = (two(), Control::new());
+        let mut seen = vec![];
+        assert!(drive(&list, &control, &mut |job, _, _, _, _| {
+            seen.push(id(job));
+            match seen.len() {
+                1 => State::Failed { error: "no".into() },
+                2 => {
+                    let mut l = list.lock().unwrap();
+                    (l[0].state, l[0].queued) = (State::Waiting, true);
+                    done()
+                }
+                _ => done(),
+            }
+        }));
+        assert_eq!(seen, [1, 2, 1]);
+        assert_eq!(states(&list), [("done", false), ("done", false)]);
     }
 }

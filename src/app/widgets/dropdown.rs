@@ -22,6 +22,7 @@ struct State {
     hi: usize, // the highlighted item
     at: usize, // the choice when it opened
     n: usize,  // the number of items then
+    of: Option<u64>, // what a menu acted on then
     scroll: ScrollHandle,
     control: Rc<Cell<Bounds<Pixels>>>, // where the control was painted, to anchor the list to
     focus: FocusHandle,
@@ -33,11 +34,12 @@ impl State {
         let focus = cx.focus_handle().tab_stop(true);
         // Tab (or anything else) taking the focus away closes the list
         let _blur = cx.on_focus_out(&focus, window, |s, _, _, cx| s.close(cx));
-        State { open: false, hi: 0, at: 0, n: 0, scroll: ScrollHandle::new(), control: Rc::default(), focus, _blur }
+        State { open: false, hi: 0, at: 0, n: 0, of: None, scroll: ScrollHandle::new(), control: Rc::default(), focus, _blur }
     }
 
-    fn open(&mut self, index: usize, n: usize, cx: &mut Context<Self>) {
+    fn open(&mut self, index: usize, n: usize, of: Option<u64>, cx: &mut Context<Self>) {
         self.open = true;
+        self.of = of;
         self.hi = index;
         self.at = index;
         self.n = n;
@@ -85,16 +87,23 @@ pub struct Dropdown {
     enabled: bool,
     on_select: Option<OnSelect>,
     menu: bool,
+    of: Option<u64>,
 }
 
 impl Dropdown {
     pub fn new(id: impl Into<SharedString>, label: impl Into<SharedString>, items: Vec<SharedString>, index: usize) -> Self {
-        Dropdown { id: id.into(), label: label.into(), items, index, width: 160., min_width: 40., stretch: false, enabled: true, on_select: None, menu: false }
+        Dropdown { id: id.into(), label: label.into(), items, index, width: 160., min_width: 40., stretch: false, enabled: true, on_select: None, menu: false, of: None }
     }
 
     /// The same list under a button that always shows `caption`: no item is the chosen one.
     pub fn menu(id: impl Into<SharedString>, caption: impl Into<SharedString>, items: Vec<SharedString>) -> Self {
         Dropdown { menu: true, ..Dropdown::new(id, caption, items, 0) }
+    }
+
+    /// What a menu's items act on: an open list closes when that changes.
+    pub fn of(mut self, of: Option<u64>) -> Self {
+        self.of = of;
+        self
     }
 
     pub fn width(mut self, width: f32) -> Self {
@@ -117,11 +126,11 @@ impl Dropdown {
 impl RenderOnce for Dropdown {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = theme::colors(cx);
-        let Dropdown { id, label, items, index, width, min_width, stretch, enabled, on_select, menu } = self;
+        let Dropdown { id, label, items, index, width, min_width, stretch, enabled, on_select, menu, of } = self;
         let state = window.use_keyed_state(ElementId::from(id.clone()), cx, State::new);
-        let (open, hi, at, count, focus, scroll, control) = {
+        let (open, hi, at, count, was_of, focus, scroll, control) = {
             let s = state.read(cx);
-            (s.open, s.hi, s.at, s.n, s.focus.clone(), s.scroll.clone(), s.control.clone())
+            (s.open, s.hi, s.at, s.n, s.of, s.focus.clone(), s.scroll.clone(), s.control.clone())
         };
         let ring = enabled && focus.is_focused(window) && keyboard(cx);
         if !enabled {
@@ -135,7 +144,7 @@ impl RenderOnce for Dropdown {
         }
         let n = items.len();
         // the list changed under the highlight: Enter would choose another item
-        let moved = at != index.min(n.saturating_sub(1)) || count != n;
+        let moved = at != index.min(n.saturating_sub(1)) || count != n || was_of != of;
         if open && moved {
             state.update(cx, |s, cx| s.close(cx));
         }
@@ -260,7 +269,7 @@ impl RenderOnce for Dropdown {
                         if e.is_keyboard() {
                             return;
                         }
-                        st.update(cx, |s, cx| if s.open { s.close(cx) } else { s.open(index.min(n.saturating_sub(1)), n, cx) });
+                        st.update(cx, |s, cx| if s.open { s.close(cx) } else { s.open(index.min(n.saturating_sub(1)), n, of, cx) });
                     }
                 })
                 .on_key_down(move |e: &KeyDownEvent, window, cx| {
@@ -273,7 +282,7 @@ impl RenderOnce for Dropdown {
                     let last = n.saturating_sub(1);
                     if !open {
                         if matches!(key, "enter" | "space" | "down") && n > 0 {
-                            st.update(cx, |s, cx| s.open(index.min(last), n, cx));
+                            st.update(cx, |s, cx| s.open(index.min(last), n, of, cx));
                             cx.stop_propagation();
                         }
                         return;

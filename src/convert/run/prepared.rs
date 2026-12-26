@@ -88,6 +88,18 @@ fn judge(db: f64, directml: f64, tensorrt: f64) -> Result<(), No> {
     Ok(())
 }
 
+/// `f` again for as long as a pause fell into it: what it timed says nothing.
+fn unpaused<T>(ctl: &Control, mut f: impl FnMut() -> R<T>) -> R<T> {
+    loop {
+        ctl.wait_unpaused();
+        let before = ctl.lost();
+        let out = f();
+        if matches!(out, Err(Fail::Cancelled)) || (!ctl.paused() && ctl.lost() == before) {
+            return out;
+        }
+    }
+}
+
 /// Whether the filter process, by its exit code, failed by itself: not for the encoder (1) or the input (3).
 pub(super) fn own_failure(code: Option<i32>) -> bool {
     !matches!(code, Some(0 | 1 | 3))
@@ -310,7 +322,8 @@ impl<'a> Runner<'a> {
         let mut args = args.to_vec();
         args.extend([format!("picture={}", picture.display()), format!("result={}", result.display())]);
         let run = |r: &mut Self, args: &[String]| -> R<Result<Vec<f64>, No>> {
-            Ok(match r.ask(e, "trial", args, PROBE_LIMIT, Some(started))? {
+            let ctl = r.ctl;
+            Ok(match unpaused(ctl, || r.ask(e, "trial", args, PROBE_LIMIT, Some(started)))? {
                 (Some(0), line, _) => Ok(line.split_whitespace().filter_map(|n| n.parse().ok()).collect()),
                 (code, _, said) => Err(No::Now(failure(code, said))),
             })
@@ -383,6 +396,37 @@ mod tests {
         f.model2 = Some("n.onnx".into());
         let plan = filter::plan(&v, (24, 1), &f, None, true, &[m.clone(), m], None, &mut Vec::new()).unwrap();
         assert_eq!(model_args(&plan, 1, Row::Model2), ["model=n.onnx", "model_run=2:1:0", "fit=1920x1080"]);
+    }
+
+    #[test]
+    fn a_trial_a_pause_fell_into_is_run_again() {
+        let ctl = Control::new();
+        let mut runs = 0;
+        let got = unpaused(&ctl, || {
+            runs += 1;
+            // the first is paused and resumed, the second still paused when it ends
+            if runs < 3 {
+                ctl.pause().unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if runs == 1 {
+                ctl.resume();
+            }
+            if runs == 2 {
+                let other = ctl.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(100));
+                    other.resume();
+                });
+            }
+            Ok(runs)
+        });
+        assert!(matches!(got, Ok(3)) && !ctl.paused());
+        let cancelled: R<()> = unpaused(&ctl, || {
+            ctl.cancel();
+            Err(Fail::Cancelled)
+        });
+        assert!(matches!(cancelled, Err(Fail::Cancelled)));
     }
 
     #[test]

@@ -57,6 +57,21 @@ fn there(onnx: &Path) -> bool {
     onnx.is_file() && onnx.with_extension("check").is_file()
 }
 
+/// The lock of the converted models' folder, waited for. A preview during a pause does not wait: the paused run may
+/// be the one that holds it.
+fn folder_lock(dir: &Path, ctl: &Control) -> R<File> {
+    loop {
+        if ctl.cancelled() {
+            return Err(Fail::Cancelled);
+        }
+        match busy(dir).map_err(|e| Fail::Msg(e.to_string()))? {
+            Some(lock) => return Ok(lock),
+            None if ctl.is_aside() => return Err(Fail::msg("A model is being converted: resume the run first")),
+            None => std::thread::sleep(Duration::from_millis(250)),
+        }
+    }
+}
+
 /// Half the physical memory, at least 4 GB and at most 8.
 fn memory_limit(physical: u64) -> u64 {
     (physical / 2).clamp(4 << 30, 8 << 30)
@@ -159,15 +174,7 @@ fn convert(torch: &pytorch::PyTorch, e: &Engine, ctl: &Control, path: &Path, siz
     let failed = |e: std::io::Error| Fail::msg(format!("Cannot write the converted model: {e}"));
     stage(STAGE);
     // another window may convert the same one: looked at again under the lock
-    let _lock = loop {
-        if ctl.cancelled() {
-            return Err(Fail::Cancelled);
-        }
-        match busy(dir).map_err(|e| Fail::Msg(e.to_string()))? {
-            Some(lock) => break lock,
-            None => std::thread::sleep(Duration::from_millis(250)),
-        }
-    };
+    let _lock = folder_lock(dir, ctl)?;
     if there(onnx) {
         return Ok(());
     }
@@ -217,6 +224,18 @@ fn convert(torch: &pytorch::PyTorch, e: &Engine, ctl: &Control, path: &Path, siz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_during_a_pause_does_not_wait_for_the_model_folder() {
+        let dir = make_tmp(&std::env::temp_dir()).unwrap();
+        let held = folder_lock(&dir, &Control::new()).unwrap();
+        let preview = Control::new();
+        preview.set_aside();
+        assert!(matches!(folder_lock(&dir, &preview), Err(Fail::Msg(m)) if m.ends_with("resume the run first")));
+        drop(held);
+        assert!(folder_lock(&dir, &preview).is_ok());
+        remove_tmp(&dir);
+    }
 
     #[test]
     fn the_extension_says_what_is_converted() {

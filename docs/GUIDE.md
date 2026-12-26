@@ -310,8 +310,9 @@ the watched one.
 **In the window:** **Add** > **Watch folder...**. The watch keeps the options it was started with, and they
 cannot be changed while it is on. A row shows what the watch is doing, and **Cancel** stops
 the current source and the watch. **Pause** and **Skip this one** work on the current source, a
-skipped one is not converted again by this watch, and **Stop after this one** ends the watch after it. Files added by hand meanwhile join the run, and sources already waiting,
-failed or cancelled in the list are converted too. It is not turned on again at the next start.
+skipped one is not converted again by this watch, and **Stop after this one** ends the watch after it.
+Files added by hand meanwhile join the run, and sources already waiting, failed or cancelled in the list
+are converted too. It is not turned on again at the next start.
 
 **Command line:**
 
