@@ -376,7 +376,13 @@ impl PreviewWindow {
         let main = self.main.read(cx);
         let paused = self.paused;
         self.paused = if main.running {
-            Some(if main.idle_watch() { "Paused while watching a folder" } else { "Paused while converting" })
+            Some(if main.idle_watch() {
+                "Paused while watching a folder"
+            } else if main.joining.is_some() {
+                "Paused while joining"
+            } else {
+                "Paused while converting"
+            })
         } else {
             main.filters.clicked().then_some("Paused while updating")
         };
