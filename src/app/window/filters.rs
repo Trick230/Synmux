@@ -111,7 +111,7 @@ pub struct Filters {
 
 impl Filters {
     pub fn new(tools: &Tools, slot: Slot) -> Filters {
-        let installed = if cfg!(windows) { installed(tools) } else { None };
+        let installed = installed(tools);
         Filters {
             installed,
             live: None,
@@ -448,8 +448,7 @@ impl MainWindow {
     }
 
     pub(super) fn start_filters(&mut self, op: Op, cx: &mut Context<Self>) {
-        // elsewhere there is no filter engine to install yet
-        if !(cfg!(windows) || op.tools()) || self.running || self.filters.live.is_some() {
+        if self.running || self.filters.live.is_some() {
             return;
         }
         let clicked = !matches!(op, Op::Check | Op::Tools(Kind::Check));

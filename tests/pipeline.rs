@@ -12,6 +12,7 @@ use synmux::media::model::*;
 use synmux::filters::preview::{Before, Picture, Request};
 use synmux::media::probe;
 use synmux::convert::run::{encoder_works, hardware_encoders, nvenc_encoders, place, preview, read_script, real_range, run_job, write_script, Control, Kept};
+#[cfg(windows)]
 use synmux::media::script::Host;
 use synmux::tools::Tools;
 
@@ -2619,6 +2620,26 @@ fn a_failing_filter_says_why() {
 }
 
 /// The processes whose command line names `what`.
+#[cfg(not(windows))]
+fn processes_naming(what: &str) -> String {
+    ids_naming(what).into_iter().map(|(_, name)| name).collect::<Vec<_>>().join("\n")
+}
+
+/// The pythons, ffmpegs and x264s with `what` in their command line, named as on Windows.
+#[cfg(not(windows))]
+fn ids_naming(what: &str) -> Vec<(u32, String)> {
+    let all = std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok());
+    all.filter_map(|id| {
+        let line = std::fs::read(format!("/proc/{id}/cmdline")).ok()?;
+        let line = String::from_utf8_lossy(&line).into_owned();
+        let exe = line.split('\0').next()?.rsplit('/').next()?.to_string();
+        let ours = ["python", "ffmpeg", "x264"].contains(&exe.as_str()) && line.contains(what);
+        ours.then(|| (id, format!("{exe}.exe")))
+    })
+    .collect()
+}
+
+#[cfg(windows)]
 fn processes_naming(what: &str) -> String {
     let script = format!(
         "Get-CimInstance Win32_Process | Where-Object {{ $_.Name -match '^(python|ffmpeg|x264)\\.exe$' -and $_.CommandLine -like '*{what}*' }} | ForEach-Object Name"
@@ -3038,9 +3059,9 @@ fn deblock_runs_before_the_crop() {
 #[test]
 fn vulkan_gives_about_the_processors_picture_and_gives_way_to_it() {
     let Some(c) = filter_ctx("filter_vulkan") else { return };
-    let packages = Engine::find(&c.t).unwrap().dir.join("py").join("Lib").join("site-packages");
+    let packages = Engine::find(&c.t).unwrap().vspipe.ancestors().nth(2).unwrap().to_path_buf();
     let plugin = std::fs::read_dir(packages).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("vapoursynth_bm3dvk2-"));
-    if !plugin || !Path::new(r"C:\Windows\System32\vulkan-1.dll").is_file() {
+    if !plugin || (cfg!(windows) && !Path::new(r"C:\Windows\System32\vulkan-1.dll").is_file()) {
         eprintln!("SKIP filter_vulkan: no Vulkan, or an engine without its BM3D");
         return;
     }
@@ -3050,14 +3071,17 @@ fn vulkan_gives_about_the_processors_picture_and_gives_way_to_it() {
     vulkan.push("vulkan=bm3d,nnedi3".into());
     let (code, by_cpu, err) = filter_py(&c, &src, &cpu);
     assert_eq!(code, 0, "{err}");
-    let (code, by_vulkan, err) = filter_py(&c, &src, &vulkan);
-    assert_eq!(code, 0, "{err}");
-    assert!(!err.contains("Vulkan failed"), "{err}");
-    let (a, b) = (y4m(&by_cpu).1, y4m(&by_vulkan).1);
-    assert_eq!((a.len(), b.len()), (30, 30));
-    for (x, y) in a.iter().zip(&b) {
-        let sum: u64 = x.iter().zip(y.iter()).map(|(p, q)| u64::from(p.abs_diff(*q))).sum();
-        assert!(sum < 2 * x.len() as u64, "mean difference {}", sum as f64 / x.len() as f64);
+    // on Linux the loader or the driver may be too old for it
+    if cfg!(windows) || !Engine::find(&c.t).unwrap().vulkan.is_empty() {
+        let (code, by_vulkan, err) = filter_py(&c, &src, &vulkan);
+        assert_eq!(code, 0, "{err}");
+        assert!(!err.contains("Vulkan failed"), "{err}");
+        let (a, b) = (y4m(&by_cpu).1, y4m(&by_vulkan).1);
+        assert_eq!((a.len(), b.len()), (30, 30));
+        for (x, y) in a.iter().zip(&b) {
+            let sum: u64 = x.iter().zip(y.iter()).map(|(p, q)| u64::from(p.abs_diff(*q))).sum();
+            assert!(sum < 2 * x.len() as u64, "mean difference {}", sum as f64 / x.len() as f64);
+        }
     }
     // a machine whose loader finds no Vulkan driver
     let e = Engine::find(&c.t).unwrap();
@@ -3080,7 +3104,7 @@ fn vulkan_gives_about_the_processors_picture_and_gives_way_to_it() {
 fn with_cuda_vulkan_gives_about_its_picture_and_gives_way_to_it() {
     let Some(c) = filter_ctx("filter_vulkan_cuda") else { return };
     let e = Engine::find(&c.t).unwrap();
-    let packages = e.dir.join("py").join("Lib").join("site-packages");
+    let packages = e.vspipe.ancestors().nth(2).unwrap();
     let plugin = std::fs::read_dir(packages).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("vapoursynth_bm3dvk2-"));
     if !e.gpu || !plugin {
         eprintln!("SKIP filter_vulkan_cuda: no usable NVIDIA GPU, or an engine without its Vulkan BM3D");
@@ -3496,7 +3520,13 @@ fn the_kept_process_outlives_a_cancel_and_the_end_and_is_replaced_when_it_breaks
     }
     assert_eq!(kept_folder(), first, "the process did not stay");
 
+    #[cfg(not(windows))]
+    for (id, _) in ids_naming(&first).iter().filter(|(_, name)| name == "python.exe") {
+        assert!(Command::new("kill").arg("-9").arg(id.to_string()).status().unwrap().success());
+    }
+    #[cfg(windows)]
     let kill = format!("Get-CimInstance Win32_Process | Where-Object {{ $_.Name -eq 'python.exe' -and $_.CommandLine -like '*{first}*' }} | ForEach-Object {{ Stop-Process -Force -Id $_.ProcessId }}");
+    #[cfg(windows)]
     assert!(Command::new("powershell").args(["-NoProfile", "-Command", &kill]).status().unwrap().success());
     assert!(right(&r), "no picture after the process broke");
     assert_ne!(kept_folder(), first);
@@ -3519,8 +3549,10 @@ fn the_picture_before_the_filters_does_not_need_them() {
 // ------------------------------------------------------------------ script sources
 
 /// The junction to the live filter engine; removing it leaves what it points to.
+#[cfg(windows)]
 struct Link(PathBuf);
 
+#[cfg(windows)]
 impl Drop for Link {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir(&self.0);
@@ -3528,11 +3560,24 @@ impl Drop for Link {
 }
 
 struct Scripts {
+    #[cfg(windows)]
     _link: Link, // dropped before the lock is
     c: Ctx,
 }
 
+/// AviSynth is only used on Windows: elsewhere `.vpy` alone.
+#[cfg(not(windows))]
+fn script_ctx(name: &str) -> Option<Scripts> {
+    let c = ctx(name, &["x264"])?;
+    if Engine::find(&c.t).is_none() {
+        eprintln!("SKIP {name}: the filter engine is not installed");
+        return None;
+    }
+    Some(Scripts { c })
+}
+
 /// A context whose tools are a folder of its own: an ffmpeg that opens scripts, AviSynth, BestSource and the engine.
+#[cfg(windows)]
 fn script_ctx(name: &str) -> Option<Scripts> {
     let mut c = ctx(name, &["x264"])?;
     let filters = c.t.dir().join("filters");
@@ -3612,6 +3657,16 @@ fn no_host(c: &Ctx) {
     assert_eq!(listing(&c.t.dir().join("scripts")), Vec::<String>::new(), "a script folder is left");
 }
 
+#[cfg(not(windows))]
+fn running_of(filter: &str) -> usize {
+    match filter.strip_prefix("PID eq ") {
+        // a dead one that nobody waited for is not running
+        Some(id) => usize::from(std::fs::read_to_string(format!("/proc/{id}/stat")).is_ok_and(|s| !s.contains(") Z "))),
+        None => ids_naming("").iter().filter(|(_, name)| filter.ends_with(name.as_str())).count(),
+    }
+}
+
+#[cfg(windows)]
 fn running_of(filter: &str) -> usize {
     let o = Command::new("tasklist").args(["/FI", filter, "/NH"]).output().unwrap();
     String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.contains(".exe") || l.contains(".EXE")).count()
@@ -3631,7 +3686,9 @@ fn a_script_gives_the_pictures_of_the_clip_it_reads() {
     let direct = converted_pictures(c, &src, "direct");
     assert_eq!(direct.len(), 48);
     assert_eq!(converted_pictures(c, &vpy, "vpy"), direct);
-    assert_eq!(converted_pictures(c, &avs, "avs"), direct);
+    if cfg!(windows) {
+        assert_eq!(converted_pictures(c, &avs, "avs"), direct);
+    }
     no_host(c);
 }
 
@@ -3651,9 +3708,11 @@ fn a_script_works_in_its_own_folder_and_leaves_nothing_there() {
     let before = listing(&dir);
     let direct = converted_pictures(c, &src, "direct");
     assert_eq!(converted_pictures(c, &vpy, "vpy"), direct);
-    assert_eq!(converted_pictures(c, &avs, "avs"), direct);
+    if cfg!(windows) {
+        assert_eq!(converted_pictures(c, &avs, "avs"), direct);
+    }
     let cropped = Filters { crop: Crop::Auto, ..Default::default() };
-    for p in [&vpy, &avs] {
+    for p in [&vpy, &avs].into_iter().take(if cfg!(windows) { 2 } else { 1 }) {
         let (file, _) = done(run(c, &job(c, p), &filter_opts(&c.dir.join("crop"), cropped.clone()), &[]));
         assert_eq!(video_of(c, &file).height, 140, "{}", p.display());
     }
@@ -3672,7 +3731,11 @@ fn a_failing_script_says_its_own_message() {
     assert!(e.contains("boom here") && e.contains("bad.vpy") && e.contains("line 3"), "{e}");
     let avs = put(&c.dir, "bad.avs", "c = BlankClip(length=5)\nAssert(false, \"boom there\")\n");
     let e = probe::probe(&c.t, &avs).unwrap_err();
-    assert!(e.contains("boom there") && e.contains("bad.avs") && e.contains("line 2"), "{e}");
+    if cfg!(windows) {
+        assert!(e.contains("boom there") && e.contains("bad.avs") && e.contains("line 2"), "{e}");
+    } else {
+        assert!(e.contains("only be opened on Windows"), "{e}");
+    }
     // the same when it fails only once the job starts
     filter_clip(c, SCRIPT_CLIP, &[]);
     let later = put(&c.dir, "later.vpy", &format!("import os\nif os.path.exists(\"fail\"):\n    raise ValueError(\"boom later\")\n{VPY}"));
@@ -3692,7 +3755,7 @@ fn a_script_that_never_ends_is_stopped_with_all_it_started() {
     let vpy = put(
         &c.dir,
         "loop.vpy",
-        "import os, subprocess\np = subprocess.Popen([\"ping\", \"-n\", \"600\", \"127.0.0.1\"], stdout=subprocess.DEVNULL, creationflags=0x08000000)\nopen(\"pid.tmp\", \"w\").write(str(p.pid))\nos.replace(\"pid.tmp\", \"pid\")\nwhile True:\n    pass\n",
+        "import os, subprocess\np = subprocess.Popen([\"ping\", \"-n\", \"600\", \"127.0.0.1\"] if os.name == \"nt\" else [\"sleep\", \"600\"], stdout=subprocess.DEVNULL, creationflags=0x08000000 if os.name == \"nt\" else 0)\nopen(\"pid.tmp\", \"w\").write(str(p.pid))\nos.replace(\"pid.tmp\", \"pid\")\nwhile True:\n    pass\n",
     );
     let ctl = Control::new();
     let (t, c2, p) = (c.t.clone(), ctl.clone(), vpy.clone());
@@ -3748,6 +3811,7 @@ fn a_changed_script_and_a_copy_of_its_video_are_refused() {
 }
 
 /// Seconds of the first and the last audio sample louder than 0.3.
+#[cfg(windows)]
 fn loud(c: &Ctx, p: &Path) -> (f64, f64) {
     let o = Command::new(&c.t.ffmpeg)
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
@@ -3760,6 +3824,7 @@ fn loud(c: &Ctx, p: &Path) -> (f64, f64) {
     (at[0] as f64 / 48000.0, at[at.len() - 1] as f64 / 48000.0)
 }
 
+#[cfg(windows)]
 #[test]
 fn the_sound_of_an_avs_script_stays_in_step() {
     let Some(s) = script_ctx("script_sound") else { return };
@@ -3799,6 +3864,7 @@ fn auto_quality_of_a_script_is_found() {
     no_host(c);
 }
 
+#[cfg(windows)]
 #[test]
 fn the_original_ffmpeg_is_left_alone() {
     let Some(s) = script_ctx("script_links") else { return };
@@ -3831,8 +3897,10 @@ fn a_script_that_fails_late_fails_the_job() {
     let e = failed(run(c, &job(c, &vpy), &lossless(&c.dir.join("out")), &[]));
     assert!(e.contains("boom late"), "{e}");
     let avs = put(&c.dir, "late.avs", "function boom(clip c, float n) {\nAssert(n < 40 || n == 47, \"boom late\")\nreturn c\n}\nBlankClip(length=48, width=320, height=180, pixel_type=\"YV12\", fps=24, audio_rate=0)\nAnimate(0, 47, \"boom\", 0.0, 47.0)\n");
-    let e = failed(run(c, &job(c, &avs), &lossless(&c.dir.join("out")), &[]));
-    assert!(e.contains("boom late"), "{e}");
+    if cfg!(windows) {
+        let e = failed(run(c, &job(c, &avs), &lossless(&c.dir.join("out")), &[]));
+        assert!(e.contains("boom late"), "{e}");
+    }
     // a plugin that ends the process, with the codes of a good end
     for code in [0, 1] {
         let text = late.replace("raise ValueError(\"boom late\")", &format!("import os; os._exit({code})"));
@@ -3864,7 +3932,7 @@ fn a_script_of_any_format_is_read_with_its_colours() {
         let (file, _) = done(run(c, &job(c, &vpy), &lossless(&c.dir.join("out")), &[]));
         assert_eq!(luma(c, &file), 235, "{last}");
     }
-    for (i, f) in ["YV12", "Y8", "Y10", "Y32"].iter().enumerate() {
+    for (i, f) in ["YV12", "Y8", "Y10", "Y32"].iter().enumerate().filter(|_| cfg!(windows)) {
         let text = format!("BlankClip(length=12, width=320, height=180, pixel_type=\"YV12\", color_yuv=$EB8080, fps=24, audio_rate=0)\n{}", match *f {
             "YV12" => "",
             "Y8" => "ConvertToY()\n",
@@ -3896,7 +3964,7 @@ fn the_preview_of_a_script_shows_the_wanted_picture() {
     let Some(s) = script_ctx("script_preview") else { return };
     let c = &s.c;
     let src = filter_clip(c, SCRIPT_CLIP, &[]);
-    for p in [put(&c.dir, "one.vpy", VPY), put(&c.dir, "two.avs", AVS)] {
+    for p in [put(&c.dir, "one.vpy", VPY), put(&c.dir, "two.avs", AVS)].into_iter().take(if cfg!(windows) { 2 } else { 1 }) {
         job(c, &p);
         for frame in [0, 5, 23, 47] {
             let shown = |p: &Path| previewed(c, &request(c, p, Filters::default(), frame), &Control::new()).unwrap();

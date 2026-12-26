@@ -1,5 +1,5 @@
 // The filter engine: an isolated Python + VapourSynth + plugins in <tools dir>/filters, installed and updated
-// here. Every install is a new folder; the one in use is swapped only after it passed its self-test. Windows only.
+// here. Every install is a new folder; the one in use is swapped only after it passed its self-test.
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -47,6 +47,17 @@ const REQUIREMENTS: &[&str] = &[
     "vapoursynth-vszip>=24,<25",
 ];
 
+/// REQUIREMENTS without what this system cannot use. fmtconv has no Linux wheel (vsjetpack asks it only for BM3D on RGB);
+/// the AI models' plugin runs on DirectX in Windows, and has only the processor on Linux; CUDA is 270 MB of downloads.
+fn requirements(windows: bool, nvidia: bool) -> Vec<&'static str> {
+    let kept = REQUIREMENTS.iter().filter(|r| windows || !["vapoursynth-fmtconv", "vapoursynth-mlrt-ort"].contains(r));
+    if windows || nvidia {
+        return kept.copied().collect();
+    }
+    let kept = kept.filter(|r| **r != "vapoursynth-vszipcu");
+    kept.map(|r| if *r == "dfttest2[cpu,cufft]" { "dfttest2[cpu]" } else { r }).collect()
+}
+
 const PY_MINOR: u32 = 14;
 const PIP_FILE: &str = "pip-26.3.1-py3-none-any.whl";
 const PIP_URL: &str = "https://files.pythonhosted.org/packages/81/58/267b69da183283de67d6f1567dca30b7725f556a5a96451a096e426097e4/pip-26.3.1-py3-none-any.whl";
@@ -70,6 +81,12 @@ pub(crate) const VCRT_DLLS: [&str; 8] = [
 /// A process's exit code when a DLL it needs is not found (0xC0000135).
 const NO_DLL: i32 = 0xC000_0135_u32 as i32;
 const NEEDS_VCRT: &str = "The Microsoft Visual C++ x64 runtime is needed: install it and try again";
+/// What the marker says of the Visual C++ files: Linux has none.
+const VCRT: &str = if cfg!(windows) { VCRT_SHA256 } else { "" };
+/// python-build-standalone: Python for Linux that runs from any folder. It is what uv installs.
+const NEWEST_BUILD: &str = "https://raw.githubusercontent.com/astral-sh/python-build-standalone/latest-release/latest-release.json";
+const BUILDS: &str = "https://github.com/astral-sh/python-build-standalone/releases/download";
+const BUILD_END: &str = "-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz";
 const PYPI: &str = "https://pypi.org/simple";
 const API: &str = "https://www.python.org/api/v2/downloads";
 /// Raise it when the self-test changes: a lock that failed the old one is tried again.
@@ -95,6 +112,8 @@ const SELFTEST: &str = r#"import sys
 
 VSPIPE = __name__ == "__vapoursynth__"
 CPU = "akarin awarp bm3d bs bwdif deblock descale dfttest2_cpu dmetrics edgemasks fmtc hysteresis mvu noise resize2 sangnom std vivtc vszip znedi3 zsmooth".split()
+if sys.platform != "win32":
+    CPU.remove("fmtc")
 GPU = "placebo nnedi3vk eedi3vk2 dfttest2_cuda vszipcu bm3dvk2".split()
 MODULES = "vsdenoise vsdeband vsdehalo vsaa vsdeinterlace vsscale vsmasktools vsexprtools vsrgtools vskernels vssource".split()
 step = "start"
@@ -471,6 +490,9 @@ pub fn engine_command(dir: &Path, exe: &Path) -> Command {
     c.env("PYTHONNOUSERSITE", "1");
     c.current_dir(dir);
     if exe.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("python")) {
+        // the ._pth file beside python.exe isolates it on Windows
+        #[cfg(not(windows))]
+        c.arg("-I");
         c.args(["-X", "utf8"]);
     }
     c
@@ -542,11 +564,14 @@ fn root(tools: &Tools) -> PathBuf {
 }
 
 fn python_exe(dir: &Path) -> PathBuf {
-    dir.join("py").join("python.exe")
+    dir.join("py").join(if cfg!(windows) { "python.exe" } else { "bin/python" })
 }
 
 fn vspipe_exe(dir: &Path) -> PathBuf {
-    dir.join("py").join("Lib").join("site-packages").join("vapoursynth").join("vspipe.exe")
+    if cfg!(windows) {
+        return dir.join("py").join("Lib").join("site-packages").join("vapoursynth").join("vspipe.exe");
+    }
+    dir.join(format!("py/lib/python3.{PY_MINOR}/site-packages/vapoursynth/vspipe"))
 }
 
 /// The id of an install, yyyymmdd-hhmmss (UTC).
@@ -694,7 +719,7 @@ pub fn check_due(tools: &Tools) -> bool {
 /// Removes the old engines, unless an operation is running or the one in use is not whole.
 pub fn clean(tools: &Tools) {
     let root = root(tools);
-    if !cfg!(windows) || !root.is_dir() {
+    if !root.is_dir() {
         return;
     }
     let Ok(Some(_lock)) = busy(&root) else { return };
@@ -817,22 +842,49 @@ fn python_releases(json: &str) -> Result<Vec<(u32, u64)>, String> {
     Ok(out)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Python {
     version: String,
     sha256: String,
+    /// The release of the Linux build; "" on Windows. A new build of the same version is no update: they come often,
+    /// and each would install the whole engine again.
+    build: String,
 }
 
 impl Python {
     fn url(&self) -> String {
-        format!("https://www.python.org/ftp/python/{0}/python-{0}-embed-amd64.zip", self.version)
+        if self.build.is_empty() {
+            return format!("https://www.python.org/ftp/python/{0}/python-{0}-embed-amd64.zip", self.version);
+        }
+        format!("{BUILDS}/{0}/cpython-{1}%2B{0}{BUILD_END}", self.build, self.version)
     }
+}
+
+/// The release that python-build-standalone's own file calls the newest.
+fn newest_build(json: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let tag = v["tag"].as_str()?;
+    (!tag.is_empty() && tag.bytes().all(|b| b.is_ascii_digit())).then(|| tag.to_string())
+}
+
+/// The newest Python 3.14 for this system in the SHA256SUMS of the release `build`.
+fn python_build(sums: &str, build: &str) -> Option<Python> {
+    let end = format!("+{build}{BUILD_END}");
+    let (n, sha256) = sums
+        .lines()
+        .filter_map(|l| {
+            let (sha, file) = l.split_once(char::is_whitespace)?;
+            let n: u32 = file.trim().strip_prefix(&format!("cpython-3.{PY_MINOR}."))?.strip_suffix(&end)?.parse().ok()?;
+            hex64(sha).then(|| (n, sha.to_ascii_lowercase()))
+        })
+        .max()?;
+    Some(Python { version: format!("3.{PY_MINOR}.{n}"), sha256, build: build.to_string() })
 }
 
 /// The embeddable zip among the files of release 3.14.`n`.
 fn python_file(json: &str, n: u32) -> Option<Python> {
     let v: Value = serde_json::from_str(json).ok()?;
-    let p = Python { version: format!("3.{PY_MINOR}.{n}"), sha256: String::new() };
+    let p = Python { version: format!("3.{PY_MINOR}.{n}"), ..Python::default() };
     let url = p.url();
     let sha = v.as_array()?.iter().find(|f| f["url"].as_str() == Some(&url))?["sha256_sum"].as_str()?;
     hex64(sha).then(|| Python { sha256: sha.to_ascii_lowercase(), ..p })
@@ -845,7 +897,7 @@ fn normal(name: &str) -> String {
 }
 
 /// lock.txt from pip's report, after checking every entry of it.
-fn lock_from_report(json: &str) -> Result<String, String> {
+fn lock_from_report(json: &str, wanted: &[&str]) -> Result<String, String> {
     let v: Value = serde_json::from_str(json).map_err(|e| format!("Unreadable pip report: {e}"))?;
     let list = v["install"].as_array().filter(|l| !l.is_empty()).ok_or("pip's report lists no packages")?;
     let mut lines = Vec::new();
@@ -870,7 +922,7 @@ fn lock_from_report(json: &str) -> Result<String, String> {
         lines.push(format!("{name}=={version} --hash=sha256:{}\n", sha.to_ascii_lowercase()));
         names.push(name);
     }
-    for wanted in REQUIREMENTS {
+    for wanted in wanted {
         let wanted = normal(wanted.split(['[', '>', '=', '<']).next().unwrap_or_default());
         if !names.contains(&wanted) {
             return Err(format!("pip's report lacks {wanted}"));
@@ -881,7 +933,7 @@ fn lock_from_report(json: &str) -> Result<String, String> {
 }
 
 fn digest(lock: &str, python: &str) -> String {
-    sha256_hex(format!("{lock}python={python}\nselftest={SELFTEST_REV}\nvcrt={VCRT_SHA256}\n").as_bytes())
+    sha256_hex(format!("{lock}python={python}\nselftest={SELFTEST_REV}\nvcrt={VCRT}\n").as_bytes())
 }
 
 /// The last result line: Ok(rest) for "ok", Err(detail) for "fail"; None when the script did not get that far.
@@ -981,6 +1033,8 @@ struct Op<'a> {
     steps: &'a dyn Steps,
     tools: Tools,
     root: PathBuf,
+    /// the packages of this system
+    wanted: Vec<&'static str>,
     ctl: &'a Control,
     progress: &'a mut dyn FnMut(String, f32),
     /// the folder of this operation, and its tmp
@@ -998,7 +1052,7 @@ impl Op<'_> {
     }
 
     fn run(&self, mut cmd: Command, name: &str, timeout: Duration) -> Result<Done, Error> {
-        cmd.env("TEMP", &self.tmp).env("TMP", &self.tmp);
+        cmd.env("TEMP", &self.tmp).env("TMP", &self.tmp).env("TMPDIR", &self.tmp);
         self.steps.run(cmd, name, timeout, self.ctl)
     }
 
@@ -1050,6 +1104,9 @@ impl Op<'_> {
 
     /// The Visual C++ DLLs beside python.exe and vspipe.exe; a file already there stays.
     fn add_vcrt(&self, engine: &Path) -> Result<(), Error> {
+        if !cfg!(windows) {
+            return Ok(());
+        }
         let failed = |e: std::io::Error| Error::Failed(format!("Cannot add the Visual C++ files: {e}"));
         let wheel = self.vcrt()?;
         let from = unpack_vcrt(self.steps, &wheel, &self.tmp, &|c, _| {
@@ -1076,7 +1133,7 @@ impl Op<'_> {
         let mut c = self.python_cmd(engine);
         c.arg(pip.join("pip")).args(["--isolated", "--no-input", "--disable-pip-version-check", "--no-cache-dir", "install"]);
         c.args(["--only-binary", ":all:", "--index-url", PYPI]);
-        c.env("PIP_CONFIG_FILE", "nul");
+        c.env("PIP_CONFIG_FILE", if cfg!(windows) { "nul" } else { "/dev/null" });
         Ok(c)
     }
 
@@ -1094,6 +1151,15 @@ impl Op<'_> {
     }
 
     fn newest_python(&self, current: Option<&Python>) -> Result<Python, Error> {
+        if !cfg!(windows) {
+            // python.org has no Python for Linux that runs from any folder
+            let build = newest_build(&self.read(NEWEST_BUILD, "build.json")?);
+            let found = match build {
+                Some(b) => python_build(&self.read(&format!("{BUILDS}/{b}/SHA256SUMS"), "SHA256SUMS")?, &b),
+                None => None,
+            };
+            return found.or_else(|| current.cloned()).ok_or_else(|| Error::Failed(format!("python-build-standalone lists no usable Python 3.{PY_MINOR}")));
+        }
         let list = self.read(&format!("{API}/release/?is_published=true&pre_release=false&version=3"), "releases.json")?;
         for (n, id) in python_releases(&list)?.into_iter().take(5) {
             let files = self.read(&format!("{API}/release_file/?release={id}"), "files.json")?;
@@ -1114,8 +1180,14 @@ impl Op<'_> {
         }
         let py = self.dir.join("py");
         std::fs::create_dir_all(&py).map_err(failed)?;
-        let mut c = tools::command(&system_dir().join("tar.exe"));
-        c.current_dir(&py).args(["-xf", "..\\tmp\\py.zip"]);
+        let mut c = tools::system_command("tar");
+        c.current_dir(&py);
+        if !cfg!(windows) {
+            // its files are all in one folder; root would keep the owner of the archive
+            c.args(["-xzf", "../tmp/py.zip", "--strip-components=1", "--no-same-owner"]);
+            return self.ok(c, "Unpacking Python", INSTALL_TIME).map(drop);
+        }
+        c.args(["-xf", "..\\tmp\\py.zip"]);
         self.ok(c, "Unpacking Python", INSTALL_TIME)?;
         let pth = format!("python3{PY_MINOR}.zip\r\n.\r\nLib/site-packages\r\nimport site\r\n");
         std::fs::write(py.join(format!("python3{PY_MINOR}._pth")), pth).map_err(failed)
@@ -1131,13 +1203,13 @@ impl Op<'_> {
         self.stage("Resolving packages", 0.15)?;
         let report = self.tmp.join("report.json");
         let mut c = self.pip_cmd(engine)?;
-        c.args(["--dry-run", "--ignore-installed", "--uploaded-prior-to", "P3D", "--report"]).arg(&report).args(REQUIREMENTS);
+        c.args(["--dry-run", "--ignore-installed", "--uploaded-prior-to", "P3D", "--report"]).arg(&report).args(&self.wanted);
         self.ok(c, "Resolving packages", RESOLVE_TIME).map_err(|e| match e {
             Error::Failed(m) => Error::Failed(format!("{m}\nBehind a proxy, set HTTPS_PROXY.")),
             e => e,
         })?;
         let json = std::fs::read_to_string(&report).map_err(|e| Error::Failed(format!("No pip report: {e}")))?;
-        Ok(lock_from_report(&json)?)
+        Ok(lock_from_report(&json, &self.wanted)?)
     }
 
     /// Installs the lock into the new folder and tests it. Returns the version and the lines of `passed`.
@@ -1173,18 +1245,21 @@ impl Op<'_> {
         };
         check_y4m(&out).map_err(|e| Verdict::Reported(format!("render: {e}")))?;
 
-        let out = self.tmp.join("vspipe.y4m");
-        let mut c = engine_command(&dir, &vspipe_exe(&dir));
-        let mut arg = std::ffi::OsString::from("clip=");
-        arg.push(&clip);
-        c.args(["-c", "y4m", "-a"]).arg(arg).arg(&script).arg(&out);
-        let done = self.run(c, "vspipe", TEST_TIME)?;
-        match done.code {
-            Some(0) => check_y4m(&out).map_err(|e| Verdict::Reported(format!("vspipe: {e}")))?,
-            // its own error exit; anything else is a crash
-            Some(1) => return Err(Verdict::Reported(format!("vspipe: {}", tail(&done.stderr)))),
-            Some(NO_DLL) => return Err(Error::Failed(NEEDS_VCRT.into()).into()),
-            _ => return Err(Error::Failed(format!("vspipe crashed: {}", tail(&done.stderr))).into()),
+        // elsewhere it reads where Python is from a file in the user's settings folder; nothing here runs it
+        if cfg!(windows) {
+            let out = self.tmp.join("vspipe.y4m");
+            let mut c = engine_command(&dir, &vspipe_exe(&dir));
+            let mut arg = std::ffi::OsString::from("clip=");
+            arg.push(&clip);
+            c.args(["-c", "y4m", "-a"]).arg(arg).arg(&script).arg(&out);
+            let done = self.run(c, "vspipe", TEST_TIME)?;
+            match done.code {
+                Some(0) => check_y4m(&out).map_err(|e| Verdict::Reported(format!("vspipe: {e}")))?,
+                // its own error exit; anything else is a crash
+                Some(1) => return Err(Verdict::Reported(format!("vspipe: {}", tail(&done.stderr)))),
+                Some(NO_DLL) => return Err(Error::Failed(NEEDS_VCRT.into()).into()),
+                _ => return Err(Error::Failed(format!("vspipe crashed: {}", tail(&done.stderr))).into()),
+            }
         }
 
         self.stage("Testing the GPU", 0.95)?;
@@ -1260,7 +1335,7 @@ impl Op<'_> {
             return Err(Error::Failed("ffmpeg not found: it is needed to test the engine".into()));
         }
         let tools_dir = self.tools.dir();
-        if tools_dir.to_string_lossy().chars().count() > PATH_MAX {
+        if cfg!(windows) && tools_dir.to_string_lossy().chars().count() > PATH_MAX {
             return Err(Error::Failed(format!("The tools folder path is longer than {PATH_MAX} characters: {}", tools_dir.display())));
         }
         if free_space(&self.root).is_some_and(|n| n < FREE_NEEDED) {
@@ -1273,14 +1348,18 @@ impl Op<'_> {
 
         let installed = current.as_ref().and_then(|e| {
             let m = std::fs::read_to_string(e.dir.join(MARKER)).ok()?;
-            Some(Python { version: value(&m, "python")?.to_string(), sha256: value(&m, "python_sha256")?.to_string() })
+            let build = value(&m, "python_build").unwrap_or_default().to_string();
+            Some(Python { version: value(&m, "python")?.to_string(), sha256: value(&m, "python_sha256")?.to_string(), build })
         });
         self.stage("Looking for Python", 0.02)?;
         // the small files first: without them the big downloads would be for nothing
         self.pip()?;
-        self.vcrt()?;
+        if cfg!(windows) {
+            self.vcrt()?;
+        }
         let python = self.newest_python(installed.as_ref())?;
-        let marker = format!("python={}\npython_sha256={}\nvcrt={VCRT_SHA256}\n", python.version, python.sha256);
+        let build = if python.build.is_empty() { String::new() } else { format!("python_build={}\n", python.build) };
+        let marker = format!("python={}\npython_sha256={}\n{build}vcrt={VCRT}\n", python.version, python.sha256);
         write_synced(&self.dir.join(MARKER), &marker).map_err(|e| Error::Failed(format!("Cannot write the engine: {e}")))?;
 
         let broken = match &current {
@@ -1305,7 +1384,7 @@ impl Op<'_> {
         if let (Some(e), Some(p)) = (&current, &installed) {
             let same = p.version == python.version
                 && std::fs::read_to_string(e.dir.join("lock.txt")).is_ok_and(|t| t == lock)
-                && std::fs::read_to_string(e.dir.join(MARKER)).is_ok_and(|m| value(&m, "vcrt") == Some(VCRT_SHA256));
+                && std::fs::read_to_string(e.dir.join(MARKER)).is_ok_and(|m| value(&m, "vcrt") == Some(VCRT));
             if same && !broken {
                 if self.healthy(&e.dir)? {
                     self.add_speed(e)?;
@@ -1417,12 +1496,14 @@ pub fn update_with(
     control: &Control,
     progress: &mut dyn FnMut(String, f32),
 ) -> Result<Outcome, Error> {
-    if !cfg!(windows) {
+    if !runs_here() {
         return Err(Error::Failed(NOT_AVAILABLE.into()));
     }
+    tools::updates::need(&["curl", "tar", "gzip"])?;
     let root = root(tools);
     let Some(_lock) = busy(&root)? else { return Ok(Outcome::Busy) };
-    let mut op = Op { steps, tools: tools.absolute(), root, ctl: control, progress, dir: PathBuf::new(), tmp: PathBuf::new() };
+    let wanted = requirements(cfg!(windows), steps.nvenc());
+    let mut op = Op { steps, tools: tools.absolute(), root, wanted, ctl: control, progress, dir: PathBuf::new(), tmp: PathBuf::new() };
     op.update(kind)
 }
 
@@ -1686,6 +1767,31 @@ mod tests {
         assert_eq!(python_file(&file(&format!("{url}?x"), &sha), 10), None);
     }
 
+    #[test]
+    fn the_linux_python_is_the_highest_of_the_newest_build() {
+        assert_eq!(newest_build(r#"{"version":1,"tag":"20261215"}"#).as_deref(), Some("20261215"));
+        for bad in ["", "{}", r#"{"tag":""}"#, r#"{"tag":"../x"}"#, r#"{"tag":5}"#] {
+            assert_eq!(newest_build(bad), None, "{bad}");
+        }
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let line = |sha: &str, v: &str, end: &str| format!("{sha}  cpython-{v}+20261215-x86_64-unknown-linux-gnu-{end}\n");
+        let end = "install_only_stripped.tar.gz";
+        let sums = [line(&a, "3.14.9", end), line(&b, "3.14.11", end), line(&a, "3.14.12", "install_only.tar.gz"), line("zz", "3.14.13", end), line(&a, "3.15.1", end)].concat();
+        let p = python_build(&sums, "20261215").unwrap();
+        assert_eq!((p.version.as_str(), &p.sha256), ("3.14.11", &b));
+        assert_eq!(p.url(), format!("{BUILDS}/20261215/cpython-3.14.11%2B20261215-x86_64-unknown-linux-gnu-{end}"));
+        assert_eq!(python_build(&sums, "20261216"), None);
+    }
+
+    #[test]
+    fn linux_leaves_out_what_it_cannot_use() {
+        assert_eq!(requirements(true, false), REQUIREMENTS);
+        let nvidia = requirements(false, true);
+        assert!(nvidia.contains(&"dfttest2[cpu,cufft]") && nvidia.len() == REQUIREMENTS.len() - 2);
+        let other = requirements(false, false);
+        assert!(other.contains(&"dfttest2[cpu]") && !other.contains(&"vapoursynth-vszipcu") && other.len() == REQUIREMENTS.len() - 3);
+    }
+
     fn report(change: impl Fn(&mut Vec<Value>)) -> Result<String, String> {
         let mut items: Vec<Value> = REQUIREMENTS
             .iter()
@@ -1698,7 +1804,7 @@ mod tests {
             })
             .collect();
         change(&mut items);
-        lock_from_report(&serde_json::json!({ "install": items }).to_string())
+        lock_from_report(&serde_json::json!({ "install": items }).to_string(), REQUIREMENTS)
     }
 
     #[test]
@@ -1723,7 +1829,7 @@ mod tests {
         assert_eq!(digest("a\n", "3.14.1"), digest("a\n", "3.14.1"));
         assert_ne!(digest("a\n", "3.14.1"), digest("b\n", "3.14.1"));
         assert_ne!(digest("a\n", "3.14.1"), digest("a\n", "3.14.2"));
-        let text = format!("a\npython=3.14.1\nselftest={SELFTEST_REV}\nvcrt={VCRT_SHA256}\n");
+        let text = format!("a\npython=3.14.1\nselftest={SELFTEST_REV}\nvcrt={VCRT}\n");
         assert_eq!(digest("a\n", "3.14.1"), sha256_hex(text.as_bytes()));
     }
 
@@ -1815,7 +1921,8 @@ mod tests {
             assert!(c.get_envs().any(|(k, v)| k.eq_ignore_ascii_case(n) && v.is_none()), "{n}");
         }
         assert!(c.get_envs().any(|(k, v)| k == "PYTHONNOUSERSITE" && v == Some(OsStr::new("1"))));
-        assert_eq!(c.get_args().collect::<Vec<_>>(), ["-X", "utf8"]);
+        let args: &[&str] = if cfg!(windows) { &["-X", "utf8"] } else { &["-I", "-X", "utf8"] };
+        assert_eq!(c.get_args().collect::<Vec<_>>(), args);
         assert_eq!(engine_command(Path::new("d"), Path::new("d/vspipe.exe")).get_args().count(), 0);
     }
 

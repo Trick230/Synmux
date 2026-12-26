@@ -101,7 +101,7 @@ Each source can pick its tracks, chapters and attachments. External audio and su
 
 In Convert, the **Tracks** tab also takes a **Start** and an **End** time for the selected source; the source file is not changed. Details: [Trim](docs/GUIDE.md#trim).
 
-The **Filters** tab works with any video encoder but Copy: **Add filter** adds the ones you want. None is on by default, so interlaced video stays interlaced unless you add **Deinterlace**. Denoise, dehalo, anti-aliasing, AI model (up to two), resize and sharpen can be put in another order by dragging; the rest run in a fixed order. They run through the optional filter engine (rotate alone does not need it): **Install** sets up Python 3.14, VapourSynth and filter plugins in `<tools folder>/filters`, separate from the rest of the system (about 440 MB downloaded, 1 GB on disk). It needs Windows x64 and FFmpeg. **Load script...** runs your own VapourSynth script (`.vpy`) in place of the filters from denoise on: a script is a program, so only use ones you trust. **Preview...** shows one picture before and after the filters. Details: [Video filters](docs/GUIDE.md#video-filters), [Preview](docs/GUIDE.md#preview) and [Filter engine](docs/GUIDE.md#filter-engine).
+The **Filters** tab works with any video encoder but Copy: **Add filter** adds the ones you want. None is on by default, so interlaced video stays interlaced unless you add **Deinterlace**. Denoise, dehalo, anti-aliasing, AI model (up to two), resize and sharpen can be put in another order by dragging; the rest run in a fixed order. They run through the optional filter engine (rotate alone does not need it): **Install** sets up Python 3.14, VapourSynth and filter plugins in `<tools folder>/filters`, separate from the rest of the system (about 440 MB downloaded, 1 GB on disk; on Linux without an NVIDIA card, 200 MB and 600 MB). It needs FFmpeg. **Load script...** runs your own VapourSynth script (`.vpy`) in place of the filters from denoise on: a script is a program, so only use ones you trust. **Preview...** shows one picture before and after the filters. Details: [Video filters](docs/GUIDE.md#video-filters), [Preview](docs/GUIDE.md#preview) and [Filter engine](docs/GUIDE.md#filter-engine).
 
 The settings are kept in `settings.txt` beside `synmux.exe`, and the named profiles in `profiles.txt` beside it, so copying the folder takes them along (`%APPDATA%\Synmux` if they cannot be put there in the first place). Everything else, with exact limits, file names and environment variables: **[docs/GUIDE.md](docs/GUIDE.md)**.
 
@@ -116,7 +116,7 @@ The settings are kept in `settings.txt` beside `synmux.exe`, and the named profi
 ## Security and data
 
 - The conversions make no network connection: every encoder runs locally.
-- Tool updates contact GitHub, mkvtoolnix.download and www.rarewares.org; the filter engine contacts python.org and PyPI, and the optional TensorRT install also pypi.nvidia.com; the optional PyTorch models install uses PyPI only. A tool or engine you do not have is installed only by a click; what is installed is updated automatically unless **Update automatically** in Settings is cleared (on by default). Behind a proxy, set `HTTPS_PROXY`. No video or file name is sent.
+- Tool updates contact GitHub, mkvtoolnix.download and www.rarewares.org; the filter engine contacts python.org (on Linux GitHub) and PyPI, and the optional TensorRT install also pypi.nvidia.com; the optional PyTorch models install uses PyPI only. A tool or engine you do not have is installed only by a click; what is installed is updated automatically unless **Update automatically** in Settings is cleared (on by default). Behind a proxy, set `HTTPS_PROXY`. No video or file name is sent.
 - Tools are never bundled: the app downloads them, checks each download against its published SHA-256 (MKVToolNix's signature too; opusenc has no published hash, see [Tool updates](docs/GUIDE.md#tool-updates)), and runs only the files it finds in the lookup order above. Filter engine packages are downloaded the same way.
 - `build/` (build output) and `runtime/` (your tools) are git-ignored and are never committed.
 
@@ -146,7 +146,7 @@ The settings are kept in `settings.txt` beside `synmux.exe`, and the named profi
 
 ## Limitations
 
-- On Linux (x64), conversions have been tested, but not with a graphics card. The filter engine and AAC (qaac) are Windows only. x264, x265, opusenc and MKVToolNix come from the system's package manager; Settings installs the rest, and SVT-AV1's build needs glibc 2.43.
+- On Linux (x64), conversions have been tested, but not with a graphics card. AI models, AviSynth scripts and AAC (qaac) are Windows only; the other filters ran on the processor there. x264, x265, opusenc and MKVToolNix come from the system's package manager; Settings installs the rest, and SVT-AV1's build needs glibc 2.43.
 - Every source is decoded to 4:2:0 before the filters, so 4:2:2 colour is reduced first; in interlaced video whose height is not divisible by 4 this can blur colour between fields.
 - A video that uses the engine is encoded in one piece, never in chunks.
 - Copied video is trimmed only at key pictures, and a few files cannot be trimmed without re-encoding: see [Trim](docs/GUIDE.md#trim).

@@ -259,7 +259,7 @@ def enlarge(rgb, path, half, tile, row="model", luma=None):
     global modelled
     modelled = True
     if not hasattr(core, "ort"):
-        raise RuntimeError("Update the filter engine in Settings")
+        raise RuntimeError("Update the filter engine in Settings" if sys.platform == "win32" else "AI models can only be used on Windows for now")
     if not os.path.isfile(path):
         raise RuntimeError("The model file is missing")
     w, h, sides, overlap = layout(path, rgb.width, rgb.height, tile)

@@ -1,9 +1,8 @@
 // The filter engine with fake curl, tar, pip, python, vspipe and ffmpeg: no network. The ignored test at the
 // end does the real install into a new folder under build/test.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -15,6 +14,9 @@ use synmux::tools::Tools;
 use synmux::tools::updates::Status;
 
 static N: AtomicU32 = AtomicU32::new(0);
+
+const FFMPEG: &str = if cfg!(windows) { "ffmpeg/ffmpeg.exe" } else { "ffmpeg/ffmpeg" };
+const SITE: &str = if cfg!(windows) { "py/Lib/site-packages/vapoursynth" } else { "py/lib/python3.14/site-packages/vapoursynth" };
 
 const PIP: &[u8] = b"fake pip";
 const ZIP: &[u8] = b"fake python";
@@ -41,7 +43,9 @@ enum Test {
     Timeout,
     VspipeFails,
     ShortOutput,
+    #[cfg_attr(not(windows), allow(dead_code))]
     NoDll,
+    #[cfg_attr(not(windows), allow(dead_code))]
     VspipeNoDll,
 }
 
@@ -132,7 +136,7 @@ impl Steps for Fake {
     fn run(&self, cmd: Command, _: &str, _: Duration, ctl: &Control) -> Result<Done, Error> {
         let exe = cmd.get_program().to_owned();
         let exe = Path::new(&exe);
-        assert!(exe.is_absolute(), "{exe:?}");
+        assert!(exe.is_absolute() || (cfg!(not(windows)) && (exe == Path::new("curl") || exe == Path::new("tar"))), "{exe:?}");
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let has = |a: &str| args.iter().any(|x| x == a);
         let after = |a: &str| args[args.iter().position(|x| x == a).unwrap() + 1].clone();
@@ -148,7 +152,15 @@ impl Steps for Fake {
                     return done(6, "");
                 }
                 let n = self.patch.get();
-                if url.contains("release_file") {
+                if url.ends_with("/latest-release.json") {
+                    self.log("api-releases");
+                    std::fs::write(to, format!(r#"{{"tag":"202612{n}"}}"#)).unwrap();
+                } else if url.ends_with("/SHA256SUMS") {
+                    self.log("api-files");
+                    assert!(url.contains(&format!("/202612{n}/")), "{url}");
+                    let sha = if self.listed.get() { sha256_hex(ZIP) } else { "-".into() };
+                    std::fs::write(to, format!("{sha}  cpython-3.14.{n}+202612{n}-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz\n")).unwrap();
+                } else if url.contains("release_file") {
                     self.log("api-files");
                     let sha = if self.listed.get() { sha256_hex(ZIP) } else { String::new() };
                     let zip = format!("https://www.python.org/ftp/python/3.14.{n}/python-3.14.{n}-embed-amd64.zip");
@@ -183,6 +195,12 @@ impl Steps for Fake {
                 }
                 self.log("tar");
                 assert!(cwd.ends_with("py"));
+                if cfg!(not(windows)) {
+                    assert_eq!(args, ["-xzf", "../tmp/py.zip", "--strip-components=1", "--no-same-owner"]);
+                    std::fs::create_dir(cwd.join("bin")).unwrap();
+                    std::fs::write(cwd.join("bin/python"), "x").unwrap();
+                    return done(0, "");
+                }
                 assert_eq!(args, ["-xf", "..\\tmp\\py.zip"]);
                 for file in ["python.exe", "vcruntime140.dll", "vcruntime140_1.dll"] {
                     std::fs::write(cwd.join(file), "x").unwrap();
@@ -202,10 +220,11 @@ impl Steps for Fake {
                 done(if self.test.get() == Test::VspipeFails { 1 } else { 0 }, "")
             }
             "python" => {
-                assert_eq!(args[..3], ["-X", "utf8", "-B"]);
+                let first: &[&str] = if cfg!(windows) { &["-X", "utf8", "-B"] } else { &["-I", "-X", "utf8", "-B"] };
+                assert_eq!(args[..first.len()], *first);
                 if has("install") {
                     assert!(has("--isolated") && has("--no-input"));
-                    assert_eq!(env("PIP_CONFIG_FILE"), Some("nul".into()));
+                    assert_eq!(env("PIP_CONFIG_FILE"), Some(if cfg!(windows) { "nul" } else { "/dev/null" }.into()));
                     if has("--dry-run") {
                         self.log("resolve");
                         assert!(has("--ignore-installed"));
@@ -225,9 +244,9 @@ impl Steps for Fake {
                         self.log("install");
                         assert!(has("--require-hashes") && has("--no-deps"));
                         let dir = cmd.get_current_dir().unwrap();
-                        let site = dir.join("py/Lib/site-packages/vapoursynth");
+                        let site = dir.join(SITE);
                         std::fs::create_dir_all(&site).unwrap();
-                        std::fs::write(site.join("vspipe.exe"), "x").unwrap();
+                        std::fs::write(site.join(if cfg!(windows) { "vspipe.exe" } else { "vspipe" }), "x").unwrap();
                         std::fs::write(site.join("a.pdb"), "x").unwrap();
                         if self.cancel_at_install.get() {
                             ctl.cancel();
@@ -250,8 +269,15 @@ impl Steps for Fake {
                 if has("gpu") {
                     self.log("gpu");
                     if self.hold_tmp.get() {
-                        let mut o = std::fs::OpenOptions::new();
-                        *self.held.borrow_mut() = Some(o.write(true).create(true).share_mode(0).open(temp.join("held")).unwrap());
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::fs::OpenOptionsExt;
+                            let mut o = std::fs::OpenOptions::new();
+                            *self.held.borrow_mut() = Some(o.write(true).create(true).share_mode(0).open(temp.join("held")).unwrap());
+                        }
+                        // gone is what cannot be removed there
+                        #[cfg(not(windows))]
+                        std::fs::remove_dir_all(&temp).unwrap();
                     }
                     return if self.gpu_ok.get() { done(0, "SYNMUX-RESULT ok") } else { Err(Error::Failed("timeout".into())) };
                 }
@@ -301,7 +327,7 @@ fn new_folder(name: &str) -> PathBuf {
 fn tools(name: &str) -> (Tools, PathBuf) {
     let dir = new_folder(&format!("eng-{name}"));
     std::fs::create_dir_all(dir.join("ffmpeg")).unwrap();
-    std::fs::write(dir.join("ffmpeg/ffmpeg.exe"), "x").unwrap();
+    std::fs::write(dir.join(FFMPEG), "x").unwrap();
     (Tools::at(&dir), dir.join("filters"))
 }
 
@@ -465,6 +491,7 @@ fn a_hash_mismatch_refuses_before_unpacking() {
     assert!(Engine::find(&t).is_none() && folders(&filters).is_empty());
 }
 
+#[cfg(windows)]
 #[test]
 fn the_vc_dlls_are_beside_python_and_vspipe() {
     let (t, _) = tools("vcrt");
@@ -479,6 +506,7 @@ fn the_vc_dlls_are_beside_python_and_vspipe() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn bad_vc_files_stop_the_install_and_keep_the_engine() {
     for hash in [true, false] {
@@ -503,6 +531,7 @@ fn bad_vc_files_stop_the_install_and_keep_the_engine() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn an_engine_without_the_vc_files_is_replaced_by_the_next_update() {
     let (t, filters) = tools("vcrt-old");
@@ -517,6 +546,7 @@ fn an_engine_without_the_vc_files_is_replaced_by_the_next_update() {
     assert_eq!(up(&f, &t, Kind::Check), installed());
 }
 
+#[cfg(windows)]
 #[test]
 fn a_self_test_without_a_dll_names_the_vc_runtime() {
     for test in [Test::NoDll, Test::VspipeNoDll] {
@@ -533,6 +563,9 @@ fn a_self_test_without_a_dll_names_the_vc_runtime() {
 #[test]
 fn a_reported_self_test_failure_keeps_current_and_is_not_tried_again() {
     for test in [Test::Report, Test::VspipeFails, Test::ShortOutput] {
+        if test == Test::VspipeFails && cfg!(not(windows)) {
+            continue; // not run there
+        }
         let (t, filters) = tools("reported");
         let f = Fake::new();
         up(&f, &t, Kind::Install).unwrap();
@@ -769,8 +802,13 @@ fn an_engine_in_use_is_not_deleted_and_links_are_not_followed() {
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(outside.join("synmux-engine.txt"), "x").unwrap();
     for link in ["20200101-000000", "20200102-000000.del"] {
-        let ok = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(filters.join(link)).arg(&outside).output().unwrap();
-        assert!(ok.status.success());
+        #[cfg(windows)]
+        {
+            let ok = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(filters.join(link)).arg(&outside).output().unwrap();
+            assert!(ok.status.success());
+        }
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(&outside, filters.join(link)).unwrap();
     }
     std::fs::create_dir_all(filters.join("20200103-000000.del/py")).unwrap();
     up(&f, &t, Kind::Install).unwrap();
@@ -826,9 +864,12 @@ fn prechecks_stop_before_any_download_and_offline_mentions_the_proxy() {
     std::fs::remove_file(&t.ffmpeg).unwrap();
     let e = up(&f, &t, Kind::Install).unwrap_err().to_string();
     assert!(e.contains("ffmpeg"), "{e}");
+    if cfg!(not(windows)) {
+        return assert!(f.calls.borrow().is_empty());
+    }
     let long = new_folder("eng-long").join("x".repeat(100));
     std::fs::create_dir_all(long.join("ffmpeg")).unwrap();
-    std::fs::write(long.join("ffmpeg/ffmpeg.exe"), "x").unwrap();
+    std::fs::write(long.join(FFMPEG), "x").unwrap();
     let e = up(&f, &Tools::at(&long), Kind::Install).unwrap_err().to_string();
     assert!(e.contains("longer than"), "{e}");
     assert!(f.calls.borrow().is_empty());
@@ -848,7 +889,7 @@ fn size(dir: &Path) -> u64 {
 }
 
 #[test]
-#[ignore = "downloads about 440 MB from python.org and PyPI"]
+#[ignore = "downloads the real engine: about 440 MB on Windows, 200 MB on Linux"]
 fn real_install() {
     let real = Tools::find();
     assert!(real.ffmpeg.is_file(), "ffmpeg not found");

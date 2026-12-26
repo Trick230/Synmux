@@ -61,7 +61,7 @@ out, with a note; add them as files or drop them on the list.
 
 | | `.vpy` | `.avs` |
 | --- | --- | --- |
-| Needs | The filter engine (**Install** in Settings) | AviSynth+ (**Install** in Settings) and an FFmpeg that is one file, without DLLs beside it |
+| Needs | The filter engine (**Install** in Settings) | Windows, AviSynth+ (**Install** in Settings) and an FFmpeg that is one file, without DLLs beside it |
 | Gives | Video, from output 0 | Video and audio |
 | Opens videos with | `vs.core.bs.VideoSource("ep1.mkv", cachemode=0)` | `BSVideoSource("ep1.mkv", cachemode=0)`, with BestSource (**Install** in Settings) |
 
@@ -769,6 +769,7 @@ enough. Removing the first leaves the second as the only model, in its own place
 **Only use models you trust.** The model runs in a separate process, which does not protect you from a
 malicious file.
 
+- Windows only for now.
 - Needs the [filter engine](#filter-engine) with its ONNX plugin (an engine installed before it: **Update**
   it in Settings) and a DirectX 12 graphics card. There is no processor fallback. Of several cards, the one
   with the most memory of its own is used.
@@ -840,7 +841,7 @@ their values.
 | --- | --- |
 | Choose... | Uses another script |
 | Save as script... | Writes the rows' filters to a `.vpy` and uses it: a starting point to edit |
-| Edit | Opens the script in Notepad |
+| Edit | Opens the script in Notepad; on Linux in the desktop's text editor, or its folder when none is found |
 | × | Goes back to the rows |
 
 **A script is a program.** It runs with your permissions and is not sandboxed: only use ones you trust.
@@ -879,7 +880,7 @@ clip.set_output()
 
 **Limits**
 
-- Windows only, like the engine.
+- `ai_model` works on Windows only.
 - Every source is decoded to 4:2:0 before the filters, so the colour of 4:2:2 sources is reduced
   first. In interlaced video whose height is not divisible by 4 this can blur colour between the fields.
 
@@ -954,27 +955,29 @@ QTGMC. A script of your own is started again for each picture. This is not real-
 
 ## Filter engine
 
-**Filter engine** in Settings (the gear), on Windows only, installs an isolated Python 3.14 with
-VapourSynth, filter plugins and the ONNX plugin for AI models into `<tools folder>/filters`. Nothing is installed in or changed on
+**Filter engine** in Settings (the gear) installs an isolated Python 3.14 with
+VapourSynth, filter plugins and, on Windows, the ONNX plugin for AI models into `<tools folder>/filters`. Nothing is installed in or changed on
 the system. Only the video filters that need VapourSynth use it; see [Video filters](#video-filters).
 
 **Requirements**
 
-- Windows x64.
+- Windows x64, or Linux x64 with glibc 2.35 (Ubuntu 22.04) and `curl`, `tar` and `gzip`.
 - A processor with SSE4.2 and POPCNT (Intel since 2008, AMD since 2011). Without them the engine's row says
   so, with no **Install**, and nothing installs or updates it by itself. With AVX2 the filters are faster.
 - FFmpeg in the tools folder: the self-test uses it.
-- About 460 MB downloaded and 1 GB on disk, with 3 GB free on the drive of the engine folder.
-- A tools folder path of at most 100 characters.
+- About 460 MB downloaded and 1 GB on disk (on Linux without an NVIDIA driver 200 MB and 600 MB, as the CUDA
+  plugins are left out), with 3 GB free on the drive of the engine folder.
+- On Windows, a tools folder path of at most 100 characters.
 
 **Install**
 
 Nothing is downloaded until **Install** is clicked. Then:
 
-- Python comes from python.org, as the embeddable amd64 zip.
+- Python comes from python.org, as the embeddable amd64 zip. On Linux it is the newest build of
+  [python-build-standalone](https://github.com/astral-sh/python-build-standalone) on GitHub.
 - pip and the packages come from PyPI. Packages are resolved with a dry run, and only those
   published at least 3 days earlier are used. They are installed with the SHA-256 hashes PyPI lists.
-- Microsoft's Visual C++ files come from PyPI too (`msvc-runtime`, a fixed version). They must match
+- On Windows, Microsoft's Visual C++ files come from PyPI too (`msvc-runtime`, a fixed version). They must match
   their SHA-256 and be signed by Microsoft, and they stay inside the engine's folder. SVT-AV1 and
   AviSynth+ get their own copy (see [Tool updates](#tool-updates)).
 - `vapoursynth-vszip` is held below version 25 until vsjetpack supports it.
@@ -984,6 +987,9 @@ Nothing is downloaded until **Install** is clicked. Then:
   after an automatic one at the end of a run or the next start. A copy still in use is removed later.
 
 **Vulkan**
+
+With Vulkan, NNEDI3 and BM3D need a 1.4 loader and driver; without them BM3D uses CUDA or the processor, and
+NNEDI3 the processor.
 
 Without a usable NVIDIA GPU, the install also times BM3D and NNEDI3 with Vulkan against the processor. Those
 at least 1.2 times as fast, with about the same picture, run with Vulkan, and the engine's row then says
@@ -1002,6 +1008,7 @@ With **Update automatically** on (the default, setting `auto_update=1`), Synmux 
 at start and when a run ends, at most once a day, and never during a run. An automatic check never
 does the first install, and **Start** cancels a check that is running.
 
+- On Linux, a new build of the same Python version alone is not an update.
 - The engine's row says **Up to date** (with the days since the last check, after the first day),
   **Newer version skipped** or **Not checked yet**.
 - **Update** installs the newest engine at once. It is hidden while the engine is up to date, was
@@ -1014,7 +1021,7 @@ To stop the automatic check, clear **Update automatically** in Settings, or set
 
 **Network**
 
-The engine contacts python.org and PyPI only, with the system's `curl.exe` and with pip. Behind a
+The engine contacts python.org (on Linux GitHub) and PyPI only, with the system's `curl` and with pip. Behind a
 proxy set `HTTPS_PROXY`. No video or file name is sent. The tools are updated from other sites:
 see [Tool updates](#tool-updates).
 
@@ -1030,7 +1037,7 @@ see [Tool updates](#tool-updates).
 
 ## Tool updates
 
-**Tools** in Settings (the gear), on Windows only, keeps the command-line tools current. It has
+**Tools** in Settings (the gear) keeps the command-line tools current. It has
 **Update automatically** (on by default, setting `auto_update=1`) and **Update all**, which updates
 every tool now and installs the missing ones (except VCEEncC, QSVEncC, dovi_tool,
 hdr10plus_tool, AviSynth+ and BestSource). Beside them a

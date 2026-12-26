@@ -32,6 +32,12 @@ type Me = Entity<MainWindow>;
 /// The languages an external track can be set to (the current one is added when it is another).
 const LANGS: [&str; 9] = ["und", "eng", "por", "pt-BR", "jpn", "spa", "fre", "ger", "ita"];
 
+const NO_ENGINE_YET: &str = if cfg!(windows) {
+    "VapourSynth is not installed (440 MB download, 1 GB on disk)"
+} else {
+    "VapourSynth is not installed (about 200 MB download and 600 MB on disk; twice that with an NVIDIA card)"
+};
+
 const LEAD: f32 = 72.; // the width of a row's caption
 const FILTER_LEAD: f32 = 84.; // the same in the filters' rows
 const GRIP: f32 = 16.; // the width of what a filter's row is dragged by
@@ -181,8 +187,21 @@ fn open_dir(dir: &Path) {
 }
 
 /// Notepad, never the file association (which could run the script); not under `Control`, so it outlives a run.
+#[cfg(windows)]
 fn edit_script(path: &Path) {
     let _ = std::process::Command::new(engine::system_dir().join("notepad.exe")).arg(path).spawn();
+}
+
+/// The first of the desktops' text editors that is there, for the same reason; without one, the script's folder.
+#[cfg(not(windows))]
+fn edit_script(path: &Path) {
+    for editor in ["gnome-text-editor", "gedit", "kate", "kwrite", "mousepad", "xed", "pluma", "featherpad", "lxqt-notepad"] {
+        if let Ok(mut child) = synmux::tools::command(Path::new(editor)).arg(path).spawn() {
+            std::thread::spawn(move || child.wait());
+            return;
+        }
+    }
+    open_dir(path.parent().unwrap_or(path));
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -799,7 +818,7 @@ impl MainWindow {
         let row = match &f.installed {
             _ if !engine::runs_here() => row.child(div().flex_none().text_color(c.dim).child("Needs a processor with SSE4.2")),
             None => row
-                .child(div().flex_none().text_color(c.dim).child("VapourSynth is not installed (440 MB download, 1 GB on disk)"))
+                .child(div().flex_none().text_color(c.dim).child(NO_ENGINE_YET))
                 .child(Btn::new("engine-install", "Install").enabled(free).on_click(click(Op::Install))),
             Some(e) => {
                 let gpu = if e.gpu { " (GPU)" } else if e.vulkan { " (Vulkan)" } else { "" };
@@ -1657,7 +1676,7 @@ impl MainWindow {
                 .child(said)
         };
 
-        if cfg!(windows) && (!engine || engine_busy) {
+        if !engine || engine_busy {
             panel = panel.child(self.filters_row(line(), c, this));
         }
 
@@ -1675,8 +1694,8 @@ impl MainWindow {
             ("Denoise", engine && rows_free),
             ("Dehalo", engine && rows_free),
             ("Anti-aliasing", engine && rows_free),
-            ("AI model", engine && rows_free),
-            ("AI model 2", engine && rows_free && f.model.is_some()),
+            ("AI model", cfg!(windows) && engine && rows_free),
+            ("AI model 2", cfg!(windows) && engine && rows_free && f.model.is_some()),
             ("Resize", engine && rows_free),
             ("Sharpen", engine && rows_free),
             ("Deband", engine && rows_free),
@@ -2215,9 +2234,7 @@ impl Render for MainWindow {
             let middle = ScrollView::new("settings-page")
                 .fill(16., 12.)
                 .child(Section::new("Tools").child(self.tools_row(row(), c, &this)).children(self.tool_rows(c, &this)))
-                .when(cfg!(windows), |d| {
-                    d.child(Section::new("Filter engine").child(self.filters_row(row(), c, &this)).children(self.tensorrt_row(c, &this)).children(self.pytorch_row(c, &this)))
-                });
+                .child(Section::new("Filter engine").child(self.filters_row(row(), c, &this)).children(self.tensorrt_row(c, &this)).children(self.pytorch_row(c, &this)));
             (top, middle)
         } else {
             // ---- top row

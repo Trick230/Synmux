@@ -1298,6 +1298,19 @@ pub fn update(tools: &Tools, kind: Kind, control: &Control, progress: &mut dyn F
     update_with(&Real, tools, kind, control, progress)
 }
 
+/// An error that names the programs of the system that are not there. Windows has its own curl and tar.
+pub(crate) fn need(programs: &[&str]) -> Result<(), Error> {
+    if cfg!(windows) {
+        return Ok(());
+    }
+    let there = |name: &str| std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|d| d.join(name).is_file());
+    let lacking: Vec<&str> = programs.iter().copied().filter(|p| !there(p)).collect();
+    if !lacking.is_empty() {
+        return Err(Error::Failed(format!("Install {} with the system's package manager first", lacking.join(", "))));
+    }
+    Ok(())
+}
+
 #[doc(hidden)]
 pub fn update_with(
     steps: &dyn Steps,
@@ -1306,14 +1319,7 @@ pub fn update_with(
     control: &Control,
     progress: &mut dyn FnMut(String, f32),
 ) -> Result<Report, Error> {
-    // Windows has its own curl and tar
-    if !cfg!(windows) {
-        let there = |name: &str| std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|d| d.join(name).is_file());
-        let lacking: Vec<&str> = ["curl", "tar", "xz"].into_iter().filter(|p| !there(p)).collect();
-        if !lacking.is_empty() {
-            return Err(Error::Failed(format!("Install {} with the system's package manager first", lacking.join(", "))));
-        }
-    }
+    need(&["curl", "tar", "xz"])?;
     let op = op(steps, tools, control);
     let Some(_lock) = busy(&op.root)? else { return Ok(Report { busy: true, tools: Vec::new() }) };
     // an older Synmux, which may be running too, locks only the one in updates
