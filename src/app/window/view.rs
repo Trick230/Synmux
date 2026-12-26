@@ -268,7 +268,7 @@ impl MainWindow {
                 State::Running { progress, .. } => (Tone::Normal, Some(*progress)),
                 _ => (Tone::Normal, None),
             };
-            snap.retry |= e.job.is_some() && matches!(e.state, State::Failed { .. });
+            snap.retry |= matches!(e.runs(), Some(State::Failed { .. }));
             if e.in_run {
                 snap.runs += 1;
                 // one that could not be read is not converted

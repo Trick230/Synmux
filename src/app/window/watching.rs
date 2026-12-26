@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, Task, Window};
 use synmux::batch::plan;
-use synmux::batch::queue;
+use synmux::batch::{queue, saved};
 use synmux::batch::watch::{self, End, Ready, Step, Watch};
 use synmux::convert::run::Control;
 use synmux::media::files;
@@ -188,19 +188,20 @@ impl MainWindow {
         cx.spawn(async move |this, cx| {
             let control = read.clone();
             let (w, r) = (watch.clone(), ready.clone());
-            let (job, again) = cx
+            let (stamp, job, again) = cx
                 .background_executor()
                 .spawn(async move {
+                    let stamp = saved::stamp(&r.source.path);
                     let job = plan::read(&tools, &r.source, &control);
                     // Some: the watch is to be told, and whether it gives the source again
                     let again = w.filter(|_| job.is_err() && !control.cancelled()).map(|w| !r.unchanged() || !w.lock().unwrap().readable());
-                    (job, again)
+                    (stamp, job, again)
                 })
                 .await;
             this.update(cx, |t, cx| {
                 t.probing -= 1;
                 if !read.cancelled() {
-                    t.watched_read(id, job, again == Some(true), cx);
+                    t.watched_read(id, stamp, job, again == Some(true), cx);
                 }
                 // only now that the list is up to date
                 if let Some((w, again)) = watch.zip(again) {
@@ -215,13 +216,14 @@ impl MainWindow {
         .detach();
     }
 
-    fn watched_read(&mut self, id: u64, job: Result<Job, String>, again: bool, cx: &mut Context<Self>) {
+    fn watched_read(&mut self, id: u64, stamp: Option<saved::Stamp>, job: Result<Job, String>, again: bool, cx: &mut Context<Self>) {
         // the watch gives it again
         if again {
             return self.remove(id, cx);
         }
         let mut l = self.list.lock().unwrap();
         let Some(e) = l.iter_mut().find(|e| e.id == id) else { return };
+        e.stamp = stamp;
         match job {
             Ok(job) => e.job = Some(job),
             Err(error) => {

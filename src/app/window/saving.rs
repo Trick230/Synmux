@@ -10,10 +10,11 @@ pub(super) struct Saving {
     pending: bool,              // a save is on its way
     state: u64,                 // the rows' states at the last save
     said: Option<String>,       // the last thing a save had to say
+    pub(super) quiet: bool,     // the next notice of a change is none of the list's: not to be saved
     _changes: Option<Subscription>,
 }
 
-const UNKNOWN: &str = "Saved by another version of Synmux: kept as it is";
+pub(super) const UNKNOWN: &str = "Saved by another version of Synmux: kept as it is";
 
 impl MainWindow {
     /// The saved list comes back, all waiting to be asked: nothing starts.
@@ -94,7 +95,7 @@ impl MainWindow {
 
     /// Saves a second after a change, one save for all that came in it.
     fn list_changed(&mut self, cx: &mut Context<Self>) {
-        if self.saving.saver.is_none() || self.saving.pending {
+        if std::mem::take(&mut self.saving.quiet) || self.saving.saver.is_none() || self.saving.pending {
             return;
         }
         self.saving.pending = true;
@@ -137,10 +138,6 @@ impl MainWindow {
             if e.watched.is_some() || matches!(e.state, State::Done { .. }) {
                 continue;
             }
-            if let (None, Some(raw)) = (&e.job, &e.saved) {
-                rows.push(saved::Row::Raw(raw.clone()));
-                continue;
-            }
             let extras = self.work.iter().filter_map(|w| match w {
                 Work::Extra { to, path } if e.job.is_none() && to.takes(e) => Some(path.clone()),
                 _ => None,
@@ -158,10 +155,13 @@ impl MainWindow {
                 job: e.job.clone(),
                 extras: extras.collect(),
             };
-            if built.savable() {
-                rows.push(saved::Row::Built(Box::new(built)));
-            } else {
-                left_out = true;
+            let savable = built.savable();
+            left_out |= !savable;
+            match e.saved.as_ref().filter(|_| e.job.is_none()) {
+                Some(raw) if savable && e.saved_row().is_some() => rows.push(saved::Row::Edited(raw.clone(), Box::new(built))),
+                Some(raw) => rows.push(saved::Row::Raw(raw.clone())),
+                None if savable => rows.push(saved::Row::Built(Box::new(built))),
+                None => {}
             }
         }
         let mut temps = self.saving.temps.clone();
@@ -172,15 +172,26 @@ impl MainWindow {
     fn save_list(&mut self, cx: &mut Context<Self>) {
         let (snapshot, left_out) = self.snapshot_list();
         let Some(saver) = &self.saving.saver else { return };
+        let written = saver.save(snapshot);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().spawn(async move { written.recv().ok() }).await;
+            this.update(cx, |t, cx| t.list_written(left_out, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Says how the write went, when that is news.
+    fn list_written(&mut self, left_out: bool, cx: &mut Context<Self>) {
+        let Some(saver) = &self.saving.saver else { return };
         let said = match saver.error() {
             Some(e) => Some(format!("Cannot save the list: {e}")),
             None => left_out.then(|| "A source is not saved: its path is not Unicode".to_string()),
         };
-        saver.save(snapshot);
         if said != self.saving.said {
             self.saving.said = said.clone();
             if let Some(said) = said {
                 self.message = said;
+                self.saving.quiet = true;
                 cx.notify();
             }
         }
@@ -195,11 +206,13 @@ impl MainWindow {
         }
     }
 
-    /// Asks for the reading of a saved script, the first time it is needed.
+    /// Asks for the reading of a saved script, the first time it is needed, and again for a saved source
+    /// whose reading failed.
     pub(super) fn read_later(&mut self, wanted: impl Fn(&Entry) -> bool, cx: &mut Context<Self>) {
         let mut asked = false;
-        for e in self.list.lock().unwrap().iter_mut().filter(|e| e.later && wanted(e)) {
-            e.later = false;
+        let failed = |e: &Entry| e.error.is_some() && e.saved_row().is_some();
+        for e in self.list.lock().unwrap().iter_mut().filter(|e| (e.later || failed(e)) && wanted(e)) {
+            (e.later, e.error) = (false, None);
             self.work.push(Work::Saved { id: e.id });
             asked = true;
         }

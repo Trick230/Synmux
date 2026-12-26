@@ -75,6 +75,8 @@ impl Built {
 pub enum Row {
     /// Read from the file and not built again since: written back as it was.
     Raw(Arc<Value>),
+    /// The same, with what could change meanwhile: the options, the trim and files added.
+    Edited(Arc<Value>, Box<Built>),
     Built(Box<Built>),
 }
 
@@ -144,10 +146,27 @@ fn built(b: &Built) -> Value {
     row
 }
 
+/// A record as read, with the options and the trim of now and the files added since.
+pub fn edited(raw: &Value, options: &Options, trim: &[String; 2], extras: &[PathBuf]) -> Value {
+    let mut row = raw.clone();
+    row["options"] = options_text(options).into();
+    row["trim"] = json!(trim);
+    let mut external: Vec<Value> = externals(raw).cloned().collect();
+    for p in extras {
+        let p = p.to_string_lossy();
+        if !external.iter().any(|v| v["path"].as_str() == Some(&*p)) {
+            external.push(json!({"path": p}));
+        }
+    }
+    row["external"] = external.into();
+    row
+}
+
 /// The file's text.
 pub fn render(s: &Snapshot) -> String {
     let sources: Vec<Value> = s.rows.iter().map(|r| match r {
         Row::Raw(v) => Value::clone(v),
+        Row::Edited(v, b) => edited(v, &b.options, &b.trim, &b.extras),
         Row::Built(b) => built(b),
     })
     .collect();
@@ -384,22 +403,23 @@ pub fn open(path: &Path) -> Opened {
 
 /// The one thread that writes the list.
 pub struct Saver {
-    tx: mpsc::Sender<(Snapshot, Option<mpsc::Sender<()>>)>,
+    tx: mpsc::Sender<(Snapshot, mpsc::Sender<()>)>,
     error: Arc<Mutex<Option<String>>>, // of the last write
 }
 
 impl Saver {
     fn new(path: PathBuf) -> Saver {
-        let (tx, rx) = mpsc::channel::<(Snapshot, Option<mpsc::Sender<()>>)>();
+        let (tx, rx) = mpsc::channel::<(Snapshot, mpsc::Sender<()>)>();
         let error: Arc<Mutex<Option<String>>> = Arc::default();
         let said = error.clone();
         std::thread::spawn(move || {
             let mut written = None;
-            while let Ok((mut snapshot, mut ack)) = rx.recv() {
+            while let Ok((mut snapshot, ack)) = rx.recv() {
+                let mut acks = vec![ack];
                 // only the newest is worth writing
-                while let Ok((newer, a)) = rx.try_recv() {
+                while let Ok((newer, ack)) = rx.try_recv() {
                     snapshot = newer;
-                    ack = a.or(ack);
+                    acks.push(ack);
                 }
                 let text = render(&snapshot);
                 if written.as_ref() != Some(&text) {
@@ -407,7 +427,7 @@ impl Saver {
                     *said.lock().unwrap() = done.as_ref().err().map(|e| e.to_string());
                     written = done.is_ok().then_some(text);
                 }
-                if let Some(ack) = ack {
+                for ack in acks {
                     let _ = ack.send(());
                 }
             }
@@ -415,15 +435,16 @@ impl Saver {
         Saver { tx, error }
     }
 
-    pub fn save(&self, s: Snapshot) {
-        let _ = self.tx.send((s, None));
+    /// What it gives back gets a word once this list, or a newer one, has been tried: `error` then tells how.
+    pub fn save(&self, s: Snapshot) -> mpsc::Receiver<()> {
+        let (ack, done) = mpsc::channel();
+        let _ = self.tx.send((s, ack));
+        done
     }
 
     /// The last one, for a window that is going away: waits for it, and nothing is written after it.
     pub fn finish(self, s: Snapshot) -> Option<String> {
-        let (ack, done) = mpsc::channel();
-        let _ = self.tx.send((s, Some(ack)));
-        let _ = done.recv_timeout(Duration::from_secs(5));
+        let _ = self.save(s).recv_timeout(Duration::from_secs(5));
         self.error()
     }
 

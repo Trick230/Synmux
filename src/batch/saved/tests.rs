@@ -3,11 +3,30 @@ use std::time::Instant;
 use super::*;
 use crate::media::model::{Container, Crop, Filters, Media, Mode, Row as Filter, VideoCodec, Volume};
 
-/// A new folder under build/test/exp/jobs/queue.
-fn folder(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("build/test/exp/jobs/queue").join(format!("t-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+/// A test's own folder under build/test/exp/jobs/queue, removed with it.
+struct Folder(PathBuf);
+
+impl std::ops::Deref for Folder {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn folder(name: &str) -> Folder {
+    let all = Path::new(env!("CARGO_MANIFEST_DIR")).join("build/test/exp/jobs/queue");
+    std::fs::create_dir_all(&all).unwrap();
+    let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    // made here and nowhere else: create_dir fails on one that is there
+    let dir = all.join(format!("t-{name}-{time}"));
+    std::fs::create_dir(&dir).unwrap();
+    Folder(dir)
 }
 
 fn options() -> Options {
@@ -131,7 +150,8 @@ fn unknown_fields_are_ignored_and_unknown_values_keep_the_row() {
 
 #[test]
 fn a_newer_file_is_left_and_nothing_is_saved() {
-    let path = folder("newer").join("queue.json");
+    let dir = folder("newer");
+    let path = dir.join("queue.json");
     let text = r#"{"version":2,"sources":[]}"#;
     std::fs::write(&path, text).unwrap();
     let opened = open(&path);
@@ -155,7 +175,8 @@ fn a_damaged_file_is_kept_aside() {
 
 #[test]
 fn a_second_owner_neither_reads_nor_saves() {
-    let path = folder("lock").join("queue.json");
+    let dir = folder("lock");
+    let path = dir.join("queue.json");
     let first = open(&path);
     assert!(first.lock.is_some() && first.message.is_none());
     assert!(first.saver.unwrap().finish(one(built_row(None))).is_none());
@@ -167,7 +188,8 @@ fn a_second_owner_neither_reads_nor_saves() {
 
 #[test]
 fn a_thousand_entries() {
-    let path = folder("thousand").join("queue.json");
+    let dir = folder("thousand");
+    let path = dir.join("queue.json");
     let s = Snapshot { rows: (0..1000).map(|_| Row::Built(Box::new(built_row(Some(job()))))).collect(), temps: vec![] };
     let from = Instant::now();
     write(&path, &render(&s)).unwrap();
@@ -181,9 +203,78 @@ fn a_thousand_entries() {
 
 #[test]
 fn a_missing_source_says_so() {
-    let raw = json!({"path": folder("missing").join("gone.mkv").to_str()});
+    let dir = folder("missing");
+    let raw = json!({"path": dir.join("gone.mkv").to_str()});
     let tools = Tools::find();
     assert_eq!(rebuild(&tools, &raw, &Control::new()).err().as_deref(), Some(MISSING));
+}
+
+#[test]
+fn a_record_takes_the_options_trim_and_files_of_now() {
+    let was = parse(&render(&one(built_row(Some(job()))))).unwrap().rows.remove(0).raw;
+    let now = Options { video: VideoCodec::X264, ..options() };
+    let mut b = built_row(None);
+    (b.options, b.trim, b.extras) = (now.clone(), ["2".into(), "3".into()], vec!["D:\\a.srt".into(), "D:\\b.srt".into()]);
+    let read = parse(&render(&Snapshot { rows: vec![Row::Edited(was.clone(), Box::new(b))], temps: vec![] })).unwrap();
+    let r = &read.rows[0];
+    assert!(!r.unknown);
+    assert_eq!((&r.options, &r.trim), (&now, &["2".to_string(), "3".to_string()]));
+    // the tracks and the state stay, and a file it had is not listed again
+    assert_eq!((&r.raw["tracks"], &r.raw["state"]), (&was["tracks"], &was["state"]));
+    let files: Vec<&str> = r.raw["external"].as_array().unwrap().iter().filter_map(|v| v["path"].as_str()).collect();
+    assert_eq!(files, ["D:\\a.srt", "D:\\b.srt"]);
+}
+
+#[test]
+fn a_row_is_rebuilt_with_its_external_file_and_reset_when_the_file_changed() {
+    let tools = Tools::find();
+    let dir = folder("rebuild");
+    let (video, srt) = (dir.join("a.mkv"), dir.join("a.srt"));
+    let mut make = std::process::Command::new(&tools.ffmpeg);
+    make.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=d=1:s=64x64:r=24"]);
+    make.args(["-f", "lavfi", "-i", "sine=d=1", "-c:v", "mpeg4", "-c:a", "aac"]).arg(&video);
+    assert!(make.status().unwrap().success());
+    std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:00,500\nx\n").unwrap();
+    let raw = json!({"path": video.to_str(), "external": [{"path": srt.to_str()}]});
+    let mut first = rebuild(&tools, &raw, &Control::new()).unwrap();
+    assert!(!first.changed && first.job.media.tracks.len() == 3 && first.job.media.tracks[2].keep);
+    first.job.media.tracks[1].keep = false;
+    (first.job.media.tracks[2].lang, first.job.media.tracks[2].burn) = ("por".into(), true);
+    let mut b = built_row(Some(first.job.clone()));
+    (b.path, b.stamp) = (video.clone(), first.stamp);
+    let saved = parse(&render(&one(b))).unwrap().rows.remove(0).raw;
+
+    let same = rebuild(&tools, &saved, &Control::new()).unwrap();
+    assert!(!same.changed);
+    assert_eq!(same.job, first.job);
+    // another length and time: the tracks are as read, the external file still there
+    std::fs::OpenOptions::new().append(true).open(&video).unwrap().write_all(&[0; 16]).unwrap();
+    let other = rebuild(&tools, &saved, &Control::new()).unwrap();
+    assert!(other.changed && other.job.media.tracks.len() == 3);
+    let t = &other.job.media.tracks;
+    assert!(t[1].keep && t[2].keep && !t[2].burn && t[2].lang != "por");
+
+    std::fs::remove_file(&srt).unwrap();
+    assert_eq!(rebuild(&tools, &saved, &Control::new()).err().as_deref(), Some("a.srt is missing"));
+}
+
+#[test]
+fn a_failed_write_is_told_and_the_old_file_left() {
+    let dir = folder("write");
+    let path = dir.join("queue.json");
+    std::fs::write(&path, r#"{"version":1,"sources":[]}"#).unwrap();
+    let opened = open(&path);
+    let saver = opened.saver.unwrap();
+    // a folder where the new file goes: it cannot be made
+    std::fs::create_dir(dir.join("queue.json.new")).unwrap();
+    saver.save(one(built_row(None))).recv().unwrap();
+    assert!(saver.error().is_some());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"version":1,"sources":[]}"#);
+    std::fs::remove_dir(dir.join("queue.json.new")).unwrap();
+    saver.save(one(built_row(None))).recv().unwrap();
+    assert!(saver.error().is_none());
+    assert_eq!(parse(&std::fs::read_to_string(&path).unwrap()).unwrap().rows.len(), 1);
+    drop(opened.lock);
 }
 
 /// A temporary folder with its marker, not held.
