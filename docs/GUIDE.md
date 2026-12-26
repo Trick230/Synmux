@@ -9,6 +9,7 @@ encoder is driven, the notes a job can show, and the test suite.
 - [Trim](#trim)
 - [Profiles](#profiles)
 - [Extract](#extract)
+- [Command line](#command-line)
 - [Video options](#video-options)
 - [Auto quality](#auto-quality)
 - [Parallel chunks](#parallel-chunks)
@@ -157,6 +158,78 @@ Writes each kept track to its own file, without encoding.
   `flac`, `opus`, `ogg`, `mp3`, `wav`, `srt`, `ass`, `vtt`, `sup`, `idx` with its `sub`. Any other
   codec gets `bin`.
 - MP4 timed text is written as SRT.
+
+## Command line
+
+`synmux-cli.exe` runs the window's conversions from a terminal, a script or the Task Scheduler, with no
+window. It sits beside `synmux.exe` and uses the same tools, settings and profiles, so a copy of it
+belongs in the same folder. It never writes the settings or profiles, and downloads, updates and installs
+nothing: set up the tools and profiles in the window first.
+
+```pwsh
+# one file with a saved profile, the result in D:\Done
+./synmux-cli.exe --profile "Anime AV1" --out D:\Done D:\Video\ep1.mkv
+
+# a folder; what D:\Done already has is left out, so the same command can be run again
+./synmux-cli.exe -p "Anime AV1" -o D:\Done --skip-existing D:\Video
+
+# the finished results, read from stdout
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new()
+$done = ./synmux-cli.exe -p "Anime AV1" -o D:\Done D:\Video\ep1.mkv
+```
+
+| Option | Effect |
+| --- | --- |
+| `-p`, `--profile NAME` | Use a saved profile (letter case aside) |
+| `-o`, `--out FOLDER` | Where the results go; made if missing |
+| `--skip-existing` | Leave out a source whose result is already there |
+| `--dry-run` | Say what would be done: no source is read or converted, nothing is made |
+| `--profiles` | List the saved profiles |
+| `-q`, `--quiet` | No progress and no line per source; notes, failures and the totals are still said |
+| `-h`, `--help`, `-V`, `--version` | Help, version |
+
+`--` ends the options. A value that starts with `-` needs the `--profile=value` or `--out=value` form.
+
+**Options used**
+
+- Without `--profile`: what the window last saved, including Convert or Extract and the output folder;
+  `--out` wins over that folder. Changes in an open window count only once saved, which happens when a
+  profile is chosen or the window closes.
+- With `--profile`: the profile alone, on top of the defaults. It always converts, and the results go
+  beside each source unless `--out` says otherwise.
+- There is no option for a single setting, trim or track choice: each source gets what the window gives
+  it when added.
+
+**Sources**
+
+- A folder is read one level deep, as in [Adding files](#adding-files), and its scripts are left out,
+  with a warning. A folder argument needs an output folder other than itself.
+- Wildcards are not expanded: give the folder.
+- External audio and subtitle files are matched by name as in the window, but a video in the file's own
+  folder wins, and no choice is made between equal matches. A file named on the command line that matches
+  nothing goes to the video when there is only one. One that cannot be placed starts nothing when it was
+  named, and is left out with a warning when it came from a folder. One that cannot be read fails its
+  source.
+
+**Running**
+
+- Sources are converted one at a time. One that fails, or that another program still has open for
+  writing, counts as failed, and the rest go on.
+- An existing file is never replaced, so running the same command twice makes everything twice.
+  `--skip-existing` leaves out a source when `<source name>.mkv` (`.mp4` for MP4) is already in the
+  output folder; contents are not compared. It is refused with Extract, when the results would go into a
+  source's own folder, and when two sources give the same result name.
+- stdout has only the finished results, one path per line (for Extract, the folder written to), in UTF-8
+  when piped. Everything else goes to stderr.
+- Ctrl+C or Ctrl+Break cancels: the encoders are stopped and the temporary folder removed. Closing the
+  console, logging off or shutting down also cancels, but the cleanup may not finish in time.
+- A run writes the same caches as the window: converted [PyTorch models](#pytorch-models), prepared
+  TensorRT models and, while it reads an `.avs` script, `scripts/` in the tools folder. A dry run opens
+  no source, so it writes none.
+
+Exit code: 0 all done, skipped or nothing to convert; 1 at least one source failed; 2 nothing was started
+(wrong use, a path that does not exist, unreadable settings or profile, FFmpeg or MKVToolNix missing,
+filters that cannot run); 130 cancelled.
 
 ## Video options
 
@@ -907,8 +980,8 @@ The options are saved when the window closes, as a `key=value` text file. Unknow
 values fall back to the defaults.
 
 The file is `settings.txt` beside `synmux.exe`, with the profiles' `profiles.txt` next to it, so
-copying the folder takes both along. To move to a new version, replace the exe in the same folder, or
-copy both files to the new one.
+copying the folder takes both along. To move to a new version, replace `synmux.exe` and `synmux-cli.exe`
+in the same folder, or copy `settings.txt` and `profiles.txt` to the new one.
 
 When there is no `settings.txt` beside the exe, one is made there, and the files in
 `%APPDATA%\Synmux` (else `$XDG_CONFIG_HOME/synmux` or `~/.config/synmux`) are copied with it; those
@@ -961,6 +1034,7 @@ The older layout (`mkvtools`, `Video`, `Audio`, `updates`) still works.
 ./build.ps1 test --test pipeline -- --ignored --nocapture   # GPU and speed measurements
 ./build.ps1 test --test engine          # filter engine, with fake tools and no network
 ./build.ps1 test --test updates         # tool updates, with fake downloads
+./build.ps1 test --test cli             # the command line, with the real tools
 ./build.ps1 test --test engine -- --ignored --nocapture     # real install, about 460 MB download
 ```
 

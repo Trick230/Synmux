@@ -8,7 +8,9 @@ Windows 11, 64-bit, up to date. Not tested on Windows 10, where unpacking the to
    ones to start with, then one encoder, such as x265. They are downloaded from their own sites.
 4. Add your videos, choose the options and start.
 
+synmux-cli.exe does the same conversions from the command line: run "synmux-cli --help".
+
 Everything stays in this folder: the tools in "tools", your choices in settings.txt.
-To move Synmux, copy the folder. To update it, replace synmux.exe. To remove it, delete the folder.
+To move Synmux, copy the folder. To update it, replace synmux.exe and synmux-cli.exe. To remove it, delete the folder.
 
 The licences are in "licenses".
