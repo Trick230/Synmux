@@ -83,7 +83,50 @@ fn track(kind: Kind, lang: &str, file: Option<&str>) -> Track {
 fn job() -> Job {
     let tracks = vec![track(Kind::Video, "und", None), track(Kind::Audio, "jpn", None), track(Kind::Audio, "jpn", None), track(Kind::Subtitle, "eng", Some("D:\\a.srt"))];
     let media = Media { path: "D:\\a.mkv".into(), matroska: true, duration: 10., start: 0., tracks, attachments: 1, chapters: 2 };
-    Job { media, keep_chapters: true, keep_attachments: true, trim: None }
+    Job { media, keep_chapters: true, keep_attachments: true, trim: None, edits: Default::default() }
+}
+
+#[test]
+fn track_edits_survive_a_round_trip_and_bad_ones_keep_the_row() {
+    let mut source = job();
+    source.media.tracks[1].title = "Main".into();
+    let mut j = source.clone();
+    j.set_title(1, "");
+    j.set_title(3, "Signs");
+    j.set_default(2, true);
+    j.set_forced(3, true);
+    j.move_track(2, 1);
+    j.edits.attach = vec!["D:\\f.ttf".into()];
+    j.edits.chapters = Some("D:\\c.txt".into());
+    let text = render(&one(built_row(Some(j.clone()))));
+    let read = parse(&text).unwrap();
+    let r = &read.rows[0];
+    assert!(!r.unknown);
+    assert_eq!((&r.raw["order"], &r.raw["chapters_file"]), (&json!([0, 2, 1, 3]), &json!("D:\\c.txt")));
+    let mut back = source.clone();
+    apply(&r.raw, &mut back, false);
+    assert_eq!(back, j);
+    let mut changed = source.clone();
+    apply(&r.raw, &mut changed, true);
+    assert_eq!(changed, source);
+
+    // nothing edited: none of the keys
+    let v: Value = serde_json::from_str(&render(&one(built_row(Some(job()))))).unwrap();
+    let row = &v["sources"][0];
+    assert!(["order", "attach", "chapters_file"].iter().all(|k| row.get(k).is_none()), "{row}");
+    assert!(["title", "default", "forced"].iter().all(|k| row["tracks"][0].get(k).is_none() && row["external"][0].get(k).is_none()), "{row}");
+
+    let v: Value = serde_json::from_str(&text).unwrap();
+    for (key, value) in [("order", json!([0, 0])), ("order", json!([1])), ("order", json!("x")), ("attach", json!([1])), ("chapters_file", json!(2))] {
+        let mut w = v.clone();
+        w["sources"][0][key] = value.clone();
+        assert!(parse(&w.to_string()).unwrap().rows[0].unknown, "{key} {value}");
+    }
+    for (list, key, value) in [("tracks", "title", json!(1)), ("tracks", "default", json!("yes")), ("external", "forced", json!(0))] {
+        let mut w = v.clone();
+        w["sources"][0][list][0][key] = value;
+        assert!(parse(&w.to_string()).unwrap().rows[0].unknown, "{list} {key}");
+    }
 }
 
 fn built_row(job: Option<Job>) -> Built {

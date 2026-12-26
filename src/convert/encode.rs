@@ -1376,7 +1376,7 @@ pub enum Retime {
 }
 
 /// The mkvmerge options of the pass that changes the speed of `src`, whose track ids are `tracks`' positions.
-pub fn speed_args(out: &str, src: &str, tracks: &[Retime], chapters: bool, r: (u32, u32), timestamp_scale: Option<u32>) -> Vec<String> {
+pub fn speed_args(out: &str, src: &str, tracks: &[Retime], ordered: bool, chapters: bool, r: (u32, u32), timestamp_scale: Option<u32>) -> Vec<String> {
     let mut a: Vec<String> = ["--gui-mode", "--ui-language", "en", "-o", out].iter().map(|s| s.to_string()).collect();
     if let Some(s) = timestamp_scale {
         a.push("--timestamp-scale".into());
@@ -1398,6 +1398,11 @@ pub fn speed_args(out: &str, src: &str, tracks: &[Retime], chapters: bool, r: (u
         a.push(times);
     }
     a.push(src.into());
+    // an order of the user's: left alone, mkvmerge would put the kinds back in its own
+    if ordered {
+        a.push("--track-order".into());
+        a.push((0..tracks.len()).map(|id| format!("0:{id}")).collect::<Vec<_>>().join(","));
+    }
     a
 }
 
@@ -1509,7 +1514,7 @@ mod tests {
         assert_eq!(speed_filter((10, 1), 44100, false), "aresample=44100,asetrate=4410,aresample=44100", "too high a rate: rounded");
         assert_eq!(speed_filter((2, 1), 0, true), "adelay=1024S:all=1,atempo=0.5");
         assert_eq!(speed_filter((5, 2), 0, true).matches("atempo=0.632").count(), 2);
-        let args = speed_args("fast.mkv", "out.mkv", &[Retime::Rate((24000, 1001)), Retime::Kept, Retime::Times], true, r, Some(10000));
+        let args = speed_args("fast.mkv", "out.mkv", &[Retime::Rate((24000, 1001)), Retime::Kept, Retime::Times], false, true, r, Some(10000));
         let want = "--gui-mode --ui-language en -o fast.mkv --timestamp-scale 10000 --default-duration 0:24000/1001p \
                     --sync 2:0,1001/960 --chapter-sync 0,1001/960 out.mkv";
         assert_eq!(args.join(" "), want);

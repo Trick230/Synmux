@@ -225,7 +225,7 @@ pub fn read(tools: &Tools, source: &Source, control: &Control) -> Result<Job, St
         return Err(e);
     }
     let media = probe::probe_with(tools, &source.path, control)?;
-    let mut job = Job { media, keep_chapters: true, keep_attachments: true, trim: None };
+    let mut job = Job { media, keep_chapters: true, keep_attachments: true, trim: None, edits: Default::default() };
     for path in &source.extras {
         if control.cancelled() {
             break;
@@ -276,7 +276,7 @@ pub fn existing(source: &Path, o: &Options) -> Option<PathBuf> {
 /// The job of a source before it is read, for the names of what it would give.
 fn unread(path: &Path) -> crate::media::model::Job {
     let media = Media { path: path.to_path_buf(), matroska: false, duration: 0., start: 0., tracks: vec![], attachments: 0, chapters: 0 };
-    crate::media::model::Job { media, keep_chapters: true, keep_attachments: true, trim: None }
+    crate::media::model::Job { media, keep_chapters: true, keep_attachments: true, trim: None, edits: Default::default() }
 }
 
 /// What a run would do, a line for each source, extra file and skip.

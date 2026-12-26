@@ -10,8 +10,15 @@ pub const EXTRA_EXT: &[&str] = &[
     "mka", "m4a", "aac", "ac3", "eac3", "dts", "thd", "flac", "opus", "ogg", "mp3", "wav", "srt", "ass", "ssa", "sup", "vtt", "idx",
 ];
 
+const SUBTITLE_EXT: &[&str] = &["srt", "ass", "ssa", "sup", "vtt", "idx"];
+
 fn ext_of(p: &Path) -> String {
     p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+/// Whether an extra file is a subtitle by its extension; else it is audio.
+pub fn is_subtitle(p: &Path) -> bool {
+    SUBTITLE_EXT.contains(&ext_of(p).as_str())
 }
 
 /// The kind of a script used as a source, from its extension.

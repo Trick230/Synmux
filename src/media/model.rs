@@ -1,5 +1,6 @@
 // What the window and the pipeline share: the files, their tracks, the options and a job's state.
 // No GUI code and no process code in here.
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -989,6 +990,132 @@ pub struct Job {
     pub keep_attachments: bool,
     /// Seconds from the source's start between which it is kept; None: all of it.
     pub trim: Option<(f64, f64)>,
+    pub edits: Edits,
+}
+
+/// What the user changed beyond the tracks' own choices. The default changes nothing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Edits {
+    /// Indexes into media.tracks in the output's order; empty: as they are.
+    pub order: Vec<usize>,
+    /// Files to attach.
+    pub attach: Vec<PathBuf>,
+    /// Chapters in place of the source's.
+    pub chapters: Option<PathBuf>,
+    /// The name, default and forced a changed track's file says, by index into media.tracks.
+    pub was: BTreeMap<usize, (String, bool, bool)>,
+}
+
+impl Job {
+    /// Every index of media.tracks in the output's order. `edits.order` counts when it is a permutation of the
+    /// first tracks; those added since follow. Anything else is as if empty.
+    pub fn track_order(&self) -> Vec<usize> {
+        let (order, n) = (&self.edits.order, self.media.tracks.len());
+        let mut seen = vec![false; order.len()];
+        let valid = order.len() <= n && order.iter().all(|&i| i < seen.len() && !std::mem::replace(&mut seen[i], true));
+        let mut all = if valid { order.clone() } else { Vec::new() };
+        all.extend(all.len()..n);
+        all
+    }
+
+    fn set_order(&mut self, order: Vec<usize>) {
+        let natural = order.iter().enumerate().all(|(k, &i)| k == i);
+        self.edits.order = if natural { Vec::new() } else { order };
+    }
+
+    /// Track `i` as it can go to another job.
+    pub fn taken(&self, i: usize) -> Option<Taken> {
+        Some(Taken { track: self.media.tracks.get(i)?.clone(), was: self.edits.was.get(&i).cloned() })
+    }
+
+    pub fn add_track(&mut self, added: impl Into<Taken>) {
+        let mut order = self.track_order();
+        order.push(order.len());
+        self.media.tracks.push(added.into().into_at(&mut self.edits.was, self.media.tracks.len()));
+        self.set_order(order);
+    }
+
+    /// Puts a track in the place of track `i`.
+    pub fn put_track(&mut self, i: usize, put: Taken) {
+        if i < self.media.tracks.len() {
+            self.edits.was.remove(&i);
+            self.media.tracks[i] = put.into_at(&mut self.edits.was, i);
+        }
+    }
+
+    pub fn remove_track(&mut self, i: usize) -> Option<Taken> {
+        let taken = self.taken(i)?;
+        let mut order = self.track_order();
+        order.retain(|&x| x != i);
+        let after = |x: usize| x - usize::from(x > i);
+        order.iter_mut().for_each(|x| *x = after(*x));
+        self.media.tracks.remove(i);
+        self.set_order(order);
+        self.edits.was = std::mem::take(&mut self.edits.was).into_iter().filter(|x| x.0 != i).map(|(x, w)| (after(x), w)).collect();
+        Some(taken)
+    }
+
+    /// Puts track `i` at place `to` of the output's order.
+    pub fn move_track(&mut self, i: usize, to: usize) {
+        let mut order = self.track_order();
+        let Some(at) = order.iter().position(|&x| x == i) else { return };
+        order.remove(at);
+        order.insert(to.min(order.len()), i);
+        self.set_order(order);
+    }
+
+    pub fn set_title(&mut self, i: usize, title: &str) {
+        self.change(i, |t| t.title = title.to_string());
+    }
+
+    /// On: off for the other tracks of its kind.
+    pub fn set_default(&mut self, i: usize, on: bool) {
+        let Some(kind) = self.media.tracks.get(i).map(|t| t.kind) else { return };
+        if on {
+            for k in 0..self.media.tracks.len() {
+                if k != i && self.media.tracks[k].kind == kind {
+                    self.change(k, |t| t.default = false);
+                }
+            }
+        }
+        self.change(i, |t| t.default = on);
+    }
+
+    pub fn set_forced(&mut self, i: usize, on: bool) {
+        self.change(i, |t| t.forced = on);
+    }
+
+    /// Changes a track's name or flags, on it alone, remembering what its file says.
+    pub fn change(&mut self, i: usize, f: impl FnOnce(&mut Track)) {
+        let Some(t) = self.media.tracks.get_mut(i) else { return };
+        let was = self.edits.was.remove(&i).unwrap_or_else(|| (t.title.clone(), t.default, t.forced));
+        f(t);
+        if (&t.title, t.default, t.forced) != (&was.0, was.1, was.2) {
+            self.edits.was.insert(i, was);
+        }
+    }
+}
+
+/// A track with what its file said of its name and flags, where they were changed.
+#[derive(Clone, Debug)]
+pub struct Taken {
+    pub track: Track,
+    was: Option<(String, bool, bool)>,
+}
+
+impl Taken {
+    fn into_at(self, was: &mut BTreeMap<usize, (String, bool, bool)>, i: usize) -> Track {
+        if let Some(w) = self.was {
+            was.insert(i, w);
+        }
+        self.track
+    }
+}
+
+impl From<Track> for Taken {
+    fn from(track: Track) -> Taken {
+        Taken { track, was: None }
+    }
 }
 
 /// Where a job is. The pipeline writes it, the window reads it.
@@ -1010,6 +1137,60 @@ pub fn stem(p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_order_and_edits_follow_added_and_removed_tracks() {
+        let track = |kind, title: &str| Track {
+            kind,
+            index: 0,
+            mkv_id: None,
+            file: None,
+            codec: String::new(),
+            lang: "und".into(),
+            title: title.into(),
+            channels: 0,
+            hz: 0,
+            bits16: false,
+            default: true,
+            forced: false,
+            video: None,
+            duration: 0.0,
+            keep: true,
+            audio: None,
+            burn: false,
+        };
+        let tracks = vec![track(Kind::Video, "v"), track(Kind::Audio, "a"), track(Kind::Audio, "b")];
+        let media = Media { path: "a.mkv".into(), matroska: true, duration: 1.0, start: 0.0, tracks, attachments: 0, chapters: 0 };
+        let mut j = Job { media, keep_chapters: true, keep_attachments: true, trim: None, edits: Edits::default() };
+        for bad in [vec![0, 0], vec![3, 0, 1], vec![0, 1, 2, 3], vec![2, 0]] {
+            j.edits.order = bad.clone();
+            assert_eq!(j.track_order(), [0, 1, 2], "{bad:?}");
+        }
+        j.edits.order = vec![1, 0];
+        assert_eq!(j.track_order(), [1, 0, 2]);
+        j.edits.order = Vec::new();
+        j.move_track(2, 0);
+        assert_eq!(j.edits.order, [2, 0, 1]);
+        j.add_track(track(Kind::Subtitle, "s"));
+        assert_eq!(j.edits.order, [2, 0, 1, 3]);
+        j.set_default(2, true);
+        assert_eq!((j.media.tracks[1].default, j.media.tracks[2].default, j.media.tracks[0].default), (false, true, true));
+        j.set_title(3, "Signs");
+        assert_eq!(j.edits.was.keys().copied().collect::<Vec<_>>(), [1, 3]);
+        j.remove_track(0);
+        assert_eq!((j.track_order(), j.edits.was.keys().copied().collect::<Vec<_>>()), (vec![1, 0, 2], vec![0, 2]));
+        // back to what the file says: no edit is left
+        j.set_title(2, "s");
+        j.set_forced(0, true);
+        j.set_forced(0, false);
+        j.set_default(0, false);
+        j.set_default(1, false);
+        j.move_track(1, 1);
+        j.set_default(1, true);
+        assert_eq!(j.edits.order, Vec::<usize>::new());
+        // the default went back on one track and off the other
+        assert_eq!(j.edits.was.keys().copied().collect::<Vec<_>>(), [0]);
+    }
 
     #[test]
     fn the_hardware_encoders_ranges_presets_and_depths() {

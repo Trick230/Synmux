@@ -186,7 +186,7 @@ mod tests {
         Entry {
             id,
             path,
-            job: Some(Job { media, keep_chapters: true, keep_attachments: true, trim: None }),
+            job: Some(Job { media, keep_chapters: true, keep_attachments: true, trim: None, edits: Default::default() }),
             error: None,
             state: State::Waiting,
             queued: true,

@@ -86,7 +86,8 @@ impl Built {
         let tracks = self.job.iter().flat_map(|j| j.media.tracks.iter().filter_map(|t| t.file.as_deref()));
         let o = &self.options.filters;
         let used = [o.model.as_deref(), o.model2.as_deref(), o.script.as_deref()];
-        std::iter::once(self.path.as_path()).chain(tracks).chain(self.extras.iter().map(|x| x.path.as_path())).chain(used.into_iter().flatten()).all(|p| p.to_str().is_some())
+        let added = self.job.iter().flat_map(|j| j.edits.attach.iter().chain(&j.edits.chapters).map(PathBuf::as_path));
+        std::iter::once(self.path.as_path()).chain(tracks).chain(added).chain(self.extras.iter().map(|x| x.path.as_path())).chain(used.into_iter().flatten()).all(|p| p.to_str().is_some())
     }
 }
 
@@ -143,8 +144,20 @@ fn built(b: &Built) -> Value {
     let mut external = vec![];
     if let Some(job) = &b.job {
         let mut own = vec![];
-        for (key, t) in keys(&job.media.tracks).into_iter().zip(&job.media.tracks) {
+        for (i, (key, t)) in keys(&job.media.tracks).into_iter().zip(&job.media.tracks).enumerate() {
             let mut m = choices(t);
+            // only where they differ from what the file says
+            if let Some((title, default, forced)) = job.edits.was.get(&i) {
+                if &t.title != title {
+                    m.insert("title".into(), t.title.clone().into());
+                }
+                if t.default != *default {
+                    m.insert("default".into(), t.default.into());
+                }
+                if t.forced != *forced {
+                    m.insert("forced".into(), t.forced.into());
+                }
+            }
             match (key, &t.file) {
                 (Some((kind, lang, n)), _) => {
                     m.insert("kind".into(), name(&KINDS, kind).into());
@@ -169,6 +182,16 @@ fn built(b: &Built) -> Value {
         row["tracks"] = own.into();
         row["chapters"] = job.keep_chapters.into();
         row["attachments"] = job.keep_attachments.into();
+        let e = &job.edits;
+        if !e.order.is_empty() {
+            row["order"] = e.order.clone().into();
+        }
+        if !e.attach.is_empty() {
+            row["attach"] = e.attach.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().into();
+        }
+        if let Some(p) = &e.chapters {
+            row["chapters_file"] = p.to_string_lossy().into_owned().into();
+        }
     }
     external.extend(b.extras.iter().map(Extra::record));
     row["external"] = external.into();
@@ -260,6 +283,24 @@ fn list(v: &Value) -> Option<&[Value]> {
     }
 }
 
+/// A track order as saved: a permutation of the first tracks.
+fn order_of(v: &Value) -> Option<Vec<usize>> {
+    let all: Vec<usize> = v.as_array()?.iter().map(|v| usize::try_from(v.as_u64()?).ok()).collect::<Option<_>>()?;
+    let mut sorted = all.clone();
+    sorted.sort_unstable();
+    sorted.iter().enumerate().all(|(k, &i)| k == i).then_some(all)
+}
+
+fn text_or_none(v: &Value) -> bool {
+    v.is_null() || v.is_string()
+}
+
+/// Whether a track's name and flags, where saved, are of their types.
+fn known_names(t: &Value) -> bool {
+    let flag = |v: &Value| v.is_null() || v.is_boolean();
+    text_or_none(&t["title"]) && flag(&t["default"]) && flag(&t["forced"])
+}
+
 fn row(v: &Value) -> Option<Loaded> {
     let path = PathBuf::from(v.as_object()?.get("path")?.as_str()?);
     let text = v["options"].as_str();
@@ -277,10 +318,13 @@ fn row(v: &Value) -> Option<Loaded> {
         (_, Some("failed")) => Some(Saved::Failed(v["error"].as_str().unwrap_or("").to_string())),
         _ => None,
     };
-    let known_tracks = list(&v["tracks"]).is_some_and(|l| l.iter().all(|t| own_key(t).is_some() && choice(t).is_some()));
+    let known_tracks = list(&v["tracks"]).is_some_and(|l| l.iter().all(|t| own_key(t).is_some() && choice(t).is_some() && known_names(t)));
     // an external file still to be read has only its path
-    let known_external = list(&v["external"]).is_some_and(|l| l.iter().all(|t| t["path"].is_string() && (t["keep"].is_null() || choice(t).is_some())));
-    let unknown = !(known_options && known_tracks && known_external && trim.is_some() && state.is_some());
+    let known_external = list(&v["external"]).is_some_and(|l| l.iter().all(|t| t["path"].is_string() && (t["keep"].is_null() || choice(t).is_some()) && known_names(t)));
+    let known_edits = (v["order"].is_null() || order_of(&v["order"]).is_some())
+        && list(&v["attach"]).is_some_and(|l| l.iter().all(Value::is_string))
+        && text_or_none(&v["chapters_file"]);
+    let unknown = !(known_options && known_tracks && known_external && known_edits && trim.is_some() && state.is_some());
     let profile = v["profile"].as_str().map(String::from);
     Some(Loaded { raw: Arc::new(v.clone()), path, options, trim: trim.unwrap_or_default(), state: state.unwrap_or(Saved::Waiting), profile, unknown })
 }
@@ -316,7 +360,8 @@ pub fn apply(raw: &Value, job: &mut Job, changed: bool) {
     let saved: Vec<(Key, &Value)> = list(&raw["tracks"]).unwrap_or_default().iter().filter_map(|t| Some((own_key(t)?, t))).collect();
     let own = keys(&job.media.tracks);
     let mut extra = externals(raw);
-    for (key, t) in own.into_iter().zip(&mut job.media.tracks) {
+    let mut names = vec![];
+    for (i, (key, t)) in own.into_iter().zip(&mut job.media.tracks).enumerate() {
         let found = match key {
             Some(k) => saved.iter().find(|s| s.0 == k).map(|s| s.1),
             None => {
@@ -330,7 +375,20 @@ pub fn apply(raw: &Value, job: &mut Job, changed: bool) {
         if let Some((keep, audio, burn)) = found.and_then(choice) {
             (t.keep, t.audio, t.burn) = (keep, audio, burn);
         }
+        names.extend(found.map(|v| (i, v)));
     }
+    for (i, v) in names {
+        job.change(i, |t| {
+            if let Some(title) = v["title"].as_str() {
+                t.title = title.to_string();
+            }
+            t.default = v["default"].as_bool().unwrap_or(t.default);
+            t.forced = v["forced"].as_bool().unwrap_or(t.forced);
+        });
+    }
+    job.edits.order = order_of(&raw["order"]).unwrap_or_default();
+    job.edits.attach = list(&raw["attach"]).unwrap_or_default().iter().filter_map(Value::as_str).map(PathBuf::from).collect();
+    job.edits.chapters = raw["chapters_file"].as_str().map(PathBuf::from);
     job.keep_chapters = raw["chapters"].as_bool().unwrap_or(job.keep_chapters);
     job.keep_attachments = raw["attachments"].as_bool().unwrap_or(job.keep_attachments);
 }
@@ -353,7 +411,7 @@ pub fn rebuild(tools: &Tools, raw: &Value, control: &Control) -> Result<Rebuilt,
     let was = raw["size"].as_u64().zip(raw["modified"].as_u64());
     let changed = was.is_some_and(|was| was != now);
     let media = probe::probe_with(tools, &path, control)?;
-    let mut job = Job { media, keep_chapters: true, keep_attachments: true, trim: None };
+    let mut job = Job { media, keep_chapters: true, keep_attachments: true, trim: None, edits: Default::default() };
     let mut found = vec![];
     for v in externals(raw) {
         let file = PathBuf::from(v["path"].as_str().unwrap_or_default());

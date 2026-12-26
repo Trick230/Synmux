@@ -356,6 +356,16 @@ fn episode(t: &[Tok]) -> Option<(Ep, usize, usize)> {
     (lone.len() == 1).then(|| lone[0])
 }
 
+/// Where the episode number stands in a name, as a range of its characters.
+pub fn episode_at(stem: &str) -> Option<(usize, usize)> {
+    let lower = stem.to_lowercase();
+    let t = tokens(&lower);
+    let (_, i, end) = episode(&t)?;
+    let at = |s: &str| lower[..s.as_ptr() as usize - lower.as_ptr() as usize].chars().count();
+    let last = t[end - 1].s;
+    Some((at(t[i].s), at(last) + last.chars().count()))
+}
+
 #[derive(Default)]
 struct Parsed {
     ep: Option<Ep>,

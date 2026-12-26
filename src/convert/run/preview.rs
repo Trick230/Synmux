@@ -258,7 +258,7 @@ fn preview_inner(tools: &Tools, req: &Request, kept: &Kept, before: &(dyn Fn(Bef
     // the runner wants a job and options; the preview reads the media of subtitles that are burned in, and the
     // filters for where they go (rotation, script)
     let media = req.burn.clone().unwrap_or_else(|| Media { path: req.path.clone(), matroska: false, duration: req.duration, start: 0.0, tracks: Vec::new(), attachments: 0, chapters: 0 });
-    let job = Job { media, keep_chapters: false, keep_attachments: false, trim: None };
+    let job = Job { media, keep_chapters: false, keep_attachments: false, trim: None, edits: crate::media::model::Edits { attach: req.fonts.clone(), ..Default::default() } };
     let mut o = Options::default();
     o.filters = req.filters.clone();
     let mut report = |_: String, _: f32, _: Speed| {};

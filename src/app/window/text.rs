@@ -1,7 +1,7 @@
 // The texts the list and the track boxes show, made from the model: no GUI code in here.
 use std::time::Instant;
 
-use synmux::batch::pairs::{How, Problem};
+use synmux::batch::pairs::{How, Pair, Problem};
 use synmux::convert::{encode, trim};
 use synmux::media::model::{AudioCodec, Container, Crop, Deband, Deint, Filters, Job, Kind, Media, Mode, Options, RateMode, Rotate, Row, State, Track, VideoCodec, Volume};
 
@@ -488,9 +488,26 @@ pub fn problems(found: &[Problem]) -> String {
         let said = match p {
             Problem::Unsure(How::Only) => "only video?".to_string(),
             Problem::Unsure(How::Order) => "paired in order".to_string(),
-            Problem::Unsure(_) => "other name".to_string(),
+            Problem::Unsure(_) => "names differ".to_string(),
             Problem::Length(d) => format!("{} {}", clock(d.abs().round() as u64), if *d > 0. { "longer" } else { "shorter" }),
             Problem::Missing(kind, lang) => format!("missing {} ({lang})", if *kind == Kind::Audio { "audio" } else { "subtitle" }),
+        };
+        if !parts.contains(&said) {
+            parts.push(said);
+        }
+    }
+    parts.join(", ")
+}
+
+/// How a row's outside files got there, each way once; for a row with nothing to check.
+pub fn matched(pairs: &[Pair]) -> String {
+    let mut parts: Vec<&str> = vec![];
+    for p in pairs {
+        let said = match p.how {
+            How::Name => "same name",
+            How::Episode => "same episode",
+            How::Only => "only video",
+            How::Hand | How::Doubtful | How::Order => "by hand",
         };
         if !parts.contains(&said) {
             parts.push(said);
@@ -533,7 +550,7 @@ mod tests {
         media.tracks = vec![track(Kind::Audio, "aac", "jpn"), track(Kind::Audio, "aac", "eng"), track(Kind::Subtitle, "ass", "por")];
         media.tracks[1].file = Some("b.aac".into());
         media.tracks[2].file = Some("a.ass".into());
-        assert_eq!(extras(&Job { media, keep_chapters: true, keep_attachments: true, trim: None }), "+1 audio +1 subtitle");
+        assert_eq!(extras(&Job { media, keep_chapters: true, keep_attachments: true, trim: None, edits: Default::default() }), "+1 audio +1 subtitle");
 
         let found = [
             Problem::Unsure(How::Only),
@@ -544,7 +561,7 @@ mod tests {
             Problem::Length(-31.),
             Problem::Missing(Kind::Subtitle, "por".into()),
         ];
-        assert_eq!(problems(&found), "only video?, paired in order, other name, 3:10 longer, 0:31 shorter, missing subtitle (por)");
+        assert_eq!(problems(&found), "only video?, paired in order, names differ, 3:10 longer, 0:31 shorter, missing subtitle (por)");
         assert_eq!(problems(&[]), "");
 
         assert_eq!(list_note(50, 2, 1), "50 files, 2 to check, 1 not used");
@@ -685,7 +702,7 @@ mod tests {
     fn what_a_row_says_the_job_will_do() {
         let tracks = vec![track(Kind::Video, "h264", "und"), track(Kind::Audio, "flac", "jpn")];
         let media = Media { path: PathBuf::from("a.mkv"), matroska: true, duration: 3., start: 0., tracks, attachments: 0, chapters: 0 };
-        let mut job = Job { media, keep_chapters: true, keep_attachments: true, trim: None };
+        let mut job = Job { media, keep_chapters: true, keep_attachments: true, trim: None, edits: Default::default() };
         let mut o = Options { video: VideoCodec::Copy, ..Options::default() };
         assert_eq!(job_summary(&job, &o), "Copy video");
         let copy = o.clone();
@@ -762,7 +779,7 @@ mod tests {
         let mut v = track(Kind::Video, "hevc", "und");
         v.video = Some(VideoInfo { width: 20, height: 10, ..VideoInfo::default() });
         let media = Media { path: PathBuf::new(), matroska: true, duration: 3., start: 0., tracks: vec![v], attachments: 0, chapters: 0 };
-        let mut job = Job { media, keep_chapters: true, keep_attachments: true, trim: None };
+        let mut job = Job { media, keep_chapters: true, keep_attachments: true, trim: None, edits: Default::default() };
         assert_eq!(cost(Some(&job), Mode::Convert), 600.);
         job.trim = Some((1., 2.5));
         assert_eq!((cost(Some(&job), Mode::Convert), cost(Some(&job), Mode::Extract)), (300., 600.));

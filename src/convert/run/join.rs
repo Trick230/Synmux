@@ -60,7 +60,7 @@ fn join_inner(tools: &Tools, parts: &[Media], out: &Path, ctl: &Control, report:
     let tmp = make_tmp(&dir).map_err(|e| Fail::msg(format!("Cannot make a temporary folder: {e}")))?;
     // the Runner's own times are the files' (start 0), its duration the whole result's
     let media = Media { duration: parts.iter().map(|m| m.duration).sum(), start: 0.0, ..parts[0].clone() };
-    let job = Job { media, keep_chapters: true, keep_attachments: true, trim: None };
+    let job = Job { media, keep_chapters: true, keep_attachments: true, trim: None, edits: Default::default() };
     let o = Options::default();
     let mut r = Runner { tools, job: &job, o: &o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0, 6.0, 3.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
     let res = r.join_parts(parts).and_then(|result| {

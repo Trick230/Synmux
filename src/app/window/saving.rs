@@ -149,7 +149,7 @@ impl MainWindow {
             });
             let extras = waiting
                 .chain(self.reading.iter().map(|(to, extra)| (to, extra)))
-                .filter(|(to, x)| to.takes(e) && !e.job.iter().flat_map(|j| &j.media.tracks).any(|t| t.file.as_ref() == Some(&x.path)))
+                .filter(|(to, x)| to.takes(e) && !self.replacing.iter().any(|r| r.0 == e.id && r.1 == x.path) && !e.job.iter().flat_map(|j| &j.media.tracks).any(|t| t.file.as_ref() == Some(&x.path)))
                 .map(|(_, x)| x.clone());
             let built = saved::Built {
                 path: e.path.clone(),
@@ -177,8 +177,11 @@ impl MainWindow {
         }
         let mut temps = self.saving.temps.clone();
         temps.extend(self.run_control().and_then(|c| c.temp()));
-        let unused: Vec<Unused> = self.unused.iter().filter(|u| u.path.to_str().is_some()).cloned().collect();
-        left_out |= unused.len() < self.unused.len();
+        // a file that is to take another's place is still not used
+        let waiting = self.borrowed.iter().filter(|u| self.replacing.iter().any(|r| r.1 == u.path));
+        let all: Vec<&Unused> = self.unused.iter().chain(waiting).collect();
+        let unused: Vec<Unused> = all.iter().filter(|u| u.path.to_str().is_some()).map(|&u| u.clone()).collect();
+        left_out |= unused.len() < all.len();
         (saved::Snapshot { rows, temps, unused }, left_out)
     }
 

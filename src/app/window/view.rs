@@ -1,5 +1,5 @@
 // What the window draws: the main page (top row, list, tabs), the settings page and the footer; the join page is in
-// joining.rs.
+// joining.rs, the match page in matching.rs.
 use std::path::Path;
 use std::time::Instant;
 
@@ -8,7 +8,7 @@ use gpui::{
     MouseButton, PathBuilder, PathStyle, Render, Rgba, Role, SharedString, StrokeOptions, TextRun, Window,
 };
 use super::ending::Then;
-use synmux::batch::{pairs, profiles, settings};
+use synmux::batch::{pairs::Problem, profiles, settings};
 use synmux::convert::run;
 use synmux::tools::apple_dir;
 use synmux::tools::engine;
@@ -21,6 +21,7 @@ use synmux::media::model::{
 };
 
 use super::filters::{status_text, summary, Op};
+use super::matching::{judge, pressable};
 use super::{grouped, text, Dialog, MainWindow, Pane, ProfileRow, Tab, TabPrev};
 use crate::app::theme::{self, Colors};
 use crate::app::widgets::{self, Btn, CheckBox, Dropdown, IconButton, Radios, ScrollView, Section, Stepper, Tabs, TextBox};
@@ -218,6 +219,7 @@ struct Snap {
     own_codecs: Vec<AudioCodec>, // the formats other than Copy that kept audio tracks have of their own
     burned: bool,                // some kept subtitle track is burned in
     grouped: bool,               // a header stands before the rows of each profile
+    problems: Vec<Vec<Problem>>, // what is to be checked in each row
 }
 
 impl MainWindow {
@@ -226,19 +228,11 @@ impl MainWindow {
         let paused = self.paused();
         let l = self.list.lock().unwrap();
         let mut snap =
-            Snap { rows: vec![], picked: None, runs: 0, done: 0, failed: 0, retry: false, overall: 0., total: None, own_codecs: vec![], burned: false, grouped: grouped(&l) };
+            Snap { rows: vec![], picked: None, runs: 0, done: 0, failed: 0, retry: false, overall: 0., total: None, own_codecs: vec![], burned: false, grouped: grouped(&l), problems: vec![] };
         let mut sum = 0.;
         let mut timed = vec![];
-        let several = l.iter().any(|e| e.path != l[0].path);
-        let judged: Vec<Option<pairs::Checked>> = l
-            .iter()
-            .map(|e| {
-                let job = e.job.as_ref().filter(|_| e.watched.is_none())?;
-                Some(pairs::Checked { profile: e.profile.as_deref(), video_len: job.media.duration, tracks: &job.media.tracks, pairs: &e.pairs })
-            })
-            .collect();
         // a file is not missed while files are still being read
-        let problems = pairs::to_check(&judged, several, !self.busy());
+        let problems = judge(&l, !self.busy());
         for (e, found) in l.iter().zip(&problems) {
             if let Some(j) = &e.job {
                 snap.burned |= j.media.tracks.iter().any(|t| t.keep && t.kind == Kind::Subtitle && t.burn);
@@ -367,6 +361,14 @@ fn group_header(profile: Option<String>, nth: usize, ids: Vec<u64>, check: usize
     let ring = focus.is_focused(window) && widgets::keyboard(cx);
     let (select, keys, fold) = (this.downgrade(), this.downgrade(), this.downgrade());
     let (clicked, pressed, key) = (ids.clone(), ids, profile.clone());
+    let to_check = div().id("check").flex_none().text_color(c.warn).child(note.clone());
+    let to_check = if check == 0 {
+        to_check.into_any_element()
+    } else {
+        let key = ElementId::from(SharedString::from(format!("check-{nth}-{profile:?}")));
+        let open = |t: &mut MainWindow, w: &mut Window, cx: &mut Context<MainWindow>| t.open_matching(true, w, cx);
+        pressable(to_check.aria_label(SharedString::from(note)), key, c, this, window, cx, open).into_any_element()
+    };
     div()
         .id(id)
         .track_focus(&focus)
@@ -428,7 +430,7 @@ fn group_header(profile: Option<String>, nth: usize, ids: Vec<u64>, check: usize
                 }),
         )
         .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
-        .child(div().flex_none().text_color(c.warn).child(note))
+        .child(to_check)
         .when(ring, |d| d.child(div().absolute().inset_0().border_2().border_color(c.accent)))
         .into_any_element()
 }
@@ -1954,8 +1956,14 @@ impl Render for MainWindow {
         let good = self.list.lock().unwrap().iter().filter(|e| e.error.is_none()).count();
 
         let joining = self.joining.as_ref();
+        let matching = self.matching.as_ref();
+        let mut not_used = None; // under the match page's list
         let (top, middle) = if let Some(j) = joining {
             self.join_page(j, c, &this)
+        } else if let Some(m) = matching {
+            let (top, page, below) = self.matching_page(m, &snap.problems, c, &this, window, cx);
+            not_used = Some(below);
+            (top, page)
         } else if self.settings {
             let top = row()
                 .child(Btn::new("settings-back", "Back").on_click(act(&this, |t, w, cx| t.show_settings(false, w, cx))))
@@ -2142,6 +2150,14 @@ impl Render for MainWindow {
             let hint = if cfg!(windows) { " (see Settings)" } else { "" };
             (format!("Missing tools: {}{hint}", self.missing.join(", ")), true)
         };
+        // the footer says how many are to check: a click on it shows them
+        let mut checks = false;
+        let two = {
+            let l = self.list.lock().unwrap();
+            l.iter().any(|e| e.path != l[0].path)
+        };
+        let openable = joining.is_none() && matching.is_none() && !self.settings;
+        let matchable = (two || unused > 0) && openable;
         // a live join's stage is not covered by a message
         let (status, warn) = if let Some(j) = joining.filter(|j| j.live().is_some()) {
             j.status()
@@ -2159,6 +2175,10 @@ impl Render for MainWindow {
             let mut s = format!("{} of {}", snap.done, snap.runs);
             if snap.failed > 0 {
                 s.push_str(&format!(", {} failed", snap.failed));
+            }
+            if to_check > 0 {
+                checks = true;
+                s.push_str(&format!(", {to_check} to check"));
             }
             if unused > 0 {
                 s.push_str(&format!(", {unused} not used"));
@@ -2179,6 +2199,7 @@ impl Render for MainWindow {
             let off: Vec<&str> = self.settings_off.iter().chain(&self.profiles_off).map(String::as_str).collect();
             (off.join("; "), true)
         } else if to_check > 0 || unused > 0 {
+            checks = to_check > 0;
             (text::list_note(good, to_check, unused), false)
         } else if good > 0 {
             let l = self.list.lock().unwrap();
@@ -2191,17 +2212,23 @@ impl Render for MainWindow {
         };
         let can_start = self.can_start();
         let overall = joining.and_then(|j| j.live()).map_or(snap.overall, |(_, done)| done).clamp(0., 1.);
+        let mut said = div()
+            .id("footer-status")
+            .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_color(if warn { c.warn } else { c.dim })
+            .child(status.clone());
+        if checks && openable {
+            said = pressable(said.aria_label(SharedString::from(status)), "footer-status".into(), c, &this, window, cx, |t, w, cx| {
+                t.open_matching(true, w, cx)
+            });
+        }
         let footer = row()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_color(if warn { c.warn } else { c.dim })
-                    .child(status),
-            )
+            .child(said)
+            .when(matchable, |d| d.child(Btn::new("match-files", "Match files").on_click(act(&this, |t, w, cx| t.open_matching(false, w, cx)))))
             // the percentage and the rail only while a run is live; their room stays, so nothing moves
             .child(
                 div().flex_none().w(px(36.)).flex().justify_end().text_size(px(12.)).text_color(c.dim).when(progress, |d| {
@@ -2299,6 +2326,8 @@ impl Render for MainWindow {
                     t.show_settings(false, window, cx);
                 } else if t.joining.is_some() && e.keystroke.key == "escape" {
                     t.close_join(window, cx);
+                } else if t.matching.is_some() && e.keystroke.key == "escape" {
+                    t.matching_escape(window, cx);
                 } else if t.profile_row.is_some() && e.keystroke.key == "escape" {
                     t.close_profile_row(window, cx);
                     cx.notify();
@@ -2328,6 +2357,7 @@ impl Render for MainWindow {
             .children(self.ending_row(c, &this))
             // what is between the top row and the footer scrolls when the window is too low for it
             .child(middle)
+            .children(not_used)
             .child(footer)
     }
 }

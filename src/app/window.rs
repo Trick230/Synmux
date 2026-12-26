@@ -29,6 +29,7 @@ use crate::app::widgets::{self, TextBox, TextBoxEvent};
 use ending::Ending;
 use filters::Filters;
 use joining::Joining;
+use matching::Matching;
 use saving::Saving;
 use watching::Watching;
 use worker::{shutdown, work};
@@ -36,6 +37,7 @@ use worker::{shutdown, work};
 mod ending;
 mod filters;
 mod joining;
+mod matching;
 mod power;
 mod preview;
 mod saving;
@@ -218,6 +220,8 @@ struct MainWindow {
     watching: Option<Watching>, // the live run is a watch
     joining: Option<Joining>,   // the join page is shown; a live run is then its join
     join_note: Option<String>,  // what the last join noted about its result
+    matching: Option<Matching>, // the match page is shown
+    replacing: Vec<(u64, PathBuf, PathBuf)>, // a row, a file being read for it, the one whose place it takes
     filters: Filters,
     tab: Pane,          // of the panel under the list
     settings: bool,     // the settings page is shown
@@ -477,6 +481,8 @@ impl MainWindow {
             watching: None,
             joining: None,
             join_note: None,
+            matching: None,
+            replacing: vec![],
             sig: 0,
             poll: None,
             focus,
@@ -810,7 +816,7 @@ impl MainWindow {
         self.read_later(|e| e.path == video, cx);
     }
 
-    /// The files chosen with "Add track" for one source.
+    /// The files chosen with "Add track" for one source, or put on it by the match page.
     fn add_tracks(&mut self, id: u64, picked: Vec<PathBuf>) {
         let video = self.list.lock().unwrap().iter().find(|e| e.id == id).map(|e| e.path.clone());
         let Some(video) = video else { return };
@@ -876,10 +882,12 @@ impl MainWindow {
                 let Some(job) = &mut e.job else { continue };
                 let Some(t) = job.media.tracks.iter().position(|t| t.file.as_ref() == Some(file)) else { continue };
                 if !free {
-                    moved.get_or_insert_with(|| (job.media.tracks[t].clone(), e.pairs[k].clone()));
+                    let Some(there) = job.taken(t) else { continue };
+                    moved.get_or_insert_with(|| (there, e.pairs[k].clone()));
                     continue;
                 }
-                let taken = (job.media.tracks.remove(t), e.pairs.remove(k));
+                let Some(there) = job.remove_track(t) else { continue };
+                let taken = (there, e.pairs.remove(k));
                 moved.get_or_insert(taken);
                 left = true;
                 stale(e, live);
@@ -890,12 +898,12 @@ impl MainWindow {
                     continue;
                 }
                 let Some(job) = &mut e.job else { continue };
-                let mut track = track.clone();
-                track.burn &= !job.media.tracks.iter().any(|t| t.burn);
-                if track.lang == "und" {
-                    track.lang = pairs::lang(to, file, how);
+                let mut taken = track.clone();
+                taken.track.burn &= !job.media.tracks.iter().any(|t| t.burn);
+                if taken.track.lang == "und" {
+                    taken.track.lang = pairs::lang(to, file, how);
                 }
-                job.media.tracks.push(track);
+                job.add_track(taken);
                 e.pairs.retain(|p| p.path != *file);
                 e.pairs.push(Pair { how, ..pair.clone() });
                 stale(e, live);
@@ -959,6 +967,7 @@ impl MainWindow {
                         if !l.iter().any(|e| to.takes(e) && e.job.is_some()) {
                             // its video cannot be read: a file paired on its own waits for another
                             let back = self.borrowed.iter().position(|u| u.path == extra.path).map(|i| self.borrowed.remove(i));
+                            self.replacing.retain(|r| !(to == To::One(r.0) && r.1 == extra.path));
                             if !kept && (back.is_some() || matches!(to, To::Every(_)) && l.iter().any(|e| to.takes(e))) {
                                 self.unused.push(back.unwrap_or(Unused { path: extra.path, hand: false }));
                             }
@@ -997,7 +1006,7 @@ impl MainWindow {
         e.stamp = stamp;
         match found {
             // held until the files that may be its own are settled: `pump` follows
-            Ok(media) => (e.job, e.held) = (Some(Job { media, keep_chapters: true, keep_attachments: true, trim: None }), true),
+            Ok(media) => (e.job, e.held) = (Some(Job { media, keep_chapters: true, keep_attachments: true, trim: None, edits: Default::default() }), true),
             Err(error) => {
                 e.error = Some(error);
                 e.queued = false;
@@ -1018,6 +1027,9 @@ impl MainWindow {
             self.work.push(Work::Extra { to: to.clone(), extra: extra.clone() });
             return;
         }
+        // the file whose place this one takes, once it is read
+        let old = self.replacing.iter().position(|r| *to == To::One(r.0) && r.1 == path).map(|i| self.replacing.remove(i).2);
+        let mut replaced = false;
         // one that cannot be read, or whose video has gone, goes back to where it was
         let back = self.borrowed.iter().position(|u| u.path == path).map(|i| self.borrowed.remove(i));
         if found.is_err() || !l.iter().any(|e| to.takes(e)) {
@@ -1033,13 +1045,15 @@ impl MainWindow {
                     let mut track = track.clone();
                     track.file = Some(path.to_path_buf());
                     track.keep = true;
-                    job.media.tracks.push(track);
-                    e.pairs.retain(|p| p.path != path);
-                    e.pairs.push(Pair { path: path.to_path_buf(), how: extra.how, length: *length, fine: false });
+                    let pair = Pair { path: path.to_path_buf(), how: extra.how, length: *length, fine: false };
+                    replaced |= matching::attach(job, &mut e.pairs, old.as_deref(), track, pair);
                     stale(e, live);
                 }
                 Err(error) => self.message = format!("{name}: {error}"),
             }
+        }
+        if let Some(path) = old.filter(|p| replaced && !l.iter().any(|e| e.has(p)) && !self.unused.iter().any(|u| u.path == *p)) {
+            self.unused.push(Unused { path, hand: true });
         }
         drop(l);
         self.settle_only();
@@ -1452,6 +1466,7 @@ impl MainWindow {
         drop(l);
         self.unused.clear();
         self.borrowed.clear();
+        self.replacing.clear();
         self.given.clear();
         self.collapsed.clear();
         self.hold_rows();
@@ -1593,7 +1608,7 @@ impl MainWindow {
     fn remove_track(&mut self, id: u64, track: usize) {
         self.edit(id, |j| {
             if j.media.tracks.get(track).is_some_and(|t| t.file.is_some()) {
-                j.media.tracks.remove(track);
+                j.remove_track(track);
             }
         });
         if let Some(e) = self.list.lock().unwrap().iter_mut().find(|e| e.id == id) {

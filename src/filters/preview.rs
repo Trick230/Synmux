@@ -31,6 +31,8 @@ pub struct Request {
     pub before: bool,
     /// The source as listed, when one of its subtitle tracks is burned in (`Track::burn`).
     pub burn: Option<Media>,
+    /// The job's added files, for the fonts among them.
+    pub fonts: Vec<PathBuf>,
 }
 
 /// The picture before the filters, which is ready first.

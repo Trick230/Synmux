@@ -28,6 +28,7 @@ mod burn;
 mod cards;
 mod cut;
 mod dynamic;
+mod edits;
 mod files;
 mod join;
 mod kept;
@@ -1081,12 +1082,14 @@ impl<'a> Runner<'a> {
         }
         let mut want_attach = job.keep_attachments && media.attachments > 0;
         if mp4 && want_attach {
-            self.notes.push("Attachments left out (MP4 cannot hold them)".into());
+            self.notes.push(edits::NO_MP4_ATTACHMENTS.into());
             want_attach = false;
         }
-        let want_chapters = job.keep_chapters && media.chapters > 0;
+        // an outside chapters file takes the place of the source's
+        let want_chapters = job.edits.chapters.is_none() && job.keep_chapters && media.chapters > 0;
 
         // checks before anything runs
+        let outside = self.check_edits(mp4, &kept)?;
         let tl = self.tools.clone();
         if enc_video {
             let exe = match o.video {
@@ -1706,7 +1709,18 @@ impl<'a> Runner<'a> {
         // mux
         let mut inputs: Vec<MuxInput> = Vec::new();
         let mut place_of: Vec<Option<(usize, u32)>> = vec![None; media.tracks.len()];
-        let chapters = self.cut_inputs(&groups, &mut inputs, &mut place_of, want_attach)?;
+        let mut chapters = self.cut_inputs(&groups, &mut inputs, &mut place_of, want_attach)?;
+        if let Some(xml) = outside {
+            // with nothing encoded a Matroska source's tracks keep its late start, and so do its own chapters
+            let late = if media.matroska && !primary_enc && media.start > 0.0005 { media.start } else { 0.0 };
+            chapters = self.outside_chapters(xml, late)?;
+        }
+        let attach = if mp4 {
+            Vec::new()
+        } else {
+            let taken: Vec<&str> = groups.iter().filter(|g| g.primary && want_attach).flat_map(|g| &g.attachments).map(|x| x.name.as_str()).collect();
+            self.added_attachments(&taken)
+        };
         // copied tracks whose place beside the encoded ones is to be checked: (input, tracks)
         let mut late: Vec<(usize, Vec<usize>)> = Vec::new();
         let beside = self.host.is_none() && !media.matroska && enc_files.iter().any(|x| media.tracks[x.0].file.is_none());
@@ -1773,7 +1787,7 @@ impl<'a> Runner<'a> {
             });
             place_of[*i] = Some((inp_idx, 0));
         }
-        let order: Vec<(usize, u32)> = (0..media.tracks.len()).filter_map(|i| place_of[i]).collect();
+        let order: Vec<(usize, u32)> = job.track_order().into_iter().filter_map(|i| place_of[i]).collect();
         if self.range.is_some() && order.is_empty() {
             return Err(Fail::msg("Trim: every kept track ends before the start"));
         }
@@ -1784,6 +1798,7 @@ impl<'a> Runner<'a> {
             if let Some(file) = chapters {
                 margs.splice(0..0, ["--chapters".to_string(), file.to_string()]);
             }
+            margs.splice(0..0, attach.iter().cloned());
             if again {
                 self.begin_hold("Adjusting sync");
             } else {
@@ -1830,7 +1845,7 @@ impl<'a> Runner<'a> {
                 .collect();
             self.begin("Muxing");
             let chaptered = chapters.is_some() || inputs.iter().any(|x| x.primary && x.chapters);
-            self.mkvmerge_opts(encode::speed_args("fast.mkv", "out.mkv", &tracks, chaptered, r, if mp4 { Some(10000) } else { None }))?;
+            self.mkvmerge_opts(encode::speed_args("fast.mkv", "out.mkv", &tracks, !job.edits.order.is_empty(), chaptered, r, if mp4 { Some(10000) } else { None }))?;
             let fast = self.tmp.join("fast.mkv");
             self.verify_mkv(&fast, &order, &frames, &place_of)?;
             // over out.mkv, in the job's own folder

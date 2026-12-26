@@ -218,7 +218,7 @@ enum Drag {
 
 /// What the picture before the filters depends on.
 fn before_key(r: &Request) -> Request {
-    Request { filters: Filters { rotate: r.filters.rotate, ..Default::default() }, duration: 0., crop: None, before: false, burn: None, ..r.clone() }
+    Request { filters: Filters { rotate: r.filters.rotate, ..Default::default() }, duration: 0., crop: None, before: false, burn: None, fonts: Vec::new(), ..r.clone() }
 }
 
 /// The place and the way up of a picture: halves of two different ones are never shown side by side.
@@ -1196,6 +1196,7 @@ impl MainWindow {
             frame: 0,
             crop: None,
             before: false,
+            fonts: burn.as_ref().map(|_| job.edits.attach.clone()).unwrap_or_default(),
             burn,
         })
     }
@@ -1329,7 +1330,7 @@ mod tests {
 
     fn wanted(path: &str, frame: u64, height: u32) -> Wanted {
         let filters = Filters { height, ..Default::default() };
-        let request = Request { path: path.into(), index: 0, video: Default::default(), duration: 10., filters, ten_bit: false, frame, crop: None, before: false, burn: None };
+        let request = Request { path: path.into(), index: 0, video: Default::default(), duration: 10., filters, ten_bit: false, frame, crop: None, before: false, burn: None, fonts: Vec::new() };
         Wanted { request, engine: Some("82".into()) }
     }
 

@@ -346,6 +346,18 @@ impl Runner<'_> {
                     self.mkvextract(&file, "attachments", &wanted)?;
                 }
             }
+            // and the fonts the job attaches
+            for (k, font) in job.edits.attach.iter().enumerate() {
+                let name = font.to_string_lossy().to_lowercase();
+                let Some(ext) = ["ttf", "otf", "ttc"].into_iter().find(|e| name.ends_with(&format!(".{e}"))) else { continue };
+                let failed = |e| Fail::msg(format!("Cannot write the fonts: {e}"));
+                std::fs::create_dir_all(self.tmp.join("fonts")).map_err(failed)?;
+                // a job has its copy; the preview reads the file itself
+                let copy = self.tmp.join(edits::staged(k, font));
+                let data = std::fs::read(if copy.is_file() { copy } else { a(font) }).map_err(failed)?;
+                std::fs::write(self.tmp.join(format!("fonts/{fonts}.{ext}")), data).map_err(failed)?;
+                fonts += 1;
+            }
         }
         if !styled {
             let _ = std::fs::remove_file(self.tmp.join("burn.ass"));
