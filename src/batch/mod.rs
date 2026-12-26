@@ -4,6 +4,7 @@ pub mod join;
 pub mod plan;
 pub mod profiles;
 pub mod queue;
+pub mod saved;
 pub mod select;
 pub mod settings;
 pub mod watch;

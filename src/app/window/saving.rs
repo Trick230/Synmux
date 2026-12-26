@@ -1,0 +1,250 @@
+// The list kept across starts: loading it, when it is saved, and reading a saved source again.
+use super::*;
+
+/// What the window holds of the saved list.
+#[derive(Default)]
+pub(super) struct Saving {
+    saver: Option<Saver>,       // none: this run does not save the list
+    _lock: Option<std::fs::File>, // held for as long as the process lives
+    temps: Vec<Temp>,           // of dead runs, not removed yet
+    pending: bool,              // a save is on its way
+    state: u64,                 // the rows' states at the last save
+    said: Option<String>,       // the last thing a save had to say
+    _changes: Option<Subscription>,
+}
+
+const UNKNOWN: &str = "Saved by another version of Synmux: kept as it is";
+
+impl MainWindow {
+    /// The saved list comes back, all waiting to be asked: nothing starts.
+    pub(super) fn load_list(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = settings::queue_path() else { return };
+        let opened = saved::open(&path);
+        self.saving = Saving { saver: opened.saver, _lock: opened.lock, temps: opened.read.temps, ..Saving::default() };
+        if let Some(message) = opened.message {
+            self.message = message;
+        }
+        let mut scripts = vec![];
+        for row in opened.read.rows {
+            let id = self.next_id;
+            self.next_id += 1;
+            // a script is run to be read: not before it is asked for
+            let script = files::script_format(&row.path).is_some();
+            let state = match row.state {
+                saved::Saved::Waiting => State::Waiting,
+                saved::Saved::Cancelled => State::Cancelled,
+                saved::Saved::Failed(error) => State::Failed { error },
+            };
+            if script && !row.unknown {
+                scripts.push((id, row.path.clone()));
+            } else if !row.unknown {
+                self.work.push(Work::Saved { id });
+            }
+            self.list.lock().unwrap().push(Entry {
+                id,
+                path: row.path,
+                job: None,
+                error: row.unknown.then(|| UNKNOWN.to_string()),
+                state,
+                queued: false,
+                in_run: false,
+                read: Control::new(),
+                trim: row.trim,
+                watched: None,
+                options: row.options,
+                edited: None,
+                saved: Some(row.raw),
+                later: script && !row.unknown,
+                stamp: None,
+                note: None,
+            });
+        }
+        if !scripts.is_empty() {
+            cx.spawn(async move |this, cx| {
+                let gone: Vec<u64> = cx
+                    .background_executor()
+                    .spawn(async move { scripts.into_iter().filter(|(_, p)| saved::stamp(p).is_none()).map(|(id, _)| id).collect() })
+                    .await;
+                this.update(cx, |t, cx| {
+                    for e in t.list.lock().unwrap().iter_mut().filter(|e| e.later && gone.contains(&e.id)) {
+                        e.error = Some(saved::MISSING.to_string());
+                        e.later = false;
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        let temps = self.saving.temps.clone();
+        if self.saving.saver.is_some() && !temps.is_empty() {
+            cx.spawn(async move |this, cx| {
+                let kept = cx.background_executor().spawn(async move { saved::clean(temps) }).await;
+                this.update(cx, |t, cx| {
+                    t.saving.temps = kept;
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        self.saving._changes = Some(cx.observe_self(|this, cx| this.list_changed(cx)));
+        self.pump(cx);
+    }
+
+    /// Saves a second after a change, one save for all that came in it.
+    fn list_changed(&mut self, cx: &mut Context<Self>) {
+        if self.saving.saver.is_none() || self.saving.pending {
+            return;
+        }
+        self.saving.pending = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            this.update(cx, |t, cx| {
+                t.saving.pending = false;
+                t.save_list(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// While a run is live: a row that changed state, or a new temporary folder, is saved at once.
+    pub(super) fn save_on_state(&mut self, cx: &mut Context<Self>) {
+        use std::hash::{Hash, Hasher};
+        if self.saving.saver.is_none() {
+            return;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for e in self.list.lock().unwrap().iter() {
+            e.id.hash(&mut h);
+            std::mem::discriminant(&e.state).hash(&mut h);
+        }
+        self.run_control().and_then(|c| c.temp()).map(|t| t.path).hash(&mut h);
+        let state = h.finish();
+        if state != self.saving.state {
+            self.saving.state = state;
+            self.save_list(cx);
+        }
+    }
+
+    /// The list as it is to be written, and whether a row had to be left out of it.
+    fn snapshot_list(&self) -> (saved::Snapshot, bool) {
+        let mut left_out = false;
+        let mut rows = vec![];
+        for e in self.list.lock().unwrap().iter() {
+            // the finished ones and the watch's are not saved
+            if e.watched.is_some() || matches!(e.state, State::Done { .. }) {
+                continue;
+            }
+            if let (None, Some(raw)) = (&e.job, &e.saved) {
+                rows.push(saved::Row::Raw(raw.clone()));
+                continue;
+            }
+            let extras = self.work.iter().filter_map(|w| match w {
+                Work::Extra { to, path } if e.job.is_none() && to.takes(e) => Some(path.clone()),
+                _ => None,
+            });
+            let built = saved::Built {
+                path: e.path.clone(),
+                stamp: e.stamp,
+                options: e.options.clone(),
+                trim: e.trim.clone(),
+                state: match &e.state {
+                    State::Cancelled => saved::Saved::Cancelled,
+                    State::Failed { error } => saved::Saved::Failed(error.clone()),
+                    _ => saved::Saved::Waiting,
+                },
+                job: e.job.clone(),
+                extras: extras.collect(),
+            };
+            if built.savable() {
+                rows.push(saved::Row::Built(Box::new(built)));
+            } else {
+                left_out = true;
+            }
+        }
+        let mut temps = self.saving.temps.clone();
+        temps.extend(self.run_control().and_then(|c| c.temp()));
+        (saved::Snapshot { rows, temps }, left_out)
+    }
+
+    fn save_list(&mut self, cx: &mut Context<Self>) {
+        let (snapshot, left_out) = self.snapshot_list();
+        let Some(saver) = &self.saving.saver else { return };
+        let said = match saver.error() {
+            Some(e) => Some(format!("Cannot save the list: {e}")),
+            None => left_out.then(|| "A source is not saved: its path is not Unicode".to_string()),
+        };
+        saver.save(snapshot);
+        if said != self.saving.said {
+            self.saving.said = said.clone();
+            if let Some(said) = said {
+                self.message = said;
+                cx.notify();
+            }
+        }
+    }
+
+    /// The window is going: the list is saved, and no more after this, so that what stopping the run does is
+    /// not written.
+    pub(super) fn close_list(&mut self) {
+        let (snapshot, _) = self.snapshot_list();
+        if let Some(e) = self.saving.saver.take().and_then(|s| s.finish(snapshot)) {
+            eprintln!("cannot save the list: {e}");
+        }
+    }
+
+    /// Asks for the reading of a saved script, the first time it is needed.
+    pub(super) fn read_later(&mut self, wanted: impl Fn(&Entry) -> bool, cx: &mut Context<Self>) {
+        let mut asked = false;
+        for e in self.list.lock().unwrap().iter_mut().filter(|e| e.later && wanted(e)) {
+            e.later = false;
+            self.work.push(Work::Saved { id: e.id });
+            asked = true;
+        }
+        if asked {
+            self.pump(cx);
+            cx.notify();
+        }
+    }
+
+    /// Reads a saved source again, its choices put back on it.
+    pub(super) fn read_saved(&mut self, id: u64, cx: &mut Context<Self>) {
+        let found = self.list.lock().unwrap().iter().find(|e| e.id == id).and_then(|e| Some((e.read.clone(), e.saved.clone()?)));
+        let Some((read, raw)) = found else { return };
+        self.probing += 1;
+        let tools = self.tools.clone();
+        cx.spawn(async move |this, cx| {
+            let found = cx.background_executor().spawn(async move { saved::rebuild(&tools, &raw, &read) }).await;
+            this.update(cx, |t, cx| {
+                t.probing -= 1;
+                t.rebuilt(id, found);
+                t.pump(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn rebuilt(&mut self, id: u64, found: Result<saved::Rebuilt, String>) {
+        let mut l = self.list.lock().unwrap();
+        let Some(e) = l.iter_mut().find(|e| e.id == id) else { return };
+        match found {
+            Ok(saved::Rebuilt { mut job, stamp, changed }) => {
+                if changed {
+                    e.trim = Default::default();
+                    e.note = Some("File changed: tracks and trim reset");
+                }
+                job.trim = text::trim_of(&e.trim, job.media.duration);
+                (e.job, e.stamp, e.saved) = (Some(job), stamp, None);
+            }
+            // the row keeps what was saved of it
+            Err(error) => {
+                e.error = Some(error);
+                e.queued = false;
+            }
+        }
+    }
+}

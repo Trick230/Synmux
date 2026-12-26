@@ -162,6 +162,10 @@ impl MainWindow {
             watched: Some(ready),
             options,
             edited: None,
+            saved: None,
+            later: false,
+            stamp: None,
+            note: None,
         };
         match replaced(&listed, |i| matches!(l[i].state, State::Done { .. })) {
             Some(i) => {

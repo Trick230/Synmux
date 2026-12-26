@@ -14,11 +14,12 @@ use gpui_platform::application;
 use synmux::batch::profiles::{self, Profiles};
 use synmux::batch::watch::{Ready, Watch};
 use synmux::batch::select::Selection;
-use synmux::batch::{queue, settings};
+use synmux::batch::{queue, saved, settings};
+use synmux::batch::saved::Saver;
 use synmux::media::files;
 use synmux::media::model::{AudioPick, Job, Kind, Mode, Options, Row, State, Track, VideoCodec};
 use synmux::media::probe;
-use synmux::convert::run::{self, Control, Kept, NotReady};
+use synmux::convert::run::{self, Control, Kept, NotReady, Temp};
 use synmux::convert::trim;
 use synmux::tools::Tools;
 
@@ -26,12 +27,14 @@ use crate::app::theme::{self, Theme};
 use crate::app::widgets::{self, TextBox, TextBoxEvent};
 use filters::Filters;
 use joining::Joining;
+use saving::Saving;
 use watching::Watching;
 use worker::{shutdown, work};
 
 mod filters;
 mod joining;
 mod preview;
+mod saving;
 mod text;
 mod view;
 mod watching;
@@ -60,6 +63,17 @@ struct Entry {
     watched: Option<Ready>, // added by the live watch: its files as it found them
     options: Options,         // its own; `auto_update` in them means nothing
     edited: Option<Instant>,  // changed with a run live: the worker leaves it alone for a moment
+    saved: Option<Arc<serde_json::Value>>, // its saved row, until the job is read again
+    later: bool,                           // a saved script, not asked to be read yet
+    stamp: Option<saved::Stamp>,           // the file's length and time when it was read
+    note: Option<&'static str>,            // said on the row
+}
+
+impl Entry {
+    /// The state a run goes by; none for one that cannot be in it. A saved script not read yet can.
+    fn runs(&self) -> Option<&State> {
+        (self.job.is_some() || self.later).then_some(&self.state)
+    }
 }
 
 /// The key pictures a copied, trimmed source is cut at.
@@ -98,6 +112,8 @@ enum Work {
     Extra { to: To, path: PathBuf },
     /// A source the watch found, with its extra files.
     Watched { id: u64 },
+    /// A source of the saved list.
+    Saved { id: u64 },
 }
 
 /// The sources an extra file is for.
@@ -209,6 +225,7 @@ struct MainWindow {
     settings_off: Option<String>,     // why the settings could not be read
     name_box: Entity<TextBox>,
     delete_cancel: FocusHandle,
+    saving: Saving,
     _appearance: Subscription,
     _activation: Subscription,
     _focus_lost: Subscription,
@@ -395,6 +412,7 @@ impl MainWindow {
             settings_off,
             name_box,
             delete_cancel: cx.focus_handle().tab_stop(true),
+            saving: Saving::default(),
             _appearance,
             _activation,
             _focus_lost,
@@ -403,6 +421,7 @@ impl MainWindow {
         this.check_script(cx);
         this.check_model_file(cx);
         this.find_hardware(cx);
+        this.load_list(cx);
         this
     }
 
@@ -444,7 +463,7 @@ impl MainWindow {
     /// The sources a Start would run now.
     fn todo(&self) -> usize {
         let l = self.list.lock().unwrap();
-        let states: Vec<Option<&State>> = l.iter().map(|e| e.job.as_ref().map(|_| &e.state)).collect();
+        let states: Vec<Option<&State>> = l.iter().map(Entry::runs).collect();
         queue::runnable(&states).len()
     }
 
@@ -455,7 +474,7 @@ impl MainWindow {
     /// A source a run would take has a trim it cannot run with.
     fn bad_trims(&self, pick: fn(&[Option<&State>]) -> Vec<usize>) -> bool {
         let l = self.list.lock().unwrap();
-        let states: Vec<Option<&State>> = l.iter().map(|e| e.job.as_ref().map(|_| &e.state)).collect();
+        let states: Vec<Option<&State>> = l.iter().map(Entry::runs).collect();
         pick(&states).into_iter().any(|i| l[i].job.as_ref().is_some_and(|j| text::bad_trim(j, l[i].options.mode).is_some()))
     }
 
@@ -628,6 +647,10 @@ impl MainWindow {
                 watched: None,
                 options: self.shown.clone(),
                 edited: None,
+                saved: None,
+                later: false,
+                stamp: None,
+                note: None,
             });
             self.work.push(Work::Video { id, path });
             new.push(id);
@@ -637,19 +660,22 @@ impl MainWindow {
             self.sel.set(new);
         }
         for extra in extras {
-            self.attach(extra);
+            self.attach(extra, cx);
         }
         self.pump(cx);
         cx.notify();
     }
 
     /// Queues an extra file for the listed video it matches best; with a single source, for that one.
-    fn attach(&mut self, extra: PathBuf) {
+    fn attach(&mut self, extra: PathBuf, cx: &mut Context<Self>) {
         let videos: Vec<PathBuf> = self.list.lock().unwrap().iter().map(|e| e.path.clone()).collect();
         // a video listed more than once is still a single one
         let at = queue::best_match(&videos, &extra).or_else(|| videos.iter().all(|v| *v == videos[0]).then_some(0));
         match at.and_then(|i| videos.get(i)) {
-            Some(video) => self.work.push(Work::Extra { to: To::Every(video.clone()), path: extra }),
+            Some(video) => {
+                self.work.push(Work::Extra { to: To::Every(video.clone()), path: extra });
+                self.read_later(|e| e.path == *video, cx);
+            }
             None => {
                 let name = extra.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.message = format!("No video matches {name}");
@@ -666,7 +692,7 @@ impl MainWindow {
                 Work::Extra { to, .. } => {
                     self.list.lock().unwrap().iter().find(|e| to.takes(e)).map_or(true, |e| e.job.is_some() || e.error.is_some())
                 }
-                Work::Watched { .. } => true,
+                Work::Watched { .. } | Work::Saved { .. } => true,
             };
             let Some(at) = self.work.iter().position(ready) else { break };
             match self.work.remove(at) {
@@ -676,10 +702,11 @@ impl MainWindow {
                     self.probing += 1;
                     let tools = self.tools.clone();
                     cx.spawn(async move |this, cx| {
-                        let found = cx.background_executor().spawn(async move { probe::probe_with(&tools, &path, &read) }).await;
+                        let (stamp, found) =
+                            cx.background_executor().spawn(async move { (saved::stamp(&path), probe::probe_with(&tools, &path, &read)) }).await;
                         this.update(cx, |t, cx| {
                             t.probing -= 1;
-                            t.probed(id, found);
+                            t.probed(id, stamp, found);
                             t.pump(cx);
                             cx.notify();
                         })
@@ -707,13 +734,15 @@ impl MainWindow {
                     .detach();
                 }
                 Work::Watched { id } => self.read_watched(id, cx),
+                Work::Saved { id } => self.read_saved(id, cx),
             }
         }
     }
 
-    fn probed(&mut self, id: u64, found: Result<synmux::media::model::Media, String>) {
+    fn probed(&mut self, id: u64, stamp: Option<saved::Stamp>, found: Result<synmux::media::model::Media, String>) {
         let mut l = self.list.lock().unwrap();
         let Some(e) = l.iter_mut().find(|e| e.id == id) else { return };
+        e.stamp = stamp;
         match found {
             Ok(media) => e.job = Some(Job { media, keep_chapters: true, keep_attachments: true, trim: None }),
             Err(error) => {
@@ -977,6 +1006,7 @@ impl MainWindow {
             self.sel.click(id);
         }
         window.focus(&self.list_focus, cx);
+        self.read_later(|e| e.id == id, cx);
         cx.notify();
     }
 
@@ -1001,6 +1031,7 @@ impl MainWindow {
         } else {
             self.sel.click(order[to]);
         }
+        self.read_later(|e| e.id == order[to], cx);
         cx.notify();
     }
 
@@ -1034,6 +1065,10 @@ impl MainWindow {
                     watched: None,
                     options: e.options.clone(),
                     edited: live.then(Instant::now),
+                    saved: None,
+                    later: false,
+                    stamp: e.stamp,
+                    note: e.note,
                 };
                 // the first becomes the main one: the copy of the main row
                 let at = if self.sel.main() == Some(e.id) { 0 } else { copies.len() };
@@ -1284,9 +1319,10 @@ impl MainWindow {
             self.launch(None, queue::failed, cx);
             return;
         }
-        for e in self.list.lock().unwrap().iter_mut().filter(|e| e.job.is_some() && matches!(e.state, State::Failed { .. })) {
+        for e in self.list.lock().unwrap().iter_mut().filter(|e| matches!(e.runs(), Some(State::Failed { .. }))) {
             (e.state, e.queued, e.in_run, e.edited) = (State::Waiting, true, true, None);
         }
+        self.read_later(|e| e.queued, cx);
     }
 
     /// Moves the selected sources one place up or down; the running one stays.
@@ -1335,7 +1371,7 @@ impl MainWindow {
         {
             let mut l = self.list.lock().unwrap();
             let todo = {
-                let states: Vec<Option<&State>> = l.iter().map(|e| e.job.as_ref().map(|_| &e.state)).collect();
+                let states: Vec<Option<&State>> = l.iter().map(Entry::runs).collect();
                 pick(&states)
             };
             for e in l.iter_mut() {
@@ -1353,6 +1389,7 @@ impl MainWindow {
         let (control, finished) = self.new_run();
         self.watching = watch.map(|(w, options)| Watching::new(w, options, control.clone(), cx));
         self.spawn_worker(control, finished, cx);
+        self.read_later(|e| e.queued, cx);
     }
 
     /// Starts the worker on what is queued, and follows it.
@@ -1523,6 +1560,7 @@ impl MainWindow {
             self.join_ended(cx);
             self.auto_check(cx);
         }
+        self.save_on_state(cx);
         if over || sig != self.sig {
             self.sig = sig;
             // the watch's worker drops sources
@@ -1607,6 +1645,7 @@ pub fn run(hidden: bool) {
                 window.on_window_should_close(cx, move |_, cx| {
                     saved.update(cx, |t, cx| {
                         t.save_at_exit();
+                        t.close_list();
                         t.cancel();
                         t.cancel_reads();
                         t.filters.closing = true;
@@ -1621,6 +1660,7 @@ pub fn run(hidden: bool) {
                 cx.on_app_quit(move |cx| {
                     if !cx.windows().is_empty() {
                         quit_view.read(cx).save_at_exit();
+                        quit_view.update(cx, |t, _| t.close_list());
                         // cancelled first, so both stop at once
                         quit_view.read(cx).filters.cancel();
                         quit_view.read(cx).cancel_reads();
