@@ -2,6 +2,7 @@
 // played into the window through gpui's own event dispatch, for checks that cannot send real
 // input (Windows keeps a background window from taking the foreground).
 //   wait:MS  key:KEYSTROKE (tab, shift-tab, space, down, ctrl-a ...)  move:X,Y  click:X,Y  wheel:X,Y,DY
+//   ctrlclick:X,Y  shiftclick:X,Y
 //   text:STRING (typed through the focused text box's input handler; no ";")  dblclick:X,Y
 //   hold:X,Y (button down)  held:X,Y (a move with it down)  release:X,Y
 //   drag:X1,Y1,X2,Y2 (button down, moves, up, with a frame between)  resize:W,H
@@ -70,6 +71,18 @@ fn play(name: &str, arg: &str, n: &[f32], window: &mut Window, cx: &mut App) {
         "click" => {
             let p = at(0);
             for ev in [moved(p, false), down(p, 1), up(p, 1)] {
+                window.dispatch_event(ev, cx);
+            }
+        }
+        "ctrlclick" | "shiftclick" => {
+            let p = at(0);
+            let held = if name == "ctrlclick" { Modifiers::secondary_key(cx) } else { Modifiers::shift() };
+            for mut ev in [moved(p, false), down(p, 1), up(p, 1)] {
+                match &mut ev {
+                    PlatformInput::MouseDown(e) => e.modifiers = held,
+                    PlatformInput::MouseUp(e) => e.modifiers = held,
+                    _ => {}
+                }
                 window.dispatch_event(ev, cx);
             }
         }

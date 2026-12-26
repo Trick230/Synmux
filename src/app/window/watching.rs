@@ -9,7 +9,7 @@ use synmux::batch::queue;
 use synmux::batch::watch::{self, End, Ready, Step, Watch};
 use synmux::convert::run::Control;
 use synmux::media::files;
-use synmux::media::model::{Job, State};
+use synmux::media::model::{Job, Options, State};
 
 use super::{running, Dialog, Entry, MainWindow, Work};
 
@@ -18,6 +18,7 @@ const EVERY: Duration = Duration::from_secs(5);
 /// The live watch, as its row shows it.
 pub struct Watching {
     pub watch: Arc<Mutex<Watch>>, // for the worker and the background tasks: the UI thread never locks it
+    options: Options,             // those it was turned on with: what its sources get
     pub dir: PathBuf,
     pub unreadable: bool,
     pub copying: usize,
@@ -29,7 +30,7 @@ pub struct Watching {
 
 impl Watching {
     /// Looks at the folder, one listing at a time, for as long as the run of `control` lasts.
-    pub fn new(watch: Watch, control: Control, cx: &mut Context<MainWindow>) -> Watching {
+    pub fn new(watch: Watch, options: Options, control: Control, cx: &mut Context<MainWindow>) -> Watching {
         let (dir, out) = watch.folders();
         let (dir, out) = (dir.to_path_buf(), out.to_path_buf());
         let watch = Arc::new(Mutex::new(watch));
@@ -50,7 +51,7 @@ impl Watching {
             }
             cx.background_executor().timer(EVERY).await;
         });
-        Watching { watch, dir, unreadable: false, copying: 0, done: 0, note: None, notes: 0, _task: task }
+        Watching { watch, options, dir, unreadable: false, copying: 0, done: 0, note: None, notes: 0, _task: task }
     }
 }
 
@@ -109,7 +110,7 @@ impl MainWindow {
                     (Ok(w), None) if queue::in_the_way(t.list.lock().unwrap().iter().map(|e| (e.path.as_path(), &e.state)), w.folders().0) => {
                         t.message = "Watch folder: remove this folder's sources from the list first".into()
                     }
-                    (Ok(w), None) => t.launch(options, Some(w), cx),
+                    (Ok(w), None) => t.launch(Some((w, options)), cx),
                 }
                 cx.notify();
             })
@@ -137,12 +138,13 @@ impl MainWindow {
     }
 
     /// A source the watch found joins the run. One listed already is left alone while it is queued or
-    /// converted, and else read again.
+    /// converted, and else read again: its first finished row, the other duplicates staying.
     fn add_watched(&mut self, ready: Ready) {
         let path = ready.source.path.clone();
+        let Some(options) = self.watching.as_ref().map(|w| w.options.clone()) else { return };
         let mut l = self.list.lock().unwrap();
-        let at = l.iter().position(|e| files::same_path(&e.path, &path));
-        if at.is_some_and(|i| l[i].queued || running(&l[i])) {
+        let listed: Vec<usize> = (0..l.len()).filter(|&i| files::same_path(&l[i].path, &path)).collect();
+        if listed.iter().any(|&i| l[i].queued || running(&l[i])) {
             return;
         }
         let id = self.next_id;
@@ -158,18 +160,17 @@ impl MainWindow {
             read: Control::new(),
             trim: Default::default(),
             watched: Some(ready),
+            options,
+            edited: None,
         };
-        match at {
+        match replaced(&listed, |i| matches!(l[i].state, State::Done { .. })) {
             Some(i) => {
                 let old = std::mem::replace(&mut l[i], entry);
                 old.read.cancel();
-                if self.selected == Some(old.id) {
-                    self.selected = Some(id);
-                }
+                self.sel.replace(old.id, id);
             }
             None => l.push(entry),
         }
-        self.selected.get_or_insert(id);
         self.work.push(Work::Watched { id });
     }
 
@@ -224,5 +225,23 @@ impl MainWindow {
                 e.queued = false;
             }
         }
+    }
+}
+
+/// Which of the listed rows of a video the watch reads in place: the first finished one, or the first
+/// when none is, so that no row is added for it.
+fn replaced(listed: &[usize], done: impl Fn(usize) -> bool) -> Option<usize> {
+    listed.iter().copied().find(|&i| done(i)).or(listed.first().copied())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_first_finished_duplicate_is_read_again() {
+        assert_eq!(replaced(&[1, 3, 4], |i| i > 1), Some(3));
+        assert_eq!(replaced(&[1, 3], |_| false), Some(1));
+        assert_eq!(replaced(&[], |_| true), None);
     }
 }

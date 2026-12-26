@@ -472,6 +472,89 @@ pub fn matches_profile(text: &str, current: &Options) -> bool {
     comparable(apply_profile(text, current)) == comparable(current.clone())
 }
 
+/// `to` with what differs from `before` to `after`, line by line of `render`: the rest keeps its own values.
+pub fn apply_changes(before: &Options, after: &Options, to: &Options) -> Options {
+    change(before, after).apply(to)
+}
+
+/// What a choice brings along: set or shown together with it, so it goes with it even when the
+/// source it was made on had it already. The first is the start of the choice's new line.
+const LINKED: [(&str, &[&str]); 16] = [
+    ("deblock=", &["deblock_strength"]),
+    ("denoise=", &["denoise_strength"]),
+    ("dehalo=", &["dehalo_strength"]),
+    ("aa=", &["aa_strength"]),
+    ("sharpen=", &["sharpen_strength"]),
+    ("deband=", &["deband_strength"]),
+    ("grain=", &["grain_strength"]),
+    ("deint=", &["field"]),
+    ("height=", &["kernel"]),
+    ("crop=", &["crop_px"]),
+    ("rate=", &["rate_to", "rate_pitch"]),
+    ("audio=opus", &["opus.rate", "bitrate"]),
+    ("audio=aac", &["aac.rate", "aac_level", "bitrate"]),
+    ("audio=flac", &["flac_level", "flac_bits"]),
+    ("opus.rate=", &["bitrate"]),
+    ("aac.rate=", &["bitrate", "aac_level"]),
+];
+
+/// A change of the options, found once and then given to any number of sources.
+pub struct Change {
+    lines: Vec<(usize, String)>, // of `render`: the place and the new line
+    sides: [Option<u32>; 4],     // of a custom crop, each by itself
+}
+
+pub fn change(before: &Options, after: &Options) -> Change {
+    let (old, new) = (render(before), render(after));
+    let pairs: Vec<(&str, &str)> = old.lines().zip(new.lines()).collect();
+    let chosen = || pairs.iter().filter(|(old, new)| old != new).map(|(_, new)| *new);
+    let follows: Vec<&str> = LINKED.iter().filter(|(lead, _)| chosen().any(|l| l.starts_with(lead))).flat_map(|(_, f)| f.iter().copied()).collect();
+    let cropped = chosen().any(|l| l.starts_with("crop="));
+    let lines = pairs
+        .iter()
+        .enumerate()
+        .filter(|(_, (old, new))| {
+            let key = new.split_once('=').map_or("", |(k, _)| k);
+            follows.contains(&key) || (old != new && key != "crop_px")
+        })
+        .map(|(i, (_, new))| (i, new.to_string()))
+        .collect();
+    let (old, new) = (before.filters.crop_px, after.filters.crop_px);
+    let sides = std::array::from_fn(|i| (!cropped && old[i] != new[i]).then_some(new[i]));
+    Change { lines, sides }
+}
+
+impl Change {
+    pub fn apply(&self, to: &Options) -> Options {
+        let mut o = if self.lines.is_empty() {
+            to.clone()
+        } else {
+            let mut text: Vec<String> = render(to).lines().map(String::from).collect();
+            for (i, line) in &self.lines {
+                text[*i].clone_from(line);
+            }
+            parse(&text.join("\n"))
+        };
+        for (side, new) in o.filters.crop_px.iter_mut().zip(self.sides) {
+            *side = new.unwrap_or(*side);
+        }
+        o
+    }
+}
+
+/// Whether the two give the same files: what a profile keeps, without what is off, the mode and the folder.
+pub fn same_result(a: &Options, b: &Options) -> bool {
+    let of = |o: &Options| (render_profile(&comparable(o.clone())), o.mode, o.out_dir.clone());
+    of(a) == of(b)
+}
+
+/// What decides how fast a job runs: only jobs that share it say something about each other's time.
+pub fn speed_key(o: &Options) -> (Mode, VideoCodec, usize, Filters) {
+    let o = comparable(o.clone());
+    let preset = o.vo().preset;
+    (o.mode, o.video, preset, o.filters)
+}
+
 /// Without the mark some editors put first: it would hide the first line's key.
 fn without_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
@@ -665,6 +748,77 @@ pub fn parse(text: &str) -> Options {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_encoder_slot_survives_a_round_trip() {
+        let mut o = Options::default();
+        for (i, c) in VideoCodec::ALL.into_iter().enumerate().filter(|(_, c)| *c != VideoCodec::Copy) {
+            let v = &mut o.video_options[i];
+            v.quality = c.quality_range().0 + i as i32;
+            v.preset = c.presets().len() - 1;
+            v.ten_bit = !v.ten_bit && c.ten_bit_ok();
+            v.extra = format!("--slot {i}");
+        }
+        assert_eq!(parse(&render(&o)), o);
+    }
+
+    #[test]
+    fn a_change_reaches_the_others_field_by_field() {
+        let before = Options { video: VideoCodec::X264, ..Options::default() };
+        let mut after = before.clone();
+        after.filters.sharpen = true;
+        let mut other = Options { video: VideoCodec::X265, ..Options::default() };
+        other.filters.height = 720;
+        other.vo_mut().quality = 30;
+        let got = apply_changes(&before, &after, &other);
+        let mut expected = other.clone();
+        expected.filters.sharpen = true;
+        assert_eq!(got, expected);
+        // no change, nothing lost
+        other.filters.script_text = Some(b"clip".to_vec().into());
+        assert_eq!(apply_changes(&before, &before, &other), other);
+    }
+
+    #[test]
+    fn linked_lines_and_crop_sides_go_as_they_should() {
+        // every name in the table is a line there is
+        let text = render(&Options::default());
+        for (lead, follows) in LINKED {
+            let has = |k: &str| text.lines().any(|l| l.starts_with(k));
+            assert!(has(&lead[..=lead.find('=').unwrap()]), "{lead}");
+            assert!(follows.iter().all(|f| has(&format!("{f}="))), "{lead}");
+        }
+        // the method brings its strength, the same as before or not
+        let base = Options::default();
+        let mut after = base.clone();
+        after.filters.sharpen = true;
+        let mut other = base.clone();
+        other.filters.sharpen_strength = if base.filters.sharpen_strength == 1 { 2 } else { 1 };
+        assert_ne!(other.filters.sharpen_strength, base.filters.sharpen_strength);
+        assert_eq!(apply_changes(&base, &after, &other).filters.sharpen_strength, after.filters.sharpen_strength);
+        // one side of a crop leaves the other sides alone
+        let mut base = Options::default();
+        base.filters.crop = Crop::Custom;
+        let mut after = base.clone();
+        after.filters.crop_px[0] = 8;
+        let mut other = base.clone();
+        other.filters.crop_px = [2, 4, 6, 10];
+        assert_eq!(apply_changes(&base, &after, &other).filters.crop_px, [8, 4, 6, 10]);
+    }
+
+    #[test]
+    fn what_changes_no_file_is_the_same_result() {
+        let a = Options { video: VideoCodec::X264, ..Options::default() };
+        let mut b = a.clone();
+        b.auto_update = !a.auto_update;
+        b.video_options[VideoCodec::ALL.iter().position(|c| *c == VideoCodec::X265).unwrap()].quality = 40;
+        b.filters.sharpen_strength = 3;
+        assert!(same_result(&a, &b));
+        b.vo_mut().quality = 40;
+        assert!(!same_result(&a, &b));
+        let b = Options { out_dir: "out".into(), ..a.clone() };
+        assert!(!same_result(&a, &b));
+    }
 
     #[test]
     fn the_options_survive_a_round_trip() {

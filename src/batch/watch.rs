@@ -198,6 +198,11 @@ impl Watch {
         (&self.dir, &self.out)
     }
 
+    /// Whether a result written in `folder` would be taken by this watch.
+    pub fn takes_from(&self, folder: &Path) -> bool {
+        std::path::absolute(folder).is_ok_and(|f| plan::same_folder(&self.dir, &f).unwrap_or(false))
+    }
+
     /// Whether both folders can be listed now.
     pub fn readable(&self) -> bool {
         std::fs::read_dir(&self.dir).is_ok() && std::fs::read_dir(&self.out).is_ok()

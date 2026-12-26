@@ -1,8 +1,9 @@
 // The window: the list of sources and what happens to it (adding, probing, the queue of jobs),
 // the actions, and run(). What it draws is in view.rs, the texts in text.rs.
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -12,6 +13,7 @@ use gpui::{
 use gpui_platform::application;
 use synmux::batch::profiles::{self, Profiles};
 use synmux::batch::watch::{Ready, Watch};
+use synmux::batch::select::Selection;
 use synmux::batch::{queue, settings};
 use synmux::media::files;
 use synmux::media::model::{AudioPick, Job, Kind, Mode, Options, Row, State, Track, VideoCodec};
@@ -56,6 +58,8 @@ struct Entry {
     read: Control, // cancelled when the source leaves the list: a script's reading ends with it
     trim: [String; 2], // the typed start and end of the kept part; the job's trim comes from them
     watched: Option<Ready>, // added by the live watch: its files as it found them
+    options: Options,         // its own; `auto_update` in them means nothing
+    edited: Option<Instant>,  // changed with a run live: the worker leaves it alone for a moment
 }
 
 /// The key pictures a copied, trimmed source is cut at.
@@ -90,10 +94,25 @@ impl Drop for Done {
 /// Something to read in the background; it waits its turn in `MainWindow::work`.
 enum Work {
     Video { id: u64, path: PathBuf },
-    /// An audio or subtitle file for the source `id`; it waits until that one is read.
-    Extra { id: u64, path: PathBuf },
+    /// An audio or subtitle file; it waits until its source is read.
+    Extra { to: To, path: PathBuf },
     /// A source the watch found, with its extra files.
     Watched { id: u64 },
+}
+
+/// The sources an extra file is for.
+enum To {
+    One(u64),       // chosen with "Add track"
+    Every(PathBuf), // matched by its name: every source of this video
+}
+
+impl To {
+    fn takes(&self, e: &Entry) -> bool {
+        match self {
+            To::One(id) => e.id == *id,
+            To::Every(video) => e.path == *video,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -118,6 +137,13 @@ enum Pane {
     Filters,
 }
 
+/// The rows a change of the options is for, noted when it is asked for.
+struct Asked {
+    shown: Option<u64>, // whose options the tabs had
+    base: Options,      // those options
+    ids: Vec<u64>,
+}
+
 /// The row under the top row, about the profiles.
 #[derive(Clone)]
 enum ProfileRow {
@@ -132,10 +158,13 @@ struct MainWindow {
     blocked: bool,
     hardware: Vec<VideoCodec>, // the hardware encoders that work here
     finding: Option<Task<()>>, // the look for them; a newer one replaces it
-    options: Options,
+    shown: Options,        // what the tabs show: the main source's, or what the next sources get
+    opts_for: Option<u64>, // the source they were brought from
     list: List,
     next_id: u64,
-    selected: Option<u64>,
+    sel: Selection,
+    problem: Option<Arc<OnceLock<String>>>, // what the worker found first that stops a source
+    drained: Arc<AtomicBool>,               // the run's worker ran out of sources: it was not cancelled
     work: Vec<Work>,
     probing: usize, // reads in flight
     adding: usize,  // folders being walked
@@ -185,9 +214,18 @@ struct MainWindow {
     _boxes: Vec<Subscription>,
 }
 
-/// A finished source goes back to waiting when it is changed.
-fn stale(e: &mut Entry) {
-    if matches!(e.state, State::Done { .. }) {
+/// A finished source goes back to waiting when it is changed. With a run live, it and a failed one are
+/// queued again, and the worker leaves the source alone for a moment.
+fn stale(e: &mut Entry, live: bool) {
+    // a source the watch added is never queued again by a change: the watch gave it once
+    if live && e.watched.is_none() {
+        if matches!(e.state, State::Done { .. } | State::Failed { .. }) {
+            e.state = State::Waiting;
+            e.queued = true;
+            e.in_run = true;
+        }
+        e.edited = Some(Instant::now());
+    } else if matches!(e.state, State::Done { .. }) {
         e.state = State::Waiting;
         e.in_run = false;
     }
@@ -237,25 +275,29 @@ impl MainWindow {
         let mut _boxes = vec![
             cx.subscribe_in(&out_box, window, |this, b, ev: &TextBoxEvent, _, cx| {
                 if matches!(ev, TextBoxEvent::Changed) {
-                    this.options.out_dir = b.read(cx).text().to_string();
+                    let text = b.read(cx).text().to_string();
+                    this.edit_options(|o| o.out_dir = text);
                     cx.notify();
                 }
             }),
             cx.subscribe_in(&extra_box, window, |this, b, ev: &TextBoxEvent, _, cx| {
                 if matches!(ev, TextBoxEvent::Changed) {
-                    this.options.vo_mut().extra = b.read(cx).text().to_string();
+                    let text = b.read(cx).text().to_string();
+                    this.edit_options(|o| o.vo_mut().extra = text);
                     cx.notify();
                 }
             }),
             cx.subscribe_in(&opus_box, window, |this, b, ev: &TextBoxEvent, _, cx| {
                 if matches!(ev, TextBoxEvent::Changed) {
-                    this.options.opus_extra = b.read(cx).text().to_string();
+                    let text = b.read(cx).text().to_string();
+                    this.edit_options(|o| o.opus_extra = text);
                     cx.notify();
                 }
             }),
             cx.subscribe_in(&qaac_box, window, |this, b, ev: &TextBoxEvent, _, cx| {
                 if matches!(ev, TextBoxEvent::Changed) {
-                    this.options.qaac_extra = b.read(cx).text().to_string();
+                    let text = b.read(cx).text().to_string();
+                    this.edit_options(|o| o.qaac_extra = text);
                     cx.notify();
                 }
             }),
@@ -311,10 +353,13 @@ impl MainWindow {
             tools,
             hardware: vec![],
             finding: None,
-            options,
+            shown: options,
+            opts_for: None,
             list: Arc::default(),
             next_id: 0,
-            selected: None,
+            sel: Selection::default(),
+            problem: None,
+            drained: Arc::default(),
             work: vec![],
             probing: 0,
             adding: 0,
@@ -373,7 +418,7 @@ impl MainWindow {
     }
 
     fn save(&self) -> std::io::Result<()> {
-        self.settings_path.as_deref().map_or(Ok(()), |p| settings::save(p, &self.options))
+        self.settings_path.as_deref().map_or(Ok(()), |p| settings::save(p, &self.shown))
     }
 
     /// For a window that is going away: there is no footer left to say it in.
@@ -385,7 +430,7 @@ impl MainWindow {
 
     /// The extra-arguments box shows the chosen encoder's own.
     fn sync_extra(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let text = self.options.vo().extra.clone();
+        let text = self.shown.vo().extra.clone();
         self.extra_box.update(cx, |t, cx| t.set_text(&text, window, cx));
     }
 
@@ -409,7 +454,114 @@ impl MainWindow {
     fn bad_trims(&self, pick: fn(&[Option<&State>]) -> Vec<usize>) -> bool {
         let l = self.list.lock().unwrap();
         let states: Vec<Option<&State>> = l.iter().map(|e| e.job.as_ref().map(|_| &e.state)).collect();
-        pick(&states).into_iter().any(|i| l[i].job.as_ref().is_some_and(|j| text::bad_trim(j, self.options.mode).is_some()))
+        pick(&states).into_iter().any(|i| l[i].job.as_ref().is_some_and(|j| text::bad_trim(j, l[i].options.mode).is_some()))
+    }
+
+    // ---- the options of the sources
+
+    /// A run with a worker is live: a source that changes is queued with it.
+    fn live(&self) -> bool {
+        self.running && self.joining.is_none()
+    }
+
+    /// The tabs only show: a watch keeps its options, and a running source's cannot change any more.
+    fn locked(&self) -> bool {
+        self.watching.is_some() || self.opts_for.is_some_and(|id| self.list.lock().unwrap().iter().any(|e| e.id == id && running(e)))
+    }
+
+    /// The options of the main source; with nothing selected, what the tabs show.
+    fn main_options(&self) -> Options {
+        let l = self.list.lock().unwrap();
+        self.sel.main().and_then(|id| l.iter().find(|e| e.id == id)).map_or_else(|| self.shown.clone(), |e| e.options.clone())
+    }
+
+    /// A change made now: for the source the tabs show, and the others selected with it while it is the main one.
+    fn asked(&self) -> Asked {
+        let ids = match self.opts_for {
+            Some(id) if self.sel.main() == Some(id) => self.sel.ids().to_vec(),
+            id => id.into_iter().collect(),
+        };
+        Asked { shown: self.opts_for, base: self.shown.clone(), ids }
+    }
+
+    /// Every change of an option made in the tabs goes through here.
+    fn edit_options(&mut self, f: impl FnOnce(&mut Options)) {
+        if !self.locked() {
+            let asked = self.asked();
+            self.answer(&asked, f);
+        }
+    }
+
+    /// Gives the change to the rows it was asked for, field by field, and to the tabs when they show one of them.
+    fn answer(&mut self, asked: &Asked, f: impl FnOnce(&mut Options)) {
+        if self.watching.is_some() {
+            return;
+        }
+        let mut after = asked.base.clone();
+        f(&mut after);
+        let change = settings::change(&asked.base, &after);
+        self.change_rows(&asked.ids, |o| change.apply(o));
+        if !self.locked() && (self.opts_for == asked.shown || self.opts_for.is_some_and(|id| asked.ids.contains(&id))) {
+            self.shown = change.apply(&self.shown);
+        }
+    }
+
+    /// Gives those rows that are not running what `new` makes of their options.
+    fn change_rows(&mut self, ids: &[u64], new: impl Fn(&Options) -> Options) {
+        let live = self.live();
+        let ids: HashSet<u64> = ids.iter().copied().collect();
+        // rows mostly have the same options: those are worked out once
+        let mut last: Option<(Options, Options, bool)> = None;
+        let mut l = self.list.lock().unwrap();
+        for e in l.iter_mut().filter(|e| ids.contains(&e.id) && !running(e)) {
+            let (_, o, differs) = match last.take().filter(|(from, ..)| *from == e.options) {
+                Some(known) => last.insert(known),
+                None => {
+                    let o = new(&e.options);
+                    let differs = !settings::same_result(&o, &e.options);
+                    last.insert((e.options.clone(), o, differs))
+                }
+            };
+            e.options.clone_from(o);
+            if *differs {
+                stale(e, live);
+            }
+        }
+    }
+
+    /// The tabs and their boxes show the main source's options: brought over here, before the window is drawn.
+    fn sync_options(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let main = self.sel.main();
+        if std::mem::replace(&mut self.opts_for, main) == main {
+            return;
+        }
+        let found = main.and_then(|id| self.list.lock().unwrap().iter().find(|e| e.id == id).map(|e| e.options.clone()));
+        let Some(mut options) = found else { return };
+        options.auto_update = self.shown.auto_update;
+        let differs = options != self.shown;
+        self.shown = options;
+        let o = &self.shown;
+        let texts = [
+            (&self.out_box, o.out_dir.clone()),
+            (&self.extra_box, o.vo().extra.clone()),
+            (&self.opus_box, o.opus_extra.clone()),
+            (&self.qaac_box, o.qaac_extra.clone()),
+        ];
+        // another source's box must not undo back to this one's
+        for (b, text) in texts {
+            b.update(cx, |b, cx| b.reset_text(&text, window, cx));
+        }
+        if differs {
+            self.filters.script_error = None;
+            self.forget_script_gone();
+            self.forget_model_gone();
+            self.check_script(cx);
+            self.check_model_file(cx);
+            let fits = |n: &str| self.profiles.get(n).is_some_and(|(_, text)| settings::matches_profile(text, &self.shown));
+            if !self.profile.as_deref().is_some_and(fits) {
+                self.profile = self.profiles.names().into_iter().find(|n| fits(n)).map(String::from);
+            }
+        }
     }
 
     // ---- adding and reading
@@ -448,6 +600,7 @@ impl MainWindow {
     }
 
     fn added(&mut self, videos: Vec<PathBuf>, extras: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let mut new = vec![];
         for path in videos {
             if self.list.lock().unwrap().iter().any(|e| e.path == path) {
                 continue;
@@ -459,7 +612,7 @@ impl MainWindow {
             let id = self.next_id;
             self.next_id += 1;
             // a source added while a run is live joins it; a join has no worker that would take it
-            let live = self.running && self.joining.is_none();
+            let live = self.live();
             self.list.lock().unwrap().push(Entry {
                 id,
                 path: path.clone(),
@@ -471,11 +624,15 @@ impl MainWindow {
                 read: Control::new(),
                 trim: Default::default(),
                 watched: None,
+                options: self.shown.clone(),
+                edited: None,
             });
             self.work.push(Work::Video { id, path });
-            if self.selected.is_none() {
-                self.selected = Some(id);
-            }
+            new.push(id);
+        }
+        // added together, selected together
+        if !new.is_empty() {
+            self.sel.set(new);
         }
         for extra in extras {
             self.attach(extra);
@@ -486,13 +643,11 @@ impl MainWindow {
 
     /// Queues an extra file for the listed video it matches best; with a single source, for that one.
     fn attach(&mut self, extra: PathBuf) {
-        let (videos, ids): (Vec<PathBuf>, Vec<u64>) = {
-            let l = self.list.lock().unwrap();
-            l.iter().map(|e| (e.path.clone(), e.id)).unzip()
-        };
-        let at = queue::best_match(&videos, &extra).or_else(|| (videos.len() == 1).then_some(0));
-        match at {
-            Some(i) => self.work.push(Work::Extra { id: ids[i], path: extra }),
+        let videos: Vec<PathBuf> = self.list.lock().unwrap().iter().map(|e| e.path.clone()).collect();
+        // a video listed more than once is still a single one
+        let at = queue::best_match(&videos, &extra).or_else(|| videos.iter().all(|v| *v == videos[0]).then_some(0));
+        match at.and_then(|i| videos.get(i)) {
+            Some(video) => self.work.push(Work::Extra { to: To::Every(video.clone()), path: extra }),
             None => {
                 let name = extra.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.message = format!("No video matches {name}");
@@ -506,8 +661,8 @@ impl MainWindow {
             let ready = |w: &Work| match w {
                 Work::Video { .. } => true,
                 // not before its video is read (or has gone, or cannot be read)
-                Work::Extra { id, .. } => {
-                    self.list.lock().unwrap().iter().find(|e| e.id == *id).map_or(true, |e| e.job.is_some() || e.error.is_some())
+                Work::Extra { to, .. } => {
+                    self.list.lock().unwrap().iter().find(|e| to.takes(e)).map_or(true, |e| e.job.is_some() || e.error.is_some())
                 }
                 Work::Watched { .. } => true,
             };
@@ -530,8 +685,8 @@ impl MainWindow {
                     })
                     .detach();
                 }
-                Work::Extra { id, path } => {
-                    let video = self.list.lock().unwrap().iter().find(|e| e.id == id).and_then(|e| e.job.as_ref().map(|_| e.path.clone()));
+                Work::Extra { to, path } => {
+                    let video = self.list.lock().unwrap().iter().find(|e| to.takes(e)).and_then(|e| e.job.as_ref().map(|_| e.path.clone()));
                     let Some(video) = video else { continue };
                     self.probing += 1;
                     let tools = self.tools.clone();
@@ -541,7 +696,7 @@ impl MainWindow {
                         let found = cx.background_executor().spawn(async move { probe::probe_external(&tools, &file, lang) }).await;
                         this.update(cx, |t, cx| {
                             t.probing -= 1;
-                            t.extra_probed(id, &path, found);
+                            t.extra_probed(&to, &path, found);
                             t.pump(cx);
                             cx.notify();
                         })
@@ -566,22 +721,25 @@ impl MainWindow {
         }
     }
 
-    fn extra_probed(&mut self, id: u64, path: &Path, found: Result<Track, String>) {
+    fn extra_probed(&mut self, to: &To, path: &Path, found: Result<Track, String>) {
+        let live = self.live();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut l = self.list.lock().unwrap();
-        let Some(e) = l.iter_mut().find(|e| e.id == id) else { return };
-        match found {
-            Ok(mut track) => {
-                let Some(job) = &mut e.job else { return };
-                if job.media.tracks.iter().any(|t| t.file.as_deref() == Some(path)) {
-                    return;
+        for e in l.iter_mut().filter(|e| to.takes(e)) {
+            match &found {
+                Ok(track) => {
+                    let Some(job) = &mut e.job else { continue };
+                    if job.media.tracks.iter().any(|t| t.file.as_deref() == Some(path)) {
+                        continue;
+                    }
+                    let mut track = track.clone();
+                    track.file = Some(path.to_path_buf());
+                    track.keep = true;
+                    job.media.tracks.push(track);
+                    stale(e, live);
                 }
-                track.file = Some(path.to_path_buf());
-                track.keep = true;
-                job.media.tracks.push(track);
-                stale(e);
+                Err(error) => self.message = format!("{name}: {error}"),
             }
-            Err(error) => self.message = format!("{name}: {error}"),
         }
     }
 
@@ -589,6 +747,7 @@ impl MainWindow {
         if self.browsing {
             return;
         }
+        let asked = self.asked();
         // scripted UI runs answer the script, model and join dialogs themselves (`pick:PATH`)
         #[cfg(feature = "drive")]
         if matches!(what, Dialog::Script | Dialog::SaveScript | Dialog::Watch | Dialog::Join | Dialog::Model(_)) {
@@ -599,8 +758,8 @@ impl MainWindow {
                         let paths = path.to_string_lossy().split('|').map(PathBuf::from).collect();
                         self.open_join(paths, window, cx)
                     }
-                    Dialog::Model(row) => self.picked_model(row, path, cx),
-                    _ => self.picked_script(what, path, cx),
+                    Dialog::Model(row) => self.picked_model(&asked, row, path, cx),
+                    _ => self.picked_script(asked, what, path, cx),
                 };
             }
         }
@@ -637,19 +796,20 @@ impl MainWindow {
                 match what {
                     Dialog::Files | Dialog::Folder => t.add_paths(picked, cx),
                     Dialog::Track(id) => {
-                        t.work.extend(picked.into_iter().map(|path| Work::Extra { id, path }));
+                        t.work.extend(picked.into_iter().map(|path| Work::Extra { to: To::One(id), path }));
                         t.pump(cx);
                     }
                     Dialog::Output => {
                         if let Some(p) = picked.first() {
-                            t.options.out_dir = p.to_string_lossy().into_owned();
-                            let text = t.options.out_dir.clone();
+                            let dir = p.to_string_lossy().into_owned();
+                            t.answer(&asked, |o| o.out_dir = dir);
+                            let text = t.shown.out_dir.clone();
                             t.out_box.update(cx, |b, cx| b.set_text(&text, window, cx));
                         }
                     }
                     Dialog::Script | Dialog::SaveScript => {
                         if let Some(p) = picked.into_iter().next() {
-                            t.picked_script(what, p, cx);
+                            t.picked_script(asked, what, p, cx);
                         }
                     }
                     Dialog::Watch => {
@@ -664,7 +824,7 @@ impl MainWindow {
                     }
                     Dialog::Model(row) => {
                         if let Some(p) = picked.into_iter().next() {
-                            t.picked_model(row, p, cx);
+                            t.picked_model(&asked, row, p, cx);
                         }
                     }
                 }
@@ -699,12 +859,18 @@ impl MainWindow {
 
     fn choose_profile(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((name, text)) = self.profiles.get(name).map(|(n, t)| (n.to_string(), t.to_string())) else { return };
+        if self.locked() {
+            return;
+        }
         self.filters.script_error = None;
         self.forget_script_gone();
         self.forget_model_gone();
-        self.options = settings::apply_profile(&text, &self.options);
+        // whole, to each of them: not only what differs from what the tabs show
+        let ids = self.asked().ids;
+        self.change_rows(&ids, |o| settings::apply_profile(&text, o));
+        self.shown = settings::apply_profile(&text, &self.shown);
         self.sync_extra(window, cx);
-        let (opus, qaac) = (self.options.opus_extra.clone(), self.options.qaac_extra.clone());
+        let (opus, qaac) = (self.shown.opus_extra.clone(), self.shown.qaac_extra.clone());
         self.opus_box.update(cx, |t, cx| t.set_text(&opus, window, cx));
         self.qaac_box.update(cx, |t, cx| t.set_text(&qaac, window, cx));
         self.check_script(cx);
@@ -749,7 +915,7 @@ impl MainWindow {
         let Some(path) = self.profiles_path.clone() else { return };
         let typed = self.name_box.read(cx).text().to_string();
         let Some(name) = profiles::valid_name(&typed) else { return };
-        match self.profiles.save(&path, name, &settings::render_profile(&self.options)) {
+        match self.profiles.save(&path, name, &settings::render_profile(&self.shown)) {
             Ok(true) => {
                 self.profile = Some(name.to_string());
                 self.close_profile_row(window, cx);
@@ -766,7 +932,7 @@ impl MainWindow {
 
     fn update_profile(&mut self, name: &str) {
         let Some(path) = &self.profiles_path else { return };
-        match self.profiles.update(path, name, &settings::render_profile(&self.options)) {
+        match self.profiles.update(path, name, &settings::render_profile(&self.shown)) {
             Ok(()) if profiles::is_error(&self.message) => self.message.clear(),
             Ok(()) => {}
             Err(e) => self.message = e,
@@ -790,24 +956,97 @@ impl MainWindow {
 
     // ---- the list
 
-    fn select(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        self.selected = Some(id);
+    fn ids(&self) -> Vec<u64> {
+        self.list.lock().unwrap().iter().map(|e| e.id).collect()
+    }
+
+    /// A click on a row; `toggle`: with Ctrl, `range`: with Shift.
+    fn select(&mut self, id: u64, toggle: bool, range: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let order = self.ids();
+        // the click on a row's remove button reaches the row too
+        if !order.contains(&id) {
+            return;
+        }
+        if range {
+            self.sel.range(&order, id);
+        } else if toggle {
+            self.sel.toggle(id);
+        } else {
+            self.sel.click(id);
+        }
         window.focus(&self.list_focus, cx);
         cx.notify();
     }
 
-    fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let l = self.list.lock().unwrap();
-        if l.is_empty() {
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        let order = self.ids();
+        self.sel.all(&order);
+        cx.notify();
+    }
+
+    fn step(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
+        let order = self.ids();
+        if order.is_empty() {
             return;
         }
-        let at = self.selected.and_then(|id| l.iter().position(|e| e.id == id));
+        let at = self.sel.main().and_then(|id| order.iter().position(|&i| i == id));
         let to = match at {
-            Some(i) => (i as isize + delta).clamp(0, l.len() as isize - 1) as usize,
+            Some(i) => (i as isize + delta).clamp(0, order.len() as isize - 1) as usize,
             None => 0,
         };
-        self.selected = Some(l[to].id);
+        if extend {
+            self.sel.range(&order, order[to]);
+        } else {
+            self.sel.click(order[to]);
+        }
         cx.notify();
+    }
+
+    /// Not one still being read or that could not be, nor the watch's own while it lives.
+    fn can_copy(&self, e: &Entry) -> bool {
+        // a copy would pass for the video the watch is about to give
+        e.job.is_some() && self.watching.is_none()
+    }
+
+    /// Each of those sources that can be is copied right below itself: the same file, tracks, trim and
+    /// options, waiting. The copies are then the selection.
+    fn duplicate(&mut self, ids: &[u64], cx: &mut Context<Self>) {
+        // with a run live the copies join it, after the moment a changed source is left alone
+        let live = self.live();
+        let mut copies = vec![];
+        let mut l = self.list.lock().unwrap();
+        let mut i = 0;
+        while i < l.len() {
+            let e = &l[i];
+            if ids.contains(&e.id) && self.can_copy(e) {
+                let copy = Entry {
+                    id: self.next_id,
+                    path: e.path.clone(),
+                    job: e.job.clone(),
+                    error: None,
+                    state: State::Waiting,
+                    queued: live,
+                    in_run: live,
+                    read: Control::new(),
+                    trim: e.trim.clone(),
+                    watched: None,
+                    options: e.options.clone(),
+                    edited: live.then(Instant::now),
+                };
+                // the first becomes the main one: the copy of the main row
+                let at = if self.sel.main() == Some(e.id) { 0 } else { copies.len() };
+                copies.insert(at, self.next_id);
+                self.next_id += 1;
+                i += 1;
+                l.insert(i, copy);
+            }
+            i += 1;
+        }
+        drop(l);
+        if !copies.is_empty() {
+            self.sel.set(copies);
+            cx.notify();
+        }
     }
 
     fn remove(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -817,16 +1056,26 @@ impl MainWindow {
             return;
         }
         l.remove(i).read.cancel();
-        if self.selected == Some(id) {
-            self.selected = l.get(i).or(l.last()).map(|e| e.id);
-        }
+        let order: Vec<u64> = l.iter().map(|e| e.id).collect();
+        self.sel.retain(&order, l.get(i).or(l.last()).map(|e| e.id));
         cx.notify();
     }
 
     fn remove_selected(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.selected {
-            self.remove(id, cx);
-        }
+        let mut l = self.list.lock().unwrap();
+        let sel: HashSet<u64> = self.sel.ids().iter().copied().collect();
+        let gone = |e: &Entry| sel.contains(&e.id) && !running(e);
+        let Some(at) = l.iter().position(gone) else { return };
+        l.retain(|e| {
+            let gone = gone(e);
+            if gone {
+                e.read.cancel();
+            }
+            !gone
+        });
+        let order: Vec<u64> = l.iter().map(|e| e.id).collect();
+        self.sel.retain(&order, l.get(at).or(l.last()).map(|e| e.id));
+        cx.notify();
     }
 
     /// Everything but the source that is running.
@@ -834,7 +1083,10 @@ impl MainWindow {
         let mut l = self.list.lock().unwrap();
         l.iter().filter(|e| !running(e)).for_each(|e| e.read.cancel());
         l.retain(running);
-        self.selected = l.first().map(|e| e.id);
+        match l.first() {
+            Some(e) => self.sel.click(e.id),
+            None => self.sel = Selection::default(),
+        }
         self.message.clear();
         self.join_note = None;
         cx.notify();
@@ -843,23 +1095,25 @@ impl MainWindow {
     // ---- the tracks of the selected source
 
     fn edit(&mut self, id: u64, f: impl FnOnce(&mut Job)) {
+        let live = self.live();
         let mut l = self.list.lock().unwrap();
         let Some(e) = l.iter_mut().find(|e| e.id == id && !running(e)) else { return };
         if let Some(job) = &mut e.job {
             f(job);
-            stale(e);
+            stale(e, live);
         }
     }
 
     /// The typed start (side 0) or end (1) of a source's kept part.
     fn set_trim(&mut self, id: u64, side: usize, typed: String) {
+        let live = self.live();
         let mut l = self.list.lock().unwrap();
         let Some(e) = l.iter_mut().find(|e| e.id == id && !running(e)) else { return };
         let Some(job) = &mut e.job else { return };
         if e.trim[side] != typed {
             e.trim[side] = typed;
             job.trim = text::trim_of(&e.trim, job.media.duration);
-            stale(e);
+            stale(e, live);
         }
     }
 
@@ -868,7 +1122,7 @@ impl MainWindow {
     fn sync_trim(&mut self, window: &Window, cx: &mut Context<Self>) {
         let (id, typed, duration, free) = {
             let l = self.list.lock().unwrap();
-            match self.selected.and_then(|id| l.iter().find(|e| e.id == id)) {
+            match self.sel.main().and_then(|id| l.iter().find(|e| e.id == id)) {
                 Some(e) => (Some(e.id), e.trim.clone(), e.job.as_ref().map_or(0., |j| j.media.duration), !running(e)),
                 None => (None, Default::default(), 0., false),
             }
@@ -896,8 +1150,8 @@ impl MainWindow {
     fn sync_real(&mut self, cx: &mut Context<Self>) {
         let wanted = {
             let l = self.list.lock().unwrap();
-            let copies = self.options.mode == Mode::Convert && self.options.video == VideoCodec::Copy && !self.running;
-            self.selected.filter(|_| copies).and_then(|id| l.iter().find(|e| e.id == id)).and_then(|e| {
+            let copies = self.shown.mode == Mode::Convert && self.shown.video == VideoCodec::Copy && !self.running;
+            self.sel.main().filter(|_| copies).and_then(|id| l.iter().find(|e| e.id == id)).and_then(|e| {
                 let job = e.job.as_ref()?;
                 let asked = job.trim.filter(|&t| trim::check(t, job.media.duration).is_ok())?;
                 let video = job.media.tracks.iter().find(|t| t.keep && t.kind == Kind::Video)?;
@@ -913,7 +1167,7 @@ impl MainWindow {
         let Some((of, job)) = wanted else { return };
         let control = Control::new();
         self.real = Some(Real { of, control: control.clone(), found: None });
-        let (tools, o) = (self.tools.clone(), self.options.clone());
+        let (tools, o) = (self.tools.clone(), self.shown.clone());
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(300)).await;
             if control.cancelled() {
@@ -976,11 +1230,12 @@ impl MainWindow {
         });
     }
 
-    /// The selected source's choices for every other source that is not running.
+    /// The selected source's choices and options for every other source that is not running.
     fn apply_to_all(&mut self) {
-        let Some(id) = self.selected else { return };
+        let Some(id) = self.sel.main() else { return };
+        let live = self.live();
         let mut l = self.list.lock().unwrap();
-        let Some(from) = l.iter().find(|e| e.id == id).and_then(|e| e.job.clone()) else { return };
+        let Some((from, options)) = l.iter().find(|e| e.id == id).and_then(|e| Some((e.job.clone()?, e.options.clone()))) else { return };
         for e in l.iter_mut().filter(|e| e.id != id && !running(e)) {
             let changed = match &mut e.job {
                 Some(job) => {
@@ -991,29 +1246,32 @@ impl MainWindow {
                 None => false,
             };
             if changed {
-                stale(e);
+                stale(e, live);
             }
+        }
+        let others: Vec<u64> = l.iter().map(|e| e.id).filter(|&i| i != id).collect();
+        drop(l);
+        if self.watching.is_none() {
+            self.change_rows(&others, |_| options.clone());
         }
     }
 
     // ---- running
 
     /// Start: the sources that are waiting, failed or cancelled (all, when everything is done),
-    /// one at a time on a worker thread. The options are the ones of this moment.
+    /// one at a time on a worker thread. Each has its own options, checked there.
     fn start(&mut self, cx: &mut Context<Self>) {
         if !self.can_start() {
             return;
         }
         self.profile_row = None;
-        if let Some(options) = self.run_options(cx) {
-            self.launch(options, None, cx);
-        }
+        self.launch(None, cx);
     }
 
-    /// The options of this moment made ready for a run; None: they cannot be, and the message says why.
+    /// The options of this moment made ready for a watch; None: they cannot be, and the message says why.
     fn run_options(&mut self, cx: &mut Context<Self>) -> Option<Options> {
         // the script's text is read once, for the whole batch
-        let mut options = self.options.clone();
+        let mut options = self.shown.clone();
         let ready = run::make_ready(&self.tools, &mut options, self.filters.installed.as_ref().map(|e| e.ort));
         let converts = options.mode == Mode::Convert && options.video != VideoCodec::Copy;
         if converts && ready != Err(NotReady::Engine) && !options.filters.models().is_empty() {
@@ -1037,7 +1295,7 @@ impl MainWindow {
     }
 
     /// Queues the sources and starts the worker; with a watch, the looking at its folder too.
-    fn launch(&mut self, options: Options, watch: Option<Watch>, cx: &mut Context<Self>) {
+    fn launch(&mut self, watch: Option<(Watch, Options)>, cx: &mut Context<Self>) {
         {
             let mut l = self.list.lock().unwrap();
             let todo = {
@@ -1052,6 +1310,7 @@ impl MainWindow {
                 e.queued = false;
                 e.in_run = false;
                 e.watched = None;
+                e.edited = None;
             }
             for i in todo {
                 l[i].state = State::Waiting;
@@ -1060,13 +1319,24 @@ impl MainWindow {
             }
         }
         let (control, finished) = self.new_run();
+        self.watching = watch.map(|(w, options)| Watching::new(w, options, control.clone(), cx));
+        self.spawn_worker(control, finished, cx);
+    }
+
+    /// Starts the worker on what is queued, and follows it.
+    fn spawn_worker(&mut self, control: Control, finished: Arc<AtomicBool>, cx: &mut Context<Self>) {
         let (list, tools, kept) = (self.list.clone(), self.tools.clone(), self.kept.clone());
-        self.watching = watch.map(|w| Watching::new(w, control.clone(), cx));
         let watch = self.watching.as_ref().map(|w| w.watch.clone());
+        let drained = self.drained.clone();
+        let engine = self.filters.installed.as_ref().map(|e| e.ort);
+        let problem: Arc<OnceLock<String>> = Arc::default();
+        self.problem = Some(problem.clone());
         std::thread::spawn(move || {
             let _done = Done(finished);
             kept.end();
-            work(&list, &tools, &options, &control, watch.as_deref());
+            if work(&list, &tools, engine, &problem, &control, watch.as_deref()) {
+                drained.store(true, Ordering::SeqCst);
+            }
         });
         self.follow(cx);
     }
@@ -1081,6 +1351,7 @@ impl MainWindow {
             r.control.cancel();
         }
         self.message.clear();
+        self.drained = Arc::default();
         let control = Control::new();
         let finished = Arc::new(AtomicBool::new(false));
         *self.slot.lock().unwrap() = Some(RunHandle { control: control.clone(), finished: finished.clone() });
@@ -1142,7 +1413,26 @@ impl MainWindow {
     fn poll(&mut self, cx: &mut Context<Self>) -> bool {
         let over = self.slot.lock().unwrap().as_ref().map_or(true, |r| r.finished.load(Ordering::SeqCst));
         let sig = self.signature();
+        if let Some(message) = self.problem.as_ref().and_then(|p| p.get().cloned()) {
+            self.problem = None;
+            self.message = message;
+            self.check_script(cx);
+            self.check_model_file(cx);
+            cx.notify();
+        }
         if over {
+            let mut l = self.list.lock().unwrap();
+            // changed or added after the worker had found nothing more to do: another takes it
+            if self.drained.load(Ordering::SeqCst) && l.iter().any(|e| e.queued) {
+                drop(l);
+                let message = std::mem::take(&mut self.message);
+                let (control, finished) = self.new_run();
+                self.message = message;
+                self.spawn_worker(control, finished, cx);
+                return false;
+            }
+            l.iter_mut().for_each(|e| e.queued = false);
+            drop(l);
             self.running = false;
             self.watching = None;
             self.join_ended(cx);
@@ -1152,9 +1442,8 @@ impl MainWindow {
             self.sig = sig;
             // the watch's worker drops sources
             let l = self.list.lock().unwrap();
-            if self.selected.is_some_and(|id| !l.iter().any(|e| e.id == id)) {
-                self.selected = l.first().map(|e| e.id);
-            }
+            let order: Vec<u64> = l.iter().map(|e| e.id).collect();
+            self.sel.retain(&order, order.first().copied());
             cx.notify();
         }
         !over

@@ -388,7 +388,7 @@ impl PreviewWindow {
         };
         let found = if self.paused.is_some() { None } else { main.preview_source() };
         let engine = main.filters.installed.as_ref().map(|e| e.version.clone());
-        let (id, copy) = (main.selected, main.options.video == VideoCodec::Copy);
+        let (id, copy) = (main.sel.main(), main.main_options().video == VideoCodec::Copy);
         let Some(mut request) = found else {
             self.cancel();
             let changed = self.wanted.is_some() || self.paused != paused;
@@ -660,7 +660,7 @@ impl PreviewWindow {
             return None;
         }
         let source = self.info.as_ref()?.source;
-        let f = &self.main.read(cx).options.filters;
+        let f = &self.main.read(cx).main_options().filters;
         let sides = match f.crop {
             Crop::Off => [0; 4],
             // still being looked for; without a duration it never is
@@ -682,8 +682,10 @@ impl PreviewWindow {
             return;
         }
         self.main.update(cx, |m, cx| {
-            let f = &mut m.options.filters;
-            (f.crop, f.crop_px) = (Crop::Custom, filter::turned_sides(new, undo(f.rotate)));
+            m.edit_options(|o| {
+                let f = &mut o.filters;
+                (f.crop, f.crop_px) = (Crop::Custom, filter::turned_sides(new, undo(f.rotate)));
+            });
             cx.notify();
         });
         cx.notify();
@@ -1150,17 +1152,18 @@ impl MainWindow {
     /// Whether `preview_source` has one, without copying anything.
     pub(super) fn has_preview_source(&self) -> bool {
         let l = self.list.lock().unwrap();
-        let job = l.iter().find(|e| Some(e.id) == self.selected).and_then(|e| e.job.as_ref());
-        self.options.mode == Mode::Convert && job.is_some_and(|j| j.media.tracks.iter().any(|t| t.kind == Kind::Video && t.keep))
+        let main = l.iter().find(|e| Some(e.id) == self.sel.main());
+        main.is_some_and(|e| e.options.mode == Mode::Convert && e.job.as_ref().is_some_and(|j| j.media.tracks.iter().any(|t| t.kind == Kind::Video && t.keep)))
     }
 
     pub(super) fn preview_source(&self) -> Option<Request> {
-        if self.options.mode != Mode::Convert {
+        let l = self.list.lock().unwrap();
+        let main = l.iter().find(|e| Some(e.id) == self.sel.main())?;
+        let (options, job) = (&main.options, main.job.as_ref()?);
+        if options.mode != Mode::Convert {
             return None;
         }
-        let copy = self.options.video == VideoCodec::Copy;
-        let l = self.list.lock().unwrap();
-        let job = l.iter().find(|e| Some(e.id) == self.selected)?.job.as_ref()?;
+        let copy = options.video == VideoCodec::Copy;
         let t = job.media.tracks.iter().find(|t| t.kind == Kind::Video && t.keep)?;
         let burned = job.media.tracks.iter().position(|t| t.kind == Kind::Subtitle && t.keep && t.burn);
         let burn = burned.filter(|_| !copy).map(|b| {
@@ -1184,8 +1187,8 @@ impl MainWindow {
             index: t.index,
             video: t.video.clone().unwrap_or_default(),
             duration: if t.duration > 0.0 { t.duration } else { job.media.duration },
-            filters: if copy { Filters::default() } else { self.options.filters.clone() },
-            ten_bit: self.options.vo().ten_bit,
+            filters: if copy { Filters::default() } else { options.filters.clone() },
+            ten_bit: options.vo().ten_bit,
             frame: 0,
             crop: None,
             before: false,
