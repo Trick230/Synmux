@@ -21,7 +21,7 @@ const GONE: &str = "That file is no longer there";
 const LOCKED: &str = "That row cannot be changed now";
 const HAS: &str = "That row already has that file";
 
-const STATUS: f32 = 190.; // the width of the last column
+const STATUS: f32 = 220.; // the width of the last column
 
 /// The match page.
 pub struct Matching {
@@ -214,28 +214,31 @@ fn order_rows<'a>(l: &'a [Entry], coming: &[(To, PathBuf)], kind: Kind) -> Optio
         .collect()
 }
 
-/// A file's name in `max` characters at most, cut so that its episode number and its extension stay.
+/// A file's name in `max` characters at most, cut so that the start of its title, its episode number and its extension
+/// stay. A leading "[Group]" goes first.
 fn cut(name: &str, max: usize) -> String {
-    let chars: Vec<char> = name.chars().collect();
-    let (n, max) = (chars.len(), max.max(12));
-    if n <= max {
+    let max = max.max(12);
+    if name.chars().count() <= max {
         return name.to_string();
+    }
+    let rest = name.strip_prefix('[').and_then(|r| r.split_once(']')).and_then(|r| r.1.strip_prefix(' ')).unwrap_or(name);
+    let chars: Vec<char> = rest.chars().collect();
+    let n = chars.len();
+    if n <= max {
+        return rest.to_string();
     }
     let part = |from: usize, to: usize| chars[from..to].iter().collect::<String>();
     let tail = max / 2;
     let head = max - 1 - tail;
     let middle = || format!("{}\u{2026}{}", part(0, head), part(n - tail, n));
-    let Some((start, end)) = pairs::episode_at(&stem(Path::new(name))) else { return middle() };
+    let Some((start, end)) = pairs::episode_at(&stem(Path::new(rest))) else { return middle() };
     if end <= head || start >= n - tail {
         return middle();
     }
-    let from = start.saturating_sub(4);
-    if n - from < max {
-        return format!("\u{2026}{}", part(n + 1 - max, n));
-    }
     let ext = chars.iter().rposition(|&c| c == '.').map_or(0, |i| n - i).min(6);
-    let room = max - 2 - ext;
-    format!("\u{2026}{}\u{2026}{}", part(from, from + room), part(n - ext, n))
+    let number = part(start, end.min(start + max - 2 - ext));
+    let lead = max - 2 - ext - number.chars().count();
+    format!("{}\u{2026}{number}\u{2026}{}", part(0, lead.min(start)).trim_end_matches([' ', '-', '.', '_']), part(n - ext, n))
 }
 
 /// What is to be checked in each listed row; `missing`: the files are all in.
@@ -248,7 +251,11 @@ pub(super) fn judge(l: &[Entry], missing: bool) -> Vec<Vec<Problem>> {
             Some(pairs::Checked { profile: e.profile.as_deref(), video_len: job.media.duration, tracks: &job.media.tracks, pairs: &e.pairs })
         })
         .collect();
-    pairs::to_check(&judged, several, missing)
+    let mut found = pairs::to_check(&judged, several, missing);
+    for (e, found) in l.iter().zip(&mut found) {
+        found.retain(|p| !e.lacks.contains(p));
+    }
+    found
 }
 
 /// What is to be checked in one of a row's files.
@@ -257,15 +264,14 @@ fn flagged(job: &Job, pair: &Pair, several: bool) -> Vec<Problem> {
     pairs::to_check(&[Some(one)], several, false).pop().unwrap_or_default()
 }
 
-/// What a row says of its files; true: it is to be checked; true: it can be accepted as it is. `each`: its
+/// What a row says of its files; true: it is to be checked. `each`: its
 /// files' kinds, with what is to be checked in each.
-fn status(pairs: &[Pair], found: &[Problem], each: &[(Kind, Vec<Problem>)]) -> (String, bool, bool) {
+fn status(pairs: &[Pair], found: &[Problem], each: &[(Kind, Vec<Problem>)]) -> (String, bool) {
     if found.is_empty() {
-        return (text::matched(pairs), false, false);
+        return (text::matched(pairs), false);
     }
-    let right = found.iter().any(|p| !matches!(p, Problem::Missing(..)));
     if each.len() < 2 {
-        return (text::problems(found), true, right);
+        return (text::problems(found), true);
     }
     // with more than one file, which of them
     let mut parts: Vec<String> = vec![];
@@ -283,7 +289,7 @@ fn status(pairs: &[Pair], found: &[Problem], each: &[(Kind, Vec<Problem>)]) -> (
     if !missing.is_empty() {
         parts.push(text::problems(&missing));
     }
-    (parts.join(", "), true, right)
+    (parts.join(", "), true)
 }
 
 /// What the page says when nothing is to check. `bare`: videos read that have no extra files; `some`: others
@@ -377,7 +383,6 @@ struct Line {
     coming: Vec<Kind>,                    // files being read for it
     says: String,
     warn: bool,
-    right: bool, // it can be accepted as it is
 }
 
 impl MainWindow {
@@ -456,6 +461,7 @@ impl MainWindow {
             if let Ok(done) = &done {
                 for e in l.iter_mut() {
                     if done.changed.contains(&e.id) {
+                        e.lacks.retain(|p| !matches!(p, Problem::Missing(k, _) if *k == kind_of(&file.path)));
                         stale(e, live);
                     }
                     // no run takes it before the file is queued
@@ -483,15 +489,19 @@ impl MainWindow {
         }
     }
 
-    /// "It's right": nothing more is asked of the row's flagged files.
+    /// "It's right": nothing more is asked of the row's flagged files, nor of what it lacks.
     fn mark_right(&mut self, id: u64, cx: &mut Context<Self>) {
+        // only what the page shows
+        let all = !self.busy();
         let mut l = self.list.lock().unwrap();
         let several = l.iter().any(|e| e.path != l[0].path);
+        let lacks = judge(&l, all).into_iter().zip(l.iter()).find(|(_, e)| e.id == id).map(|(found, _)| found).unwrap_or_default();
         let Some(e) = l.iter_mut().find(|e| e.id == id && open(e)) else { return };
         let Some(job) = &e.job else { return };
         for p in e.pairs.iter_mut() {
             p.fine |= !flagged(job, p, several).is_empty();
         }
+        e.lacks.extend(lacks.into_iter().filter(|p| matches!(p, Problem::Missing(..))));
         drop(l);
         cx.notify();
     }
@@ -543,7 +553,7 @@ impl MainWindow {
                     files.push((t.kind, path.clone(), t.lang.clone(), !wrong.is_empty()));
                     each.push((t.kind, wrong));
                 }
-                let (mut says, warn, right) = status(&e.pairs, found, &each);
+                let (mut says, warn) = status(&e.pairs, found, &each);
                 if e.job.is_none() {
                     says = e.error.as_deref().map_or("not read yet", |err| err.lines().next().unwrap_or("")).to_string();
                 }
@@ -558,7 +568,6 @@ impl MainWindow {
                     coming: coming.iter().filter(|(to, _)| to.takes(e)).map(|c| kind_of(&c.1)).collect(),
                     says,
                     warn,
-                    right,
                 }
             })
             .collect()
@@ -652,8 +661,8 @@ impl MainWindow {
             .child(cell().child("Subtitles"))
             .child(div().flex_none().w(px(STATUS)).child("Status"));
 
-        // with a file held, any row is a place for it
-        let only = m.only && held.is_none() && check > 0;
+        // the same rows with a file held: none may move under the pointer
+        let only = m.only && check > 0;
         let shown: Vec<&Line> = lines.iter().filter(|r| !only || r.warn).collect();
         let count = shown.len();
         let mut rows: Vec<AnyElement> = vec![];
@@ -782,7 +791,7 @@ impl MainWindow {
                 .whitespace_nowrap()
                 .text_ellipsis()
                 .tooltip(move |_, cx| cx.new(|_| Label(full.clone())).into())
-                .child(cut(&video, max)),
+                .child(cut(&video, max + 8)),
         )];
         for (column, kind) in [Kind::Audio, Kind::Subtitle].into_iter().enumerate() {
             let chips: Vec<AnyElement> = r
@@ -803,11 +812,22 @@ impl MainWindow {
         // a place for the held file, unless it is its own row
         let target = held.is_some_and(|h| h.from != Some(id)) && r.open;
         // not on a place for the held file: its click would move the file too
-        let right = (r.right && r.open && !target).then(|| {
-            Btn::new(("match-right", id as usize), "It's right").on_click(act(this, move |t, w, cx| {
+        let right = (r.warn && r.open && !target).then(|| {
+            let button = div()
+                .id(("match-right", id as usize))
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(theme::RADIUS))
+                .border_1()
+                .border_color(c.edit_line)
+                .bg(c.ctl)
+                .hover(|s| s.bg(c.ctl_hover))
+                .aria_label("It's right")
+                .child("It's right");
+            pressable(button, ElementId::from(("match-right-focus", id as usize)), c, this, window, cx, move |t, w, cx| {
                 t.mark_right(id, cx);
                 w.focus(&t.focus, cx);
-            }))
+            })
         });
         let (drop_on, pick) = (this.downgrade(), c.pick);
         let mut row = div()
@@ -835,10 +855,10 @@ impl MainWindow {
                     .flex_none()
                     .w(px(STATUS))
                     .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap(px(2.))
-                    .child(div().text_color(if r.warn { c.warn } else { c.dim }).child(r.says.clone()))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w(px(0.)).text_color(if r.warn { c.warn } else { c.dim }).child(r.says.clone()))
                     .children(right),
             );
         if target {
@@ -1065,7 +1085,11 @@ mod tests {
     #[test]
     fn names_are_cut_around_the_episode() {
         assert_eq!(cut("Show - 03.srt", 20), "Show - 03.srt");
+        assert_eq!(cut("[Grp] Show - 03 (1080p).mkv", 21), "Show - 03 (1080p).mkv");
+        assert_eq!(cut("[Grp] Kaze no Uta - 07 (1080p).mkv", 16), "Kaze no\u{2026}07\u{2026}.mkv");
         // no number: the middle goes
+        assert_eq!(cut("[Grp]Show - 03 [1080p] [ABCD1234].mkv", 40), "[Grp]Show - 03 [1080p] [ABCD1234].mkv");
+        assert_eq!(cut("[Grp][Title][03] [1080p].mkv", 40), "[Grp][Title][03] [1080p].mkv");
         assert_eq!(cut("abcdefghijklmnopqrstuvwxyz.srt", 13), "abcdef\u{2026}yz.srt");
         for name in [
             "A very long show name that goes on - 03.por.srt",
@@ -1084,12 +1108,12 @@ mod tests {
     #[test]
     fn what_a_row_says() {
         let pair = |how, fine| Pair { path: "a.srt".into(), how, length: 0., fine };
-        assert_eq!(status(&[], &[], &[]), (String::new(), false, false));
+        assert_eq!(status(&[], &[], &[]), (String::new(), false));
         assert_eq!(status(&[pair(How::Name, false), pair(How::Name, false)], &[], &[]).0, "same name");
         assert_eq!(status(&[pair(How::Episode, false), pair(How::Doubtful, true)], &[], &[]).0, "same episode, by hand");
-        assert_eq!(status(&[], &[Problem::Unsure(How::Doubtful)], &[]), ("names differ".into(), true, true));
+        assert_eq!(status(&[], &[Problem::Unsure(How::Doubtful)], &[]), ("names differ".into(), true));
         let missing = [Problem::Missing(Kind::Subtitle, "por".into())];
-        assert_eq!(status(&[], &missing, &[]), ("missing subtitle (por)".into(), true, false));
+        assert_eq!(status(&[], &missing, &[]), ("missing subtitle (por)".into(), true));
         let each = [(Kind::Audio, vec![Problem::Length(190.)]), (Kind::Subtitle, vec![Problem::Unsure(How::Doubtful)])];
         let found = [Problem::Length(190.), Problem::Unsure(How::Doubtful)];
         assert_eq!(status(&[], &found, &each).0, "audio 3:10 longer, subtitle: names differ");

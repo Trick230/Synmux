@@ -342,6 +342,7 @@ impl MainWindow {
         if self.running && !paused {
             snap.total = text::total_left(&timed, now);
         }
+        snap.problems = problems;
         snap
     }
 }
@@ -2359,7 +2360,9 @@ impl Render for MainWindow {
             l.iter().any(|e| e.path != l[0].path)
         };
         let openable = joining.is_none() && matching.is_none() && !self.settings;
-        let matchable = (two || unused > 0) && openable;
+        let pairable = (two || unused > 0) && openable;
+        // beside a run's controls it is in "More"
+        let matchable = pairable && !jobs;
         // a live join's stage is not covered by a message
         let (status, warn) = if let Some(j) = joining.filter(|j| j.live().is_some()) {
             j.status()
@@ -2378,11 +2381,11 @@ impl Render for MainWindow {
             if snap.failed > 0 {
                 s.push_str(&format!(", {} failed", snap.failed));
             }
-            if to_check > 0 {
+            if to_check > 0 && !jobs {
                 checks = true;
                 s.push_str(&format!(", {to_check} to check"));
             }
-            if unused > 0 {
+            if unused > 0 && !jobs {
                 s.push_str(&format!(", {unused} not used"));
             }
             if paused {
@@ -2431,15 +2434,16 @@ impl Render for MainWindow {
         let footer = row()
             .child(said)
             .when(matchable, |d| d.child(Btn::new("match-files", "Match files").on_click(act(&this, |t, w, cx| t.open_matching(false, w, cx)))))
-            // the percentage and the rail only while a run is live; their room stays, so nothing moves
+            // the percentage and the rail only while a run is live; their room stays, so nothing moves,
+            // unless "Match files" and the text need it
             .child(
-                div().flex_none().w(px(36.)).flex().justify_end().text_size(px(12.)).text_color(c.dim).when(progress, |d| {
+                div().flex_none().w(px(if matchable { 0. } else { 36. })).flex().justify_end().text_size(px(12.)).text_color(c.dim).when(progress, |d| {
                     d.child(text::percent(overall))
                 }),
             )
             .child(
                 // shorter beside a run's controls, so that the text keeps its room in a narrow window
-                div().relative().flex_none().w(px(if jobs { 80. } else { 200. })).h(px(4.)).rounded(px(2.)).when(progress, |d| {
+                div().relative().flex_none().w(px(if matchable { 0. } else if jobs { 80. } else { 200. })).h(px(4.)).rounded(px(2.)).when(progress, |d| {
                     d.bg(c.track).child(div().absolute().top_0().left_0().h_full().w(relative(overall)).rounded(px(2.)).bg(c.accent))
                 }),
             )
@@ -2457,7 +2461,7 @@ impl Render for MainWindow {
             // the run's own items first; the choice for after the queue is there before a run too
             .when(jobs || offer, |d| {
                 let mut items: Vec<SharedString> = vec![];
-                if jobs {
+                if jobs && !idle {
                     items.push("Skip this one".into());
                     items.push(if stops { "Go on after this one" } else { "Stop after this one" }.into());
                 }
@@ -2470,7 +2474,16 @@ impl Render for MainWindow {
                         Then::ShutDown => "When done: shut down",
                     })
                 }));
-                d.child(Dropdown::menu("run-more", "More", items).width(80.).enabled(!idle).of(at).on_select(act1(&this, move |t, i: usize, _, cx| {
+                let after = own + choices.len();
+                if jobs && pairable {
+                    items.push("Match files".into());
+                }
+                let some = !items.is_empty();
+                d.child(Dropdown::menu("run-more", "More", items).width(80.).enabled(some).of(at).on_select(act1(&this, move |t, i: usize, w, cx| {
+                    if i >= after {
+                        t.open_matching(false, w, cx);
+                        return;
+                    }
                     if i >= own {
                         t.choose_then(choices[i - own], cx);
                         return;

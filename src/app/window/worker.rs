@@ -202,6 +202,7 @@ mod tests {
             note: None,
             profile: None,
             pairs: vec![],
+            lacks: vec![],
             held: false,
         }
     }

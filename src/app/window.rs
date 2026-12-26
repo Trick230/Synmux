@@ -14,7 +14,7 @@ use gpui_platform::application;
 use synmux::batch::profiles::{self, Profiles};
 use synmux::batch::watch::{Ready, Watch};
 use synmux::batch::select::Selection;
-use synmux::batch::pairs::{self, How, Pair, Unused};
+use synmux::batch::pairs::{self, How, Pair, Problem, Unused};
 use synmux::batch::{queue, saved, settings};
 use synmux::batch::saved::Saver;
 use synmux::media::files;
@@ -75,6 +75,7 @@ struct Entry {
     note: Option<&'static str>,            // said on the row
     profile: Option<String>,               // the last chosen for it, or the one shown when it was added
     pairs: Vec<Pair>,                      // how its external tracks got there
+    lacks: Vec<Problem>,                   // missing files accepted by hand; not kept over a restart
     held: bool,                            // the worker leaves it: an extra file is on its way, or may yet be
 }
 
@@ -210,6 +211,7 @@ struct MainWindow {
     reading: Vec<(To, saved::Extra)>,   // extra files being read
     unused: Vec<Unused>,                // extra files no video took
     borrowed: Vec<Unused>,              // taken from `unused`, on their way to a row
+    reseason: bool,                     // videos were added: a pair may be of another season
     given: HashSet<(u64, PathBuf)>,     // copies of a finished row's files, so that one removed stays so
     collapsed: HashSet<Option<String>>, // the profiles whose rows are hidden
     probing: usize,                     // reads in flight
@@ -311,6 +313,21 @@ fn hold(l: &mut [Entry], pending: &[(&To, How)]) {
     }
 }
 
+/// A file taken for its episode alone is to be checked once the list has another season of its title.
+fn doubt_seasons(l: &mut [Entry], open: impl Fn(&Entry) -> bool) {
+    let mut videos: Vec<PathBuf> = l.iter().map(|e| e.path.clone()).collect();
+    let mut seen = HashSet::new();
+    videos.retain(|p| seen.insert(p.clone()));
+    let videos = pairs::Videos::new(&videos);
+    for e in l.iter_mut().filter(|e| open(e)) {
+        for p in e.pairs.iter_mut().filter(|p| p.how == How::Episode && !p.fine) {
+            if videos.season_unsure(&e.path, &p.path) {
+                p.how = How::Doubtful;
+            }
+        }
+    }
+}
+
 /// Whether the list shows a header before the rows of each profile.
 fn grouped(l: &[Entry]) -> bool {
     l.len() > 1 && l.iter().any(|e| e.profile.is_some())
@@ -396,6 +413,7 @@ fn change_in(l: &mut Vec<Entry>, ids: &[u64], new: impl Fn(&Options) -> Options,
         }
         if let Some(p) = profile.filter(|&p| *p != e.profile) {
             e.profile.clone_from(p);
+            e.lacks.clear();
             moved = true;
         }
     }
@@ -550,6 +568,7 @@ impl MainWindow {
             unused: vec![],
             collapsed: HashSet::new(),
             borrowed: vec![],
+            reseason: false,
             given: HashSet::new(),
             probing: 0,
             adding: 0,
@@ -825,6 +844,7 @@ impl MainWindow {
                 note: None,
                 profile: self.profile.clone(),
                 pairs: vec![],
+                lacks: vec![],
                 held: false,
             });
             fresh.push(path.clone());
@@ -837,6 +857,7 @@ impl MainWindow {
             regroup(&mut self.list.lock().unwrap());
             self.sel.set(new);
         }
+        self.reseason |= !fresh.is_empty();
         self.pair_unused(&fresh, cx);
         self.attach(extras, cx);
         self.settle_only();
@@ -920,6 +941,11 @@ impl MainWindow {
     /// video gets a copy.
     fn settle_only(&mut self) {
         let open = |e: &Entry| !running(e) && e.watched.is_none() && !matches!(e.state, State::Done { .. });
+        // once the files on their way are on their rows
+        if self.reseason && self.reading.is_empty() && !self.work.iter().any(|w| matches!(w, Work::Extra { .. })) {
+            self.reseason = false;
+            doubt_seasons(&mut self.list.lock().unwrap(), open);
+        }
         let loose = |p: &&Pair| pairs::retried(p.how, p.fine);
         let (videos, only) = {
             let l = self.list.lock().unwrap();
@@ -1132,7 +1158,9 @@ impl MainWindow {
                     track.file = Some(path.to_path_buf());
                     track.keep = true;
                     let pair = Pair { path: path.to_path_buf(), how: extra.how, length: *length, fine: false };
+                    let kind = track.kind;
                     replaced |= matching::attach(job, &mut e.pairs, old.as_deref(), track, pair);
+                    e.lacks.retain(|p| !matches!(p, Problem::Missing(k, _) if *k == kind));
                     stale(e, live);
                 }
                 Err(error) => self.message = format!("{name}: {error}"),
@@ -1511,6 +1539,7 @@ impl MainWindow {
                     note: e.note,
                     profile: e.profile.clone(),
                     pairs: e.pairs.clone(),
+                    lacks: e.lacks.clone(),
                     held: e.held,
                 };
                 // the first becomes the main one: the copy of the main row
@@ -2244,17 +2273,18 @@ pub fn run(hidden: bool) {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(720.), px(480.))),
                 focus: !hidden,
+                show: !hidden,
                 titlebar: Some(TitlebarOptions { title: Some("Synmux".into()), ..Default::default() }),
                 ..Default::default()
             },
             move |window, cx| {
                 Theme::install(window, cx);
                 // SYNMUX_HIDDEN: gpui refuses bounds outside the display, so the window is made
-                // normally (no focus) and moved away at once
+                // unseen, then shown away from every screen, without focus
                 #[cfg(all(windows, feature = "drive"))]
                 {
                     if hidden {
-                        crate::app::winapi::move_off(window);
+                        crate::app::winapi::show_off(window, bounds.size, cx);
                     }
                 }
                 let view =
@@ -2376,6 +2406,7 @@ mod tests {
             note: None,
             profile: None,
             pairs: vec![],
+            lacks: vec![],
             held: false,
         }
     }

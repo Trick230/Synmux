@@ -1203,8 +1203,17 @@ impl MainWindow {
 
     /// Opens the preview window, or brings the open one forward.
     pub(super) fn open_preview(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "drive")]
+        let hidden = std::env::var_os("SYNMUX_HIDDEN").is_some();
+        #[cfg(not(feature = "drive"))]
+        let hidden = false;
         if let Some(open) = self.preview {
-            if open.update(cx, |_, window, _| window.activate_window()).is_ok() {
+            let front = |window: &mut Window| {
+                if !hidden {
+                    window.activate_window();
+                }
+            };
+            if open.update(cx, |_, window, _| front(window)).is_ok() {
                 return;
             }
             self.preview = None;
@@ -1213,16 +1222,13 @@ impl MainWindow {
             return;
         }
         self.preview_opening = true;
-        #[cfg(feature = "drive")]
-        let hidden = std::env::var_os("SYNMUX_HIDDEN").is_some();
-        #[cfg(not(feature = "drive"))]
-        let hidden = false;
         let (main, tools, slot, kept) = (cx.entity(), self.tools.clone(), self.preview_slot.clone(), self.kept.clone());
         let bounds = Bounds::centered(None, size(px(960.), px(640.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(560.), px(400.))),
             focus: !hidden,
+            show: !hidden,
             titlebar: Some(TitlebarOptions { title: Some("Synmux preview".into()), ..Default::default() }),
             ..Default::default()
         };
@@ -1231,7 +1237,7 @@ impl MainWindow {
             #[cfg(all(windows, feature = "drive"))]
             {
                 if hidden {
-                    crate::app::winapi::move_off(window);
+                    crate::app::winapi::show_off(window, bounds.size, cx);
                 }
             }
             let view = cx.new(|cx| PreviewWindow::new(main, tools, slot, kept, window, cx));

@@ -61,6 +61,7 @@ impl MainWindow {
                 note: None,
                 profile: row.profile,
                 pairs: vec![],
+                lacks: vec![],
                 held: false,
             });
         }

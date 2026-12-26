@@ -117,6 +117,9 @@ fn play(name: &str, arg: &str, n: &[f32], window: &mut Window, cx: &mut App) {
                 cx,
             );
         }
+        #[cfg(windows)]
+        "resize" => crate::app::winapi::resize(window, size(px(n[0]), px(n[1])), cx),
+        #[cfg(not(windows))]
         "resize" => window.resize(size(px(n[0]), px(n[1]))),
         #[cfg(windows)]
         "close" => crate::app::winapi::post_close(window),

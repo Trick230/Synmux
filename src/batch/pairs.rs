@@ -37,7 +37,7 @@ pub enum Problem {
     Unsure(How),
     /// The extra's length minus the video's.
     Length(f64),
-    /// Most of its group have such an extra file.
+    /// Most of its group have such an extra file, and none of its own is of an unknown language.
     Missing(Kind, String),
 }
 
@@ -87,7 +87,7 @@ pub fn to_check(rows: &[Option<Checked>], several: bool, missing: bool) -> Vec<V
         let Some(row) = row else { continue };
         let Some(group) = groups.iter().find(|g| g.0 == row.profile && g.1 > 1) else { continue };
         for &(kind, lang, have) in &group.2 {
-            if have * 2 >= group.1 && !row.tracks.iter().any(|t| t.kind == kind && t.lang == lang) {
+            if have * 2 >= group.1 && !row.tracks.iter().any(|t| t.kind == kind && (t.lang == lang || t.file.is_some() && [lang, &t.lang].contains(&"und"))) {
                 found.push(Problem::Missing(kind, lang.to_string()));
             }
         }
@@ -576,6 +576,20 @@ impl Videos {
         (i, if worded || all_numbers(tail).next().is_some() { How::Doubtful } else { How::Name })
     }
 
+    /// "03" is "S01E03" unless the list has the title in another season. `e` is the episode of `v`, a video.
+    fn same_season(&self, v: &Parsed, e: Ep, ep: Ep) -> bool {
+        e.season == ep.season
+            || (matches!((e.season, ep.season), (None, Some(1)) | (Some(1), None))
+                && !self.0.iter().any(|o| o.parsed.ep.and_then(|e| e.season).is_some_and(|s| s != 1) && o.parsed.same_title(v)))
+    }
+
+    /// Whether a pair made by its episode is no longer sure: the list now has another season of the title.
+    pub fn season_unsure(&self, video: &Path, extra: &Path) -> bool {
+        let Some(v) = self.0.iter().find(|v| v.path == video) else { return false };
+        let ep = parse(&stem(extra).to_lowercase()).ep;
+        matches!((v.parsed.ep, ep), (Some(e), Some(ep)) if !self.same_season(&v.parsed, e, ep))
+    }
+
     fn same_episode(&self, x: &Parsed, es: &str) -> Option<(usize, How)> {
         let ep = x.ep?;
         let found: Vec<(usize, &Parsed, Ep)> = self
@@ -609,7 +623,7 @@ impl Videos {
         } else {
             x.same_title(v)
         };
-        let sure = title && x.years_agree(v) && e.season.is_some() == ep.season.is_some() && v.special == x.special;
+        let sure = title && x.years_agree(v) && self.same_season(v, e, ep) && v.special == x.special;
         Some((i, if sure { How::Episode } else { How::Doubtful }))
     }
 }
@@ -689,6 +703,18 @@ pub fn check(video_len: f64, extra_len: f64, kind: Kind) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_season_makes_an_episode_unsure() {
+        let unsure = |list: &[&str], extra: &str| {
+            let list: Vec<PathBuf> = list.iter().map(PathBuf::from).collect();
+            Videos::new(&list).season_unsure(&list[0], Path::new(extra))
+        };
+        assert!(!unsure(&["Show S01E03.mkv", "Show S01E04.mkv", "Other S02E03.mkv"], "Show - 03.srt"));
+        assert!(unsure(&["Show S01E03.mkv", "Show S02E03.mkv"], "Show - 03.srt"));
+        assert!(!unsure(&["Show S01E03.mkv", "Show S02E03.mkv"], "Show.S01E03.por.srt"));
+        assert!(unsure(&["Show - 03.mkv", "Show S02E03.mkv"], "Show.S01E03.srt"));
+    }
 
     fn videos(names: &[&str]) -> Videos {
         Videos::new(&names.iter().map(PathBuf::from).collect::<Vec<_>>())
@@ -773,8 +799,11 @@ mod tests {
             (&["Show.S01E03.The.Beginning.mkv", "x.mkv"], "Show 1x03.srt", Some((0, Episode))),
             (&["The Show - 03.mkv", "x.mkv"], "Show 03.srt", Some((0, Episode))),
             (&["Фрирен - 03.mkv", "Фрирен - 04.mkv"], "фрирен 04.srt", Some((1, Episode))),
+            (&["[Grp] Show - 03 [1080p].mkv", "x.mkv"], "Show.S01E03.srt", Some((0, Episode))),
+            (&["Show S01E03.mkv", "x.mkv"], "Show - 03.srt", Some((0, Episode))),
             // doubtful
-            (&["[Grp] Show - 03 [1080p].mkv", "x.mkv"], "Show.S01E03.srt", Some((0, Doubtful))),
+            (&["Show - 03.mkv", "x.mkv"], "Show.S02E03.srt", Some((0, Doubtful))),
+            (&["Show - 03.mkv", "Show S02E04.mkv"], "Show.S01E03.srt", Some((0, Doubtful))),
             (&["Show - 03.mkv", "x.mkv"], "Other 03.srt", Some((0, Doubtful))),
             (&["Show - 03.mkv", "x.mkv"], "Show Zero - 03.srt", Some((0, Doubtful))),
             (&["Show 2 - 03.mkv", "x.mkv"], "Show - 03.srt", Some((0, Doubtful))),
@@ -964,6 +993,8 @@ mod tests {
         let got = to_check(&[row(&srt[..], &pairs[..], None), row(&bare[..], &[], None)], true, true);
         assert_eq!(got, [vec![], vec![Problem::Missing(Kind::Subtitle, "por".into())]]);
         assert_eq!(to_check(&[row(&srt[..], &pairs[..], None), row(&own[..], &[], None)], true, true), none);
+        let unknown = [track(Kind::Subtitle, "und", Some("b.srt"))];
+        assert_eq!(to_check(&[row(&srt[..], &pairs[..], None), row(&unknown[..], &[], None)], true, true), none);
         assert_eq!(to_check(&[row(&srt[..], &pairs[..], Some("a")), row(&bare[..], &[], None)], true, true), none);
         assert_eq!(to_check(&[row(&srt[..], &pairs[..], None), row(&bare[..], &[], None)], true, false), none);
         let three = [row(&srt[..], &pairs[..], None), row(&bare[..], &[], None), row(&bare[..], &[], None)];
