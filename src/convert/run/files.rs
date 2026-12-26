@@ -278,13 +278,15 @@ fn named<T>(row: Row, done: R<T>) -> R<T> {
     })
 }
 
-/// The tile `find` chooses, kept for the same model, engine and size.
-fn fitted(key: FitFor, find: impl FnOnce() -> R<(u32, bool)>) -> R<(u32, bool)> {
+/// The tile `find` chooses, kept for the same model, engine and size when `keep`.
+fn fitted(key: FitFor, keep: bool, find: impl FnOnce() -> R<(u32, bool)>) -> R<(u32, bool)> {
     if let Some((_, tile)) = lock(&FITTED).iter().find(|f| f.0 == key) {
         return Ok(*tile);
     }
     let tile = find()?;
-    remember(&mut lock(&FITTED), key, tile);
+    if keep {
+        remember(&mut lock(&FITTED), key, tile);
+    }
     Ok(tile)
 }
 
@@ -299,7 +301,7 @@ fn fit_sizes(v: &VideoInfo, fps: (u32, u32), f: &Filters, crop: Option<[u32; 4]>
 #[allow(clippy::too_many_arguments)]
 fn fit_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path, m: &filter::Model, size: (u32, u32), held: Option<(&Path, &filter::Model, (u32, u32))>, kept: Option<&Kept>) -> R<(u32, bool)> {
     let with = held.map(|(p, h, s)| (p.to_path_buf(), h.stamp.clone(), s, h.tile));
-    fitted((path.to_path_buf(), m.stamp.clone(), e.dir.clone(), size, with), || {
+    fitted((path.to_path_buf(), m.stamp.clone(), e.dir.clone(), size, with), !ctl.is_aside(), || {
         if let Some(k) = kept.filter(|_| m.tile == 0 || held.is_some()) {
             k.end();
         }
@@ -512,12 +514,12 @@ mod tests {
     #[test]
     fn a_fit_is_kept_for_its_size_only() {
         let key = |w| (PathBuf::from("m.onnx"), "1:1".to_string(), PathBuf::from("engine"), (w, 1080), None);
-        let asked = |w, tile| fitted(key(w), || Ok((tile, true))).ok().map(|f| f.0);
+        let asked = |w, tile| fitted(key(w), true, || Ok((tile, true))).ok().map(|f| f.0);
         assert_eq!(asked(1920, 512), Some(512));
         assert_eq!(asked(1920, 0), Some(512));
         assert_eq!(asked(1280, 0), Some(0));
         // a failure is not kept
-        assert!(fitted(key(640), || Err(Fail::Cancelled)).is_err());
+        assert!(fitted(key(640), true, || Err(Fail::Cancelled)).is_err());
         assert_eq!(asked(640, 256), Some(256));
         // the last four are kept, whichever is asked for in turn
         for w in [100, 200, 300, 400] {

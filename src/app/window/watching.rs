@@ -110,7 +110,7 @@ impl MainWindow {
                     (Ok(w), None) if queue::in_the_way(t.list.lock().unwrap().iter().map(|e| (e.path.as_path(), &e.state)), w.folders().0) => {
                         t.message = "Watch folder: remove this folder's sources from the list first".into()
                     }
-                    (Ok(w), None) => t.launch(Some((w, options)), cx),
+                    (Ok(w), None) => t.launch(Some((w, options)), queue::watchable, cx),
                 }
                 cx.notify();
             })

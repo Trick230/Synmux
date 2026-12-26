@@ -25,6 +25,71 @@ pub fn watchable(states: &[Option<&State>]) -> Vec<usize> {
     states.iter().enumerate().filter(|(_, s)| s.is_some_and(waits)).map(|(i, _)| i).collect()
 }
 
+/// What "Retry failed" queues.
+pub fn failed(states: &[Option<&State>]) -> Vec<usize> {
+    states.iter().enumerate().filter(|(_, s)| matches!(s, Some(State::Failed { .. }))).map(|(i, _)| i).collect()
+}
+
+/// Moves the picked rows one place up or down, as far as the end; their order stays. The pinned rows keep
+/// their places and are passed over.
+pub fn step_rows<T>(rows: &mut Vec<T>, picked: impl Fn(&T) -> bool, pinned: impl Fn(&T) -> bool, up: bool) {
+    let (mut free, stay) = take_pinned(rows, pinned);
+    if !up {
+        free.reverse();
+    }
+    for i in 1..free.len() {
+        if picked(&free[i]) && !picked(&free[i - 1]) {
+            free.swap(i - 1, i);
+        }
+    }
+    if !up {
+        free.reverse();
+    }
+    put_back(&mut free, stay);
+    *rows = free;
+}
+
+/// A drag of the row at `from` onto the one at `to`: the picked rows go there together, below it when dragged
+/// down and above it when dragged up. The pinned rows keep their places.
+pub fn drop_rows<T>(rows: &mut Vec<T>, picked: impl Fn(&T) -> bool, pinned: impl Fn(&T) -> bool, from: usize, to: usize) {
+    if from >= rows.len() || to >= rows.len() || picked(&rows[to]) {
+        return;
+    }
+    // the place among the rows that neither move nor are pinned
+    let end = to + usize::from(from < to);
+    let on_pinned = pinned(&rows[to]);
+    let mut at = rows[..end].iter().filter(|r| !picked(r) && !pinned(r)).count();
+    let slots = rows[..to].iter().filter(|r| !pinned(r)).count();
+    let (free, stay) = take_pinned(rows, pinned);
+    let (moved, mut free): (Vec<T>, Vec<T>) = free.into_iter().partition(|r| picked(r));
+    // onto a pinned row nothing has to give way to it, so the others move round it
+    if on_pinned {
+        at = if from < to { slots } else { slots.saturating_sub(moved.len()) }.min(free.len());
+    }
+    free.splice(at..at, moved);
+    put_back(&mut free, stay);
+    *rows = free;
+}
+
+/// The other rows, and the pinned ones with their places.
+fn take_pinned<T>(rows: &mut Vec<T>, pinned: impl Fn(&T) -> bool) -> (Vec<T>, Vec<(usize, T)>) {
+    let (mut free, mut stay) = (vec![], vec![]);
+    for (i, r) in rows.drain(..).enumerate() {
+        if pinned(&r) {
+            stay.push((i, r));
+        } else {
+            free.push(r);
+        }
+    }
+    (free, stay)
+}
+
+fn put_back<T>(rows: &mut Vec<T>, stay: Vec<(usize, T)>) {
+    for (i, r) in stay {
+        rows.insert(i, r);
+    }
+}
+
 /// Whether the file lies directly in `dir`.
 pub fn lies_in(path: &Path, dir: &Path) -> bool {
     std::path::absolute(path).ok().as_deref().and_then(Path::parent).is_some_and(|p| files::same_path(p, dir))
@@ -258,5 +323,47 @@ mod tests {
         let mut to = subs(&[2]);
         apply_to_all(&from, &mut to);
         assert_eq!(burned(&to), [false, false, true]);
+    }
+
+    /// The rows are letters; the capital ones are picked, `#` is pinned.
+    fn stepped(rows: &str, up: bool) -> String {
+        let mut r: Vec<char> = rows.chars().collect();
+        step_rows(&mut r, |c| c.is_uppercase(), |c| *c == '#', up);
+        r.into_iter().collect()
+    }
+
+    fn dropped(rows: &str, from: usize, to: usize) -> String {
+        let mut r: Vec<char> = rows.chars().collect();
+        drop_rows(&mut r, |c| c.is_uppercase(), |c| *c == '#', from, to);
+        r.into_iter().collect()
+    }
+
+    #[test]
+    fn picked_rows_step_and_stop_at_the_ends() {
+        assert_eq!(stepped("abCd", true), "aCbd");
+        assert_eq!(stepped("abCd", false), "abdC");
+        assert_eq!(stepped("aBcD", true), "BaDc");
+        assert_eq!(stepped("ABc", true), "ABc");
+        assert_eq!(stepped("ABcD", true), "ABDc");
+        assert_eq!(stepped("aBC", false), "aBC");
+    }
+
+    #[test]
+    fn a_pinned_row_keeps_its_place() {
+        assert_eq!(stepped("a#B", true), "B#a");
+        assert_eq!(stepped("A#b", false), "b#A");
+        assert_eq!(stepped("#A", true), "#A");
+        assert_eq!(dropped("a#bC", 3, 0), "C#ab");
+        assert_eq!(dropped("A#bc", 0, 1), "b#Ac");
+        assert_eq!(dropped("a#bC", 3, 1), "C#ab");
+    }
+
+    #[test]
+    fn a_drop_takes_the_picked_rows_together() {
+        assert_eq!(dropped("Abcd", 0, 2), "bcAd");
+        assert_eq!(dropped("abcD", 3, 1), "aDbc");
+        assert_eq!(dropped("AbCd", 0, 3), "bdAC");
+        assert_eq!(dropped("AbCd", 2, 1), "ACbd");
+        assert_eq!(dropped("ABcd", 0, 1), "ABcd");
     }
 }

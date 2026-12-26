@@ -118,6 +118,21 @@ Under each name, the file's details are followed by what the job will do, such a
 - A source whose options cannot run, such as a script that is gone, fails on its own, and the others
   go on. The footer names the first problem.
 
+**Order:** the files are converted from the top of the list down. Drag a row up or down, or press
+Alt+Up and Alt+Down to move the selected rows. The row being converted keeps its place, and a move
+during a run changes what comes next.
+
+**While a run is live** the footer has these, beside **Cancel**:
+
+- **Pause** stops the encoders where they are, and **Resume** lets them go on. Paused time does not
+  count in the times shown, nor towards any time limit. The preview can be opened while paused.
+- **More** > **Skip this one** cancels the current file, removes its temporary files and goes on.
+- **More** > **Stop after this one** ends the run once the current file is done; the others stay
+  waiting. **Go on after this one** takes it back.
+
+A join has only **Cancel**. **Retry failed**, at the top of the list when a file has failed, queues
+every failed file: with no run it starts just those, and during a run they join it.
+
 ## Trim
 
 In Convert, **Start** and **End** at the top of the **Tracks** tab keep only that part of the selected
@@ -294,7 +309,8 @@ the watched one.
 
 **In the window:** **Add** > **Watch folder...**. The watch keeps the options it was started with, and they
 cannot be changed while it is on. A row shows what the watch is doing, and **Cancel** stops
-the current source and the watch. Files added by hand meanwhile join the run, and sources already waiting,
+the current source and the watch. **Pause** and **Skip this one** work on the current source, a
+skipped one is not converted again by this watch, and **Stop after this one** ends the watch after it. Files added by hand meanwhile join the run, and sources already waiting,
 failed or cancelled in the list are converted too. It is not turned on again at the next start.
 
 **Command line:**
@@ -609,7 +625,7 @@ A finished job can carry a note about what was changed or left out.
 | Where | Keys |
 | --- | --- |
 | Anywhere | Tab and Shift+Tab move the focus |
-| Source list | Up and Down select, Shift+Up and Shift+Down extend, Ctrl+A selects all, Ctrl+D duplicates the selected sources, Delete removes them |
+| Source list | Up and Down select, Shift+Up and Shift+Down extend, Ctrl+A selects all, Ctrl+D duplicates the selected sources, Alt+Up and Alt+Down move them, Delete removes them |
 | Buttons, checkboxes | Space (buttons also Enter) |
 | Dropdowns | Enter, Space or Down open; Up and Down choose; Escape closes |
 | Number fields, Convert / Extract, tabs | Arrow keys |
@@ -894,7 +910,8 @@ QTGMC. A script of your own is started again for each picture. This is not real-
   Shift+Left and Shift+Right one second, Space swaps before and after. After Tab, Space presses the
   focused button.
 - **Reload** (with a script of your own): reads the script again after an edit.
-- **While converting:** the window says "Paused while converting". **Start** cancels a preview in
+- **While converting:** the window says "Paused while converting". While the run itself is paused the
+  preview works, without TensorRT, and **Resume** ends a picture in progress. **Start** cancels a preview in
   progress and unloads its filter engine. An update started in Settings does the same ("Paused while
   updating").
 - **Scope:** it shows the effect of the filters only, not the encoder's loss. Grain is

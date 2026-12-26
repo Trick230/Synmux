@@ -1,6 +1,7 @@
 // What the window draws: the main page (top row, list, tabs), the settings page and the footer; the join page is in
 // joining.rs.
 use std::path::Path;
+use std::time::Instant;
 
 use gpui::{
     canvas, div, fill, point, prelude::*, px, relative, size, App, Bounds, Context, Div, ElementId, Entity, ExternalPaths, FontWeight, IntoElement, KeyDownEvent, LineCap, LineJoin,
@@ -206,6 +207,7 @@ struct Snap {
     runs: usize,   // sources in the current or last run
     done: usize,   // of them done
     failed: usize, // of them failed
+    retry: bool,   // some listed source can be retried
     overall: f32,
     total: Option<u64>, // seconds until a live run ends
     own_codecs: Vec<AudioCodec>, // the formats other than Copy that kept audio tracks have of their own
@@ -214,8 +216,10 @@ struct Snap {
 
 impl MainWindow {
     fn snapshot(&self) -> Snap {
+        let now = self.run_control().map_or_else(Instant::now, |c| c.now());
+        let paused = self.paused();
         let l = self.list.lock().unwrap();
-        let mut snap = Snap { rows: vec![], picked: None, runs: 0, done: 0, failed: 0, overall: 0., total: None, own_codecs: vec![], burned: false };
+        let mut snap = Snap { rows: vec![], picked: None, runs: 0, done: 0, failed: 0, retry: false, overall: 0., total: None, own_codecs: vec![], burned: false };
         let mut sum = 0.;
         let mut timed = vec![];
         for e in l.iter() {
@@ -260,6 +264,7 @@ impl MainWindow {
                 State::Running { progress, .. } => (Tone::Normal, Some(*progress)),
                 _ => (Tone::Normal, None),
             };
+            snap.retry |= e.job.is_some() && matches!(e.state, State::Failed { .. });
             if e.in_run {
                 snap.runs += 1;
                 // one that could not be read is not converted
@@ -284,7 +289,10 @@ impl MainWindow {
                 name,
                 summary,
                 summary_warn,
-                status: text::status(&e.state),
+                status: match &e.state {
+                    State::Running { progress, .. } if paused => text::paused(*progress),
+                    state => text::status(state),
+                },
                 tone,
                 progress,
                 running: progress.is_some(),
@@ -295,8 +303,8 @@ impl MainWindow {
         if snap.runs > 0 {
             snap.overall = sum / snap.runs as f32;
         }
-        if self.running {
-            snap.total = text::total_left(&timed);
+        if self.running && !paused {
+            snap.total = text::total_left(&timed, now);
         }
         snap
     }
@@ -318,6 +326,8 @@ fn file_row(r: Row, pos: usize, total: usize, c: Colors, this: &Me) -> impl Into
         Tone::Dim => c.dim,
         Tone::Warn => c.warn,
     };
+    let drag = SourceDrag { id, pos, name: r.name.clone().into() };
+    let accent = c.accent;
     div()
         .id(ElementId::from(SharedString::from(format!("source-{id}"))))
         .relative()
@@ -343,6 +353,14 @@ fn file_row(r: Row, pos: usize, total: usize, c: Colors, this: &Me) -> impl Into
             let held = e.modifiers();
             select.update(cx, |t, cx| t.select(id, held.secondary(cx), held.shift, window, cx)).ok();
         })
+        .when(!r.running, |d| d.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone())))
+        // the line is on the side the dragged row will land
+        .drag_over::<SourceDrag>(move |s, from, _, _| match from.pos.cmp(&pos) {
+            std::cmp::Ordering::Greater => s.border_t_2().border_color(accent),
+            std::cmp::Ordering::Less => s.border_b_2().border_color(accent),
+            std::cmp::Ordering::Equal => s,
+        })
+        .on_drop(act_on(this, move |t, from: &SourceDrag| t.drop_source(from.id, id)))
         .child(
             div()
                 .flex_1()
@@ -1187,7 +1205,7 @@ impl MainWindow {
         let f = &self.shown.filters;
         let dim = |t: &'static str| div().min_w(px(0.)).text_color(c.dim).child(t);
         if self.shown.video == VideoCodec::Copy {
-            let preview = Btn::new("preview", "Preview...").enabled(!self.running && self.has_preview_source()).on_click(act(this, |t, _, cx| t.open_preview(cx)));
+            let preview = Btn::new("preview", "Preview...").enabled((!self.running || self.holding()) && self.has_preview_source()).on_click(act(this, |t, _, cx| t.open_preview(cx)));
             return panel.child(dim("Filters need a video encoder. With Copy the video stays as it is.")).child(div().flex().child(preview));
         }
         let engine = self.filters.installed.is_some();
@@ -1303,7 +1321,7 @@ impl MainWindow {
                         });
                     },
                 )))
-                .child(Btn::new("preview", "Preview...").enabled(!self.running && self.has_preview_source()).on_click(act(this, |t, _, cx| t.open_preview(cx))))
+                .child(Btn::new("preview", "Preview...").enabled((!self.running || self.holding()) && self.has_preview_source()).on_click(act(this, |t, _, cx| t.open_preview(cx))))
                 .when(rows_free, |d| {
                     d.child(
                         Btn::new("script-load", "Load script...")
@@ -1573,6 +1591,21 @@ impl Render for DragLabel {
     }
 }
 
+/// A source's row under the pointer while it is dragged.
+#[derive(Clone)]
+struct SourceDrag {
+    id: u64,
+    pos: usize,
+    name: SharedString,
+}
+
+impl Render for SourceDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = theme::colors(cx);
+        div().px(px(8.)).py(px(4.)).rounded(px(theme::RADIUS)).border_1().border_color(c.accent).bg(c.ctl).text_color(c.text).text_size(px(13.)).child(self.name.clone())
+    }
+}
+
 /// The six dots of a grip.
 fn dots(color: Rgba) -> impl IntoElement {
     canvas(
@@ -1740,6 +1773,7 @@ impl Render for MainWindow {
                         _ => t.ask_join(w, cx),
                     },
                 )))
+                .when(snap.retry, |d| d.child(Btn::new("retry", "Retry failed").enabled(self.can_retry()).on_click(act(&this, |t, _, cx| t.retry_failed(cx)))))
                 .when(sources > 0, |d| {
                     d.child(Btn::new("clear", "Clear").on_click(act(&this, |t, w, cx| {
                         t.clear(cx);
@@ -1790,6 +1824,8 @@ impl Render for MainWindow {
                 .on_key_down(cx.listener(|t, e: &KeyDownEvent, _, cx| {
                     widgets::set_keyboard(true, cx);
                     match e.keystroke.key.as_str() {
+                        "up" if e.keystroke.modifiers.alt => t.move_selected(true, cx),
+                        "down" if e.keystroke.modifiers.alt => t.move_selected(false, cx),
                         "up" => t.step(-1, e.keystroke.modifiers.shift, cx),
                         "down" => t.step(1, e.keystroke.modifiers.shift, cx),
                         "a" if e.keystroke.modifiers.secondary(cx) => t.select_all(cx),
@@ -1856,6 +1892,10 @@ impl Render for MainWindow {
         let note_row = note.map(|n| div().flex_none().text_color(c.warn).child(n));
 
         // ---- the footer
+        // a join has no jobs to pause or skip
+        let jobs = running && joining.is_none();
+        let paused = self.paused();
+        let stops = jobs && self.run_control().is_some_and(|c| c.stop_after());
         let last_output = self.last_output();
         let missing = || {
             let hint = if cfg!(windows) { " (see Settings)" } else { "" };
@@ -1879,10 +1919,18 @@ impl Render for MainWindow {
             if snap.failed > 0 {
                 s.push_str(&format!(", {} failed", snap.failed));
             }
+            if paused {
+                s = format!("Paused{}{s}", text::GAP);
+            }
+            if stops {
+                s.push_str(&format!("{}stops after this one", text::GAP));
+            }
             if let Some(total) = snap.total.filter(|_| !idle) {
                 s.push_str(&format!("{}about {} left for all", text::GAP, text::clock(total)));
             }
             (s, false)
+        } else if paused {
+            ("Paused".into(), false)
         } else if self.settings_off.is_some() || self.profiles_off.is_some() {
             let off: Vec<&str> = self.settings_off.iter().chain(&self.profiles_off).map(String::as_str).collect();
             (off.join("; "), true)
@@ -1915,12 +1963,29 @@ impl Render for MainWindow {
                 }),
             )
             .child(
-                div().relative().flex_none().w(px(200.)).h(px(4.)).rounded(px(2.)).when(progress, |d| {
+                // shorter beside a run's controls, so that the text keeps its room in a narrow window
+                div().relative().flex_none().w(px(if jobs { 80. } else { 200. })).h(px(4.)).rounded(px(2.)).when(progress, |d| {
                     d.bg(c.track).child(div().absolute().top_0().left_0().h_full().w(relative(overall)).rounded(px(2.)).bg(c.accent))
                 }),
             )
             .when_some(last_output, |d, dir| {
                 d.child(Btn::new("open-folder", "Open folder").on_click(move |_, _| open_dir(&dir)))
+            })
+            .when(jobs, |d| {
+                let toggle = if stops { "Go on after this one" } else { "Stop after this one" };
+                d.child(
+                    Btn::new("pause", if paused { "Resume" } else { "Pause" })
+                        .min_width(80.)
+                        .enabled(!self.resuming)
+                        .on_click(act(&this, |t, _, cx| t.toggle_pause(cx))),
+                )
+                .child(Dropdown::menu("run-more", "More", vec!["Skip this one".into(), toggle.into()]).width(80.).on_select(act1(&this, |t, i: usize, _, _| {
+                    if i == 0 {
+                        t.skip();
+                    } else {
+                        t.toggle_stop_after();
+                    }
+                })))
             })
             .child(match joining {
                 // an id of its own: the focus does not stay on it for Start when the page closes
@@ -1935,7 +2000,7 @@ impl Render for MainWindow {
                         }
                     })),
                 None => Btn::new("start", if running { "Cancel" } else { "Start" })
-                    .min_width(120.)
+                    .min_width(if running { 90. } else { 120. })
                     .enabled(running || can_start)
                     .on_click(act(&this, |t, _, cx| {
                         if t.running {

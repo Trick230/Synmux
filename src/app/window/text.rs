@@ -1,4 +1,6 @@
 // The texts the list and the track boxes show, made from the model: no GUI code in here.
+use std::time::Instant;
+
 use synmux::convert::{encode, trim};
 use synmux::media::model::{AudioCodec, Container, Crop, Deband, Deint, Filters, Job, Kind, Media, Mode, Options, RateMode, Rotate, Row, State, Track, VideoCodec, Volume};
 
@@ -241,6 +243,11 @@ pub fn status(state: &State) -> String {
     }
 }
 
+/// What the right side of the running row says while the run is paused.
+pub fn paused(progress: f32) -> String {
+    format!("Paused{GAP}{}", percent(progress))
+}
+
 /// What a source weighs in the run's total time: its length times its picture's size; 0: not known, or
 /// no video is kept, which this measure says nothing about.
 pub fn cost(job: Option<&Job>, mode: Mode) -> f64 {
@@ -252,7 +259,8 @@ pub fn cost(job: Option<&Job>, mode: Mode) -> f64 {
 
 /// Seconds until the whole run ends, from each of its sources' state, cost and kind: a waiting one is
 /// taken to go as fast as those of its kind done and running. None: no source waits, or too little is known.
-pub fn total_left<K: PartialEq>(run: &[(&State, f64, K)]) -> Option<u64> {
+/// `now`: the run's clock, which the running source's start was taken from.
+pub fn total_left<K: PartialEq>(run: &[(&State, f64, K)], now: Instant) -> Option<u64> {
     let mut known: Vec<(&K, f64, f64)> = vec![]; // kind, seconds, cost
     let (mut waiting, mut running) = (vec![], None);
     for (state, cost, kind) in run {
@@ -270,7 +278,7 @@ pub fn total_left<K: PartialEq>(run: &[(&State, f64, K)]) -> Option<u64> {
             }
             State::Done { seconds, .. } => Some(*seconds as f64),
             State::Running { left, started, .. } => {
-                let elapsed = started.elapsed().as_secs_f64();
+                let elapsed = now.duration_since(*started).as_secs_f64();
                 running = Some((elapsed, *left, cost, kind));
                 left.map(|left| elapsed + left as f64)
             }
@@ -671,17 +679,18 @@ mod tests {
         let running = |left| State::Running { stage: "Video".into(), progress: 0.2, fps: 24., left, started };
         let done = State::Done { output: PathBuf::new(), seconds: 50, note: String::new() };
         let waiting = State::Waiting;
+        let now = Instant::now();
         // 100 s for a cost of 10, then 10 s for each of cost
-        assert_eq!(total_left(&[(&running(Some(80.)), 10., 1), (&waiting, 5., 1), (&waiting, 20., 1)]), Some(330));
-        assert_eq!(total_left(&[(&done, 5., 1), (&running(None), 10., 1), (&waiting, 20., 1)]), Some(280));
-        assert_eq!(total_left(&[(&done, 5., 1), (&State::Cancelled, 0., 2), (&waiting, 20., 1)]), Some(200));
+        assert_eq!(total_left(&[(&running(Some(80.)), 10., 1), (&waiting, 5., 1), (&waiting, 20., 1)], now), Some(330));
+        assert_eq!(total_left(&[(&done, 5., 1), (&running(None), 10., 1), (&waiting, 20., 1)], now), Some(280));
+        assert_eq!(total_left(&[(&done, 5., 1), (&State::Cancelled, 0., 2), (&waiting, 20., 1)], now), Some(200));
         // no speed yet, a source still being read, nothing waiting
-        assert_eq!(total_left(&[(&running(None), 10., 1), (&waiting, 5., 1)]), None);
-        assert_eq!(total_left(&[(&done, 5., 1), (&waiting, cost(None, Mode::Convert), 1)]), None);
-        assert_eq!(total_left(&[(&running(Some(80.)), 10., 1)]), None);
+        assert_eq!(total_left(&[(&running(None), 10., 1), (&waiting, 5., 1)], now), None);
+        assert_eq!(total_left(&[(&done, 5., 1), (&waiting, cost(None, Mode::Convert), 1)], now), None);
+        assert_eq!(total_left(&[(&running(Some(80.)), 10., 1)], now), None);
         // only those of a kind say how long one of it takes
-        assert_eq!(total_left(&[(&done, 5., 1), (&waiting, 20., 2)]), None);
-        assert_eq!(total_left(&[(&done, 5., 1), (&done, 50., 2), (&waiting, 20., 2)]), Some(20));
+        assert_eq!(total_left(&[(&done, 5., 1), (&waiting, 20., 2)], now), None);
+        assert_eq!(total_left(&[(&done, 5., 1), (&done, 50., 2), (&waiting, 20., 2)], now), Some(20));
         let mut v = track(Kind::Video, "hevc", "und");
         v.video = Some(VideoInfo { width: 20, height: 10, ..VideoInfo::default() });
         let media = Media { path: PathBuf::new(), matroska: true, duration: 3., start: 0., tracks: vec![v], attachments: 0, chapters: 0 };

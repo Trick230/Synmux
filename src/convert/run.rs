@@ -6,7 +6,7 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -453,18 +453,19 @@ impl<'a> Runner<'a> {
         self.stages.name = name.to_string();
         self.stages.est = Default::default();
         let v = self.stages.overall(0.0);
-        let left = self.stages.left(Instant::now(), 0.0, self.duration());
+        let left = self.stages.left(self.ctl.now(), 0.0, self.duration());
         (self.report)(name.to_string(), v, Speed { fps: 0.0, left });
     }
 
     fn tick(&mut self, frac: f32, fps: f32) {
         let frac = self.span.0 + self.span.1 * frac.clamp(0.0, 1.0);
         let v = self.stages.overall(frac);
-        let left = self.stages.left(Instant::now(), frac, self.duration());
+        let left = self.stages.left(self.ctl.now(), frac, self.duration());
         (self.report)(self.stages.name.clone(), v, Speed { fps, left });
     }
 
     fn check(&self) -> R<()> {
+        self.ctl.wait_unpaused();
         if self.ctl.cancelled() {
             Err(Fail::Cancelled)
         } else {
@@ -2097,10 +2098,10 @@ pub fn run_job(
     control: &Control,
     report: &mut dyn FnMut(String, f32, Speed),
 ) -> State {
-    let started = Instant::now();
+    let started = control.now();
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_inner(tools, job, o, taken, control, report)));
     match res {
-        Ok(Ok(out)) => State::Done { output: out.output, seconds: started.elapsed().as_secs() as u32, note: out.note },
+        Ok(Ok(out)) => State::Done { output: out.output, seconds: control.now().duration_since(started).as_secs() as u32, note: out.note },
         Ok(Err(Fail::Cancelled)) => State::Cancelled,
         Ok(Err(Fail::Msg(m))) => State::Failed { error: m },
         Err(_) => State::Failed { error: "Internal error".into() },
