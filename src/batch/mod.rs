@@ -1,5 +1,6 @@
 // What a batch of conversions needs besides the engine, for any front end. No GUI code.
 pub mod args;
+pub mod join;
 pub mod plan;
 pub mod profiles;
 pub mod queue;

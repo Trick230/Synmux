@@ -10,6 +10,7 @@ pub struct Args {
     pub profiles: bool,
     pub quiet: bool,
     pub watch: Option<OsString>,
+    pub join: bool,
     pub paths: Vec<OsString>,
 }
 
@@ -81,6 +82,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String>
             "--skip-existing" => &mut a.skip_existing,
             "--dry-run" => &mut a.dry_run,
             "--profiles" => &mut a.profiles,
+            "--join" => &mut a.join,
             "--quiet" => &mut a.quiet,
             "--help" if joined.is_none() => return Ok(Parsed::Help),
             "--version" if joined.is_none() => return Ok(Parsed::Version),
@@ -96,7 +98,19 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String>
     if a.profiles && !a.paths.is_empty() {
         return Err("--profiles takes no files".into());
     }
-    if a.watch.is_some() {
+    if a.join {
+        let others = [(a.profiles, "--profiles"), (a.watch.is_some(), "--watch"), (a.profile.is_some(), "--profile"), (a.skip_existing, "--skip-existing"), (a.dry_run, "--dry-run")];
+        if let Some((_, other)) = others.iter().find(|o| o.0) {
+            return Err(format!("--join cannot be used with {other}"));
+        }
+        if a.paths.len() < 2 {
+            return Err("--join needs at least 2 files".into());
+        }
+        let Some(out) = &a.out else { return Err("--join needs -o RESULT.mkv".into()) };
+        if !std::path::Path::new(out).extension().is_some_and(|e| e.eq_ignore_ascii_case("mkv")) {
+            return Err("with --join, -o is a file ending in .mkv".into());
+        }
+    } else if a.watch.is_some() {
         let wrong = if a.profiles {
             Some("--profiles and --watch cannot be used together")
         } else if a.dry_run {
@@ -138,6 +152,7 @@ mod tests {
             quiet: true,
             profiles: false,
             watch: None,
+            join: false,
             paths: vec!["a.mkv".into(), "-".into(), "b=c.mkv".into()],
         };
         assert_eq!(run(&["-p", "My = one", "a.mkv", "-o", "D:\\a=b", "--skip-existing", "--dry-run", "-q", "-", "b=c.mkv"]), full);
@@ -157,6 +172,23 @@ mod tests {
     #[test]
     fn after_two_dashes_all_are_paths() {
         assert_eq!(run(&["-q", "--", "--dry-run", "-o", "--"]).paths, ["--dry-run", "-o", "--"]);
+    }
+
+    #[test]
+    fn a_join_takes_two_files_or_more_and_a_result() {
+        let a = run(&["--join", "-o", "r.MKV", "b.mkv", "a.mkv", "-q"]);
+        assert_eq!((a.join, a.out, a.paths), (true, Some("r.MKV".into()), vec!["b.mkv".into(), "a.mkv".into()]));
+        for (args, says) in [
+            (vec!["--join", "-o", "r.mkv", "a"], "--join needs at least 2 files"),
+            (vec!["--join", "a", "b"], "--join needs -o RESULT.mkv"),
+            (vec!["--join", "-o", "folder", "a", "b"], "with --join, -o is a file ending in .mkv"),
+            (vec!["--join", "--watch", "in"], "--join cannot be used with --watch"),
+            (vec!["--join", "-p", "x", "a", "b"], "--join cannot be used with --profile"),
+            (vec!["--join", "--skip-existing", "a", "b"], "--join cannot be used with --skip-existing"),
+            (vec!["--join", "--dry-run", "a", "b"], "--join cannot be used with --dry-run"),
+        ] {
+            assert_eq!(p(&args), Err(says.to_string()), "{args:?}");
+        }
     }
 
     #[test]

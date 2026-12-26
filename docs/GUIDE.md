@@ -10,6 +10,7 @@ encoder is driven, the notes a job can show, and the test suite.
 - [Profiles](#profiles)
 - [Extract](#extract)
 - [Command line](#command-line)
+- [Joining files](#joining-files)
 - [Watch folder](#watch-folder)
 - [Video options](#video-options)
 - [Auto quality](#auto-quality)
@@ -187,6 +188,7 @@ $done = ./synmux-cli.exe -p "Anime AV1" -o D:\Done D:\Video\ep1.mkv
 | `--dry-run` | Say what would be done: no source is read or converted, nothing is made |
 | `--watch FOLDER` | Convert the videos that appear in the folder, until Ctrl+C: [Watch folder](#watch-folder) |
 | `--profiles` | List the saved profiles |
+| `--join` | Join matching files into one MKV without re-encoding: [Joining files](#joining-files) |
 | `-q`, `--quiet` | No progress and no line per source; notes, failures and the totals are still said |
 | `-h`, `--help`, `-V`, `--version` | Help, version |
 
@@ -233,6 +235,27 @@ form.
 Exit code: 0 all done, skipped or nothing to convert; 1 at least one source failed; 2 nothing was started
 (wrong use, a path that does not exist, unreadable settings or profile, FFmpeg or MKVToolNix missing,
 filters that cannot run); 130 cancelled.
+
+## Joining files
+
+`--join` puts two or more files, in the order given, into one MKV without re-encoding:
+
+```pwsh
+./synmux-cli.exe --join -o D:\Done\film.mkv D:\Video\part1.mkv D:\Video\part2.mkv
+```
+
+- `-o` is the result file and ends in `.mkv`; a taken name gets ` (2)`. Only `-q` can be added.
+- The files must match: the same number, kind and order of tracks; video codec, profile, pixel format,
+  size, aspect, frame rate, scan type, rotation and colours; sound codec, rate and channels; the same
+  languages where both say one; identical ASS or VobSub styles and sound headers (Opus aside). Files without video and FLAC sound cannot be joined.
+- Chapters are kept at their new times. The title is the first file's. HDR figures that differ are
+  noted, and the first file's are used.
+- Every join is checked by decoding the pictures around it, so parts that only look alike are refused.
+  A file that ends more than 1 s before its stated length is refused too. Nothing is kept unless every
+  check passes. A file whose header says more pictures than it has is joined, with a note that it may be
+  damaged or cut.
+
+Exit code: 0 done, 1 the join failed, 2 nothing was started, 130 cancelled.
 
 ## Watch folder
 

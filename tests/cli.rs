@@ -475,3 +475,320 @@ fn a_watch_converts_what_appears() {
     assert!(err.contains("2 already done\n") && err.ends_with("Cancelled: 0 done, 0 failed\n"), "{err}");
     assert_eq!(c.files("out"), ["a.mkv", "b.mkv"]);
 }
+
+// ---------- joining ----------
+
+impl Ctx {
+    /// 2 s of a test source at 320x240, 24000/1001, with a tone; `video`: the codec's own options.
+    fn part(&self, name: &str, source: &str, video: &[&str]) -> PathBuf {
+        let p = self.path(name);
+        let picture = format!("{source}=size=320x240:rate=24000/1001:duration=2.002");
+        let text = p.to_string_lossy().into_owned();
+        let mut args = vec!["-f", "lavfi", "-i", &picture, "-f", "lavfi", "-i", "sine=frequency=500:sample_rate=48000:duration=2", "-threads", "2", "-pix_fmt", "yuv420p"];
+        args.extend_from_slice(video);
+        args.extend(["-c:a", "aac", &text]);
+        self.ffmpeg(&args);
+        p
+    }
+
+    /// `seconds` of a test source at 320x240 and 25 fps with a tone; `codecs`: both codecs' options.
+    fn make(&self, name: &str, source: &str, seconds: &str, codecs: &[&str]) {
+        let picture = format!("{source}=size=320x240:rate=25:duration={seconds}");
+        let sound = format!("sine=frequency=500:sample_rate=48000:duration={seconds}");
+        let text = self.text(name);
+        let mut args = vec!["-f", "lavfi", "-i", &picture, "-f", "lavfi", "-i", &sound, "-threads", "2", "-pix_fmt", "yuv420p"];
+        args.extend_from_slice(codecs);
+        args.push(&text);
+        self.ffmpeg(&args);
+    }
+
+    /// The hash of every decoded picture.
+    fn pictures(&self, name: &str) -> Vec<String> {
+        let o = Command::new(&self.t.ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "2", "-i"])
+            .arg(self.path(name))
+            .args(["-map", "0:v:0", "-fps_mode", "passthrough", "-f", "framemd5", "-"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&o.stdout).into_owned();
+        text.lines().filter(|l| !l.starts_with('#')).filter_map(|l| Some(l.rsplit(',').next()?.trim().to_string())).collect()
+    }
+
+    /// The times in seconds of the video's packets, in order of showing.
+    fn times(&self, name: &str) -> Vec<f64> {
+        let o = Command::new(&self.t.ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-copyts", "-i"])
+            .arg(self.path(name))
+            .args(["-map", "0:v:0", "-c", "copy", "-f", "framecrc", "-"])
+            .output()
+            .unwrap();
+        let p = synmux::convert::trim::parse_packets(&o.stdout[..]);
+        let mut t: Vec<f64> = p.iter().map(|p| p.time).collect();
+        t.sort_by(f64::total_cmp);
+        t
+    }
+
+    /// Joins into out/joined.mkv. A result has exactly the parts' pictures; a refusal leaves nothing.
+    fn join_is_safe(&self, parts: &[&str]) -> (i32, String) {
+        let mut args = vec!["--join", "-o", "out/joined.mkv"];
+        args.extend_from_slice(parts);
+        let (code, out, err) = self.run(&args);
+        if code == 0 {
+            assert_eq!(out, lines(&[self.path("out/joined.mkv")]), "{err}");
+            let want: Vec<String> = parts.iter().flat_map(|p| self.pictures(p)).collect();
+            assert_eq!(self.pictures("out/joined.mkv"), want, "{parts:?}: {err}");
+            assert_eq!(self.files("out"), ["joined.mkv"]);
+        } else {
+            assert_eq!((code, out.as_str()), (1, ""), "{err}");
+            assert!(self.files("out").is_empty(), "{:?}", self.files("out"));
+        }
+        eprintln!("{parts:?}: exit {code}\n{err}");
+        (code, err)
+    }
+
+    /// The video's times as the MKV has them, in seconds; ffmpeg would mend ones out of order.
+    fn stamps(&self, name: &str) -> Vec<f64> {
+        let list = self.path("stamps.txt");
+        let o = Command::new(&self.t.mkvextract).arg(self.path(name)).arg("timestamps_v2").arg(format!("0:{}", list.display())).output().unwrap();
+        assert!(o.status.success());
+        let mut t: Vec<f64> = std::fs::read_to_string(&list).unwrap().lines().filter_map(|l| l.parse::<f64>().ok()).map(|ms| ms / 1000.0).collect();
+        t.sort_by(f64::total_cmp);
+        t
+    }
+
+    /// Every picture one frame after the last.
+    fn regular(&self, name: &str, frame: f64) {
+        let t = self.stamps(name);
+        let steps: Vec<f64> = t.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(steps.iter().all(|s| (s - frame).abs() < 0.0025), "{name}: {steps:?}");
+    }
+}
+
+const X264: &[&str] = &["-c:v", "libx264", "-preset", "ultrafast"];
+const X264_AAC: &[&str] = &["-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac"];
+
+#[test]
+fn a_join_keeps_every_picture_and_moves_subtitles_and_chapters() {
+    let Some(c) = ctx("join") else { return };
+    c.write("meta.txt", ";FFMETADATA1\ntitle=Show\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=Start\n");
+    for (name, source, word) in [("a.mkv", "testsrc2", "Alpha"), ("b.mkv", "testsrc", "Bravo")] {
+        c.srt("s.srt", word);
+        c.part("plain.mkv", source, X264);
+        c.ffmpeg(&["-i", &c.text("plain.mkv"), "-i", &c.text("s.srt"), "-i", &c.text("meta.txt"), "-map", "0", "-map", "1", "-map_metadata", "2", "-map_chapters", "2", "-c", "copy", &c.text(name)]);
+    }
+    let before = [std::fs::read(c.path("a.mkv")).unwrap(), std::fs::read(c.path("b.mkv")).unwrap()];
+    let (code, err) = c.join_is_safe(&["a.mkv", "b.mkv", "a.mkv"]);
+    assert_eq!(code, 0, "{err}");
+    c.regular("out/joined.mkv", 1001.0 / 24000.0);
+    assert_eq!(c.times("out/joined.mkv").len(), 144);
+    c.ffmpeg(&["-i", &c.text("out/joined.mkv"), "-map", "0:s", "-f", "srt", &c.text("all.srt")]);
+    let srt = std::fs::read_to_string(c.path("all.srt")).unwrap().replace('\r', "");
+    for (at, word) in [("00:00:00,1", "Alpha"), ("00:00:02,1", "Bravo"), ("00:00:04,1", "Alpha")] {
+        assert!(srt.lines().zip(srt.lines().skip(1)).any(|(time, text)| time.starts_with(at) && text == word), "{at} {word}: {srt}");
+    }
+    let o = Command::new(&c.t.mkvextract).arg(c.path("out/joined.mkv")).args(["chapters", "-"]).output().unwrap();
+    let xml = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert_eq!(xml.matches("<ChapterAtom>").count(), 3, "{xml}");
+    for at in ["00:00:00.0", "00:00:02.0", "00:00:04.0"] {
+        assert!(xml.contains(&format!("<ChapterTimeStart>{at}")), "{at}: {xml}");
+    }
+    assert!(c.info("out/joined.mkv").contains("title           : Show"));
+    // the name taken: the next one, and the first is untouched
+    let first = std::fs::read(c.path("out/joined.mkv")).unwrap();
+    let (out, _) = c.ok(&["--join", "-o", "out/joined.mkv", "a.mkv", "b.mkv"]);
+    assert_eq!(out, lines(&[c.path("out/joined (2).mkv")]));
+    assert_eq!(std::fs::read(c.path("out/joined.mkv")).unwrap(), first);
+    assert_eq!(c.files("out"), ["joined (2).mkv", "joined.mkv"]);
+    assert_eq!(before, [std::fs::read(c.path("a.mkv")).unwrap(), std::fs::read(c.path("b.mkv")).unwrap()]);
+}
+
+#[test]
+fn what_a_join_refuses() {
+    let Some(c) = ctx("join-refused") else { return };
+    c.part("a.mkv", "testsrc2", X264);
+    c.small("small.mkv");
+    c.refused(&["--join", "-o", "out/j.mkv", "a.mkv"], "at least 2 files");
+    c.refused(&["--join", "-o", "out/j.mp4", "a.mkv", "a.mkv"], "ending in .mkv");
+    c.refused(&["--join", "-o", "out/j.mkv", "a.mkv", "gone.mkv"], "is not a file");
+    c.write("s.vpy", "x");
+    c.refused(&["--join", "-o", "out/j.mkv", "a.mkv", "s.vpy"], "a script cannot be joined");
+    let (code, err) = c.join_is_safe(&["a.mkv", "small.mkv"]);
+    assert!(code == 1 && err.contains("small.mkv: 160x90, the first is 320x240"), "{err}");
+    // a file cut off: its header still says 2 s
+    let whole = std::fs::read(c.path("a.mkv")).unwrap();
+    std::fs::write(c.path("cut.mkv"), &whole[..whole.len() * 2 / 5]).unwrap();
+    let (code, err) = c.join_is_safe(&["a.mkv", "cut.mkv"]);
+    assert!(code == 1 && err.contains("cut.mkv"), "{err}");
+    // ASS with styles of its own
+    for (name, size) in [("x.mkv", "20"), ("y.mkv", "30")] {
+        let ass = format!("[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,{size}\n\n[Events]\nFormat: Layer, Start, End, Style, Text\nDialogue: 0,0:00:00.10,0:00:00.90,Default,Hi\n");
+        c.write("s.ass", &ass);
+        c.ffmpeg(&["-i", &c.text("a.mkv"), "-i", &c.text("s.ass"), "-map", "0", "-map", "1", "-c", "copy", &c.text(name)]);
+    }
+    let (code, err) = c.join_is_safe(&["x.mkv", "y.mkv"]);
+    assert!(code == 1 && err.contains("different subtitle styles"), "{err}");
+}
+
+#[test]
+fn a_join_of_parts_with_headers_of_their_own() {
+    let Some(c) = ctx("join-headers") else { return };
+    let one = ["-c:v", "libx264", "-preset", "ultrafast", "-x264-params", "repeat-headers=1"];
+    let other = ["-c:v", "libx264", "-preset", "ultrafast", "-qp", "30", "-x264-params", "repeat-headers=1:ref=4"];
+    c.part("a.mkv", "testsrc2", &one);
+    c.part("b.mkv", "testsrc", &other);
+    let (code, err) = c.join_is_safe(&["a.mkv", "b.mkv", "a.mkv"]);
+    assert_eq!(code, 0, "{err}");
+    // without them in band the second part cannot be decoded after the first
+    std::fs::remove_dir_all(c.path("out")).unwrap();
+    let plain = ["-c:v", "libx264", "-preset", "ultrafast", "-qp", "30", "-x264-params", "ref=4"];
+    c.part("c.mkv", "testsrc", &plain);
+    let (code, err) = c.join_is_safe(&["a.mkv", "c.mkv"]);
+    assert!(code == 1 && err.contains("decoding at the join fails"), "{err}");
+}
+
+#[test]
+fn a_join_of_hevc_with_different_settings() {
+    let Some(c) = ctx("join-hevc") else { return };
+    c.part("a.mkv", "testsrc2", &["-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error"]);
+    c.part("b.mkv", "testsrc", &["-c:v", "libx265", "-preset", "veryfast", "-x265-params", "log-level=error:ref=4:bframes=6:ctu=32"]);
+    assert_eq!(c.join_is_safe(&["a.mkv", "b.mkv"]).0, 1);
+    let _ = std::fs::remove_dir_all(c.path("out"));
+    // the same settings join; different ones too when their headers are in band
+    let (code, err) = c.join_is_safe(&["a.mkv", "a.mkv"]);
+    assert_eq!(code, 0, "{err}");
+    std::fs::remove_dir_all(c.path("out")).unwrap();
+    c.part("c.mkv", "testsrc2", &["-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error:repeat-headers=1"]);
+    c.part("d.mkv", "testsrc", &["-c:v", "libx265", "-preset", "veryfast", "-x265-params", "log-level=error:repeat-headers=1:ref=4:ctu=32"]);
+    let (code, err) = c.join_is_safe(&["c.mkv", "d.mkv"]);
+    assert_eq!(code, 0, "{err}");
+}
+
+#[test]
+fn a_join_of_an_open_gop_piece_after_another_part() {
+    let Some(c) = ctx("join-gop") else { return };
+    let gop = ["-c:v", "libx264", "-preset", "veryfast", "-x264-params", "open-gop=1:keyint=12:min-keyint=12:bframes=3:scenecut=0"];
+    c.part("a.mkv", "testsrc", &gop);
+    c.part("long.mkv", "testsrc2", &gop);
+    c.ffmpeg(&["-ss", "0.5", "-i", &c.text("long.mkv"), "-c", "copy", &c.text("piece.mkv")]);
+    let (code, err) = c.join_is_safe(&["a.mkv", "piece.mkv"]);
+    assert_eq!(code, 0, "{err}");
+}
+
+#[test]
+fn a_join_past_a_long_subtitle_and_of_mp4_parts() {
+    let Some(c) = ctx("join-ends") else { return };
+    c.part("a.mkv", "testsrc2", X264);
+    c.write("s.srt", "1\n00:00:01,000 --> 00:00:04,000\nlong\n");
+    c.ffmpeg(&["-i", &c.text("a.mkv"), "-i", &c.text("s.srt"), "-map", "0", "-map", "1", "-c", "copy", &c.text("long.mkv")]);
+    let (code, err) = c.join_is_safe(&["long.mkv", "long.mkv"]);
+    assert_eq!(code, 0, "{err}");
+    c.regular("out/joined.mkv", 1001.0 / 24000.0);
+    std::fs::remove_dir_all(c.path("out")).unwrap();
+    c.part("1.mp4", "testsrc2", X264);
+    c.part("2.mp4", "testsrc", X264);
+    let (code, err) = c.join_is_safe(&["1.mp4", "2.mp4"]);
+    assert_eq!(code, 0, "{err}");
+    c.regular("out/joined.mkv", 1001.0 / 24000.0);
+}
+
+/// Long GOPs: a TS is sought to any packet, and an AVI's pictures have no times.
+#[test]
+fn a_join_of_ts_and_xvid_parts_with_long_gops() {
+    let Some(c) = ctx("join-long-gop") else { return };
+    let x264 = ["-c:v", "libx264", "-preset", "veryfast", "-g", "125", "-c:a", "aac"];
+    let xvid = ["-c:v", "libxvid", "-bf", "2", "-g", "250", "-c:a", "libmp3lame"];
+    for (ext, codec) in [("ts", &x264[..]), ("avi", &xvid[..])] {
+        let parts = [format!("1.{ext}"), format!("2.{ext}")];
+        c.make(&parts[0], "testsrc2", "24", codec);
+        c.make(&parts[1], "testsrc", "12", codec);
+        let (code, err) = c.join_is_safe(&[&parts[0], &parts[1]]);
+        assert_eq!(code, 0, "{err}");
+        std::fs::remove_dir_all(c.path("out")).unwrap();
+    }
+}
+
+#[test]
+fn a_join_where_reordering_sound_or_tags_differ() {
+    let Some(c) = ctx("join-differ") else { return };
+    // no B pictures, then B pictures, each with its headers in band
+    c.make("b0.mkv", "testsrc2", "2", &["-c:v", "libx264", "-preset", "veryfast", "-bf", "0", "-x264-params", "repeat-headers=1", "-c:a", "aac"]);
+    c.make("b3.mkv", "testsrc", "2", &["-c:v", "libx264", "-preset", "veryfast", "-bf", "3", "-x264-params", "repeat-headers=1", "-c:a", "aac"]);
+    let (code, err) = c.join_is_safe(&["b0.mkv", "b3.mkv"]);
+    assert_eq!(code, 0, "{err}");
+    c.regular("out/joined.mkv", 0.04);
+    std::fs::remove_dir_all(c.path("out")).unwrap();
+    for (name, bits) in [("16.mkv", "s16p"), ("24.mkv", "s32p")] {
+        c.make(name, "testsrc2", "2", &["-c:v", "libx264", "-preset", "ultrafast", "-c:a", "alac", "-sample_fmt", bits]);
+    }
+    let (code, err) = c.join_is_safe(&["16.mkv", "24.mkv"]);
+    assert!(code == 1 && err.contains("24.mkv: its sound settings"), "{err}");
+    // sound starting 0.8 s before the picture: the picture waits, so the sounds do not overlap
+    c.ffmpeg(&["-itsoffset", "0.8", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=2", "-f", "lavfi", "-i", "sine=duration=2.8", "-threads", "2", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", &c.text("early.mkv")]);
+    let (code, err) = c.join_is_safe(&["early.mkv", "early.mkv"]);
+    assert_eq!(code, 0, "{err}");
+    let t = c.stamps("out/joined.mkv");
+    let longest = t.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
+    assert!((longest - 0.84).abs() < 0.05, "{longest}");
+    std::fs::remove_dir_all(c.path("out")).unwrap();
+    // a header that says more pictures than there are
+    c.make("whole.mkv", "testsrc2", "2", X264_AAC);
+    let o = Command::new(&c.t.mkvmerge).args(["-q", "-o"]).arg(c.path("tagged.mkv")).arg(c.path("whole.mkv")).output().unwrap();
+    assert!(o.status.success());
+    c.ffmpeg(&["-i", &c.text("tagged.mkv"), "-t", "1.5", "-map", "0", "-c", "copy", &c.text("stale.mkv")]);
+    let (code, err) = c.join_is_safe(&["stale.mkv", "whole.mkv"]);
+    assert!(code == 0 && err.contains("may be damaged or cut"), "{err}");
+}
+
+#[cfg(windows)]
+#[test]
+fn ctrl_break_during_a_join_leaves_nothing() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
+    const INNER: &str = "SYNMUX_CLI_TEST_JOIN_BREAK";
+    let Some(dir) = std::env::var_os(INNER).map(PathBuf::from) else {
+        let Some(c) = ctx("join-break") else { return };
+        c.clip("in/1.mkv", "320x240", "4");
+        let o = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ctrl_break_during_a_join_leaves_nothing", "--nocapture"])
+            .env(INNER, &c.dir)
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output()
+            .unwrap();
+        let (code, out, err) = said(o);
+        assert_eq!(code, 0, "{out}\n{err}");
+        assert!(out.contains("1 passed"), "{out}");
+        assert!(c.files("out").is_empty(), "{:?}", c.files("out"));
+        return;
+    };
+    let mut args = vec!["--join", "-o", "out/j.mkv"];
+    args.extend(["in/1.mkv"; 40]);
+    let mut cli = Command::new(CLI)
+        .args(args)
+        .current_dir(&dir)
+        .env("SYNMUX_TOOLS", Tools::find().dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(0x200) // CREATE_NEW_PROCESS_GROUP
+        .spawn()
+        .unwrap();
+    let working = || std::fs::read_dir(dir.join("out")).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".synmux-"));
+    let start = Instant::now();
+    while !working() && start.elapsed() < Duration::from_secs(60) && cli.try_wait().unwrap().is_none() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let at_work = working() && cli.try_wait().unwrap().is_none();
+    let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, cli.id()) };
+    let stop = Instant::now();
+    while cli.try_wait().unwrap().is_none() && stop.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if cli.try_wait().unwrap().is_none() {
+        let _ = cli.kill();
+    }
+    let (code, out, err) = said(cli.wait_with_output().unwrap());
+    assert!(at_work && sent != 0, "not at work or not sent: {err}");
+    assert_eq!((code, out.as_str()), (130, ""), "{err}");
+    assert!(err.ends_with("Cancelled\n"), "{err}");
+}

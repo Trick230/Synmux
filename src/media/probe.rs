@@ -337,6 +337,7 @@ pub fn parse_ffmpeg(text: &str) -> FfInfo {
                     let turn = t.strip_prefix("Display Matrix: rotation of ").or_else(|| t.strip_prefix("displaymatrix: rotation of "));
                     if let Some(a) = turn.and_then(|r| r.split_whitespace().next()?.parse::<f64>().ok()) {
                         v.rotated |= a.abs() >= 1.0;
+                        v.angle = a.round() as i32;
                         if (a.abs() % 180.0 - 90.0).abs() < 1.0 {
                             (v.width, v.height) = (v.height, v.width);
                             v.dar = v.dar.map(|(n, d)| (d, n));
@@ -393,6 +394,9 @@ fn parse_stream_line(rest: &str) -> Option<FfStream> {
             s.kind = Some(Kind::Video);
             let mut v = VideoInfo::default();
             let mut fps = None;
+            // the last group in parentheses that is no fourcc: "h264 (High) (avc1 / 0x31637661)"
+            let groups = fields[0].split('(').skip(1).filter_map(|g| g.split_once(')').map(|g| g.0));
+            v.profile = groups.filter(|g| !g.contains(" / ")).last().unwrap_or("").to_string();
             for (n, f) in fields.iter().enumerate().skip(1) {
                 if let Some(r) = f.strip_suffix(" fps") {
                     fps = parse_rate(r);
@@ -410,7 +414,8 @@ fn parse_stream_line(rest: &str) -> Option<FfStream> {
                         }
                     }
                 } else if n == 1 {
-                    let (_, color, il) = parse_pix(f);
+                    let (name, color, il) = parse_pix(f);
+                    v.pix_fmt = name;
                     v.color = color;
                     v.interlaced = il;
                 }
@@ -775,6 +780,9 @@ fn vpy_track(j: &serde_json::Value) -> Option<(Track, f64)> {
         fps: Some(fps),
         dar: (n != d && n > 0 && d > 0).then(|| filter::reduced(width as u64 * n, height as u64 * d)),
         interlaced: matches!(prop("_FieldBased"), Some(1 | 2)),
+        pix_fmt: String::new(),
+        profile: String::new(),
+        angle: 0,
         bwdif: false,
         unmark: false,
         color,

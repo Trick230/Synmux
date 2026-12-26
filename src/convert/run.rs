@@ -29,6 +29,7 @@ mod cards;
 mod cut;
 mod dynamic;
 mod files;
+mod join;
 mod kept;
 mod left;
 mod prepared;
@@ -46,6 +47,7 @@ pub use pth::pytorch_ready;
 use pth::{converted as torch, models_dir};
 use files::{check_model, make_tmp, remove_tmp, script_gone, OWN_SCRIPT, PROBE_LIMIT, SCRIPT};
 use process::{capture_within, lock, make_pipe, reader, run_task, run_task_limited, run_task_with, winjob, Flavor, Proc, Prog, BAD_CPU, NO_AMF, NO_QSV, R, UPDATE_CPU};
+pub use join::join;
 pub use kept::Kept;
 #[doc(hidden)]
 pub use prepared::forget_refused;
