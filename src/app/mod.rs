@@ -2,6 +2,7 @@
 #[cfg(feature = "drive")]
 pub mod drive;
 pub mod editor;
+pub mod frame;
 pub mod theme;
 pub mod widgets;
 #[cfg(all(windows, feature = "drive"))]

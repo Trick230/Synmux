@@ -55,6 +55,8 @@ pub use kept::Kept;
 #[doc(hidden)]
 pub use prepared::forget_refused;
 pub use preview::preview;
+#[cfg(not(windows))]
+pub use process::on_end_signals;
 pub use process::{Control, Temp};
 pub(crate) use process::{capture_scoped, Fail};
 use cards::{program_choice, rigaya_exe, rigaya_works, Choice};

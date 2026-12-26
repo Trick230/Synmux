@@ -22,6 +22,7 @@ use synmux::tools::Tools;
 
 use super::text::{self, parse_time, time, GAP};
 use super::{running, Done, MainWindow, RunHandle, Slot, Tab, TabPrev};
+use crate::app::frame;
 use crate::app::theme::{self, Theme};
 use crate::app::widgets::{self, Btn};
 
@@ -1101,7 +1102,7 @@ impl Render for PreviewWindow {
                 d.child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(c.dim).child(format!("Length {}", time(length))))
             });
 
-        div()
+        let page = div()
             .id("preview-root")
             .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &Tab, window, cx| {
@@ -1146,7 +1147,9 @@ impl Render for PreviewWindow {
             .child(choices)
             .child(kept)
             .children(bad.map(|why| row().child(div().text_color(c.warn).child(why))))
-            .child(seek)
+            .child(seek);
+        let shut = this.downgrade();
+        frame::framed(window, cx, "Synmux preview", move |window, cx| drop(shut.update(cx, |t, _| t.shut(window))), page)
     }
 }
 
@@ -1230,6 +1233,7 @@ impl MainWindow {
             focus: !hidden,
             show: !hidden,
             titlebar: Some(TitlebarOptions { title: Some("Synmux preview".into()), ..Default::default() }),
+            app_id: Some(super::APP_ID.into()),
             ..Default::default()
         };
         let open = cx.open_window(options, move |window, cx| {

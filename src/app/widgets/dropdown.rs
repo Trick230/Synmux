@@ -320,7 +320,8 @@ impl RenderOnce for Dropdown {
             let room_above = b.top() - px(8.);
             let up = want > room_below && room_above > room_below;
             let pop_h = want.min(if up { room_above } else { room_below }).max(px(ROW + 8.));
-            let pop_w = b.size.width.max(px(160.));
+            // the usual Linux fonts are wider
+            let pop_w = b.size.width.max(px(if cfg!(windows) { 160. } else { 184. }));
             let (anchor, corner, dy) = if up {
                 (Anchor::BottomLeft, Anchor::TopLeft, -2.)
             } else {

@@ -221,7 +221,7 @@ pub fn command(exe: &Path) -> Command {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    // a child does not keep blocked the signals that synmux-cli blocks to wait for them
+    // a child does not keep blocked the signals that Synmux blocks to wait for them
     #[cfg(not(windows))]
     // SAFETY: only system calls that are allowed between fork and exec, on a mask made there.
     unsafe {

@@ -114,6 +114,9 @@ struct RunHandle {
     finished: Arc<AtomicBool>,
 }
 
+/// What a Linux desktop knows the windows by, for their icon and name.
+const APP_ID: &str = "synmux";
+
 /// The run that is live or was the last one: the window, the logoff hook and the code after run() share it.
 type Slot = Arc<Mutex<Option<RunHandle>>>;
 
@@ -654,6 +657,18 @@ impl MainWindow {
         if let Err(e) = self.save() {
             eprintln!("cannot save the settings: {e}");
         }
+    }
+
+    /// The window is about to close.
+    fn leave(&mut self, cx: &mut Context<Self>) {
+        self.start_when_read = false;
+        self.save_at_exit();
+        self.close_list();
+        self.cancel();
+        self.cancel_reads();
+        self.filters.closing = true;
+        self.filters.cancel();
+        self.close_preview(cx);
     }
 
     /// The extra-arguments box shows the chosen encoder's own.
@@ -2294,7 +2309,36 @@ impl MainWindow {
     }
 }
 
+/// The system asked the program to end: the end of a session, off Windows.
+#[cfg(not(windows))]
+static ENDED: Mutex<(Option<Instant>, Option<std::task::Waker>)> = Mutex::new((None, None));
+
+#[cfg(not(windows))]
+fn on_signal() {
+    let mut ended = ENDED.lock().unwrap();
+    // a session's end sends two at once; asked again later, it is stuck: the encoders end with this process
+    if ended.0.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(2) {
+        std::process::exit(1);
+    }
+    if let Some(waker) = ended.1.take() {
+        waker.wake();
+    }
+}
+
+#[cfg(not(windows))]
+async fn ended() {
+    std::future::poll_fn(|t| {
+        let mut ended = ENDED.lock().unwrap();
+        ended.1 = Some(t.waker().clone());
+        if ended.0.is_some() { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+    })
+    .await
+}
+
 pub fn run(hidden: bool) {
+    // before any other thread starts
+    #[cfg(not(windows))]
+    run::on_end_signals(on_signal);
     let loaded = settings::load();
     let tools = Tools::find();
     let slot: Slot = Arc::default();
@@ -2306,6 +2350,13 @@ pub fn run(hidden: bool) {
     application().run(move |cx: &mut App| {
         cx.bind_keys([KeyBinding::new("tab", Tab, None), KeyBinding::new("shift-tab", TabPrev, None)]);
         widgets::bind_keys(cx);
+        // quitting saves and stops the run, as at logoff
+        #[cfg(not(windows))]
+        cx.spawn(async move |cx| {
+            ended().await;
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -2320,6 +2371,7 @@ pub fn run(hidden: bool) {
                 focus: !hidden,
                 show: !hidden,
                 titlebar: Some(TitlebarOptions { title: Some("Synmux".into()), ..Default::default() }),
+                app_id: Some(APP_ID.into()),
                 ..Default::default()
             },
             move |window, cx| {
@@ -2339,21 +2391,15 @@ pub fn run(hidden: bool) {
                     t.clean_old(cx);
                     // for the gear's dot and the settings page
                     t.read_tools(cx);
+                    if !cfg!(windows) {
+                        t.read_choices(cx);
+                    }
                 });
                 // the options are saved when the window is asked to close, and a live run is stopped
                 // (the code after run() waits for it)
                 let saved = view.clone();
                 window.on_window_should_close(cx, move |_, cx| {
-                    saved.update(cx, |t, cx| {
-                        t.start_when_read = false;
-                        t.save_at_exit();
-                        t.close_list();
-                        t.cancel();
-                        t.cancel_reads();
-                        t.filters.closing = true;
-                        t.filters.cancel();
-                        t.close_preview(cx);
-                    });
+                    saved.update(cx, |t, cx| t.leave(cx));
                     true
                 });
                 // Runs on every quit. At logoff gpui exits the process right after it, so run() never

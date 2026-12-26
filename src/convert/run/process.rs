@@ -1,6 +1,33 @@
 // Starting, watching and cancelling the programs.
 use super::*;
 
+/// Calls `f` in a thread of its own each time the system or the user asks the program to end. Before any other thread
+/// starts: the signals are blocked in the ones that come after.
+#[cfg(not(windows))]
+pub fn on_end_signals(f: impl Fn() + Send + 'static) {
+    // SAFETY: a mask made here. Blocked before any other thread starts, the signals wait for the one below.
+    let set = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            // one that whoever started this has ignored (nohup) stays ignored
+            if libc::sigaction(s, std::ptr::null(), &mut now) == 0 && now.sa_sigaction != libc::SIG_IGN {
+                libc::sigaddset(&mut set, s);
+            }
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    };
+    std::thread::spawn(move || {
+        let mut signal = 0;
+        // SAFETY: the same mask, and a number that the call fills
+        while unsafe { libc::sigwait(&set, &mut signal) } == 0 {
+            f();
+        }
+    });
+}
+
 /// A Windows Job Object that kills what is in it when its handle is closed.
 #[cfg(windows)]
 pub(super) mod winjob {

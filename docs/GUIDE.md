@@ -135,9 +135,11 @@ during a run changes what comes next.
 A join has only **Cancel**. **Retry failed**, at the top of the list when a file has failed, queues
 every failed file: with no run it starts just those, and during a run they join it.
 
-**When done** (Windows): **Queue**, beside **Start** and also there during a run, offers **When done:
+**When done**: **Queue**, beside **Start** and also there during a run, offers **When done:
 nothing**, **sleep** or **shut down**. It is off at every launch and is never saved. While it is not
 nothing, a line under the top row says so, with **Do nothing** to drop it.
+On Linux it needs systemd, and **shut down** is offered only on Plasma, on XFCE, and on GNOME and the desktops
+that come from it, where other programs can stop it.
 
 - It happens only when the queue ends by itself with at least one file converted or attempted. Failed
   files do not stop it. After **Cancel**, **Stop after this one**, a join or a watched folder it does not.

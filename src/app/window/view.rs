@@ -23,6 +23,7 @@ use synmux::media::model::{
 use super::filters::{status_text, summary, Op};
 use super::matching::judge;
 use super::{grouped, text, Dialog, MainWindow, Pane, ProfileRow, Tab, TabPrev};
+use crate::app::frame;
 use crate::app::theme::{self, Colors};
 use crate::app::widgets::{self, Btn, CheckBox, Dropdown, IconButton, Radios, ScrollView, Section, Stepper, Tabs, TextBox};
 
@@ -171,10 +172,12 @@ fn strength(
 
 fn open_dir(dir: &Path) {
     #[cfg(windows)]
-    let opener = "explorer";
+    let _ = std::process::Command::new("explorer").arg(dir).spawn();
     #[cfg(not(windows))]
-    let opener = "xdg-open";
-    let _ = std::process::Command::new(opener).arg(dir).spawn();
+    if let Ok(mut child) = synmux::tools::command(Path::new("xdg-open")).arg(dir).spawn() {
+        // some wait until the file manager closes
+        std::thread::spawn(move || child.wait());
+    }
 }
 
 /// Notepad, never the file association (which could run the script); not under `Control`, so it outlives a run.
@@ -949,7 +952,7 @@ impl MainWindow {
                         .on_click(act(this, move |t, _, cx| t.start_filters(op, cx)))
                 };
                 let update = Op::Tools(Updates::One(tool));
-                let row = row().flex_wrap().min_h(px(theme::HEIGHT)).child(cell(90., item.name.to_string()));
+                let row = row().flex_wrap().min_h(px(theme::HEIGHT)).child(cell(if cfg!(windows) { 90. } else { 110. }, item.name.to_string()));
                 if !item.present {
                     let row = row.child(cell(110., "Not installed".into()).text_color(c.dim));
                     #[cfg(windows)]
@@ -2602,7 +2605,7 @@ impl Render for MainWindow {
                     })),
             }));
 
-        div()
+        let page = div()
             .id("root")
             .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &Tab, window, cx| {
@@ -2678,6 +2681,7 @@ impl Render for MainWindow {
             // what is between the top row and the footer scrolls when the window is too low for it
             .child(middle)
             .children(not_used)
-            .child(footer)
+            .child(footer);
+        frame::framed(window, cx, "Synmux", act(&this, |t, _, cx| t.leave(cx)), page)
     }
 }

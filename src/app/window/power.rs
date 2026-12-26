@@ -1,4 +1,4 @@
-// Sleep and shut down. The real calls exist only in a normal Windows build: drive builds and tests get a
+// Sleep and shut down. The real calls exist only in a normal build: drive builds and tests get a
 // fake that writes a line to a file.
 use super::ending::Then;
 
@@ -65,11 +65,7 @@ fn privilege() -> Result<(), String> {
 
 #[cfg(any(feature = "drive", test))]
 pub(super) fn choices() -> Vec<Then> {
-    if cfg!(windows) {
-        vec![Then::Nothing, Then::Sleep, Then::ShutDown]
-    } else {
-        vec![]
-    }
+    vec![Then::Nothing, Then::Sleep, Then::ShutDown]
 }
 
 /// The fake: a line in SYNMUX_DRIVE_DIR/power.txt.
@@ -81,12 +77,87 @@ pub(super) fn run(then: Then) -> Result<(), String> {
     file.and_then(|mut f| writeln!(f, "{then:?}")).map_err(|e| e.to_string())
 }
 
+/// What asks the programs before the session ends.
 #[cfg(not(any(windows, feature = "drive", test)))]
-pub(super) fn choices() -> Vec<Then> {
-    vec![]
+#[derive(Clone, Copy)]
+enum Session {
+    Plasma,
+    /// and those that come from it, such as Cinnamon and MATE
+    Gnome,
+    Xfce,
 }
 
 #[cfg(not(any(windows, feature = "drive", test)))]
-pub(super) fn run(_: Then) -> Result<(), String> {
-    Err("not supported on this system".into())
+fn session() -> Option<Session> {
+    let all = [("org.kde.ksmserver", Session::Plasma), ("org.xfce.SessionManager", Session::Xfce), ("org.gnome.SessionManager", Session::Gnome)];
+    let there = |name: &str| {
+        let bus = ["--user", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", "s", name];
+        asked(1, &bus).is_ok_and(|a| a == "b true")
+    };
+    all.into_iter().find(|(name, _)| there(name)).map(|(_, s)| s)
+}
+
+/// What systemd's login service lets this user do without a password. Shutting down only where something can ask the
+/// other programs. It waits for other processes: off the UI thread.
+#[cfg(not(any(windows, feature = "drive", test)))]
+pub(super) fn choices() -> Vec<Then> {
+    let can = |what: &str| {
+        let login = ["--system", "call", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", what];
+        asked(1, &login).is_ok_and(|a| a == "s \"yes\"")
+    };
+    let mut c = vec![Then::Nothing];
+    c.extend(can("CanSuspend").then_some(Then::Sleep));
+    c.extend((session().is_some() && can("CanPowerOff")).then_some(Then::ShutDown));
+    if c.len() == 1 {
+        c.clear();
+    }
+    c
+}
+
+/// What a D-Bus call answers within the seconds, such as `b true`.
+#[cfg(not(any(windows, feature = "drive", test)))]
+fn asked(seconds: u32, args: &[&str]) -> Result<String, String> {
+    let limit = format!("--timeout={seconds}");
+    said("busctl", &[&[limit.as_str()], args].concat())
+}
+
+/// What a program writes, or why it failed.
+#[cfg(not(any(windows, feature = "drive", test)))]
+fn said(program: &str, args: &[&str]) -> Result<String, String> {
+    let mut c = synmux::tools::command(std::path::Path::new(program));
+    let o = c.args(args).stdin(std::process::Stdio::null()).output().map_err(|e| format!("{program}: {e}"))?;
+    if o.status.success() {
+        return Ok(String::from_utf8_lossy(&o.stdout).trim().to_string());
+    }
+    let error = String::from_utf8_lossy(&o.stderr);
+    Err(error.lines().map(str::trim).find(|l| !l.is_empty()).map_or_else(|| format!("{program} failed"), String::from))
+}
+
+/// Never forced: a program that tells the session of its unsaved work stops a shutdown, and so does no answer.
+#[cfg(not(any(windows, feature = "drive", test)))]
+pub(super) fn run(then: Then) -> Result<(), String> {
+    const LIMIT: u32 = 20;
+    match then {
+        Then::Nothing => Ok(()),
+        Then::Sleep => said("systemctl", &["suspend", "--check-inhibitors=yes"]).map(drop),
+        Then::ShutDown => match session() {
+            // these two ask the programs themselves
+            Some(Session::Plasma) => {
+                asked(LIMIT, &["--user", "call", "org.kde.Shutdown", "/Shutdown", "org.kde.Shutdown", "logoutAndShutdown"]).map(drop)
+            }
+            Some(Session::Xfce) => {
+                let manager = ["org.xfce.SessionManager", "/org/xfce/SessionManager", "org.xfce.Session.Manager"];
+                asked(LIMIT, &[&["--user", "call"][..], &manager, &["Shutdown", "b", "true"]].concat()).map(drop)
+            }
+            // its own shutdown waits for a click: its list of who is not to be ended is read instead (1: the session's end)
+            Some(Session::Gnome) => {
+                let manager = ["org.gnome.SessionManager", "/org/gnome/SessionManager", "org.gnome.SessionManager"];
+                match asked(LIMIT, &[&["--user", "call"][..], &manager, &["IsInhibited", "u", "1"]].concat())?.as_str() {
+                    "b false" => said("systemctl", &["poweroff", "--check-inhibitors=yes"]).map(drop),
+                    _ => Err("unsaved work is open".into()),
+                }
+            }
+            None => Err("the desktop does not answer".into()),
+        },
+    }
 }

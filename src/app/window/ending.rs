@@ -27,7 +27,7 @@ pub(super) struct Ending {
 
 impl Default for Ending {
     fn default() -> Self {
-        Ending { then: Then::Nothing, left: None, held: None, choices: power::choices(), end: Instant::now(), task: None, _changes: None, seen: 0, length: length() }
+        Ending { then: Then::Nothing, left: None, held: None, choices: if cfg!(any(windows, test, feature = "drive")) { power::choices() } else { vec![] }, end: Instant::now(), task: None, _changes: None, seen: 0, length: length() }
     }
 }
 
@@ -111,6 +111,19 @@ fn change(counting: bool, was: Then, then: Then) -> Change {
 }
 
 impl MainWindow {
+    /// Off Windows the choices take a few programs to know.
+    pub(super) fn read_choices(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let choices = cx.background_executor().spawn(async { power::choices() }).await;
+            this.update(cx, |t, cx| {
+                t.ending.choices = choices;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub(super) fn choose_then(&mut self, then: Then, cx: &mut Context<Self>) {
         match change(self.counting(), self.ending.then, then) {
             Change::Keep => return,
