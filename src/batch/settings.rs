@@ -269,6 +269,11 @@ pub fn profiles_path() -> Option<PathBuf> {
     path().and_then(|p| beside(&p))
 }
 
+/// The saved list, queue.json beside the settings; none as for the profiles.
+pub fn queue_path() -> Option<PathBuf> {
+    path().filter(|p| !p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("queue.json"))).map(|p| p.with_file_name("queue.json"))
+}
+
 fn beside(settings: &Path) -> Option<PathBuf> {
     let taken = settings.file_name().is_some_and(|n| n.eq_ignore_ascii_case("profiles.txt"));
     (!taken).then(|| settings.with_file_name("profiles.txt"))

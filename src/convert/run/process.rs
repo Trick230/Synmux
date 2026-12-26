@@ -201,6 +201,14 @@ fn full_speed(child: &Child) {
     }
 }
 
+/// A job's temporary folder and the token its marker file holds: what a later start needs to know it is ours.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Temp {
+    pub dir: PathBuf, // the output folder it was made in
+    pub path: PathBuf,
+    pub token: String,
+}
+
 struct Guard {
     cancelled: bool,
     #[cfg(windows)]
@@ -214,6 +222,7 @@ struct Guard {
     current: Option<Control>, // of a run: the job it is at
     stop_after: bool,         // of a run: no other job is taken
     aside: bool,              // nothing it finds is kept for later
+    temp: Option<Temp>,       // of a job
 }
 
 /// Cancels and pauses from another thread. One per queue run, and one per job of it; clones share it.
@@ -242,6 +251,7 @@ impl Control {
                 current: None,
                 stop_after: false,
                 aside: false,
+                temp: None,
             }),
             Condvar::new(),
         )))
@@ -299,6 +309,16 @@ impl Control {
         if let Some(c) = &g.current {
             c.cancel();
         }
+    }
+
+    /// The temporary folder of the job a run is at.
+    pub fn temp(&self) -> Option<Temp> {
+        let g = self.lock();
+        g.current.as_ref().and_then(|c| c.lock().temp.clone())
+    }
+
+    pub(crate) fn set_temp(&self, temp: Option<Temp>) {
+        self.lock().temp = temp;
     }
 
     pub fn stop_after(&self) -> bool {

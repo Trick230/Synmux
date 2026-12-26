@@ -105,10 +105,10 @@ pub fn best_match(videos: &[PathBuf], extra: &Path) -> Option<usize> {
     videos.iter().enumerate().filter(|(_, v)| files::matches(v, extra)).max_by_key(|(_, v)| stem(v).len()).map(|(i, _)| i)
 }
 
-type Key = (Kind, String, usize);
+pub(super) type Key = (Kind, String, usize);
 
 /// Each own track's (kind, language, ordinal within that kind and language); None for external ones.
-fn keys(tracks: &[Track]) -> Vec<Option<Key>> {
+pub(super) fn keys(tracks: &[Track]) -> Vec<Option<Key>> {
     let mut seen: Vec<Key> = vec![];
     tracks
         .iter()

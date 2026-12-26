@@ -1,0 +1,250 @@
+use std::time::Instant;
+
+use super::*;
+use crate::media::model::{Container, Crop, Filters, Media, Mode, Row as Filter, VideoCodec, Volume};
+
+/// A new folder under build/test/exp/jobs/queue.
+fn folder(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("build/test/exp/jobs/queue").join(format!("t-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn options() -> Options {
+    let mut o = Options { mode: Mode::Extract, video: VideoCodec::X265, audio: AudioCodec::Opus, ..Options::default() };
+    o.bitrate = 256;
+    (o.opus_rate, o.aac_rate) = (RateMode::Cbr, RateMode::Abr);
+    (o.aac_level, o.flac_level, o.flac_bits, o.stereo) = (118, 10, 24, true);
+    o.volume = Volume::Gain(-3);
+    (o.opus_extra, o.qaac_extra) = ("--framesize 40".into(), "--tvbr=91".into());
+    o.container = Container::Mp4;
+    (o.rate_to, o.rate_pitch) = ((25, 1), true);
+    o.out_dir = "D:\\Out dir".into();
+    o.auto_quality = true;
+    o.vo_mut().quality = 17;
+    o.vo_mut().extra = "--aq-mode 3 --x=y".into();
+    o.filters = Filters {
+        crop: Crop::Custom,
+        crop_px: [2, 140, 0, 2000],
+        deblock: true,
+        height: 576,
+        grain: true,
+        grain_strength: 7,
+        model: Some("D:\\m\\my model.onnx".into()),
+        script: Some("D:\\s\\my script.vpy".into()),
+        sdr: true,
+        order: [Filter::Sharpen, Filter::Resize, Filter::Model2, Filter::Model, Filter::Aa, Filter::Dehalo, Filter::Denoise],
+        ..Filters::default()
+    };
+    o
+}
+
+fn track(kind: Kind, lang: &str, file: Option<&str>) -> Track {
+    Track {
+        kind,
+        index: 0,
+        mkv_id: None,
+        file: file.map(PathBuf::from),
+        codec: "x".into(),
+        lang: lang.into(),
+        title: String::new(),
+        channels: 0,
+        hz: 0,
+        bits16: false,
+        default: false,
+        forced: false,
+        video: None,
+        duration: 0.,
+        keep: true,
+        audio: None,
+        burn: false,
+    }
+}
+
+fn job() -> Job {
+    let tracks = vec![track(Kind::Video, "und", None), track(Kind::Audio, "jpn", None), track(Kind::Audio, "jpn", None), track(Kind::Subtitle, "eng", Some("D:\\a.srt"))];
+    let media = Media { path: "D:\\a.mkv".into(), matroska: true, duration: 10., start: 0., tracks, attachments: 1, chapters: 2 };
+    Job { media, keep_chapters: true, keep_attachments: true, trim: None }
+}
+
+fn built_row(job: Option<Job>) -> Built {
+    Built {
+        path: "D:\\a.mkv".into(),
+        stamp: Some((5, 1_700_000_000_000_000_001)),
+        options: options(),
+        trim: ["1".into(), "0:09".into()],
+        state: Saved::Failed("no\n\"space\"".into()),
+        job,
+        extras: vec![],
+    }
+}
+
+fn one(b: Built) -> Snapshot {
+    Snapshot { rows: vec![Row::Built(Box::new(b))], temps: vec![] }
+}
+
+#[test]
+fn every_option_and_choice_survives_a_round_trip() {
+    let mut j = job();
+    (j.keep_chapters, j.keep_attachments) = (false, false);
+    j.media.tracks[1].keep = false;
+    j.media.tracks[2].audio = Some(AudioPick { codec: AudioCodec::Flac, rate: Some(RateMode::Cvbr), number: 8, bits: 24 });
+    j.media.tracks[3].burn = true;
+    j.media.tracks[3].lang = "por".into();
+    let temp = Temp { dir: "D:\\out".into(), path: "D:\\out\\.synmux-1-0".into(), token: "t".into() };
+    let mut s = one(built_row(Some(j.clone())));
+    s.temps.push(temp.clone());
+    let read = parse(&render(&s)).unwrap();
+    assert_eq!(read.temps, vec![temp]);
+    let r = &read.rows[0];
+    assert!(!r.unknown);
+    assert_eq!((&r.path, &r.trim, &r.state), (&PathBuf::from("D:\\a.mkv"), &["1".into(), "0:09".into()], &Saved::Failed("no\n\"space\"".into())));
+    // every field but the app's own
+    assert_eq!(r.options, options());
+    let mut back = job();
+    apply(&r.raw, &mut back, false);
+    assert_eq!(back, j);
+    let mut changed = job();
+    apply(&r.raw, &mut changed, true);
+    assert_eq!(changed, job());
+    // a row not built again is written as it was
+    let again = render(&Snapshot { rows: vec![Row::Raw(r.raw.clone())], temps: vec![] });
+    assert_eq!(*parse(&again).unwrap().rows[0].raw, *r.raw);
+}
+
+#[test]
+fn unknown_fields_are_ignored_and_unknown_values_keep_the_row() {
+    let mut v: Value = serde_json::from_str(&render(&one(built_row(Some(job()))))).unwrap();
+    v["later"] = 1.into();
+    v["sources"][0]["colour"] = "red".into();
+    v["sources"][0]["tracks"][0]["more"] = 2.into();
+    assert!(!parse(&v.to_string()).unwrap().rows[0].unknown);
+    let options = v["sources"][0]["options"].as_str().unwrap().to_string();
+    for (field, value) in [("state", json!("paused")), ("options", json!(options.replace("video=x265", "video=h266"))), ("trim", json!(5))] {
+        let mut w = v.clone();
+        w["sources"][0][field] = value;
+        let read = parse(&w.to_string()).unwrap();
+        assert!(read.rows[0].unknown, "{field}");
+        assert_eq!(*read.rows[0].raw, w["sources"][0]);
+    }
+}
+
+#[test]
+fn a_newer_file_is_left_and_nothing_is_saved() {
+    let path = folder("newer").join("queue.json");
+    let text = r#"{"version":2,"sources":[]}"#;
+    std::fs::write(&path, text).unwrap();
+    let opened = open(&path);
+    assert!(opened.saver.is_none() && opened.message.unwrap().contains("newer"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+}
+
+#[test]
+fn a_damaged_file_is_kept_aside() {
+    let dir = folder("broken");
+    let path = dir.join("queue.json");
+    let full = render(&one(built_row(Some(job()))));
+    for (text, kept) in [(&full[..full.len() / 2], "queue.json.bad"), ("{}", "queue.json.bad2")] {
+        std::fs::write(&path, text).unwrap();
+        let opened = open(&path);
+        assert!(opened.saver.is_some() && opened.read.rows.is_empty() && opened.message.unwrap().contains(kept));
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_to_string(dir.join(kept)).unwrap(), text);
+    }
+}
+
+#[test]
+fn a_second_owner_neither_reads_nor_saves() {
+    let path = folder("lock").join("queue.json");
+    let first = open(&path);
+    assert!(first.lock.is_some() && first.message.is_none());
+    assert!(first.saver.unwrap().finish(one(built_row(None))).is_none());
+    let second = open(&path);
+    assert!(second.saver.is_none() && second.read.rows.is_empty() && second.message.unwrap().contains("Another Synmux"));
+    drop(first.lock);
+    assert_eq!(open(&path).read.rows.len(), 1);
+}
+
+#[test]
+fn a_thousand_entries() {
+    let path = folder("thousand").join("queue.json");
+    let s = Snapshot { rows: (0..1000).map(|_| Row::Built(Box::new(built_row(Some(job()))))).collect(), temps: vec![] };
+    let from = Instant::now();
+    write(&path, &render(&s)).unwrap();
+    let saved = from.elapsed();
+    let from = Instant::now();
+    let read = parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let loaded = from.elapsed();
+    assert_eq!(read.rows.len(), 1000);
+    println!("1000 entries: save {saved:?}, load {loaded:?}, {} bytes", std::fs::metadata(&path).unwrap().len());
+}
+
+#[test]
+fn a_missing_source_says_so() {
+    let raw = json!({"path": folder("missing").join("gone.mkv").to_str()});
+    let tools = Tools::find();
+    assert_eq!(rebuild(&tools, &raw, &Control::new()).err().as_deref(), Some(MISSING));
+}
+
+/// A temporary folder with its marker, not held.
+fn temp(dir: &Path, name: &str, token: Option<&str>) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::create_dir_all(path.join("sub")).unwrap();
+    std::fs::write(path.join("sub").join("part"), "x").unwrap();
+    if let Some(token) = token {
+        std::fs::write(path.join(MARKER), token).unwrap();
+    }
+    path
+}
+
+fn note(dir: &Path, path: &Path) -> Temp {
+    Temp { dir: dir.into(), path: path.into(), token: "tok".into() }
+}
+
+#[test]
+fn only_our_dead_folders_are_removed() {
+    let dir = folder("clean");
+    let ours = temp(&dir, ".synmux-1-0", Some("tok"));
+    let unmarked = temp(&dir, ".synmux-1-1", None);
+    let other = temp(&dir, ".synmux-1-2", Some("another"));
+    let similar = temp(&dir, ".synmux-1-3x", Some("tok"));
+    let live = temp(&dir, ".synmux-1-4", Some("tok"));
+    let held = OpenOptions::new().read(true).write(true).open(live.join(MARKER)).unwrap();
+    held.try_lock().unwrap();
+    let elsewhere = temp(&dir.join("deeper"), ".synmux-1-5", Some("tok"));
+    let notes: Vec<Temp> = [&ours, &unmarked, &other, &similar, &live, &elsewhere].iter().map(|p| note(&dir, p)).collect();
+    assert_eq!(clean(notes), vec![note(&dir, &live)]);
+    assert!(!ours.exists());
+    for kept in [&unmarked, &other, &similar, &live, &elsewhere] {
+        assert!(kept.join("sub").join("part").exists(), "{}", kept.display());
+    }
+    // a drive that is not there keeps its note
+    let away = dir.join("no drive");
+    let gone = note(&away, &away.join(".synmux-1-6"));
+    assert_eq!(clean(vec![gone.clone()]), vec![gone]);
+    assert!(clean(vec![note(&dir, &dir.join(".synmux-1-7"))]).is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_junction_is_removed_and_its_target_left() {
+    use std::os::windows::process::CommandExt;
+    let dir = folder("junction");
+    let target = dir.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("keep"), "x").unwrap();
+    let junction = |at: &Path| {
+        let line = format!("/C mklink /J \"{}\" \"{}\"", at.display(), target.display());
+        assert!(std::process::Command::new("cmd").raw_arg(line).output().unwrap().status.success());
+    };
+    let ours = temp(&dir, ".synmux-2-0", Some("tok"));
+    junction(&ours.join("link"));
+    junction(&ours.join("sub").join("deep"));
+    // and the folder itself being one
+    let linked = dir.join(".synmux-2-1");
+    junction(&linked);
+    std::fs::write(target.join(MARKER), "tok").unwrap();
+    assert!(clean(vec![note(&dir, &ours), note(&dir, &linked)]).is_empty());
+    assert!(!ours.exists() && linked.exists());
+    assert!(target.join("keep").exists() && target.join(MARKER).exists());
+}

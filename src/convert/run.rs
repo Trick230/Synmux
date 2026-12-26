@@ -42,17 +42,17 @@ mod tone;
 pub(crate) use cards::encoder_trial;
 pub(crate) use dynamic::{count_rpus, count_scenes};
 pub use cards::{encoder_works, hardware_encoders, nvenc_encoders};
-pub use files::{make_ready, model_stamp, move_noreplace, place, read_script, NotReady};
+pub use files::{make_ready, model_stamp, move_noreplace, place, read_script, NotReady, MARKER};
 pub use pth::pytorch_ready;
 use pth::{converted as torch, models_dir};
-use files::{check_model, make_tmp, remove_tmp, script_gone, OWN_SCRIPT, PROBE_LIMIT, SCRIPT};
+use files::{check_model, make_tmp, mark_tmp, remove_tmp, script_gone, OWN_SCRIPT, PROBE_LIMIT, SCRIPT};
 use process::{capture_within, lock, make_pipe, reader, run_task, run_task_limited, run_task_with, winjob, Flavor, Proc, Prog, BAD_CPU, NO_AMF, NO_QSV, R, UPDATE_CPU};
 pub use join::join;
 pub use kept::Kept;
 #[doc(hidden)]
 pub use prepared::forget_refused;
 pub use preview::preview;
-pub use process::Control;
+pub use process::{Control, Temp};
 pub(crate) use process::{capture_scoped, Fail};
 use cards::{program_choice, rigaya_exe, rigaya_works, Choice};
 use prepared::Prepared;
@@ -2156,10 +2156,15 @@ fn run_inner(tools: &Tools, job: &Job, o: &Options, taken: &[PathBuf], ctl: &Con
     let dir = a(&files::out_folder(job, o));
     std::fs::create_dir_all(&dir).map_err(|e| Fail::msg(format!("Cannot create the output folder: {e}")))?;
     let tmp = make_tmp(&dir).map_err(|e| Fail::msg(format!("Cannot make a temporary folder: {e}")))?;
+    // without a marker the folder is not noted, and a dead run's stays
+    let marker = mark_tmp(&tmp).ok();
+    ctl.set_temp(marker.as_ref().map(|m| Temp { dir: dir.clone(), path: tmp.clone(), token: m.1.clone() }));
     let host = match script.then(|| open_script(&tools, job, &tmp, ctl)).transpose() {
         Ok(h) => h,
         Err(e) => {
+            drop(marker);
             remove_tmp(&tmp);
+            ctl.set_temp(None);
             return Err(if ctl.cancelled() { Fail::Cancelled } else { Fail::Msg(e) });
         }
     };
@@ -2168,7 +2173,9 @@ fn run_inner(tools: &Tools, job: &Job, o: &Options, taken: &[PathBuf], ctl: &Con
         Mode::Convert => r.convert(taken),
         Mode::Extract => r.extract(),
     };
+    drop(marker);
     remove_tmp(&tmp);
+    ctl.set_temp(None);
     res
 }
 

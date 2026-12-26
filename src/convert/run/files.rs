@@ -109,6 +109,20 @@ pub(super) fn make_tmp(dir: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
+/// The file in a job's temporary folder that says whose it is.
+pub const MARKER: &str = "synmux-owner";
+
+/// Puts the marker in `tmp`: the open file, locked while it lives, and the token written in it.
+pub(super) fn mark_tmp(tmp: &Path) -> std::io::Result<(std::fs::File, String)> {
+    use std::hash::{BuildHasher, Hasher};
+    let random = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+    let token = format!("{:016x}{:016x}", random(), random());
+    let mut f = std::fs::File::create_new(tmp.join(MARKER))?;
+    std::io::Write::write_all(&mut f, token.as_bytes())?;
+    f.try_lock()?;
+    Ok((f, token))
+}
+
 pub(super) fn remove_tmp(p: &Path) {
     for _ in 0..15 {
         if std::fs::remove_dir_all(p).is_ok() || !p.exists() {

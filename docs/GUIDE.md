@@ -1123,6 +1123,27 @@ message, and nothing is saved over it.
 | `SYNMUX_TOOLCHAIN` | Build only: the toolchain folder used by `build.ps1` |
 | `HTTPS_PROXY` | Read by `curl.exe` and pip, for the filter engine's and the tool updates' downloads behind a proxy |
 
+### The saved list
+
+The list of sources is kept in `queue.json` beside the settings file, so it is back after the window is
+closed, a crash or a power cut. It is saved a second after a change and whenever a source changes state:
+each source with its options, tracks, external files, trim, order and state. Finished sources and the
+ones a watched folder added are not saved.
+
+On the next start nothing is selected and nothing starts by itself. A source that was being converted is
+waiting again, from the beginning. A source that cannot be found (also on a drive that is not plugged in)
+stays in the list and says so, as does one with a missing external file. If a source file changed, its
+options are kept, its tracks and trim go back to the defaults and the row says so. A script source is
+only run when you click it or press Start.
+
+A damaged `queue.json` is renamed to `queue.json.bad` (then `.bad2`, and so on). One written by a newer
+version, or one that cannot be read, is left as it is and the list is not saved. A second Synmux open at
+the same time neither loads nor saves the list, and says so.
+
+A conversion works in a `.synmux-...` folder inside the output folder. If Synmux was killed, the next
+start removes that folder, but only when it is the one noted in the list and its `synmux-owner` file
+shows it is Synmux's own and no longer in use. Any other folder is left alone.
+
 ### Tools layout
 
 Synmux looks for the tools in the first of these: `$SYNMUX_TOOLS`, a `tools` folder next to the exe,

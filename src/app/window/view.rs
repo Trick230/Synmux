@@ -232,7 +232,7 @@ impl MainWindow {
                 }
             }
             let name = e.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let (summary, summary_warn) = match (&e.job, &e.error) {
+            let (mut summary, mut summary_warn) = match (&e.job, &e.error) {
                 (Some(j), _) => match text::bad_trim(j, e.options.mode) {
                     Some(why) => (why.to_string(), true),
                     None => {
@@ -246,8 +246,12 @@ impl MainWindow {
                     }
                 },
                 (None, Some(err)) => (err.lines().next().unwrap_or("").to_string(), true),
+                (None, None) if e.later => ("Click to read the script".to_string(), false),
                 (None, None) => ("Reading...".to_string(), false),
             };
+            if let Some(note) = e.note {
+                (summary, summary_warn) = (format!("{note}{}{summary}", text::GAP), true);
+            }
             let selected = self.sel.contains(e.id);
             if self.sel.main() == Some(e.id) {
                 snap.picked = Some(Picked {
