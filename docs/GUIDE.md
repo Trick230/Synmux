@@ -80,13 +80,28 @@ The **Tracks** tab shows the selected source. Each track, the chapters and the a
 a checkbox. An audio track can also have its own format and that format's options; without them it
 follows the **Output** tab.
 
-**Apply to all** copies these choices to the matching tracks of the other sources. Their external
-files are left alone.
+**Apply to all** copies these choices to the matching tracks of the other sources, and this source's
+options (the **Output** and **Filters** tabs) to all of them. The source being converted is left as it
+is, and during a watch no options are copied. Their external files are left alone.
 
 ## Convert
 
 Encodes what the **Output** tab says and muxes everything into one file. With Video and Audio
 both on Copy, nothing is encoded and the job is a remux.
+
+Each source has its own **Output** and **Filters** options. A new one gets what the tabs show. Click
+selects a source, Ctrl+click adds or removes one, Shift+click takes a range and Ctrl+A takes all;
+sources added together start selected together. The tabs show the source clicked last, and a change
+goes to every selected source that is not running: only what you changed, the rest of each one stays.
+
+**Duplicate** converts one file in more than one way: the button on a row, or Ctrl+D for the selected
+sources. The copy goes right below, with the same options, tracks and trim, and is then the selected
+one. An audio or subtitle file that matches the video goes to every copy. A source that is still being
+read or could not be read cannot be copied, and nothing can be while a folder is watched. Copies made
+during a run join it, and like any changed source are not started for 5 seconds.
+
+Under each name, the file's details are followed by what the job will do, such as
+`HEVC (x265), CRF 18, 2 filters, Opus 160` or `Copy video`.
 
 - The result is `<source name>.mkv` or `.mp4`, next to the source or in the chosen folder. A
   taken name becomes `name (2).mkv`; an existing file is never replaced.
@@ -96,7 +111,12 @@ both on Copy, nothing is encoded and the job is a remux.
   must have every frame that was sent to the encoder.
 - A running row shows its stage, how much of the job is done, the frame rate and the time left
   ("estimating time left" until there is a speed to go by). With more files waiting, the footer adds
-  the time left for all of them; it is approximate, since a waiting file may be harder to encode.
+  the time left for all of them; it is approximate, since a waiting file may be harder to encode. No
+  total is shown when a waiting file's mode, encoder, preset or filters match nothing run yet.
+- While files are converted, the others can still be changed. A changed source that was done or had
+  failed is queued again, and a changed one is not started until 5 seconds after its last change.
+- A source whose options cannot run, such as a script that is gone, fails on its own, and the others
+  go on. The footer names the first problem.
 
 ## Trim
 
@@ -127,10 +147,10 @@ What to expect from some files:
 
 ## Profiles
 
-The **Profiles** menu is in Convert mode, beside **Add**. It is off while a batch runs, and when
-profiles are off (see below).
+The **Profiles** menu is in Convert mode, beside **Add**. It is off while the source shown is being
+converted, while a watch is on, and when profiles are off (see below).
 
-- Choosing a name applies that profile to the options.
+- Choosing a name applies that profile to the options of the selected sources.
 - **Save as new...** asks for a name of up to 40 characters, without `[`, `]` or control characters.
   A name that exists (letters case aside) turns the button into **Replace**.
 - **(changed)** after the name means the options no longer match the profile; then **Update** saves
@@ -272,7 +292,8 @@ Converts the videos that appear in a folder, one at a time, until you stop it. T
 are converted too, unless they have their result. It only converts, and needs an output folder other than
 the watched one.
 
-**In the window:** **Add** > **Watch folder...**. A row shows what the watch is doing, and **Cancel** stops
+**In the window:** **Add** > **Watch folder...**. The watch keeps the options it was started with, and they
+cannot be changed while it is on. A row shows what the watch is doing, and **Cancel** stops
 the current source and the watch. Files added by hand meanwhile join the run, and sources already waiting,
 failed or cancelled in the list are converted too. It is not turned on again at the next start.
 
@@ -588,7 +609,7 @@ A finished job can carry a note about what was changed or left out.
 | Where | Keys |
 | --- | --- |
 | Anywhere | Tab and Shift+Tab move the focus |
-| Source list | Up and Down select, Delete removes the source |
+| Source list | Up and Down select, Shift+Up and Shift+Down extend, Ctrl+A selects all, Ctrl+D duplicates the selected sources, Delete removes them |
 | Buttons, checkboxes | Space (buttons also Enter) |
 | Dropdowns | Enter, Space or Down open; Up and Down choose; Escape closes |
 | Number fields, Convert / Extract, tabs | Arrow keys |

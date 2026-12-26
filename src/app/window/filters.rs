@@ -14,7 +14,7 @@ use synmux::tools::tensorrt;
 use synmux::tools::Tools;
 use synmux::tools::updates::{self, Kind, Report, Status};
 
-use super::{Dialog, Done, MainWindow, RunHandle, Slot};
+use super::{Asked, Dialog, Done, MainWindow, RunHandle, Slot};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Op {
@@ -267,7 +267,7 @@ impl MainWindow {
         if cfg!(feature = "drive") && (std::env::var_os("SYNMUX_HIDDEN").is_some() || std::env::var_os("SYNMUX_CPU").is_some()) {
             return;
         }
-        if !self.filters.closing && self.options.auto_update && self.filters.installed.is_some() && engine::check_due(&self.tools) {
+        if !self.filters.closing && self.shown.auto_update && self.filters.installed.is_some() && engine::check_due(&self.tools) {
             self.start_filters(Op::Check, cx);
         } else {
             self.auto_check_tools(cx);
@@ -292,7 +292,7 @@ impl MainWindow {
     }
 
     fn auto_check_tools(&mut self, cx: &mut Context<Self>) {
-        if !self.filters.closing && self.options.auto_update && updates::check_due(&self.tools) {
+        if !self.filters.closing && self.shown.auto_update && updates::check_due(&self.tools) {
             self.start_filters(Op::Tools(Kind::Check), cx);
         }
     }
@@ -339,12 +339,12 @@ impl MainWindow {
 
     /// Looks whether the chosen script is still there, off the UI thread: never while drawing.
     pub(super) fn check_script(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.options.filters.script.clone() else { return };
+        let Some(path) = self.shown.filters.script.clone() else { return };
         cx.spawn(async move |this, cx| {
             let at = path.clone();
             let gone = cx.background_executor().spawn(async move { !at.is_file() }).await;
             this.update(cx, |t, cx| {
-                if t.options.filters.script.as_ref() == Some(&path) {
+                if t.shown.filters.script.as_ref() == Some(&path) {
                     t.filters.script_gone = gone;
                     cx.notify();
                 }
@@ -364,14 +364,14 @@ impl MainWindow {
 
     /// Looks whether the chosen AI models are still there and can be opened, like `check_script`.
     pub(super) fn check_model_file(&mut self, cx: &mut Context<Self>) {
-        let f = &self.options.filters;
+        let f = &self.shown.filters;
         for path in [&f.model, &f.model2].into_iter().flatten().cloned().collect::<Vec<_>>() {
             let tools = self.tools.clone();
             cx.spawn(async move |this, cx| {
                 let at = path.clone();
                 let (gone, unopened) = cx.background_executor().spawn(async move { (!at.is_file(), run::pytorch_ready(&tools, &at).is_err()) }).await;
                 this.update(cx, |t, cx| {
-                    let f = &t.options.filters;
+                    let f = &t.shown.filters;
                     if [&f.model, &f.model2].into_iter().flatten().any(|p| *p == path) {
                         t.filters.model_gone.retain(|p| *p != path);
                         t.filters.model_no_pytorch.retain(|p| *p != path);
@@ -391,7 +391,7 @@ impl MainWindow {
     }
 
     pub(super) fn forget_model_gone(&mut self) {
-        let f = &self.options.filters;
+        let f = &self.shown.filters;
         self.filters.model_gone.retain(|p| [&f.model, &f.model2].into_iter().flatten().any(|m| m == p));
         if self.message.starts_with("The model is gone") || self.message.starts_with("Install PyTorch models") {
             self.message.clear();
@@ -399,37 +399,42 @@ impl MainWindow {
     }
 
     /// What the model dialog of `row` answered.
-    pub(super) fn picked_model(&mut self, row: Row, path: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn picked_model(&mut self, asked: &Asked, row: Row, path: PathBuf, cx: &mut Context<Self>) {
         self.forget_model_gone();
-        self.options.filters.set_model(row, path);
+        self.answer(asked, |o| o.filters.set_model(row, path));
         self.check_model_file(cx);
         cx.notify();
     }
 
     /// What a script dialog answered.
-    pub(super) fn picked_script(&mut self, what: Dialog, path: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn picked_script(&mut self, asked: Asked, what: Dialog, path: PathBuf, cx: &mut Context<Self>) {
         self.filters.script_error = None;
         self.forget_script_gone();
         if !matches!(what, Dialog::SaveScript) {
-            self.options.filters.script = Some(path);
+            self.answer(&asked, |o| o.filters.script = Some(path));
             self.check_script(cx);
             cx.notify();
             return;
         }
         // writing runs the engine: off the UI thread
-        let (tools, filters) = (self.tools.clone(), self.options.filters.clone());
+        let (tools, filters) = (self.tools.clone(), asked.base.filters.clone());
         self.filters.script_saving = true;
         cx.spawn(async move |this, cx| {
             let at = path.clone();
             let done = cx.background_executor().spawn(async move { run::write_script(&tools, &filters, &at) }).await;
             this.update(cx, |t, cx| {
                 t.filters.script_saving = false;
+                // what the tab says about a script is about the source it shows
+                let shown = t.opts_for == asked.shown;
                 match done {
                     Ok(()) => {
-                        t.options.filters.script = Some(path);
-                        t.filters.script_gone = false;
+                        t.answer(&asked, |o| o.filters.script = Some(path));
+                        if shown {
+                            t.filters.script_gone = false;
+                        }
                     }
-                    Err(e) => t.filters.script_error = Some(e.lines().collect::<Vec<_>>().join(" ")),
+                    Err(e) if shown => t.filters.script_error = Some(e.lines().collect::<Vec<_>>().join(" ")),
+                    Err(_) => {}
                 }
                 cx.notify();
             })

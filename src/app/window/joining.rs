@@ -172,7 +172,7 @@ impl MainWindow {
         let Some(j) = &mut self.joining else { return };
         j.said = None;
         if let Some(first) = j.parts.first() {
-            j.result = result_path(&first.path, &self.options, |p| p.exists());
+            j.result = result_path(&first.path, &self.shown, |p| p.exists());
         }
     }
 
@@ -244,7 +244,7 @@ impl MainWindow {
             return;
         }
         let parts: Vec<Media> = j.parts.iter().filter_map(|p| p.read.clone()?.ok()).collect();
-        j.result = result_path(&j.parts[0].path, &self.options, |p| p.exists());
+        j.result = result_path(&j.parts[0].path, &self.shown, |p| p.exists());
         j.said = None;
         let started = Instant::now();
         let running = move |stage: String, progress: f32| State::Running { stage, progress, fps: 0., left: None, started };
@@ -272,8 +272,8 @@ impl MainWindow {
                 j.cancel_reads();
                 self.joining = None;
                 // an entry of a file that was here before would keep the result out
-                let old = self.list.lock().unwrap().iter().find(|e| files::same_path(&e.path, &output)).map(|e| e.id);
-                if let Some(id) = old {
+                let old: Vec<u64> = self.list.lock().unwrap().iter().filter(|e| files::same_path(&e.path, &output)).map(|e| e.id).collect();
+                for id in old {
                     self.remove(id, cx);
                 }
                 self.added(vec![output], vec![], cx);

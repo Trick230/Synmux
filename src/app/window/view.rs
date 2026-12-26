@@ -114,7 +114,7 @@ fn choice<T: Copy + PartialEq + 'static>(
     let (values, names): (Vec<T>, Vec<SharedString>) = all.into_iter().unzip();
     Dropdown::new(id, label, names, at).on_select(act1(this, move |t, i: usize, _, _| {
         if values[i] != current {
-            set(&mut t.options.filters, values[i]);
+            t.edit_options(|o| set(&mut o.filters, values[i]));
         }
     }))
 }
@@ -145,14 +145,14 @@ fn strength(
             .enabled(enabled)
             .on_select(act1(this, move |t, i: usize, _, _| {
                 if let Some(v) = s.profiles.get(i) {
-                    set(&mut t.options.filters, *v);
+                    t.edit_options(|o| set(&mut o.filters, *v));
                 }
             })),
     )
     .child(
         Stepper::new(ids.1, "Strength", value as i32, 1, s.max as i32)
             .enabled(enabled)
-            .on_change(act1(this, move |t, v: i32, _, _| set(&mut t.options.filters, v as u32))),
+            .on_change(act1(this, move |t, v: i32, _, _| t.edit_options(|o| set(&mut o.filters, v as u32)))),
     )
 }
 
@@ -187,6 +187,7 @@ struct Row {
     progress: Option<f32>,
     running: bool,
     selected: bool,
+    copies: bool, // it has the Duplicate button
 }
 
 /// The selected source, for the Tracks tab.
@@ -228,15 +229,23 @@ impl MainWindow {
             }
             let name = e.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let (summary, summary_warn) = match (&e.job, &e.error) {
-                (Some(j), _) => match text::bad_trim(j, self.options.mode) {
+                (Some(j), _) => match text::bad_trim(j, e.options.mode) {
                     Some(why) => (why.to_string(), true),
-                    None => (text::summary(&j.media, text::trimmed(j, self.options.mode), text::stretch(j, &self.options)), false),
+                    None => {
+                        let mut line = text::summary(&j.media, text::trimmed(j, e.options.mode), text::stretch(j, &e.options));
+                        // last, so that a narrow row cuts it before the file's facts
+                        let does = text::job_summary(j, &e.options);
+                        if !does.is_empty() {
+                            line = format!("{line}{}{does}", text::GAP);
+                        }
+                        (line, false)
+                    }
                 },
                 (None, Some(err)) => (err.lines().next().unwrap_or("").to_string(), true),
                 (None, None) => ("Reading...".to_string(), false),
             };
-            let selected = self.selected == Some(e.id);
-            if selected {
+            let selected = self.sel.contains(e.id);
+            if self.sel.main() == Some(e.id) {
                 snap.picked = Some(Picked {
                     id: e.id,
                     name: name.clone(),
@@ -254,8 +263,8 @@ impl MainWindow {
             if e.in_run {
                 snap.runs += 1;
                 // one that could not be read is not converted
-                if e.error.is_none() {
-                    timed.push((&e.state, text::cost(e.job.as_ref(), self.options.mode)));
+                if self.running && e.error.is_none() {
+                    timed.push((&e.state, text::cost(e.job.as_ref(), e.options.mode), settings::speed_key(&e.options)));
                 }
                 match &e.state {
                     State::Done { .. } => {
@@ -280,6 +289,7 @@ impl MainWindow {
                 progress,
                 running: progress.is_some(),
                 selected,
+                copies: self.can_copy(e),
             });
         }
         if snap.runs > 0 {
@@ -294,8 +304,15 @@ impl MainWindow {
 
 fn file_row(r: Row, pos: usize, total: usize, c: Colors, this: &Me) -> impl IntoElement {
     let id = r.id;
+    // duplicates share a name: the summary tells them apart
+    let said = format!("{}, {}", r.name, r.summary);
     let select = this.downgrade();
     let remove = act(this, move |t, _, cx| t.remove(id, cx));
+    let duplicate = act(this, move |t, _, cx| {
+        // or the click would reach the row and select this one again
+        cx.stop_propagation();
+        t.duplicate(&[id], cx);
+    });
     let tone = match r.tone {
         Tone::Normal => c.text,
         Tone::Dim => c.dim,
@@ -312,7 +329,7 @@ fn file_row(r: Row, pos: usize, total: usize, c: Colors, this: &Me) -> impl Into
         .items_center()
         .gap(px(10.))
         .role(Role::ListItem)
-        .aria_label(SharedString::from(r.name.clone()))
+        .aria_label(SharedString::from(said.clone()))
         .aria_selected(r.selected)
         .aria_position_in_set(pos + 1)
         .aria_size_of_set(total)
@@ -322,8 +339,9 @@ fn file_row(r: Row, pos: usize, total: usize, c: Colors, this: &Me) -> impl Into
         .when(r.selected, |d| d.bg(c.pick))
         .child(div().absolute().left_0().right_0().bottom_0().h(px(1.)).bg(c.panel_line))
         .on_mouse_down(MouseButton::Left, |_, _, cx| widgets::set_keyboard(false, cx))
-        .on_click(move |_, window, cx| {
-            select.update(cx, |t, cx| t.select(id, window, cx)).ok();
+        .on_click(move |e, window, cx| {
+            let held = e.modifiers();
+            select.update(cx, |t, cx| t.select(id, held.secondary(cx), held.shift, window, cx)).ok();
         })
         .child(
             div()
@@ -354,9 +372,12 @@ fn file_row(r: Row, pos: usize, total: usize, c: Colors, this: &Me) -> impl Into
                     .child(r.status),
             )
         })
+        .when(r.copies, |d| {
+            d.child(IconButton::new(format!("duplicate-{id}"), format!("Duplicate {said}")).glyph(two_pages(c.dim)).on_click(duplicate))
+        })
         .when(!r.running, |d| {
             d.child(
-                IconButton::new(format!("remove-{id}"), format!("Remove {}", r.name))
+                IconButton::new(format!("remove-{id}"), format!("Remove {said}"))
                     .glyph(cross(c.dim))
                     .on_click(remove),
             )
@@ -501,7 +522,7 @@ fn rate_pick(codec: AudioCodec, rate: Option<RateMode>, bits: u32, enabled: bool
         return Dropdown::new("flac-bits", "Bit depth", bit_depths(), bits_at(bits))
             .width(150.)
             .enabled(enabled)
-            .on_select(act1(this, |t, i: usize, _, _| t.options.flac_bits = FLAC_BITS[i]));
+            .on_select(act1(this, |t, i: usize, _, _| t.edit_options(|o| o.flac_bits = FLAC_BITS[i])));
     }
     let rates = codec.rates();
     let labels: Vec<SharedString> = rates.iter().map(|r| SharedString::from(r.label())).collect();
@@ -511,9 +532,9 @@ fn rate_pick(codec: AudioCodec, rate: Option<RateMode>, bits: u32, enabled: bool
         .enabled(enabled)
         .on_select(act1(this, move |t, i: usize, _, _| {
             if codec == AudioCodec::Opus {
-                t.options.opus_rate = rates[i];
+                t.edit_options(|o| o.opus_rate = rates[i]);
             } else {
-                t.options.aac_rate = rates[i];
+                t.edit_options(|o| o.aac_rate = rates[i]);
             }
         }))
 }
@@ -541,7 +562,7 @@ impl MainWindow {
                 row.child(div().flex_none().child(format!("VapourSynth R{}{gpu}", e.version)))
                     .child(div().flex_none().text_color(c.dim).child(said))
                     // "Update all" is for the tools only, and an automatic check may have failed
-                    .when(e.status != Status::Current || stale || !self.options.auto_update, |d| {
+                    .when(e.status != Status::Current || stale || !self.shown.auto_update, |d| {
                         d.child(Btn::new("engine-update", "Update").enabled(free).on_click(click(Op::Update)))
                     })
             }
@@ -641,8 +662,8 @@ impl MainWindow {
             _ => self.versions().map(|(text, new)| (text, if self.misfit() { c.warn } else if new { c.accent } else { c.dim })),
         };
         row.child(
-            CheckBox::new("auto-update", "Update automatically", self.options.auto_update)
-                .on_change(act1(this, |t, on: bool, _, _| t.options.auto_update = on)),
+            CheckBox::new("auto-update", "Update automatically", self.shown.auto_update)
+                .on_change(act1(this, |t, on: bool, _, _| t.shown.auto_update = on)),
         )
         .child(
             Btn::new("tools-update", "Update all")
@@ -741,7 +762,7 @@ impl MainWindow {
 
     /// The selected source's tracks.
     fn tracks_tab(&self, mut panel: Section, picked: &Option<Picked>, sources: usize, c: Colors, this: &Me) -> Section {
-        let o = &self.options;
+        let o = &self.shown;
         let row = || div().flex().flex_row().items_center().gap(px(8.));
         let header = {
             let (id, can) = picked.as_ref().map_or((0, false), |p| (p.id, p.job.is_some() && !p.running));
@@ -809,8 +830,8 @@ impl MainWindow {
     fn trim_rows(&self, panel: Section, job: &Job, id: u64, locked: bool, c: Colors, this: &Me) -> Section {
         let cap = |t: &'static str| div().flex_none().text_color(c.dim).child(t);
         let field = |b: &Entity<TextBox>| div().flex_none().flex().w(px(120.)).child(b.clone());
-        let bad = text::bad_trim(job, self.options.mode);
-        let length = text::trimmed(job, self.options.mode).unwrap_or(job.media.duration);
+        let bad = text::bad_trim(job, self.shown.mode);
+        let length = text::trimmed(job, self.shown.mode).unwrap_or(job.media.duration);
         let panel = panel.child(
             div()
                 .flex()
@@ -845,7 +866,7 @@ impl MainWindow {
         // the chosen one and whether the options no longer match it
         let chosen = self.profile.as_deref().map(|name| {
             let listed = self.profiles.get(name);
-            let changed = !listed.is_some_and(|(_, text)| settings::matches_profile(text, &self.options));
+            let changed = !listed.is_some_and(|(_, text)| settings::matches_profile(text, &self.shown));
             (listed.map_or(name, |(n, _)| n), changed)
         });
         let mut acts: Vec<(ProfileAct, String)> = self.profiles.names().into_iter().map(|n| (ProfileAct::Choose, n.to_string())).collect();
@@ -862,7 +883,7 @@ impl MainWindow {
             add(ProfileAct::Delete, name, "Delete...");
         }
         let caption = chosen.map_or_else(|| "Profiles".into(), |(name, changed)| profile_caption(name, changed, window));
-        let on = !self.running && !self.filters.script_saving && !self.browsing && self.profiles_path.is_some();
+        let on = !self.locked() && !self.filters.script_saving && !self.browsing && self.profiles_path.is_some();
         Dropdown::menu("profile", caption, items).width(160.).enabled(on).on_select(act1(this, move |t, i: usize, w, cx| {
             let (act, name) = &acts[i];
             match act {
@@ -934,8 +955,8 @@ impl MainWindow {
 
     /// What is written and where.
     fn output_tab(&self, mut panel: Section, own_codecs: &[AudioCodec], c: Colors, this: &Me, cx: &mut Context<Self>) -> Section {
-        let o = &self.options;
-        let running = self.running;
+        let o = &self.shown;
+        let locked = self.locked();
         let row = || div().flex().flex_row().items_center().gap(px(8.));
         let lead = |t: &'static str| div().flex_none().w(px(LEAD)).text_color(c.dim).child(t);
         let cap = |t: &'static str| div().flex_none().text_color(c.dim).child(t);
@@ -950,24 +971,24 @@ impl MainWindow {
             panel = panel.child(
                 row()
                     .child(lead("Video"))
-                    .child(Dropdown::new("video-codec", "Video codec", codecs, at).width(160.).enabled(!running).on_select(act1(
+                    .child(Dropdown::new("video-codec", "Video codec", codecs, at).width(160.).enabled(!locked).on_select(act1(
                         this,
                         move |t, i: usize, w, cx| {
-                            t.options.video = offered[i];
+                            t.edit_options(|o| o.video = offered[i]);
                             t.sync_extra(w, cx);
                         },
                     )))
                     .when(encoding, |d| {
                         d.child(
                             CheckBox::new("auto-quality", "Auto quality", o.auto_quality)
-                                .enabled(!running)
-                                .on_change(act1(this, |t, on: bool, _, _| t.options.auto_quality = on)),
+                                .enabled(!locked)
+                                .on_change(act1(this, |t, on: bool, _, _| t.edit_options(|o| o.auto_quality = on))),
                         )
                         .when(!o.auto_quality, |d| {
                             d.child(cap("Quality")).child(
                                 Stepper::new("quality", "Quality", vo.quality, lo, hi)
-                                    .enabled(!running)
-                                    .on_change(act1(this, |t, v: i32, _, _| t.options.vo_mut().quality = v)),
+                                    .enabled(!locked)
+                                    .on_change(act1(this, |t, v: i32, _, _| t.edit_options(|o| o.vo_mut().quality = v))),
                             )
                         })
                     }),
@@ -985,22 +1006,24 @@ impl MainWindow {
                     .child(
                         Dropdown::new("audio-codec", "Audio codec", audios, AudioCodec::ALL.iter().position(|a| *a == o.audio).unwrap_or(0))
                             .width(160.)
-                            .enabled(!running)
-                            .on_select(act1(this, |t, i: usize, _, _| t.options.audio = AudioCodec::ALL[i])),
+                            .enabled(!locked)
+                            .on_select(act1(this, |t, i: usize, _, _| t.edit_options(|o| o.audio = AudioCodec::ALL[i]))),
                     )
                     .when(!choices.is_empty(), |d| {
-                        d.child(rate_pick(codec, rate, o.flac_bits, !running, this)).child(
+                        d.child(rate_pick(codec, rate, o.flac_bits, !locked, this)).child(
                             Dropdown::new("bitrate", number_name(codec), numbers, choices.iter().position(|b| *b == o.number(codec, rate)).unwrap_or(0))
                                 .width(160.)
-                                .enabled(!running)
+                                .enabled(!locked)
                                 .on_select(act1(this, move |t, i: usize, _, _| {
-                                    if codec == AudioCodec::Flac {
-                                        t.options.flac_level = choices[i];
-                                    } else if codec == AudioCodec::Aac && t.options.aac_rate == RateMode::Vbr {
-                                        t.options.aac_level = choices[i];
-                                    } else {
-                                        t.options.bitrate = choices[i];
-                                    }
+                                    t.edit_options(|o| {
+                                        if codec == AudioCodec::Flac {
+                                            o.flac_level = choices[i];
+                                        } else if codec == AudioCodec::Aac && o.aac_rate == RateMode::Vbr {
+                                            o.aac_level = choices[i];
+                                        } else {
+                                            o.bitrate = choices[i];
+                                        }
+                                    });
                                 })),
                         )
                     }),
@@ -1019,23 +1042,23 @@ impl MainWindow {
                     .child(
                         Dropdown::new("frame-rate", "Frame rate", vec!["Keep".into(), "Convert".into(), "Change speed".into()], at)
                             .width(160.)
-                            .enabled(!running)
-                            .on_select(act1(this, |t, i: usize, _, _| t.options.rate = [Rate::Keep, Rate::Convert, Rate::Speed][i])),
+                            .enabled(!locked)
+                            .on_select(act1(this, |t, i: usize, _, _| t.edit_options(|o| o.rate = [Rate::Keep, Rate::Convert, Rate::Speed][i]))),
                     )
                     .when(o.rate != Rate::Keep, |d| {
                         d.child(cap("New rate")).child(
                             Dropdown::new("new-rate", "New rate", rates, FRAME_RATES.iter().position(|r| *r == o.rate_to).unwrap_or(0))
                                 .width(100.)
-                                .enabled(!running)
-                                .on_select(act1(this, |t, i: usize, _, _| t.options.rate_to = FRAME_RATES[i])),
+                                .enabled(!locked)
+                                .on_select(act1(this, |t, i: usize, _, _| t.edit_options(|o| o.rate_to = FRAME_RATES[i]))),
                         )
                     })
                     .when(o.rate == Rate::Speed, |d| {
                         d.child(cap("Sound")).child(
                             Dropdown::new("rate-sound", "Sound", vec!["Follows the speed".into(), "Keeps its pitch".into()], usize::from(o.rate_pitch))
                                 .width(170.)
-                                .enabled(!running)
-                                .on_select(act1(this, |t, i: usize, _, _| t.options.rate_pitch = i == 1)),
+                                .enabled(!locked)
+                                .on_select(act1(this, |t, i: usize, _, _| t.edit_options(|o| o.rate_pitch = i == 1))),
                         )
                     }),
             );
@@ -1048,7 +1071,7 @@ impl MainWindow {
                 panel = panel.child(div().text_color(c.warn).child(hint));
             }
         }
-        self.out_box.update(cx, |t, _| t.configure("Output folder".into(), "Next to each source".into(), !running));
+        self.out_box.update(cx, |t, _| t.configure("Output folder".into(), "Next to each source".into(), !locked));
         panel = panel.child(
             row()
                 .child(lead(if convert { "Save as" } else { "Save to" }))
@@ -1056,12 +1079,12 @@ impl MainWindow {
                     d.child(
                         Dropdown::new("container", "Container", vec!["MKV".into(), "MP4".into()], usize::from(o.container == Container::Mp4))
                             .width(160.)
-                            .enabled(!running)
-                            .on_select(act1(this, |t, i: usize, _, _| t.options.container = if i == 0 { Container::Mkv } else { Container::Mp4 })),
+                            .enabled(!locked)
+                            .on_select(act1(this, |t, i: usize, _, _| t.edit_options(|o| o.container = if i == 0 { Container::Mkv } else { Container::Mp4 }))),
                     )
                 })
                 .child(self.out_box.clone())
-                .child(Btn::new("browse", "Change...").enabled(!running).on_click(act(this, |t, w, cx| t.browse(Dialog::Output, w, cx)))),
+                .child(Btn::new("browse", "Change...").enabled(!locked).on_click(act(this, |t, w, cx| t.browse(Dialog::Output, w, cx)))),
         );
         // the formats some audio is re-encoded to
         let used: Vec<AudioCodec> = AudioCodec::ALL
@@ -1101,7 +1124,7 @@ impl MainWindow {
             let vo = o.vo();
             let presets: Vec<SharedString> = o.video.preset_labels().into_iter().map(SharedString::from).collect();
             let preset = vo.preset.min(presets.len().saturating_sub(1));
-            self.extra_box.update(cx, |t, _| t.configure("Extra encoder arguments".into(), "Extra encoder arguments".into(), !running));
+            self.extra_box.update(cx, |t, _| t.configure("Extra encoder arguments".into(), "Extra encoder arguments".into(), !locked));
             let contents: Vec<SharedString> = Content::ALL.iter().map(|k| SharedString::from(k.label())).collect();
             panel = panel
                 .child(
@@ -1110,20 +1133,20 @@ impl MainWindow {
                         .child(
                             Dropdown::new("content", "Content", contents, Content::ALL.iter().position(|k| *k == o.content).unwrap_or(0))
                                 .width(160.)
-                                .enabled(!running)
-                                .on_select(act1(this, |t, i: usize, _, _| t.options.content = Content::ALL[i])),
+                                .enabled(!locked)
+                                .on_select(act1(this, |t, i: usize, _, _| t.edit_options(|o| o.content = Content::ALL[i]))),
                         )
                         .child(cap("Preset").w(px(56.)))
                         .child(
                             Dropdown::new("preset", "Preset", presets, preset)
                                 .width(150.)
-                                .enabled(!running)
-                                .on_select(act1(this, |t, i: usize, _, _| t.options.vo_mut().preset = i)),
+                                .enabled(!locked)
+                                .on_select(act1(this, |t, i: usize, _, _| t.edit_options(|o| o.vo_mut().preset = i))),
                         )
                         .child(
                             CheckBox::new("ten-bit", "10-bit", vo.ten_bit)
-                                .enabled(!running && o.video.ten_bit_ok())
-                                .on_change(act1(this, |t, on: bool, _, _| t.options.vo_mut().ten_bit = on)),
+                                .enabled(!locked && o.video.ten_bit_ok())
+                                .on_change(act1(this, |t, on: bool, _, _| t.edit_options(|o| o.vo_mut().ten_bit = on))),
                         ),
                 )
                 .child(row().child(spacer()).child(self.extra_box.clone()));
@@ -1136,22 +1159,22 @@ impl MainWindow {
                     .child(
                         Dropdown::new("channels", "Channels", vec!["Original".into(), "Stereo".into()], usize::from(o.stereo))
                             .width(160.)
-                            .enabled(!running)
-                            .on_select(act1(this, |t, i: usize, _, _| t.options.stereo = i == 1)),
+                            .enabled(!locked)
+                            .on_select(act1(this, |t, i: usize, _, _| t.edit_options(|o| o.stereo = i == 1))),
                     )
                     .child(cap("Volume").w(px(56.)))
                     .child(
                         Dropdown::new("volume", "Volume", volumes, Volume::ALL.iter().position(|v| *v == o.volume).unwrap_or(0))
                             .width(150.)
-                            .enabled(!running)
-                            .on_select(act1(this, |t, i: usize, _, _| t.options.volume = Volume::ALL[i])),
+                            .enabled(!locked)
+                            .on_select(act1(this, |t, i: usize, _, _| t.edit_options(|o| o.volume = Volume::ALL[i]))),
                     ),
             );
             for (a, input, name) in
                 [(AudioCodec::Opus, &self.opus_box, "Extra opusenc arguments"), (AudioCodec::Aac, &self.qaac_box, "Extra qaac arguments")]
             {
                 if used.contains(&a) {
-                    input.update(cx, |t, _| t.configure(name.into(), name.into(), !running));
+                    input.update(cx, |t, _| t.configure(name.into(), name.into(), !locked));
                     panel = panel.child(row().child(spacer()).child(input.clone()));
                 }
             }
@@ -1161,15 +1184,15 @@ impl MainWindow {
 
     /// The video filters: a menu to add one, and a row for each in use.
     fn filters_tab(&self, mut panel: Section, c: Colors, this: &Me) -> Section {
-        let f = &self.options.filters;
+        let f = &self.shown.filters;
         let dim = |t: &'static str| div().min_w(px(0.)).text_color(c.dim).child(t);
-        if self.options.video == VideoCodec::Copy {
+        if self.shown.video == VideoCodec::Copy {
             let preview = Btn::new("preview", "Preview...").enabled(!self.running && self.has_preview_source()).on_click(act(this, |t, _, cx| t.open_preview(cx)));
             return panel.child(dim("Filters need a video encoder. With Copy the video stays as it is.")).child(div().flex().child(preview));
         }
         let engine = self.filters.installed.is_some();
         let engine_busy = self.filters.op().is_some_and(|op| !op.tools() && !op.tensorrt() && !op.pytorch());
-        let free = !self.running;
+        let free = !self.locked();
         let line = || div().flex().flex_row().items_center().gap(px(8.));
         let row = |t: &'static str| line().child(div().flex_none().w(px(FILTER_LEAD)).text_color(c.dim).child(t));
         let cap = |t: &'static str| div().flex_none().text_color(c.dim).child(t);
@@ -1240,42 +1263,44 @@ impl MainWindow {
                         if let Some(of) = [FilterRow::Model, FilterRow::Model2].into_iter().find(|r| r.label() == add[i]) {
                             return t.browse(Dialog::Model(of), w, cx);
                         }
-                        let f = &mut t.options.filters;
-                        match add[i] {
-                            "Crop" => f.crop = Crop::Auto,
-                            "Rotate" => f.rotate = Rotate::Right,
-                            "Deinterlace" => f.deint = if engine { Deint::Qtgmc } else { Deint::Bwdif },
-                            "Deblock" => {
-                                f.deblock = true;
-                                f.deblock_strength = Strength::DEBLOCK.profiles[1];
+                        t.edit_options(|o| {
+                            let f = &mut o.filters;
+                            match add[i] {
+                                "Crop" => f.crop = Crop::Auto,
+                                "Rotate" => f.rotate = Rotate::Right,
+                                "Deinterlace" => f.deint = if engine { Deint::Qtgmc } else { Deint::Bwdif },
+                                "Deblock" => {
+                                    f.deblock = true;
+                                    f.deblock_strength = Strength::DEBLOCK.profiles[1];
+                                }
+                                "Denoise" => {
+                                    f.denoise = Denoise::Dfttest;
+                                    f.denoise_strength = Denoise::Dfttest.strength().profiles[1];
+                                }
+                                "Dehalo" => {
+                                    f.dehalo = true;
+                                    f.dehalo_strength = Strength::DEHALO.profiles[1];
+                                }
+                                "Anti-aliasing" => {
+                                    f.aa = Aa::Nnedi3;
+                                    f.aa_strength = Strength::AA.profiles[1];
+                                }
+                                "Resize" => f.height = 1080,
+                                "Sharpen" => {
+                                    f.sharpen = true;
+                                    f.sharpen_strength = Strength::SHARPEN.profiles[1];
+                                }
+                                "Deband" => {
+                                    f.deband = Deband::F3k;
+                                    f.deband_strength = Deband::F3k.strength().profiles[1];
+                                }
+                                "HDR to SDR" => f.sdr = true,
+                                _ => {
+                                    f.grain = true;
+                                    f.grain_strength = Strength::GRAIN.profiles[1];
+                                }
                             }
-                            "Denoise" => {
-                                f.denoise = Denoise::Dfttest;
-                                f.denoise_strength = Denoise::Dfttest.strength().profiles[1];
-                            }
-                            "Dehalo" => {
-                                f.dehalo = true;
-                                f.dehalo_strength = Strength::DEHALO.profiles[1];
-                            }
-                            "Anti-aliasing" => {
-                                f.aa = Aa::Nnedi3;
-                                f.aa_strength = Strength::AA.profiles[1];
-                            }
-                            "Resize" => f.height = 1080,
-                            "Sharpen" => {
-                                f.sharpen = true;
-                                f.sharpen_strength = Strength::SHARPEN.profiles[1];
-                            }
-                            "Deband" => {
-                                f.deband = Deband::F3k;
-                                f.deband_strength = Deband::F3k.strength().profiles[1];
-                            }
-                            "HDR to SDR" => f.sdr = true,
-                            _ => {
-                                f.grain = true;
-                                f.grain_strength = Strength::GRAIN.profiles[1];
-                            }
-                        }
+                        });
                     },
                 )))
                 .child(Btn::new("preview", "Preview...").enabled(!self.running && self.has_preview_source()).on_click(act(this, |t, _, cx| t.open_preview(cx))))
@@ -1295,7 +1320,7 @@ impl MainWindow {
                 })
                 .when(f.reordered(), |d| {
                     d.child(Btn::new("order-reset", "Reset order").enabled(free).on_click(act(this, |t, w, cx| {
-                        t.options.filters.order = FilterRow::ALL;
+                        t.edit_options(|o| o.filters.order = FilterRow::ALL);
                         w.focus(&t.focus, cx);
                     })))
                 }),
@@ -1319,19 +1344,19 @@ impl MainWindow {
                             .enabled(free && engine)
                             // to the next even number in the direction of the step
                             .on_change(act1(this, move |t, v: i32, _, _| {
-                                t.options.filters.crop_px[i] = (if v > now { v + 1 } else { v } & !1) as u32;
+                                t.edit_options(|o| o.filters.crop_px[i] = (if v > now { v + 1 } else { v } & !1) as u32);
                             })),
                     );
                 }
             }
-            panel = panel.child(aligned(remove(crop, "filter-remove-crop", "Remove Crop", |t: &mut MainWindow| t.options.filters.crop = Crop::Off)));
+            panel = panel.child(aligned(remove(crop, "filter-remove-crop", "Remove Crop", |t: &mut MainWindow| t.edit_options(|o| o.filters.crop = Crop::Off))));
         }
 
         if used.contains(&"Rotate") {
             let items: Vec<(Rotate, SharedString)> = Rotate::ALL[1..].iter().map(|v| (*v, v.label().into())).collect();
             let n = items.len();
             let rotate = row("Rotate").child(pick(choice("rotate", "Rotate", items, f.rotate, this, |f, v| f.rotate = v), n));
-            panel = panel.child(aligned(remove(rotate, "filter-remove-rotate", "Remove Rotate", |t: &mut MainWindow| t.options.filters.rotate = Rotate::Off)));
+            panel = panel.child(aligned(remove(rotate, "filter-remove-rotate", "Remove Rotate", |t: &mut MainWindow| t.edit_options(|o| o.filters.rotate = Rotate::Off))));
         }
 
         if used.contains(&"Deinterlace") {
@@ -1342,13 +1367,13 @@ impl MainWindow {
                 let items = Field::ALL.iter().map(|v| (*v, v.label().into())).collect();
                 deint = deint.child(choice("field", "Field order", items, f.field, this, |f, v| f.field = v).width(150.).enabled(free && engine));
             }
-            panel = panel.child(aligned(remove(deint, "filter-remove-deint", "Remove Deinterlace", |t: &mut MainWindow| t.options.filters.deint = Deint::Off)));
+            panel = panel.child(aligned(remove(deint, "filter-remove-deint", "Remove Deinterlace", |t: &mut MainWindow| t.edit_options(|o| o.filters.deint = Deint::Off))));
         }
 
         if used.contains(&"Deblock") {
             let ids = ("deblock-profile", "deblock-strength");
             let deblock = strength(method("Deblock", "Deblock QED"), ids, Strength::DEBLOCK, f.deblock_strength, free && engine, this, |f, v| f.deblock_strength = v);
-            panel = panel.child(aligned(remove(deblock, "filter-remove-deblock", "Remove Deblock", |t: &mut MainWindow| t.options.filters.deblock = false)));
+            panel = panel.child(aligned(remove(deblock, "filter-remove-deblock", "Remove Deblock", |t: &mut MainWindow| t.edit_options(|o| o.filters.deblock = false))));
         }
 
         if used.contains(&"Denoise") {
@@ -1363,13 +1388,13 @@ impl MainWindow {
             ));
             let ids = ("denoise-profile", "denoise-strength");
             let denoise = strength(denoise, ids, f.denoise.strength(), f.denoise_strength, free && engine, this, |f, v| f.denoise_strength = v);
-            movable.push((FilterRow::Denoise, remove(denoise, "filter-remove-denoise", "Remove Denoise", |t: &mut MainWindow| t.options.filters.denoise = Denoise::Off)));
+            movable.push((FilterRow::Denoise, remove(denoise, "filter-remove-denoise", "Remove Denoise", |t: &mut MainWindow| t.edit_options(|o| o.filters.denoise = Denoise::Off))));
         }
 
         if used.contains(&"Dehalo") {
             let ids = ("dehalo-profile", "dehalo-strength");
             let dehalo = strength(method("Dehalo", "FineDehalo"), ids, Strength::DEHALO, f.dehalo_strength, free && engine, this, |f, v| f.dehalo_strength = v);
-            movable.push((FilterRow::Dehalo, remove(dehalo, "filter-remove-dehalo", "Remove Dehalo", |t: &mut MainWindow| t.options.filters.dehalo = false)));
+            movable.push((FilterRow::Dehalo, remove(dehalo, "filter-remove-dehalo", "Remove Dehalo", |t: &mut MainWindow| t.edit_options(|o| o.filters.dehalo = false))));
         }
 
         if used.contains(&"Anti-aliasing") {
@@ -1383,7 +1408,7 @@ impl MainWindow {
                 n,
             ));
             let aa = strength(aa, ("aa-profile", "aa-strength"), Strength::AA, f.aa_strength, free && engine, this, |f, v| f.aa_strength = v);
-            movable.push((FilterRow::Aa, remove(aa, "filter-remove-aa", "Remove Anti-aliasing", |t: &mut MainWindow| t.options.filters.aa = Aa::Off)));
+            movable.push((FilterRow::Aa, remove(aa, "filter-remove-aa", "Remove Anti-aliasing", |t: &mut MainWindow| t.edit_options(|o| o.filters.aa = Aa::Off))));
         }
 
         for (of, path) in [(FilterRow::Model, &f.model), (FilterRow::Model2, &f.model2)] {
@@ -1408,12 +1433,12 @@ impl MainWindow {
             );
             let off: fn(&mut MainWindow) = if second {
                 |t| {
-                    t.options.filters.remove_model(FilterRow::Model2);
+                    t.edit_options(|o| o.filters.remove_model(FilterRow::Model2));
                     t.forget_model_gone();
                 }
             } else {
                 |t| {
-                    t.options.filters.remove_model(FilterRow::Model);
+                    t.edit_options(|o| o.filters.remove_model(FilterRow::Model));
                     t.forget_model_gone();
                 }
             };
@@ -1433,13 +1458,13 @@ impl MainWindow {
             let resize = row("Resize").child(pick(choice("height", "Resize", items, f.height, this, |f, v| f.height = v), n));
             let items = Kernel::ALL.iter().map(|v| (*v, v.label().into())).collect();
             let resize = resize.child(choice("kernel", "Kernel", items, f.kernel, this, |f, v| f.kernel = v).width(100.).enabled(free && engine));
-            movable.push((FilterRow::Resize, remove(resize, "filter-remove-resize", "Remove Resize", |t: &mut MainWindow| t.options.filters.height = 0)));
+            movable.push((FilterRow::Resize, remove(resize, "filter-remove-resize", "Remove Resize", |t: &mut MainWindow| t.edit_options(|o| o.filters.height = 0))));
         }
 
         if used.contains(&"Sharpen") {
             let ids = ("sharpen-profile", "sharpen-strength");
             let sharpen = strength(method("Sharpen", "FineSharp"), ids, Strength::SHARPEN, f.sharpen_strength, free && engine, this, |f, v| f.sharpen_strength = v);
-            movable.push((FilterRow::Sharpen, remove(sharpen, "filter-remove-sharpen", "Remove Sharpen", |t: &mut MainWindow| t.options.filters.sharpen = false)));
+            movable.push((FilterRow::Sharpen, remove(sharpen, "filter-remove-sharpen", "Remove Sharpen", |t: &mut MainWindow| t.edit_options(|o| o.filters.sharpen = false))));
         }
 
         movable.sort_by_key(|(row, _)| f.order.iter().position(|r| r == row));
@@ -1458,11 +1483,13 @@ impl MainWindow {
                     };
                     cx.stop_propagation();
                     keys.update(cx, |t, cx| {
-                        let f = &mut t.options.filters;
-                        if let Some(to) = text::neighbour(&f.rows(), row, up) {
-                            f.move_row(row, to);
-                            cx.notify();
-                        }
+                        t.edit_options(|o| {
+                            let f = &mut o.filters;
+                            if let Some(to) = text::neighbour(&f.rows(), row, up) {
+                                f.move_row(row, to);
+                            }
+                        });
+                        cx.notify();
                     })
                     .ok();
                 })
@@ -1480,24 +1507,24 @@ impl MainWindow {
                             std::cmp::Ordering::Equal => s,
                         }
                     })
-                    .on_drop(act_on(this, move |t, from: &FilterRow| t.options.filters.move_row(*from, row))),
+                    .on_drop(act_on(this, move |t, from: &FilterRow| t.edit_options(|o| o.filters.move_row(*from, row)))),
             );
         }
 
         if used.contains(&"Deband") {
             let ids = ("deband-profile", "deband-strength");
             let deband = strength(method("Deband", "f3kdb"), ids, f.deband.strength(), f.deband_strength, free && engine, this, |f, v| f.deband_strength = v);
-            panel = panel.child(aligned(remove(deband, "filter-remove-deband", "Remove Deband", |t: &mut MainWindow| t.options.filters.deband = Deband::Off)));
+            panel = panel.child(aligned(remove(deband, "filter-remove-deband", "Remove Deband", |t: &mut MainWindow| t.edit_options(|o| o.filters.deband = Deband::Off))));
         }
 
         if used.contains(&"Grain") {
             let ids = ("grain-profile", "grain-strength");
             let grain = strength(method("Grain", "Gaussian"), ids, Strength::GRAIN, f.grain_strength, free && engine, this, |f, v| f.grain_strength = v);
-            panel = panel.child(aligned(remove(grain, "filter-remove-grain", "Remove Grain", |t: &mut MainWindow| t.options.filters.grain = false)));
+            panel = panel.child(aligned(remove(grain, "filter-remove-grain", "Remove Grain", |t: &mut MainWindow| t.edit_options(|o| o.filters.grain = false))));
         }
 
         if used.contains(&"HDR to SDR") {
-            panel = panel.child(aligned(remove(row("HDR to SDR"), "filter-remove-sdr", "Remove HDR to SDR", |t: &mut MainWindow| t.options.filters.sdr = false)));
+            panel = panel.child(aligned(remove(row("HDR to SDR"), "filter-remove-sdr", "Remove HDR to SDR", |t: &mut MainWindow| t.edit_options(|o| o.filters.sdr = false))));
         }
 
         // the user's own script, in place of the rows from denoise on
@@ -1520,7 +1547,7 @@ impl MainWindow {
                 .child(Btn::new("script-edit", "Edit").on_click(move |_, _| edit_script(&path)));
             panel = panel
                 .child(remove(own, "script-remove", "Remove Script", |t: &mut MainWindow| {
-                    t.options.filters.script = None;
+                    t.edit_options(|o| o.filters.script = None);
                     t.filters.script_error = None;
                     t.forget_script_gone();
                 }))
@@ -1585,6 +1612,35 @@ pub(super) fn cross(color: Rgba) -> impl IntoElement {
     .h(px(10.))
 }
 
+/// The mark of the Duplicate button: a page over another.
+fn two_pages(color: Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let at = |x: f32, y: f32| b.origin + point(px(x), px(y));
+            let mut path = PathBuilder::stroke(px(1.3)).with_style(PathStyle::Stroke(StrokeOptions {
+                line_width: 1.3,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..StrokeOptions::default()
+            }));
+            path.move_to(at(4., 4.));
+            for (x, y) in [(11., 4.), (11., 11.), (4., 11.), (4., 4.)] {
+                path.line_to(at(x, y));
+            }
+            path.move_to(at(4., 8.));
+            for (x, y) in [(1., 8.), (1., 1.), (8., 1.), (8., 4.)] {
+                path.line_to(at(x, y));
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(12.))
+    .h(px(12.))
+}
+
 /// The gear of the Settings button: eight teeth around a hole.
 fn gear(color: Rgba) -> impl IntoElement {
     canvas(
@@ -1626,10 +1682,23 @@ impl Render for MainWindow {
         let c = theme::colors(cx);
         let this = cx.entity();
         let running = self.running;
+        self.sync_options(window, cx);
         self.sync_trim(window, cx);
         self.sync_real(cx);
         let snap = self.snapshot();
-        let o = &self.options;
+        let locked = self.locked();
+        // above the panel of the options, when a change does not go only to what it shows
+        let selected = self.sel.ids().len();
+        let said = if self.watching.is_some() {
+            Some("The watch keeps the options it started with".to_string())
+        } else if selected > 1 && !locked {
+            let l = self.list.lock().unwrap();
+            let other = l.iter().filter(|e| self.sel.contains(e.id) && e.options.video != self.shown.video).count();
+            Some(text::selected_note(selected, other))
+        } else {
+            None
+        };
+        let o = &self.shown;
         let row = || div().flex().flex_row().items_center().gap(px(8.));
         let sources = snap.rows.len();
         // every source but those that could not be read
@@ -1652,9 +1721,9 @@ impl Render for MainWindow {
             let top = row()
                 .child(
                     Radios::new("mode", "Mode", "Convert", "Extract", i32::from(o.mode == Mode::Extract))
-                        .enabled(!running)
+                        .enabled(!locked)
                         .on_change(act1(&this, |t, i: i32, _, _| {
-                            t.options.mode = if i == 0 { Mode::Convert } else { Mode::Extract };
+                            t.edit_options(|o| o.mode = if i == 0 { Mode::Convert } else { Mode::Extract });
                             if i != 0 {
                                 t.profile_row = None;
                             }
@@ -1721,8 +1790,16 @@ impl Render for MainWindow {
                 .on_key_down(cx.listener(|t, e: &KeyDownEvent, _, cx| {
                     widgets::set_keyboard(true, cx);
                     match e.keystroke.key.as_str() {
-                        "up" => t.step(-1, cx),
-                        "down" => t.step(1, cx),
+                        "up" => t.step(-1, e.keystroke.modifiers.shift, cx),
+                        "down" => t.step(1, e.keystroke.modifiers.shift, cx),
+                        "a" if e.keystroke.modifiers.secondary(cx) => t.select_all(cx),
+                        "d" if e.keystroke.modifiers.secondary(cx) => {
+                            // held down it would copy over and over
+                            if !e.is_held {
+                                let ids = t.sel.ids().to_vec();
+                                t.duplicate(&ids, cx);
+                            }
+                        }
                         "delete" => t.remove_selected(cx),
                         _ => return,
                     }
@@ -1757,7 +1834,16 @@ impl Render for MainWindow {
             let middle = ScrollView::new("middle")
                 .fill(16., 12.)
                 .child(list)
-                .child(div().flex().flex_col().gap(px(6.)).child(tabs).child(panel));
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(tabs)
+                        // the Tracks tab changes the main source alone
+                        .when_some(said.filter(|_| tab != Pane::Tracks), |d, said| d.child(div().text_color(c.dim).child(said)))
+                        .child(panel),
+                );
             (top, middle)
         };
 
@@ -1801,7 +1887,9 @@ impl Render for MainWindow {
             let off: Vec<&str> = self.settings_off.iter().chain(&self.profiles_off).map(String::as_str).collect();
             (off.join("; "), true)
         } else if good > 0 {
-            (text::ready(good, o, !snap.own_codecs.is_empty(), snap.burned), false)
+            let l = self.list.lock().unwrap();
+            let rows: Vec<&Options> = l.iter().filter(|e| e.error.is_none()).map(|e| &e.options).collect();
+            (text::ready_all(&rows, !snap.own_codecs.is_empty(), snap.burned), false)
         } else if sources == 0 && !self.missing.is_empty() {
             missing() // only the encoders: a job that needs one says so
         } else {

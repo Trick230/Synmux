@@ -1,6 +1,6 @@
 // The texts the list and the track boxes show, made from the model: no GUI code in here.
 use synmux::convert::{encode, trim};
-use synmux::media::model::{AudioCodec, Container, Crop, Deband, Deint, Filters, Job, Kind, Media, Mode, Options, Rotate, Row, State, Track, VideoCodec, Volume};
+use synmux::media::model::{AudioCodec, Container, Crop, Deband, Deint, Filters, Job, Kind, Media, Mode, Options, RateMode, Rotate, Row, State, Track, VideoCodec, Volume};
 
 /// What stands between the parts of one line: a wide space, no sign.
 pub const GAP: &str = "\u{2003}";
@@ -250,41 +250,61 @@ pub fn cost(job: Option<&Job>, mode: Mode) -> f64 {
     trimmed(job, mode).unwrap_or(m.duration) * video.map_or(0., |v| v.width as f64 * v.height as f64)
 }
 
-/// Seconds until the whole run ends, from each of its sources' state and cost: the waiting ones are
-/// taken to go as fast as those done and the running one. None: no source waits, or too little is known.
-pub fn total_left(run: &[(&State, f64)]) -> Option<u64> {
-    let (mut seconds, mut known, mut waiting) = (0., 0., 0.);
-    let mut running = None;
-    for &(state, cost) in run {
+/// Seconds until the whole run ends, from each of its sources' state, cost and kind: a waiting one is
+/// taken to go as fast as those of its kind done and running. None: no source waits, or too little is known.
+pub fn total_left<K: PartialEq>(run: &[(&State, f64, K)]) -> Option<u64> {
+    let mut known: Vec<(&K, f64, f64)> = vec![]; // kind, seconds, cost
+    let (mut waiting, mut running) = (vec![], None);
+    for (state, cost, kind) in run {
+        let cost = *cost;
         if matches!(state, State::Failed { .. } | State::Cancelled) {
             continue;
         }
         if cost <= 0. {
             return None;
         }
-        match state {
-            State::Waiting => waiting += cost,
-            State::Done { seconds: took, .. } => {
-                seconds += *took as f64;
-                known += cost;
+        let took = match state {
+            State::Waiting => {
+                waiting.push((kind, cost));
+                None
             }
+            State::Done { seconds, .. } => Some(*seconds as f64),
             State::Running { left, started, .. } => {
                 let elapsed = started.elapsed().as_secs_f64();
-                if let Some(left) = left {
-                    seconds += elapsed + *left as f64;
-                    known += cost;
-                }
-                running = Some((elapsed, *left, cost));
+                running = Some((elapsed, *left, cost, kind));
+                left.map(|left| elapsed + left as f64)
             }
-            State::Failed { .. } | State::Cancelled => {}
+            State::Failed { .. } | State::Cancelled => None,
+        };
+        if let Some(took) = took {
+            match known.iter_mut().find(|k| k.0 == kind) {
+                Some(k) => (k.1, k.2) = (k.1 + took, k.2 + cost),
+                None => known.push((kind, took, cost)),
+            }
         }
     }
-    if waiting <= 0. || known <= 0. || seconds <= 0. {
+    if waiting.is_empty() {
         return None;
     }
-    let rate = seconds / known;
-    let current = running.map_or(0., |(elapsed, left, cost)| left.map_or((cost * rate - elapsed).max(0.), f64::from));
-    Some((current + rate * waiting).round() as u64)
+    let rate = |kind: &K| known.iter().find(|k| k.0 == kind && k.1 > 0.).map(|k| k.1 / k.2);
+    let mut total = match running {
+        Some((_, Some(left), _, _)) => left as f64,
+        Some((elapsed, None, cost, kind)) => (cost * rate(kind)? - elapsed).max(0.),
+        None => 0.,
+    };
+    for (kind, cost) in waiting {
+        total += rate(kind)? * cost;
+    }
+    Some(total.round() as u64)
+}
+
+/// The line of a page whose changes go to several sources; `other` of them use another video codec.
+pub fn selected_note(selected: usize, other: usize) -> String {
+    let mut s = format!("{selected} sources selected: a change goes to all of them");
+    if other > 0 {
+        s.push_str(&format!(", {other} use{} another video codec", if other == 1 { "s" } else { "" }));
+    }
+    s
 }
 
 /// The filters in use, in the rows' order. A script takes the place of those from denoise on.
@@ -386,6 +406,61 @@ pub fn ready(files: usize, o: &Options, own_audio: bool, burned: bool) -> String
         s.push_str("subtitles burned in");
     }
     s
+}
+
+/// What a row's second line ends with: what the job will do with the source.
+pub fn job_summary(job: &Job, o: &Options) -> String {
+    if o.mode == Mode::Extract {
+        return "Extract".into();
+    }
+    let kept = |kind| job.media.tracks.iter().filter(move |t| t.keep && t.kind == kind);
+    let mut parts: Vec<String> = vec![];
+    if kept(Kind::Video).next().is_none() {
+        // nothing is said of a video that is not there
+    } else if o.video == VideoCodec::Copy {
+        parts.push("Copy video".into());
+    } else {
+        parts.push(o.video.label().into());
+        let crf = matches!(o.video, VideoCodec::X264 | VideoCodec::X265 | VideoCodec::SvtAv1);
+        parts.push(match o.auto_quality {
+            true => "Auto quality".into(),
+            false => format!("{} {}", if crf { "CRF" } else { "quality" }, o.vo().quality),
+        });
+        match in_use(&o.filters).len() {
+            0 => {}
+            1 => parts.push("1 filter".into()),
+            n => parts.push(format!("{n} filters")),
+        }
+    }
+    let mut picks = kept(Kind::Audio).map(|t| o.audio_for(t));
+    if let Some(first) = picks.next() {
+        let copied = |codec| codec == AudioCodec::Copy;
+        let (mut same, mut encoded) = (true, !copied(first.codec));
+        for p in picks {
+            same &= p == first;
+            encoded |= !copied(p.codec);
+        }
+        match first.codec {
+            _ if !encoded => {}
+            _ if !same => parts.push("some audio re-encoded".into()),
+            AudioCodec::Aac if first.rate == Some(RateMode::Vbr) => parts.push(format!("AAC V{}", first.number)),
+            AudioCodec::Aac => parts.push(format!("AAC {}", first.number)),
+            AudioCodec::Opus => parts.push(format!("Opus {}", first.number)),
+            AudioCodec::Copy | AudioCodec::Flac => parts.push(first.codec.label().into()),
+        }
+    }
+    parts.join(", ")
+}
+
+/// The footer's line for the listed sources, by their options: what Start would do when it would do the same
+/// with all of them, else only how many there are.
+pub fn ready_all(rows: &[&Options], own_audio: bool, burned: bool) -> String {
+    let files = rows.len();
+    let mut said = rows.iter().map(|o| ready(files, o, own_audio, burned));
+    match said.next() {
+        Some(first) if said.all(|s| s == first) => first,
+        _ => format!("{files} file{}", if files == 1 { "" } else { "s" }),
+    }
 }
 
 /// The row a key moves `row` past: the one above or below it among those in use.
@@ -531,6 +606,28 @@ mod tests {
     }
 
     #[test]
+    fn what_a_row_says_the_job_will_do() {
+        let tracks = vec![track(Kind::Video, "h264", "und"), track(Kind::Audio, "flac", "jpn")];
+        let media = Media { path: PathBuf::from("a.mkv"), matroska: true, duration: 3., start: 0., tracks, attachments: 0, chapters: 0 };
+        let mut job = Job { media, keep_chapters: true, keep_attachments: true, trim: None };
+        let mut o = Options { video: VideoCodec::Copy, ..Options::default() };
+        assert_eq!(job_summary(&job, &o), "Copy video");
+        let copy = o.clone();
+        assert_eq!(ready_all(&[&copy, &o], false, false), "2 files\u{2003}Copies the tracks without re-encoding");
+        o.video = VideoCodec::X265;
+        o.vo_mut().quality = 18;
+        o.filters.grain = true;
+        o.audio = AudioCodec::Opus;
+        assert_eq!(job_summary(&job, &o), "HEVC (x265), CRF 18, 1 filter, Opus 160");
+        assert_eq!(ready_all(&[&copy, &o], false, false), "2 files");
+        o.mode = Mode::Extract;
+        assert_eq!(job_summary(&job, &o), "Extract");
+        o.mode = Mode::Convert;
+        job.media.tracks.iter_mut().filter(|t| t.kind == Kind::Video).for_each(|t| t.keep = false);
+        assert_eq!(job_summary(&job, &o), "Opus 160");
+    }
+
+    #[test]
     fn what_is_set_behind_more_options() {
         let mut o = Options { video: VideoCodec::X265, opus_extra: "--framesize 40".into(), ..Options::default() };
         assert_eq!(more_set(&o, &[]), ["Anime", "slower", "10-bit"]);
@@ -575,13 +672,16 @@ mod tests {
         let done = State::Done { output: PathBuf::new(), seconds: 50, note: String::new() };
         let waiting = State::Waiting;
         // 100 s for a cost of 10, then 10 s for each of cost
-        assert_eq!(total_left(&[(&running(Some(80.)), 10.), (&waiting, 5.), (&waiting, 20.)]), Some(330));
-        assert_eq!(total_left(&[(&done, 5.), (&running(None), 10.), (&waiting, 20.)]), Some(280));
-        assert_eq!(total_left(&[(&done, 5.), (&State::Cancelled, 0.), (&waiting, 20.)]), Some(200));
+        assert_eq!(total_left(&[(&running(Some(80.)), 10., 1), (&waiting, 5., 1), (&waiting, 20., 1)]), Some(330));
+        assert_eq!(total_left(&[(&done, 5., 1), (&running(None), 10., 1), (&waiting, 20., 1)]), Some(280));
+        assert_eq!(total_left(&[(&done, 5., 1), (&State::Cancelled, 0., 2), (&waiting, 20., 1)]), Some(200));
         // no speed yet, a source still being read, nothing waiting
-        assert_eq!(total_left(&[(&running(None), 10.), (&waiting, 5.)]), None);
-        assert_eq!(total_left(&[(&done, 5.), (&waiting, cost(None, Mode::Convert))]), None);
-        assert_eq!(total_left(&[(&running(Some(80.)), 10.)]), None);
+        assert_eq!(total_left(&[(&running(None), 10., 1), (&waiting, 5., 1)]), None);
+        assert_eq!(total_left(&[(&done, 5., 1), (&waiting, cost(None, Mode::Convert), 1)]), None);
+        assert_eq!(total_left(&[(&running(Some(80.)), 10., 1)]), None);
+        // only those of a kind say how long one of it takes
+        assert_eq!(total_left(&[(&done, 5., 1), (&waiting, 20., 2)]), None);
+        assert_eq!(total_left(&[(&done, 5., 1), (&done, 50., 2), (&waiting, 20., 2)]), Some(20));
         let mut v = track(Kind::Video, "hevc", "und");
         v.video = Some(VideoInfo { width: 20, height: 10, ..VideoInfo::default() });
         let media = Media { path: PathBuf::new(), matroska: true, duration: 3., start: 0., tracks: vec![v], attachments: 0, chapters: 0 };
