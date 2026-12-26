@@ -82,6 +82,11 @@ impl Joining {
         self.parts.iter().map(|p| p.read.as_ref()).collect()
     }
 
+    /// A part is still being read.
+    pub(super) fn reading(&self) -> bool {
+        self.parts.iter().any(|p| p.read.is_none())
+    }
+
     pub(super) fn can_join(&self) -> bool {
         can_join(&self.reads())
     }

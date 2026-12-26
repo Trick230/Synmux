@@ -133,6 +133,24 @@ during a run changes what comes next.
 A join has only **Cancel**. **Retry failed**, at the top of the list when a file has failed, queues
 every failed file: with no run it starts just those, and during a run they join it.
 
+**When done** (Windows): **More**, beside **Start** and also there during a run, offers **When done:
+nothing**, **sleep** or **shut down**. It is off at every launch and is never saved. While it is not
+nothing, a line under the top row says so, with **Do nothing** to drop it.
+
+- It happens only when the queue ends by itself with at least one file converted or attempted. Failed
+  files do not stop it. After **Cancel**, **Stop after this one**, a join or a watched folder it does not.
+- Nothing is counted down if files are left to do and the list cannot keep them: a second Synmux, a saved
+  list that is unreadable or from a newer version, or a source whose path is not Unicode.
+- The list is saved, then a 60 second countdown starts. **Cancel** or Escape stops it, and so does
+  **Start**, adding files, a change to the list or to a file's options, closing the window, or a list
+  that cannot be saved, an install you start, or the PC going to sleep meanwhile. The choice then goes
+  back to nothing, as it does once carried out. Choosing the other action starts the 60 seconds again.
+- At zero it waits for an install or update, a file being read, a script being saved, an open file dialog
+  or a preview to be over.
+- A shutdown ends every other program too, another Synmux or a command line conversion included.
+- A shutdown is never forced: a program with unsaved work may stop it. Sleep is offered only on a PC
+  that has a sleep state Windows can ask for this way. If Windows refuses, the window says why.
+
 ## Trim
 
 In Convert, **Start** and **End** at the top of the **Tracks** tab keep only that part of the selected
