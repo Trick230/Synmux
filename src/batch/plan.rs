@@ -4,10 +4,12 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::batch::{profiles::Profiles, settings};
-use crate::media::files;
-use crate::media::model::{stem, Media, Mode, Options};
+use crate::convert::run::Control;
+use crate::media::model::{stem, Job, Media, Mode, Options};
+use crate::media::{files, probe};
+use crate::tools::Tools;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Source {
     pub path: PathBuf,
     pub extras: Vec<PathBuf>,
@@ -67,7 +69,7 @@ pub fn out_dir(out: Option<&OsStr>, saved: &str) -> Result<String, String> {
 }
 
 /// Whether two absolute paths are the same folder: by their text, else by what is there.
-fn same_folder(a: &Path, b: &Path) -> Result<bool, String> {
+pub(crate) fn same_folder(a: &Path, b: &Path) -> Result<bool, String> {
     let plain = |p: &Path| PathBuf::from(p.to_string_lossy().trim_end_matches(['/', '\\']));
     if files::same_path(&plain(a), &plain(b)) {
         return Ok(true);
@@ -173,7 +175,7 @@ pub fn sources<S: AsRef<OsStr>>(args: &[S], out: Option<&Path>) -> Result<Plan, 
 
 /// The window's rule (the longest name that matches), but a video in the extra's own folder wins, and
 /// no choice is made between equals.
-fn video_of(sources: &[Source], extra: &Path, named: bool) -> Result<usize, String> {
+pub(crate) fn video_of(sources: &[Source], extra: &Path, named: bool) -> Result<usize, String> {
     let beside = |i: &usize| sources[*i].path.parent().zip(extra.parent()).is_some_and(|(a, b)| files::same_path(a, b));
     let mut found: Vec<usize> = (0..sources.len()).filter(|&i| files::matches(&sources[i].path, extra)).collect();
     if found.iter().any(beside) {
@@ -187,6 +189,54 @@ fn video_of(sources: &[Source], extra: &Path, named: bool) -> Result<usize, Stri
         [] => Err(format!("no video matches {}", extra.display())),
         _ => Err(format!("more than one video matches {}", extra.display())),
     }
+}
+
+/// Opens for reading and lets no one else write: fails when another program has the file open for writing.
+#[cfg(windows)]
+pub(crate) fn open_unwritten(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)
+}
+
+/// Whether another program has the file open for writing.
+#[cfg(windows)]
+fn being_written(path: &Path) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    open_unwritten(path).is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32))
+}
+
+#[cfg(not(windows))]
+fn being_written(_: &Path) -> bool {
+    false
+}
+
+pub fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The source read as the window reads it when it is added, its extra files with it.
+pub fn read(tools: &Tools, source: &Source, control: &Control) -> Result<Job, String> {
+    let busy = |p: &Path| being_written(p).then(|| format!("{} is still being written", file_name(p)));
+    if let Some(e) = busy(&source.path) {
+        return Err(e);
+    }
+    let media = probe::probe_with(tools, &source.path, control)?;
+    let mut job = Job { media, keep_chapters: true, keep_attachments: true, trim: None };
+    for path in &source.extras {
+        if control.cancelled() {
+            break;
+        }
+        if let Some(e) = busy(path) {
+            return Err(e);
+        }
+        let lang = files::lang_of(&source.path, path);
+        let mut track = probe::probe_external(tools, path, lang).map_err(|e| format!("{}: {e}", file_name(path)))?;
+        track.file = Some(path.clone());
+        track.keep = true;
+        job.media.tracks.push(track);
+    }
+    Ok(job)
 }
 
 /// What `--skip-existing` cannot work with.
