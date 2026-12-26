@@ -13,6 +13,8 @@
 //   shot:NAME (writes that window's HWND, decimal, in DIR/NAME.req, then waits for DIR/NAME.ack: the
 //   caller takes the screenshot)  and, after the last step, DIR/done. Positions are logical pixels in
 //   the window.
+// SYNMUX_COUNTDOWN=SECONDS shortens the 60 s before "When done"; the sleep or shutdown is then a line in
+// DIR/power.txt, never the real one.
 // The clipboard is never touched: no ctrl-c, ctrl-x or ctrl-v in a script.
 use std::path::PathBuf;
 use std::sync::Mutex;

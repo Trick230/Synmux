@@ -7,6 +7,7 @@ use gpui::{
     canvas, div, fill, point, prelude::*, px, relative, size, App, Bounds, Context, Div, ElementId, Entity, ExternalPaths, FontWeight, IntoElement, KeyDownEvent, LineCap, LineJoin,
     MouseButton, PathBuilder, PathStyle, Render, Rgba, Role, SharedString, StrokeOptions, TextRun, Window,
 };
+use super::ending::Then;
 use synmux::batch::{profiles, settings};
 use synmux::convert::run;
 use synmux::tools::apple_dir;
@@ -975,6 +976,49 @@ impl MainWindow {
         )
     }
 
+    /// The row that shows the choice for after the queue, and its countdown.
+    fn ending_row(&self, c: Colors, this: &Me) -> Option<Div> {
+        // a watch and a join never lead to it; a countdown stays in sight
+        if !self.counting() && (self.watching.is_some() || self.joining.is_some()) {
+            return None;
+        }
+        let does = match self.ending.then {
+            Then::Nothing => return None,
+            Then::Sleep => "goes to sleep",
+            Then::ShutDown => "shuts down",
+        };
+        let cancel = || Btn::new("ending-cancel", "Cancel").label(if self.ending.then == Then::Sleep { "Cancel sleep" } else { "Cancel shutdown" });
+        let (said, button) = match (self.ending.left, self.ending.held) {
+            (Some(left), _) => (format!("The PC {does} in {left} s"), cancel()),
+            (None, Some(until)) => (format!("The PC {does} once {until}"), cancel()),
+            _ => (format!("When the queue is done, the PC {does}"), Btn::new("ending-off", "Do nothing")),
+        };
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .id("ending-said")
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_color(c.warn)
+                        .aria_label(SharedString::from(said.clone()))
+                        .child(said),
+                )
+                .child(button.on_click(act(this, |t, w, cx| {
+                    t.choose_then(Then::Nothing, cx);
+                    w.focus(&t.focus, cx);
+                }))),
+        )
+    }
+
     /// What is written and where.
     fn output_tab(&self, mut panel: Section, own_codecs: &[AudioCodec], c: Colors, this: &Me, cx: &mut Context<Self>) -> Section {
         let o = &self.shown;
@@ -1903,6 +1947,7 @@ impl Render for MainWindow {
         // what "More" acts on: the source this frame shows as running
         let at = self.list.lock().unwrap().iter().find(|e| matches!(e.state, State::Running { .. })).map(|e| e.id);
         let last_output = self.last_output();
+        let offer = joining.is_none() && self.watching.is_none() && !self.ending.choices.is_empty();
         let missing = || {
             let hint = if cfg!(windows) { " (see Settings)" } else { "" };
             (format!("Missing tools: {}{hint}", self.missing.join(", ")), true)
@@ -1978,14 +2023,34 @@ impl Render for MainWindow {
                 d.child(Btn::new("open-folder", "Open folder").on_click(move |_, _| open_dir(&dir)))
             })
             .when(jobs, |d| {
-                let toggle = if stops { "Go on after this one" } else { "Stop after this one" };
                 d.child(
                     Btn::new("pause", if paused { "Resume" } else { "Pause" })
                         .min_width(80.)
                         .enabled(!self.resuming)
                         .on_click(act(&this, |t, _, cx| t.toggle_pause(cx))),
                 )
-                .child(Dropdown::menu("run-more", "More", vec!["Skip this one".into(), toggle.into()]).width(80.).enabled(!idle).of(at).on_select(act1(&this, move |t, i: usize, _, _| {
+            })
+            // the run's own items first; the choice for after the queue is there before a run too
+            .when(jobs || offer, |d| {
+                let mut items: Vec<SharedString> = vec![];
+                if jobs {
+                    items.push("Skip this one".into());
+                    items.push(if stops { "Go on after this one" } else { "Stop after this one" }.into());
+                }
+                let own = items.len();
+                let choices = if offer { self.ending.choices.clone() } else { vec![] };
+                items.extend(choices.iter().map(|then| {
+                    SharedString::from(match then {
+                        Then::Nothing => "When done: nothing",
+                        Then::Sleep => "When done: sleep",
+                        Then::ShutDown => "When done: shut down",
+                    })
+                }));
+                d.child(Dropdown::menu("run-more", "More", items).width(80.).enabled(!idle).of(at).on_select(act1(&this, move |t, i: usize, _, cx| {
+                    if i >= own {
+                        t.choose_then(choices[i - own], cx);
+                        return;
+                    }
                     let Some(id) = at else { return };
                     if i == 0 {
                         t.skip(id);
@@ -2029,9 +2094,13 @@ impl Render for MainWindow {
                 widgets::set_keyboard(true, cx);
                 window.focus_prev(cx);
             }))
-            // Esc leaves the settings or join page or closes the profiles' row (an open dropdown keeps it to itself)
+            // Esc cancels a countdown; else it leaves the settings or join page or closes the profiles' row (an open
+            // dropdown keeps it to itself)
             .on_key_down(cx.listener(|t, e: &KeyDownEvent, window, cx| {
-                if t.settings && e.keystroke.key == "escape" {
+                if t.counting() && e.keystroke.key == "escape" {
+                    t.cancel_ending();
+                    cx.notify();
+                } else if t.settings && e.keystroke.key == "escape" {
                     t.show_settings(false, window, cx);
                 } else if t.joining.is_some() && e.keystroke.key == "escape" {
                     t.close_join(window, cx);
@@ -2061,6 +2130,7 @@ impl Render for MainWindow {
             .children(profile_row)
             .children(watch_row)
             .children(note_row)
+            .children(self.ending_row(c, &this))
             // what is between the top row and the footer scrolls when the window is too low for it
             .child(middle)
             .child(footer)

@@ -263,6 +263,9 @@ impl MainWindow {
     /// At start and when a run ends: looks for updates when due, for the engine and then for the tools. Never the
     /// first install.
     pub(super) fn auto_check(&mut self, cx: &mut Context<Self>) {
+        if self.counting() {
+            return;
+        }
         // scripted UI runs (drive builds) never update the live install, nor do captures as another processor
         if cfg!(feature = "drive") && (std::env::var_os("SYNMUX_HIDDEN").is_some() || std::env::var_os("SYNMUX_CPU").is_some()) {
             return;
@@ -292,7 +295,7 @@ impl MainWindow {
     }
 
     fn auto_check_tools(&mut self, cx: &mut Context<Self>) {
-        if !self.filters.closing && self.shown.auto_update && updates::check_due(&self.tools) {
+        if !self.counting() && !self.filters.closing && self.shown.auto_update && updates::check_due(&self.tools) {
             self.start_filters(Op::Tools(Kind::Check), cx);
         }
     }
@@ -450,6 +453,7 @@ impl MainWindow {
         }
         let clicked = !matches!(op, Op::Check | Op::Tools(Kind::Check));
         if clicked {
+            self.cancel_ending();
             self.message.clear(); // the footer has the progress to show
             // the preview is paused meanwhile: its worker must not start the filters again
             if let Some(r) = self.preview_slot.lock().unwrap().as_ref() {

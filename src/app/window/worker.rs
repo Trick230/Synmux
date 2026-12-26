@@ -49,17 +49,19 @@ fn check_all(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLoc
 /// The worker: takes the queued sources in list order, one at a time, until none is left (or a
 /// cancel, or the job it was told to stop after). A source is read from the list when its turn comes,
 /// so late track changes count. With a watch it waits for more until then.
-/// True: it ran out of sources. One queued since then is still marked, for the window to see.
-pub fn work(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLock<String>, control: &Control, watch: Option<&Mutex<Watch>>) -> bool {
+/// None: cancelled, or told to stop. Some: it ran out of sources (one queued since then is still marked, for the
+/// window to see), true when it gave one at least to be converted.
+pub fn work(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLock<String>, control: &Control, watch: Option<&Mutex<Watch>>) -> Option<bool> {
     work_with(list, tools, engine, problem, control, watch, &mut |job, options, taken, ctl, report| run::run_job(tools, job, options, taken, ctl, report))
 }
 
 /// What converts one source: `run::run_job`, or a test's stand-in.
 type Convert<'a> = dyn FnMut(&Job, &Options, &[PathBuf], &Control, &mut dyn FnMut(String, f32, run::Speed)) -> State + 'a;
 
-fn work_with(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLock<String>, control: &Control, watch: Option<&Mutex<Watch>>, convert: &mut Convert) -> bool {
+fn work_with(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLock<String>, control: &Control, watch: Option<&Mutex<Watch>>, convert: &mut Convert) -> Option<bool> {
     check_all(list, tools, engine, problem, control);
     let mut taken: Vec<PathBuf> = vec![];
+    let mut ran = false;
     while !control.cancelled() && !control.stop_after() {
         let mut waiting = false;
         let next = {
@@ -119,6 +121,7 @@ fn work_with(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLoc
                 continue;
             }
         }
+        ran = true;
         let mut state = convert(&job, &options, &taken, &ctl, &mut |stage: String, progress: f32, run::Speed { fps, left }| {
             if let Some(e) = list.lock().unwrap().iter_mut().find(|e| e.id == id) {
                 e.state = State::Running { stage, progress, fps, left, started };
@@ -149,9 +152,9 @@ fn work_with(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLoc
         for e in list.lock().unwrap().iter_mut() {
             e.queued = false;
         }
-        return false;
+        return None;
     }
-    true
+    Some(ran)
 }
 
 /// Cancels a live run and waits for it to end (its temp files go with it).
@@ -204,7 +207,20 @@ mod tests {
     }
 
     fn drive(list: &List, control: &Control, convert: &mut Convert) -> bool {
-        work_with(list, &Tools::at(Path::new("tools")), None, &OnceLock::new(), control, None, convert)
+        work_with(list, &Tools::at(Path::new("tools")), None, &OnceLock::new(), control, None, convert).is_some()
+    }
+
+    #[test]
+    fn a_drained_run_says_whether_a_job_ran() {
+        let tools = Tools::at(Path::new("tools"));
+        let run = |list: &List| {
+            let mut done = |_: &Job, _: &Options, _: &[PathBuf], _: &Control, _: &mut dyn FnMut(String, f32, run::Speed)| State::Cancelled;
+            work_with(list, &tools, None, &OnceLock::new(), &Control::new(), None, &mut done)
+        };
+        let list: List = Arc::default();
+        assert_eq!(run(&list), Some(false));
+        list.lock().unwrap().push(entry(1));
+        assert_eq!(run(&list), Some(true));
     }
 
     /// The source of a job, by the file it was made with.

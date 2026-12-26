@@ -27,6 +27,7 @@ fn focus_of(id: &ElementId, own: Option<gpui::FocusHandle>, enabled: bool, windo
 pub struct Btn {
     id: ElementId,
     text: SharedString,
+    label: Option<SharedString>,
     enabled: bool,
     solid: bool,
     on_click: Option<OnClick>,
@@ -36,7 +37,13 @@ pub struct Btn {
 
 impl Btn {
     pub fn new(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Self {
-        Btn { id: id.into(), text: text.into(), enabled: true, solid: true, on_click: None, min_width: None, focus: None }
+        Btn { id: id.into(), text: text.into(), label: None, enabled: true, solid: true, on_click: None, min_width: None, focus: None }
+    }
+
+    /// What it is announced as, when the text says too little.
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
+        self
     }
 
     pub fn min_width(mut self, width: f32) -> Self {
@@ -69,7 +76,7 @@ impl Btn {
 impl RenderOnce for Btn {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = theme::colors(cx);
-        let Btn { id, text, enabled, solid, on_click, min_width, focus } = self;
+        let Btn { id, text, label, enabled, solid, on_click, min_width, focus } = self;
         let focus = focus_of(&id, focus, enabled, window, cx);
         let ring = enabled && focus.is_focused(window) && super::keyboard(cx);
         let press = move |window: &mut Window, cx: &mut App| {
@@ -95,7 +102,7 @@ impl RenderOnce for Btn {
             .bg(rest)
             .child(fill)
             .role(Role::Button)
-            .aria_label(text.clone())
+            .aria_label(label.unwrap_or_else(|| text.clone()))
             .when(enabled, |d| {
                 d.track_focus(&focus)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| set_keyboard(false, cx))

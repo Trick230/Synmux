@@ -187,6 +187,10 @@ impl MainWindow {
             Some(e) => Some(format!("Cannot save the list: {e}")),
             None => left_out.then(|| "A source is not saved: its path is not Unicode".to_string()),
         };
+        if saver.error().is_some() && self.cancel_ending() {
+            self.saving.quiet = true;
+            cx.notify();
+        }
         if said != self.saving.said {
             self.saving.said = said.clone();
             if let Some(said) = said {
@@ -197,9 +201,26 @@ impl MainWindow {
         }
     }
 
+    /// Saves the list as it is now. None: this run does not save it.
+    pub(super) fn save_now(&self) -> Option<std::sync::mpsc::Receiver<()>> {
+        Some(self.saving.saver.as_ref()?.save(self.snapshot_list().0))
+    }
+
+    /// Why rows left to do would not be there after the PC is off.
+    pub(super) fn not_kept(&self) -> Option<&'static str> {
+        let unfinished = self.list.lock().unwrap().iter().any(|e| e.watched.is_none() && !matches!(e.state, State::Done { .. }));
+        super::ending::lost(self.saving.saver.is_some(), self.snapshot_list().1, unfinished)
+    }
+
+    /// Why the last write of the list failed.
+    pub(super) fn save_error(&self) -> Option<String> {
+        self.saving.saver.as_ref()?.error()
+    }
+
     /// The window is going: the list is saved, and no more after this, so that what stopping the run does is
     /// not written.
     pub(super) fn close_list(&mut self) {
+        self.cancel_ending();
         let (snapshot, _) = self.snapshot_list();
         if let Some(e) = self.saving.saver.take().and_then(|s| s.finish(snapshot)) {
             eprintln!("cannot save the list: {e}");

@@ -25,14 +25,17 @@ use synmux::tools::Tools;
 
 use crate::app::theme::{self, Theme};
 use crate::app::widgets::{self, TextBox, TextBoxEvent};
+use ending::Ending;
 use filters::Filters;
 use joining::Joining;
 use saving::Saving;
 use watching::Watching;
 use worker::{shutdown, work};
 
+mod ending;
 mod filters;
 mod joining;
+mod power;
 mod preview;
 mod saving;
 mod text;
@@ -186,6 +189,8 @@ struct MainWindow {
     sel: Selection,
     problem: Option<Arc<OnceLock<String>>>, // what the worker found first that stops a source
     drained: Arc<AtomicBool>,               // the run's worker ran out of sources: it was not cancelled
+    ran: Arc<AtomicBool>,                   // and the run gave one at least to be converted
+    ending: Ending,
     work: Vec<Work>,
     probing: usize, // reads in flight
     adding: usize,  // folders being walked
@@ -383,6 +388,8 @@ impl MainWindow {
             sel: Selection::default(),
             problem: None,
             drained: Arc::default(),
+            ran: Arc::default(),
+            ending: Ending::default(),
             work: vec![],
             probing: 0,
             adding: 0,
@@ -607,6 +614,7 @@ impl MainWindow {
             return;
         }
         self.message.clear();
+        self.cancel_ending();
         self.adding += 1;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1400,6 +1408,7 @@ impl MainWindow {
             }
         }
         let (control, finished) = self.new_run();
+        self.ran = Arc::default();
         self.watching = watch.map(|(w, options)| Watching::new(w, options, control.clone(), cx));
         self.spawn_worker(control, finished, cx);
         self.read_later(|e| e.queued, cx);
@@ -1409,14 +1418,15 @@ impl MainWindow {
     fn spawn_worker(&mut self, control: Control, finished: Arc<AtomicBool>, cx: &mut Context<Self>) {
         let (list, tools, kept) = (self.list.clone(), self.tools.clone(), self.kept.clone());
         let watch = self.watching.as_ref().map(|w| w.watch.clone());
-        let drained = self.drained.clone();
+        let (drained, ran) = (self.drained.clone(), self.ran.clone());
         let engine = self.filters.installed.as_ref().map(|e| e.ort);
         let problem: Arc<OnceLock<String>> = Arc::default();
         self.problem = Some(problem.clone());
         std::thread::spawn(move || {
             let _done = Done(finished);
             kept.end();
-            if work(&list, &tools, engine, &problem, &control, watch.as_deref()) {
+            if let Some(any) = work(&list, &tools, engine, &problem, &control, watch.as_deref()) {
+                ran.fetch_or(any, Ordering::SeqCst);
                 drained.store(true, Ordering::SeqCst);
             }
         });
@@ -1426,6 +1436,7 @@ impl MainWindow {
     /// Puts a new run's handle in the slot, for its thread to be started with.
     fn new_run(&mut self) -> (Control, Arc<AtomicBool>) {
         self.join_note = None;
+        self.cancel_ending();
         // only an automatic check can be live here: it makes way, without being waited for
         self.filters.cancel();
         // the preview's worker too
@@ -1558,6 +1569,7 @@ impl MainWindow {
         if over {
             // cancelled, or told to stop, since the worker ended: no other one
             let old = self.run_control().filter(|c| !c.cancelled() && !c.stop_after());
+            let stopped = old.is_none();
             let mut l = self.list.lock().unwrap();
             // changed or added after the worker had found nothing more to do: another takes it
             if let Some(old) = old.filter(|_| self.drained.load(Ordering::SeqCst) && l.iter().any(|e| e.queued)) {
@@ -1578,6 +1590,8 @@ impl MainWindow {
             self.running = false;
             self.watching = None;
             self.join_ended(cx);
+            // first: no update starts once the PC is to be let go
+            self.run_ended(stopped, cx);
             self.auto_check(cx);
         }
         self.save_on_state(cx);
