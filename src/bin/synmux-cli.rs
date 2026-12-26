@@ -10,16 +10,19 @@ use synmux::batch::args::{self, Args, Parsed};
 use synmux::batch::plan::{self, file_name, read, Source};
 use synmux::batch::profiles::Profiles;
 use synmux::batch::settings;
+use synmux::batch::watch::{self, End, Watch};
 use synmux::convert::run::{self, Control};
 use synmux::media::files;
-use synmux::media::model::{Mode, Options, State, VideoCodec};
+use synmux::media::model::{Job, Mode, Options, State, VideoCodec};
 use synmux::tools::{engine::Engine, Tools};
 
 const HELP: &str = "synmux-cli [options] <file or folder>...
+synmux-cli [options] --watch FOLDER
   -p, --profile NAME     use a saved profile
   -o, --out FOLDER       where the results go (made if missing)
       --skip-existing    leave out a source whose result is already there
       --dry-run          say what would be done, do nothing
+      --watch FOLDER     convert the videos that appear in the folder, until Ctrl+C
       --profiles         list the saved profiles
   -q, --quiet            no progress
   -h, --help
@@ -28,6 +31,7 @@ const HELP: &str = "synmux-cli [options] <file or folder>...
 
 Without --profile: the options the window last saved. With it: the profile alone, on top of the
 defaults, and the results beside each source unless --out. A folder needs an output folder.
+--watch converts, needs an output folder other than the watched one, and skips existing results.
 Exit code: 0 done, 1 a source failed, 2 nothing was started, 130 cancelled.";
 
 static CONTROL: OnceLock<Control> = OnceLock::new();
@@ -200,6 +204,11 @@ fn run(a: Args, screen: &mut Screen) -> Result<i32, String> {
     }
     let engine = Engine::find(&tools).map(|e| e.ort);
     run::make_ready(&tools, &mut options, engine).map_err(|e| e.message())?;
+    if let Some(dir) = &a.watch {
+        let watch = Watch::new(Path::new(plan::unquoted(dir)), &options)?;
+        warn_left_over(screen, &[], &options);
+        return Ok(watch_folder(&tools, watch, &options, a.quiet, screen));
+    }
     if sources.is_empty() {
         screen.say("nothing to convert");
         return Ok(0);
@@ -215,6 +224,146 @@ fn run(a: Args, screen: &mut Screen) -> Result<i32, String> {
         return Ok(0);
     }
     Ok(convert(&tools, &sources, &options, &a, screen))
+}
+
+/// Runs a job with its progress line.
+#[allow(clippy::too_many_arguments)]
+fn run_shown(tools: &Tools, job: &Job, options: &Options, taken: &[PathBuf], control: &Control, head: &str, quiet: bool, screen: &mut Screen) -> State {
+    run::run_job(tools, job, options, taken, control, &mut |stage, progress, run::Speed { fps, left }| {
+        if quiet {
+            return;
+        }
+        screen.progress(|| {
+            let mut line = format!("{head}  {stage}  {}%", (progress * 100.) as u32);
+            if fps > 0. {
+                line += &format!("  {fps:.0} fps");
+            }
+            if let Some(left) = left {
+                line += &format!("  {} left", clock(left as u64));
+            }
+            line
+        });
+    })
+}
+
+fn say_done(screen: &mut Screen, quiet: bool, of: &str, seconds: u64, note: &str, output: &Path) {
+    screen.clear();
+    if !quiet {
+        screen.say(format_args!("Done in {}", clock(seconds)));
+    }
+    if !note.is_empty() {
+        screen.say(format_args!("{of}{note}"));
+    }
+    out(output.display());
+}
+
+/// Converts what the watch finds, one source at a time, until a cancel. The exit code.
+fn watch_folder(tools: &Tools, mut watch: Watch, options: &Options, quiet: bool, screen: &mut Screen) -> i32 {
+    let control = CONTROL.get_or_init(Control::new);
+    let (dir, output) = watch.folders();
+    let (dir, output) = (dir.to_path_buf(), output.to_path_buf());
+    screen.say(format_args!("Watching {}, Ctrl+C ends it", dir.display()));
+    let (mut done, mut failed, mut noted) = (0, 0, 0);
+    let mut said = String::new(); // the last state
+    let mut counted = false;
+    while !control.cancelled() {
+        let began = Instant::now();
+        let listing = watch::list(&dir, &output);
+        let now = Instant::now();
+        let step = watch.step(listing, began, now, &watch::free);
+        if !counted && step.already_done > 0 {
+            counted = true;
+            if !quiet {
+                screen.say(format_args!("{} already done", step.already_done));
+            }
+        }
+        step.notes.iter().for_each(|n| screen.say(n));
+        let state = match (&step.unreadable, step.copying) {
+            (Some(e), _) => format!("{e}: trying again"),
+            (None, 0) => "waiting for new videos".into(),
+            (None, n) => format!("{n} still being copied"),
+        };
+        if step.ready.is_empty() && state != said {
+            if !quiet || step.unreadable.is_some() {
+                screen.say(&state);
+            }
+            said = state;
+        }
+        for r in step.ready {
+            if control.cancelled() {
+                break;
+            }
+            // one that changed since it was found goes back to the watch
+            if !r.unchanged() || !watch.readable() {
+                watch.ended(&r, End::Again);
+                continue;
+            }
+            let head = format!("[{}] {}", done + failed + 1, file_name(&r.source.path));
+            if !quiet {
+                screen.say(&head);
+            }
+            // as in a run: else a cancel leaves at once, also while a folder that is gone blocks
+            RUNNING.store(files::script_format(&r.source.path).is_some(), Ordering::SeqCst);
+            let job = read(tools, &r.source, control);
+            if control.cancelled() {
+                break;
+            }
+            let (state, how) = match job {
+                Ok(job) => {
+                    if !quiet {
+                        r.source.extras.iter().for_each(|e| screen.say(format_args!("  + {}", file_name(e))));
+                    }
+                    RUNNING.store(true, Ordering::SeqCst);
+                    let state = run_shown(tools, &job, options, &[], control, &head, quiet, screen);
+                    RUNNING.store(false, Ordering::SeqCst);
+                    watch::settle(state, || r.changed(), || watch.readable())
+                }
+                Err(error) => {
+                    RUNNING.store(false, Ordering::SeqCst);
+                    let how = if !r.unchanged() || !watch.readable() { End::Again } else { End::Failed };
+                    (State::Failed { error }, Some(how))
+                }
+            };
+            screen.clear();
+            let of = if quiet { format!("{head}: ") } else { String::new() };
+            if matches!(how, Some(End::Again)) {
+                let why = match &state {
+                    State::Failed { error } => format!(": {error}"),
+                    _ => String::new(),
+                };
+                screen.say(format_args!("{of}not converted, will be tried again{why}"));
+            } else {
+                match state {
+                    State::Done { output, seconds, note } => {
+                        done += 1;
+                        noted += usize::from(!note.is_empty());
+                        say_done(screen, quiet, &of, seconds.into(), &note, &output);
+                    }
+                    State::Failed { error } => {
+                        failed += 1;
+                        screen.say(format_args!("{of}Failed: {error}"));
+                    }
+                    _ => break,
+                }
+            }
+            if let Some(how) = how {
+                watch.ended(&r, how);
+            }
+        }
+        // while idle a cancel is waited for, so that the totals are said
+        RUNNING.store(true, Ordering::SeqCst);
+        let next = Instant::now() + Duration::from_secs(5);
+        while !control.cancelled() && Instant::now() < next {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        RUNNING.store(false, Ordering::SeqCst);
+    }
+    let mut last = format!("Cancelled: {done} done, {failed} failed");
+    if noted > 0 {
+        last += &format!(", {noted} with notes");
+    }
+    screen.say(last);
+    130
 }
 
 /// One source at a time, each read right before its turn. The exit code.
@@ -250,21 +399,7 @@ fn convert(tools: &Tools, sources: &[Source], options: &Options, a: &Args, scree
                     source.extras.iter().for_each(|e| screen.say(format_args!("  + {}", file_name(e))));
                 }
                 RUNNING.store(true, Ordering::SeqCst);
-                run::run_job(tools, &job, options, &taken, control, &mut |stage, progress, run::Speed { fps, left }| {
-                    if a.quiet {
-                        return;
-                    }
-                    screen.progress(|| {
-                        let mut line = format!("{head}  {stage}  {}%", (progress * 100.) as u32);
-                        if fps > 0. {
-                            line += &format!("  {fps:.0} fps");
-                        }
-                        if let Some(left) = left {
-                            line += &format!("  {} left", clock(left as u64));
-                        }
-                        line
-                    });
-                })
+                run_shown(tools, &job, options, &taken, control, &head, a.quiet, screen)
             }
             Err(error) => State::Failed { error },
         };
@@ -275,14 +410,7 @@ fn convert(tools: &Tools, sources: &[Source], options: &Options, a: &Args, scree
             State::Done { output, seconds, note } => {
                 done += 1;
                 noted += usize::from(!note.is_empty());
-                screen.clear();
-                if !a.quiet {
-                    screen.say(format_args!("Done in {}", clock(seconds.into())));
-                }
-                if !note.is_empty() {
-                    screen.say(format_args!("{of}{note}"));
-                }
-                out(output.display());
+                say_done(screen, a.quiet, &of, seconds.into(), &note, &output);
                 taken.push(output);
             }
             State::Failed { error } => {

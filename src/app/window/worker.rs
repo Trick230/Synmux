@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use synmux::batch::watch::{End, Watch};
+use synmux::batch::watch::{settle, End, Watch};
 use synmux::media::model::{Options, State};
 use synmux::convert::run::{self, Control};
 use synmux::tools::Tools;
@@ -83,22 +83,6 @@ pub fn work(list: &List, tools: &Tools, options: &Options, control: &Control, wa
     }
 }
 
-/// How a watched source's run ended: the state it keeps and what the watch is told. `Again`: it leaves
-/// the list.
-fn settle(state: State, changed: impl FnOnce() -> bool, readable: impl FnOnce() -> bool) -> (State, Option<End>) {
-    match state {
-        State::Failed { .. } => {
-            let how = if readable() { End::Failed } else { End::Again };
-            (state, Some(how))
-        }
-        State::Done { ref output, .. } if changed() => {
-            let name = output.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            (State::Failed { error: format!("changed while converting, check {name}") }, Some(End::Failed))
-        }
-        _ => (state, None),
-    }
-}
-
 /// Cancels a live run and waits for it to end (its temp files go with it).
 pub fn shutdown(slot: &Slot, wait: Duration) {
     let live = slot.lock().unwrap().clone();
@@ -110,22 +94,5 @@ pub fn shutdown(slot: &Slot, wait: Duration) {
     let end = Instant::now() + wait;
     while !r.finished.load(Ordering::SeqCst) && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn how_a_watched_source_ends() {
-        let done = || State::Done { output: PathBuf::from("a.mkv"), seconds: 1, note: String::new() };
-        let failed = || State::Failed { error: "no".into() };
-        assert!(matches!(settle(done(), || false, || false), (State::Done { .. }, None)));
-        // a result made from a changed source stays listed, also with a folder gone
-        assert!(matches!(settle(done(), || true, || false), (State::Failed { .. }, Some(End::Failed))));
-        assert!(matches!(settle(failed(), || false, || true), (State::Failed { .. }, Some(End::Failed))));
-        assert!(matches!(settle(failed(), || false, || false), (_, Some(End::Again))));
-        assert!(matches!(settle(State::Cancelled, || true, || false), (State::Cancelled, None)));
     }
 }
