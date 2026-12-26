@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 description = "Converts and muxes video by driving command-line encoders; GPUI front end"
 publish = false
+# the window; src/bin/synmux-cli.rs is the other program
+default-run = "synmux"
 
 # no workspace above this crate: the table keeps cargo from looking for one
 [workspace]
@@ -30,7 +32,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security", "Win32_System_JobObjects",
     "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_System_Pipes", "Win32_Storage_FileSystem",
     "Win32_System_SystemInformation", "Win32_Security_Cryptography", "Win32_System_Diagnostics_Debug",
-    "Win32_Security_WinTrust",
+    "Win32_Security_WinTrust", "Win32_System_Console",
 ] }
 
 # Linux: both display servers; fontconfig is opened at run time (dlopen), so building needs

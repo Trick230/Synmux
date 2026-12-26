@@ -121,16 +121,76 @@ fn path() -> Option<PathBuf> {
     PATH.get_or_init(find).clone()
 }
 
+fn var(k: &str) -> Option<PathBuf> {
+    std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// The settings file where it cannot be beside the exe.
+fn usual_place(appdata: Option<&Path>) -> Option<PathBuf> {
+    appdata.map(|d| d.join("Synmux").join("settings.txt")).or_else(|| {
+        let dir = var("XDG_CONFIG_HOME").or_else(|| var("HOME").or_else(|| var("USERPROFILE")).map(|h| h.join(".config")))?;
+        Some(dir.join("synmux").join("settings.txt"))
+    })
+}
+
+/// The settings and profiles files the window would read, by looking only: nothing is made or copied.
+pub fn read_paths() -> (Option<PathBuf>, Option<PathBuf>) {
+    if let Some(p) = var("SYNMUX_SETTINGS") {
+        let profiles = beside(&p);
+        return (Some(p), profiles);
+    }
+    let usual = usual_place(var("APPDATA").as_deref());
+    match std::env::current_exe().ok().as_deref().and_then(Path::parent) {
+        Some(exe_dir) => look(exe_dir, &std::env::temp_dir(), usual),
+        None => {
+            let profiles = usual.as_deref().and_then(beside);
+            (usual, profiles)
+        }
+    }
+}
+
+/// `choose` without `bring`: what it would copy is read where it is, and a file beside the exe wins.
+fn look(exe_dir: &Path, temp: &Path, usual: Option<PathBuf>) -> (Option<PathBuf>, Option<PathBuf>) {
+    let old = usual.as_deref().and_then(beside);
+    if in_temp(exe_dir, temp) {
+        return (usual, old);
+    }
+    let there = |p: &Path| p.try_exists().unwrap_or(true);
+    let (settings, profiles) = (exe_dir.join("settings.txt"), exe_dir.join("profiles.txt"));
+    if there(&settings) {
+        (Some(settings), Some(profiles))
+    } else {
+        let profiles = if there(&profiles) { Some(profiles) } else { old };
+        (usual, profiles)
+    }
+}
+
+/// Run from inside a zip: what is beside the exe is thrown away.
+fn in_temp(exe_dir: &Path, temp: &Path) -> bool {
+    matches!((exe_dir.canonicalize(), temp.canonicalize()), (Ok(d), Ok(t)) if d.starts_with(&t))
+}
+
+/// settings.txt for a run without the window: absent, empty and unreadable are each an error.
+pub fn read_strict(path: &Path) -> Result<String, String> {
+    match std::fs::read_to_string(path) {
+        Ok(t) if t.trim().is_empty() => Err("settings.txt is empty".into()),
+        Ok(t) => Ok(t),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err("there is no settings.txt".into()),
+        Err(e) => Err(format!("cannot read settings.txt: {e}")),
+    }
+}
+
+/// Whether the text says what to encode with: `parse` would not fall back to the default.
+pub fn has_video(text: &str) -> bool {
+    without_bom(text).lines().filter_map(|l| l.split_once('=')).any(|(k, v)| k.trim() == "video" && CODECS.iter().any(|(_, n)| *n == v.trim_end_matches('\r')))
+}
+
 fn find() -> Option<PathBuf> {
-    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(p) = var("SYNMUX_SETTINGS") {
         return Some(p);
     }
     let appdata = var("APPDATA");
-    let usual = appdata.as_ref().map(|d| d.join("Synmux").join("settings.txt")).or_else(|| {
-        let dir = var("XDG_CONFIG_HOME").or_else(|| var("HOME").or_else(|| var("USERPROFILE")).map(|h| h.join(".config")))?;
-        Some(dir.join("synmux").join("settings.txt"))
-    });
+    let usual = usual_place(appdata.as_deref());
     match std::env::current_exe().ok().as_deref().and_then(Path::parent) {
         Some(exe_dir) => choose(exe_dir, &std::env::temp_dir(), usual, appdata.as_deref(), move_noreplace),
         None => usual,
@@ -146,8 +206,7 @@ fn choose(
     holds: Option<&Path>,
     rename: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> Option<PathBuf> {
-    // run from inside a zip: what is beside the exe is thrown away
-    if matches!((exe_dir.canonicalize(), temp.canonicalize()), (Ok(d), Ok(t)) if d.starts_with(&t)) {
+    if in_temp(exe_dir, temp) {
         return usual;
     }
     let here = exe_dir.join("settings.txt");
@@ -413,10 +472,15 @@ pub fn matches_profile(text: &str, current: &Options) -> bool {
     comparable(apply_profile(text, current)) == comparable(current.clone())
 }
 
+/// Without the mark some editors put first: it would hide the first line's key.
+fn without_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 pub fn parse(text: &str) -> Options {
     let mut o = Options::default();
     let mut placebo = false;
-    for line in text.lines() {
+    for line in without_bom(text).lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
         let v = v.trim_end_matches('\r');
         match k.trim() {
@@ -1150,6 +1214,42 @@ mod tests {
             move_noreplace(from, to)
         });
         assert_eq!(order.into_inner(), BOTH);
+    }
+
+    #[test]
+    fn looking_reads_what_the_window_would_and_makes_nothing() {
+        let p = Places::new("look");
+        p.write_old();
+        let look = || look(&p.exe, &p.temp, Some(p.usual()));
+        let (old, here) = (p.old.join("profiles.txt"), p.exe.join("profiles.txt"));
+        assert_eq!(look(), (Some(p.usual()), Some(old.clone())));
+        assert!(files(&p.exe).is_empty());
+        // profiles.txt alone beside the exe wins over the old one
+        std::fs::write(&here, "[Here]\n").unwrap();
+        assert_eq!(look(), (Some(p.usual()), Some(here.clone())));
+        assert_eq!(files(&p.exe), ["profiles.txt"]);
+        std::fs::remove_file(&here).unwrap();
+        std::fs::write(p.exe.join("settings.txt"), "video=copy\n").unwrap();
+        assert_eq!(look(), (Some(p.exe.join("settings.txt")), Some(here)));
+        assert_eq!(files(&p.exe), ["settings.txt"]);
+        assert_eq!(super::look(&p.exe, &p.root, Some(p.usual())), (Some(p.usual()), Some(old)));
+        p.assert_old_unchanged();
+    }
+
+    #[test]
+    fn a_strict_read_wants_a_file_that_says_what_to_encode_with() {
+        let p = Places::new("strict");
+        assert_eq!(read_strict(&p.usual()), Err("there is no settings.txt".into()));
+        std::fs::write(p.usual(), "\r\n").unwrap();
+        assert_eq!(read_strict(&p.usual()), Err("settings.txt is empty".into()));
+        assert!(read_strict(&p.old).is_err_and(|e| e.starts_with("cannot read settings.txt: ")));
+        assert!(has_video("mode=convert\r\nvideo=copy\r\n"));
+        let marked = "\u{feff}mode=extract\nvideo=copy\n";
+        assert_eq!(parse(marked).mode, Mode::Extract);
+        assert!(has_video(marked) && has_video("\u{feff}video=copy"));
+        for text in ["", "video=", "video=x266", "audio=copy"] {
+            assert!(!has_video(text), "{text}");
+        }
     }
 
     #[test]

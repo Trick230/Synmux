@@ -1,0 +1,163 @@
+// The command line of synmux-cli. Pure: nothing is looked up.
+use std::ffi::{OsStr, OsString};
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Args {
+    pub profile: Option<String>,
+    pub out: Option<OsString>,
+    pub skip_existing: bool,
+    pub dry_run: bool,
+    pub profiles: bool,
+    pub quiet: bool,
+    pub paths: Vec<OsString>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Parsed {
+    Run(Args),
+    Help,
+    Version,
+}
+
+/// `--name=value` -> (`--name`, `value`). The value may be any file name.
+fn split(arg: &OsStr) -> (&OsStr, Option<&OsStr>) {
+    let bytes = arg.as_encoded_bytes();
+    match bytes.iter().position(|&b| b == b'=') {
+        // SAFETY: cut right before and after an ASCII character, which the encoding allows
+        Some(i) if bytes.starts_with(b"--") => unsafe {
+            (OsStr::from_encoded_bytes_unchecked(&bytes[..i]), Some(OsStr::from_encoded_bytes_unchecked(&bytes[i + 1..])))
+        },
+        _ => (arg, None),
+    }
+}
+
+/// The arguments after the program's name.
+pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String> {
+    let mut a = Args::default();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            a.paths.extend(args.by_ref());
+            break;
+        }
+        if arg.len() < 2 || !arg.as_encoded_bytes().starts_with(b"-") {
+            a.paths.push(arg);
+            continue;
+        }
+        let (name, joined) = split(&arg);
+        let name = match name.to_str() {
+            Some("-p") => "--profile",
+            Some("-o") => "--out",
+            Some("-q") => "--quiet",
+            Some("-h") => "--help",
+            Some("-V") => "--version",
+            Some(n) if n.starts_with("--") => n,
+            _ => return Err(format!("unknown option {}", arg.to_string_lossy())),
+        };
+        let twice = || format!("{name} is given twice");
+        if matches!(name, "--profile" | "--out") {
+            let value = match joined {
+                Some(v) => v.to_os_string(),
+                // another option is not a value
+                None => args
+                    .next()
+                    .filter(|v| v.len() < 2 || !v.as_encoded_bytes().starts_with(b"-"))
+                    .ok_or_else(|| format!("{name} needs a value"))?,
+            };
+            let taken = if name == "--out" {
+                a.out.replace(value).is_some()
+            } else {
+                a.profile.replace(value.into_string().map_err(|_| "the profile's name is not valid text".to_string())?).is_some()
+            };
+            if taken {
+                return Err(twice());
+            }
+            continue;
+        }
+        let flag = match name {
+            "--skip-existing" => &mut a.skip_existing,
+            "--dry-run" => &mut a.dry_run,
+            "--profiles" => &mut a.profiles,
+            "--quiet" => &mut a.quiet,
+            "--help" if joined.is_none() => return Ok(Parsed::Help),
+            "--version" if joined.is_none() => return Ok(Parsed::Version),
+            _ => return Err(format!("unknown option {}", arg.to_string_lossy())),
+        };
+        if joined.is_some() {
+            return Err(format!("{name} takes no value"));
+        }
+        if std::mem::replace(flag, true) {
+            return Err(twice());
+        }
+    }
+    if a.profiles && !a.paths.is_empty() {
+        return Err("--profiles takes no files".into());
+    }
+    if !a.profiles && a.paths.is_empty() {
+        return Err("give a file or a folder".into());
+    }
+    Ok(Parsed::Run(a))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(args: &[&str]) -> Result<Parsed, String> {
+        parse(args.iter().map(OsString::from))
+    }
+
+    fn run(args: &[&str]) -> Args {
+        match p(args) {
+            Ok(Parsed::Run(a)) => a,
+            other => panic!("{args:?}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_option_in_both_forms() {
+        let full = Args {
+            profile: Some("My = one".into()),
+            out: Some("D:\\a=b".into()),
+            skip_existing: true,
+            dry_run: true,
+            quiet: true,
+            profiles: false,
+            paths: vec!["a.mkv".into(), "-".into(), "b=c.mkv".into()],
+        };
+        assert_eq!(run(&["-p", "My = one", "a.mkv", "-o", "D:\\a=b", "--skip-existing", "--dry-run", "-q", "-", "b=c.mkv"]), full);
+        assert_eq!(run(&["--profile=My = one", "--out=D:\\a=b", "--skip-existing", "--dry-run", "--quiet", "a.mkv", "-", "b=c.mkv"]), full);
+        assert_eq!(run(&["--profile", "My = one", "--out", "D:\\a=b", "--skip-existing", "--dry-run", "-q", "a.mkv", "-", "b=c.mkv"]), full);
+        assert_eq!(run(&["--out=", "a"]).out, Some("".into()));
+        assert!(run(&["--profiles"]).profiles);
+        for (args, is) in [(["-h"], Parsed::Help), (["--help"], Parsed::Help), (["-V"], Parsed::Version), (["--version"], Parsed::Version)] {
+            assert_eq!(p(&args), Ok(is));
+        }
+    }
+
+    #[test]
+    fn after_two_dashes_all_are_paths() {
+        assert_eq!(run(&["-q", "--", "--dry-run", "-o", "--"]).paths, ["--dry-run", "-o", "--"]);
+    }
+
+    #[test]
+    fn what_is_wrong_is_said() {
+        for (args, says) in [
+            (vec!["--nope", "a"], "unknown option --nope"),
+            (vec!["-x", "a"], "unknown option -x"),
+            (vec!["-pName", "a"], "unknown option -pName"),
+            (vec!["-q", "--quiet", "a"], "--quiet is given twice"),
+            (vec!["-o", "x", "--out=y", "a"], "--out is given twice"),
+            (vec!["-p", "x", "-p", "x", "a"], "--profile is given twice"),
+            (vec!["a", "-o"], "--out needs a value"),
+            (vec!["--profile", "--dry-run", "a"], "--profile needs a value"),
+            (vec!["--dry-run=yes", "a"], "--dry-run takes no value"),
+            (vec!["--help=x"], "unknown option --help=x"),
+            (vec!["--profiles", "a"], "--profiles takes no files"),
+            (vec!["-q"], "give a file or a folder"),
+            (vec![], "give a file or a folder"),
+        ] {
+            assert_eq!(p(&args), Err(says.to_string()), "{args:?}");
+        }
+    }
+}
