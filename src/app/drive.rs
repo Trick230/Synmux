@@ -7,8 +7,8 @@
 //   hold:X,Y (button down)  held:X,Y (a move with it down)  release:X,Y
 //   drag:X1,Y1,X2,Y2 (button down, moves, up, with a frame between)  resize:W,H
 //   close (WM_CLOSE to the window, as the title bar's X does; Windows only)
-//   pick:PATH (the answer of the next script, model, watch-folder or join dialog, which is not opened; the join
-//   dialog takes several files, separated by |)
+//   pick:PATH (the answer of the next script, model, watch-folder, join, attachment or chapters dialog, which
+//   is not opened; the join and attachment dialogs take several files, separated by |)
 //   to:main / to:preview (the window the later steps go to; the main one at first)
 //   shot:NAME (writes that window's HWND, decimal, in DIR/NAME.req, then waits for DIR/NAME.ack: the
 //   caller takes the screenshot)  and, after the last step, DIR/done. Positions are logical pixels in

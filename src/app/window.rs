@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    actions, px, size, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, KeyBinding, Subscription, Task, TitlebarOptions,
+    actions, px, size, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, KeyBinding, ScrollHandle, Subscription, Task, TitlebarOptions,
     Window, WindowBounds, WindowHandle, WindowOptions,
 };
 use gpui_platform::application;
@@ -158,6 +158,8 @@ enum Dialog {
     Folder,
     Output,
     Track(u64),
+    Attach(u64),
+    Chapters(u64),
     Script,
     SaveScript,
     Watch,
@@ -244,6 +246,12 @@ struct MainWindow {
     boxes_for: Option<u64>,           // the source they were filled for
     boxes_held: [String; 2],          // the texts they were last filled with or typed to
     real: Option<Real>,
+    track_open: Option<OpenTrack>,    // the track whose edit line shows
+    track_back: Option<FocusHandle>,  // what had the focus when it opened
+    track_scroll: ScrollHandle,
+    title_box: Entity<TextBox>,
+    title_for: Option<OpenTrack>,    // the track it was filled for
+    title_held: String,              // the text it was last filled with or typed to
     profiles: Profiles,
     profiles_path: Option<PathBuf>, // none: profiles are off
     profile: Option<String>,        // the chosen one's name
@@ -306,6 +314,64 @@ fn hold(l: &mut [Entry], pending: &[(&To, How)]) {
 /// Whether the list shows a header before the rows of each profile.
 fn grouped(l: &[Entry]) -> bool {
     l.len() > 1 && l.iter().any(|e| e.profile.is_some())
+}
+
+/// `f` on the job of the source `id`; what it changed goes to the matching tracks of `others` too.
+fn change_tracks(l: &mut [Entry], id: u64, others: &[u64], live: bool, f: impl FnOnce(&mut Job)) {
+    let Some(main) = l.iter_mut().find(|e| e.id == id && !running(e)) else { return };
+    let Some(job) = &mut main.job else { return };
+    let before = job.clone();
+    f(job);
+    if *job == before {
+        return;
+    }
+    let after = job.clone();
+    stale(main, live);
+    let others: HashSet<u64> = others.iter().copied().collect();
+    for e in l.iter_mut().filter(|e| e.id != id && others.contains(&e.id) && !running(e)) {
+        let Some(job) = &mut e.job else { continue };
+        let old = job.clone();
+        queue::apply_changes(&before, &after, job);
+        if *job != old {
+            stale(e, live);
+        }
+    }
+}
+
+/// A track of a source, by its place and by what it is: places move when tracks come and go.
+#[derive(Clone, PartialEq)]
+struct OpenTrack {
+    id: u64,
+    at: usize,
+    file: Option<PathBuf>,
+    index: u32,
+}
+
+impl OpenTrack {
+    fn of(job: &Job, id: u64, at: usize) -> Option<Self> {
+        let t = job.media.tracks.get(at)?;
+        Some(Self { id, at, file: t.file.clone(), index: t.index })
+    }
+
+    /// Its place in `job` still has it.
+    fn holds(&self, job: &Job) -> bool {
+        Self::of(job, self.id, self.at).as_ref() == Some(self)
+    }
+}
+
+/// The first few KB of a text file say it lists chapters.
+fn has_chapters(path: &Path) -> bool {
+    let mut head = vec![];
+    let read = std::fs::File::open(path).and_then(|f| std::io::Read::read_to_end(&mut std::io::Read::take(f, 8192), &mut head));
+    read.is_ok() && text::is_chapters(&head)
+}
+
+/// One place up or down in the output's order.
+fn step_track(job: &mut Job, track: usize, up: bool) {
+    let Some(at) = job.track_order().iter().position(|&i| i == track) else { return };
+    if let Some(to) = if up { at.checked_sub(1) } else { Some(at + 1) } {
+        job.move_track(track, to);
+    }
 }
 
 /// Gives those rows that are not running what `new` makes of their options and, when one is named, that
@@ -375,7 +441,21 @@ impl MainWindow {
         qaac_box.update(cx, |t, cx| t.set_text(&options.qaac_extra, window, cx));
         let name_box = cx.new(|cx| TextBox::new(window, cx));
         let trim_boxes: [Entity<TextBox>; 2] = [(); 2].map(|_| cx.new(|cx| TextBox::new(window, cx)));
+        let title_box = cx.new(|cx| TextBox::new(window, cx));
         let mut _boxes = vec![
+            cx.subscribe_in(&title_box, window, |this, b, ev: &TextBoxEvent, _, cx| {
+                // to the track the box was filled for
+                if let (TextBoxEvent::Changed, Some(open)) = (ev, this.title_for.clone()) {
+                    this.title_held = b.read(cx).text().to_string();
+                    let title = this.title_held.clone();
+                    this.edit_tracks(open.id, |j| {
+                        if open.holds(j) {
+                            j.set_title(open.at, &title);
+                        }
+                    });
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(&out_box, window, |this, b, ev: &TextBoxEvent, _, cx| {
                 if matches!(ev, TextBoxEvent::Changed) {
                     let text = b.read(cx).text().to_string();
@@ -495,6 +575,12 @@ impl MainWindow {
             boxes_for: None,
             boxes_held: Default::default(),
             real: None,
+            track_open: None,
+            track_back: None,
+            track_scroll: ScrollHandle::new(),
+            title_box,
+            title_for: None,
+            title_held: String::new(),
             profiles,
             profiles_path,
             profile,
@@ -1064,9 +1150,14 @@ impl MainWindow {
             return;
         }
         let asked = self.asked();
-        // scripted UI runs answer the script, model and join dialogs themselves (`pick:PATH`)
+        // the rows selected now are the ones the attachments are for
+        let others = match what {
+            Dialog::Attach(id) => self.others(id),
+            _ => vec![],
+        };
+        // scripted UI runs answer the script, model, join, attachment and chapters dialogs themselves (`pick:PATH`)
         #[cfg(feature = "drive")]
-        if matches!(what, Dialog::Script | Dialog::SaveScript | Dialog::Watch | Dialog::Join | Dialog::Model(_)) {
+        if matches!(what, Dialog::Script | Dialog::SaveScript | Dialog::Watch | Dialog::Join | Dialog::Model(_) | Dialog::Attach(_) | Dialog::Chapters(_)) {
             if let Some(path) = crate::app::drive::PICK.lock().unwrap().take() {
                 return match what {
                     Dialog::Watch => self.watch_folder(path, cx),
@@ -1075,6 +1166,15 @@ impl MainWindow {
                         self.open_join(paths, window, cx)
                     }
                     Dialog::Model(row) => self.picked_model(&asked, row, path, cx),
+                    Dialog::Attach(id) => {
+                        let paths = path.to_string_lossy().split('|').map(PathBuf::from).collect();
+                        self.add_attachments(id, others, paths);
+                        cx.notify();
+                    }
+                    Dialog::Chapters(id) => {
+                        self.set_chapters_file(id, Some(path));
+                        cx.notify();
+                    }
                     _ => self.picked_script(asked, what, path, cx),
                 };
             }
@@ -1091,6 +1191,8 @@ impl MainWindow {
                     let exts: Vec<&str> = files::EXTRA_EXT.iter().copied().collect();
                     dialog.add_filter("Audio and subtitles", &exts[..]).add_filter("All files", &["*"]).pick_files().await
                 }
+                Dialog::Attach(_) => dialog.add_filter("All files", &["*"]).pick_files().await,
+                Dialog::Chapters(_) => dialog.add_filter("Chapters", &["xml", "txt"]).add_filter("All files", &["*"]).pick_file().await.map(|f| vec![f]),
                 Dialog::Folder | Dialog::Output | Dialog::Watch => dialog.pick_folder().await.map(|f| vec![f]),
                 Dialog::Join => {
                     let exts: Vec<&str> = files::VIDEO_EXT.to_vec();
@@ -1114,6 +1216,12 @@ impl MainWindow {
                     Dialog::Track(id) => {
                         t.add_tracks(id, picked);
                         t.pump(cx);
+                    }
+                    Dialog::Attach(id) => t.add_attachments(id, others, picked),
+                    Dialog::Chapters(id) => {
+                        if let Some(p) = picked.into_iter().next() {
+                            t.set_chapters_file(id, Some(p));
+                        }
                     }
                     Dialog::Output => {
                         if let Some(p) = picked.first() {
@@ -1570,8 +1678,142 @@ impl MainWindow {
         .detach();
     }
 
+    /// The others selected with `id`, while it is the main one.
+    fn others(&self, id: u64) -> Vec<u64> {
+        if self.watching.is_none() && self.sel.main() == Some(id) { self.sel.ids().to_vec() } else { vec![] }
+    }
+
+    /// A change of the tracks or attachments: for the others selected with `id` too.
+    fn edit_tracks(&mut self, id: u64, f: impl FnOnce(&mut Job)) {
+        let others = self.others(id);
+        change_tracks(&mut self.list.lock().unwrap(), id, &others, self.live(), f);
+    }
+
+    /// Opens a track's edit line, `at`: its place in the list, or closes it.
+    fn toggle_track(&mut self, id: u64, track: usize, at: usize, window: &Window, cx: &mut Context<Self>) {
+        let l = self.list.lock().unwrap();
+        let open = l.iter().find(|e| e.id == id).and_then(|e| OpenTrack::of(e.job.as_ref()?, id, track));
+        drop(l);
+        if self.track_open == open {
+            self.track_open = None;
+        } else {
+            self.track_open = open;
+            self.track_back = window.focused(cx);
+            self.track_scroll.scroll_to_item(at);
+        }
+    }
+
+    fn close_track(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.track_open = None;
+        if let Some(back) = self.track_back.take() {
+            window.focus(&back, cx);
+        }
+    }
+
+    /// The name box shows the open track's: filled here, before the window is drawn.
+    fn sync_title(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let main = self.sel.main();
+        let found = self.track_open.as_ref().filter(|o| main == Some(o.id)).and_then(|o| {
+            let l = self.list.lock().unwrap();
+            let e = l.iter().find(|e| e.id == o.id)?;
+            let job = e.job.as_ref().filter(|j| o.holds(j))?;
+            Some((job.media.tracks[o.at].title.clone(), !running(e) && self.watching.is_none()))
+        });
+        if found.is_none() {
+            self.track_open = None;
+        }
+        let switched = self.title_for != self.track_open;
+        self.title_for = self.track_open.clone();
+        let Some((title, free)) = found else { return };
+        // only what changed elsewhere is written: a draw can come between typing and its Changed event
+        let new = switched || self.title_held != title;
+        self.title_box.update(cx, |b, cx| {
+            if switched {
+                b.reset_text(&title, window, cx);
+            } else if new {
+                b.set_text(&title, window, cx);
+            }
+            b.configure("Track name".into(), "".into(), free);
+        });
+        self.title_held = title;
+    }
+
+    fn set_default(&mut self, id: u64, track: usize, on: bool) {
+        self.edit_tracks(id, |j| j.set_default(track, on));
+    }
+
+    fn set_forced(&mut self, id: u64, track: usize, on: bool) {
+        self.edit_tracks(id, |j| j.set_forced(track, on));
+    }
+
+    /// Track `from` dragged onto the one at place `to`.
+    fn move_track(&mut self, id: u64, from: usize, to: usize) {
+        self.edit_tracks(id, |j| j.move_track(from, to));
+    }
+
+    fn step_track(&mut self, id: u64, track: usize, up: bool) {
+        self.edit_tracks(id, |j| step_track(j, track, up));
+        // it stays in sight
+        let l = self.list.lock().unwrap();
+        if let Some(at) = l.iter().find(|e| e.id == id).and_then(|e| e.job.as_ref()?.track_order().iter().position(|&i| i == track)) {
+            self.track_scroll.scroll_to_item(at);
+        }
+    }
+
+    fn add_attachments(&mut self, id: u64, others: Vec<u64>, picked: Vec<PathBuf>) {
+        let live = self.live();
+        change_tracks(&mut self.list.lock().unwrap(), id, &others, live, |j| {
+            for p in picked {
+                if !j.edits.attach.contains(&p) {
+                    j.edits.attach.push(p);
+                }
+            }
+        });
+    }
+
+    fn remove_attachment(&mut self, id: u64, file: &Path) {
+        self.edit_tracks(id, |j| j.edits.attach.retain(|p| p != file));
+    }
+
+    /// The source `id` alone.
+    fn set_chapters_file(&mut self, id: u64, file: Option<PathBuf>) {
+        self.edit(id, |j| j.edits.chapters = file);
+    }
+
+    /// Files dropped on the Tracks tab: fonts are attached to `id`, a chapters file is its own; the rest are
+    /// added as anywhere in the window.
+    fn drop_on_tracks(&mut self, id: u64, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let (fonts, rest): (Vec<PathBuf>, Vec<PathBuf>) = paths.iter().cloned().partition(|p| text::dropped_on_tracks(p) == text::Dropped::Attach);
+        if !fonts.is_empty() {
+            self.add_attachments(id, self.others(id), fonts);
+        }
+        if !rest.iter().any(|p| text::dropped_on_tracks(p) == text::Dropped::Chapters) {
+            return self.add_paths(rest, cx);
+        }
+        // only what it says makes a text file a chapters file
+        cx.spawn(async move |this, cx| {
+            let (mut chapters, rest) = cx
+                .background_executor()
+                .spawn(async move {
+                    rest.into_iter().partition::<Vec<_>, _>(|p| text::dropped_on_tracks(p) == text::Dropped::Chapters && has_chapters(p))
+                })
+                .await;
+            this.update(cx, |t, cx| {
+                t.add_paths(rest, cx);
+                if chapters.len() > 1 {
+                    t.message = text::ONE_CHAPTERS_FILE.into();
+                } else if let Some(file) = chapters.pop() {
+                    t.set_chapters_file(id, Some(file));
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn set_keep(&mut self, id: u64, track: usize, keep: bool) {
-        self.edit(id, |j| {
+        self.edit_tracks(id, |j| {
             if let Some(t) = j.media.tracks.get_mut(track) {
                 t.keep = keep;
             }
@@ -1579,7 +1821,7 @@ impl MainWindow {
     }
 
     fn set_lang(&mut self, id: u64, track: usize, lang: String) {
-        self.edit(id, |j| {
+        self.edit_tracks(id, |j| {
             if let Some(t) = j.media.tracks.get_mut(track).filter(|t| t.file.is_some()) {
                 t.lang = lang;
             }
@@ -1587,7 +1829,7 @@ impl MainWindow {
     }
 
     fn set_audio(&mut self, id: u64, track: usize, own: Option<AudioPick>) {
-        self.edit(id, |j| {
+        self.edit_tracks(id, |j| {
             if let Some(t) = j.media.tracks.get_mut(track).filter(|t| t.kind == Kind::Audio) {
                 t.audio = own;
             }
@@ -1596,7 +1838,7 @@ impl MainWindow {
 
     /// One subtitle track of a source can be burned in: choosing one puts the others back.
     fn set_burn(&mut self, id: u64, track: usize, on: bool) {
-        self.edit(id, |j| {
+        self.edit_tracks(id, |j| {
             if j.media.tracks.get(track).is_some_and(|t| t.kind == Kind::Subtitle) {
                 for (i, t) in j.media.tracks.iter_mut().enumerate().filter(|(_, t)| t.kind == Kind::Subtitle) {
                     t.burn = if i == track { on } else { t.burn && !on };
@@ -1606,6 +1848,8 @@ impl MainWindow {
     }
 
     fn remove_track(&mut self, id: u64, track: usize) {
+        // the indices after it move down
+        self.track_open = self.track_open.take().filter(|o| o.id != id);
         self.edit(id, |j| {
             if j.media.tracks.get(track).is_some_and(|t| t.file.is_some()) {
                 j.remove_track(track);
@@ -2102,5 +2346,61 @@ pub fn run(hidden: bool) {
     shutdown(&preview_after, Duration::from_secs(10));
     if FAILED.load(Ordering::Relaxed) {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use synmux::media::model::Media;
+
+    fn entry(id: u64) -> Entry {
+        let track = |lang: &str| Track { kind: Kind::Audio, index: 0, mkv_id: None, file: None, codec: "aac".into(), lang: lang.into(), title: String::new(), channels: 2, hz: 0, bits16: false, default: false, forced: false, video: None, duration: 0.0, keep: true, audio: None, burn: false };
+        let media = Media { path: "v.mkv".into(), matroska: true, duration: 1., start: 0., tracks: vec![track("jpn"), track("eng")], attachments: 0, chapters: 0 };
+        Entry {
+            id,
+            path: "v.mkv".into(),
+            job: Some(Job { media, keep_chapters: true, keep_attachments: true, trim: None, edits: Default::default() }),
+            error: None,
+            state: State::Done { output: PathBuf::new(), seconds: 0, note: String::new() },
+            queued: false,
+            in_run: false,
+            read: Control::new(),
+            trim: Default::default(),
+            watched: None,
+            options: Options::default(),
+            edited: None,
+            saved: None,
+            later: false,
+            stamp: None,
+            note: None,
+            profile: None,
+            pairs: vec![],
+            held: false,
+        }
+    }
+
+    #[test]
+    fn a_track_change_goes_to_the_selected_rows() {
+        let mut l: Vec<Entry> = (0..4).map(entry).collect();
+        l[2].held = true;
+        change_tracks(&mut l, 0, &[0, 1, 2], false, |j| j.set_title(1, "Dub"));
+        let titles: Vec<&str> = l.iter().map(|e| e.job.as_ref().unwrap().media.tracks[1].title.as_str()).collect();
+        // a held row too: the note says all the selected
+        assert_eq!(titles, ["Dub", "Dub", "Dub", ""]);
+        let stale: Vec<bool> = l.iter().map(|e| matches!(e.state, State::Waiting)).collect();
+        assert_eq!(stale, [true, true, true, false]);
+        change_tracks(&mut l, 0, &[0, 1], false, |j| j.keep_chapters = false);
+        assert_eq!(l.iter().map(|e| e.job.as_ref().unwrap().keep_chapters).collect::<Vec<_>>(), [false, false, true, true]);
+        // an open edit line knows its track by more than its place
+        let job = l[0].job.as_mut().unwrap();
+        let open = OpenTrack::of(job, 0, 1).unwrap();
+        job.media.tracks[1].file = Some("other.mka".into());
+        assert!(!open.holds(job));
+        // no change: nothing goes stale
+        change_tracks(&mut l, 3, &[], false, |j| step_track(j, 0, true));
+        assert!(matches!(l[3].state, State::Done { .. }));
+        change_tracks(&mut l, 3, &[], false, |j| step_track(j, 0, false));
+        assert_eq!(l[3].job.as_ref().unwrap().track_order(), [1, 0]);
     }
 }

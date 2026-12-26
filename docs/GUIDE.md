@@ -43,7 +43,7 @@ level deep, in natural order (`ep2` before `ep10`). The same menu has [Watch fol
 An external file goes to a source by itself when its name is the source's name, alone or
 followed by `.`, `-`, `_`, a space, `[` or `(`: `Show 01.eng.srt` goes with `Show 01.mkv`, and
 `Show 010.srt` does not. The language comes from the rest of the name, as a code or an English
-word (`en`, `eng`, `English`, `pt-BR`), and can be changed in the list. **Add track** adds one
+word (`en`, `eng`, `English`, `pt-BR`), and can be changed in the list. **Add...** adds one
 by hand; Extract does not have it.
 
 One source in the list is a single job; several are a batch, done one after the other.
@@ -67,7 +67,7 @@ out, with a note; add them as files or drop them on the list.
   index file beside the video.
 - Its picture must keep one size and format, and have a constant frame rate.
 - Its video cannot be copied: choose a video codec. Subtitles, or the audio of a `.vpy`, come from
-  **Add track**.
+  **Add...**.
 - Edited it? Remove it and add it again: a script that changed since it was added is refused.
 - An error part way fails the job and shows the script's message. AviSynth+ draws the errors of its
   runtime filters (`ConditionalFilter`, `ScriptClip`) on the picture instead, so those are not noticed.

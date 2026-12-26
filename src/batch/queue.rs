@@ -239,8 +239,15 @@ pub fn apply_to_all(from: &Job, to: &mut Job) {
 }
 
 /// With several selected: what changed from `before` to `after` (the main job, with the same tracks) goes to the
-/// matching tracks of `to`. Keys are those of before the change. Attachments added or removed go too.
+/// matching tracks of `to`. Keys are those of before the change. Attachments added or removed go too, and so
+/// does keeping the source's chapters or attachments.
 pub fn apply_changes(before: &Job, after: &Job, to: &mut Job) {
+    if after.keep_chapters != before.keep_chapters {
+        to.keep_chapters = after.keep_chapters;
+    }
+    if after.keep_attachments != before.keep_attachments {
+        to.keep_attachments = after.keep_attachments;
+    }
     let src = matches(&before.media.tracks);
     let dst = matches(&to.media.tracks);
     for (i, k) in dst.iter().enumerate() {

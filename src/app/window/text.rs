@@ -1,4 +1,5 @@
 // The texts the list and the track boxes show, made from the model: no GUI code in here.
+use std::path::Path;
 use std::time::Instant;
 
 use synmux::batch::pairs::{How, Pair, Problem};
@@ -316,6 +317,46 @@ pub fn selected_note(selected: usize, other: usize) -> String {
     s
 }
 
+/// The same on the Tracks tab.
+pub fn selected_files_note(selected: usize) -> String {
+    format!("Changes go to the {selected} selected files. Trim, adding or removing a track, and a chapters file, only to this one.")
+}
+
+pub const ONE_CHAPTERS_FILE: &str = "Drop one chapters file at a time";
+
+/// The start of a chapters file, in the simple or the XML form.
+pub fn is_chapters(head: &[u8]) -> bool {
+    [&b"CHAPTER01="[..], b"<Chapters"].iter().any(|mark| head.windows(mark.len()).any(|w| w == *mark))
+}
+
+pub const NO_MP4_ATTACHMENTS: &str = "MP4 cannot hold attachments: they are left out";
+
+/// Said after a track's columns when its default flag is not what its file says.
+pub fn default_mark(job: &Job, i: usize) -> &'static str {
+    match (job.edits.was.get(&i), job.media.tracks.get(i)) {
+        (Some(was), Some(t)) if was.1 != t.default => {
+            if t.default { " (default)" } else { " (not default)" }
+        }
+        _ => "",
+    }
+}
+
+/// What a file dropped on the Tracks tab is.
+#[derive(Debug, PartialEq)]
+pub enum Dropped {
+    Attach,
+    Chapters,
+    Other,
+}
+
+pub fn dropped_on_tracks(path: &Path) -> Dropped {
+    match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("ttf" | "otf" | "ttc") => Dropped::Attach,
+        Some("xml" | "txt") => Dropped::Chapters,
+        _ => Dropped::Other,
+    }
+}
+
 /// The filters in use, in the rows' order. A script takes the place of those from denoise on.
 pub fn in_use(f: &Filters) -> Vec<&'static str> {
     let rows = f.script.is_none();
@@ -589,6 +630,19 @@ mod tests {
             audio: None,
             burn: false,
         }
+    }
+
+    #[test]
+    fn dropped_files_and_default_marks() {
+        let said = ["a.TTF", "c.xml", "c.txt", "a.srt", "folder"].map(|p| dropped_on_tracks(Path::new(p)));
+        assert_eq!(said, [Dropped::Attach, Dropped::Chapters, Dropped::Chapters, Dropped::Other, Dropped::Other]);
+        assert!(is_chapters(b"CHAPTER01=00:00:00.000") && is_chapters(b"<?xml?>\n<Chapters>") && !is_chapters(b"notes"));
+        let tracks = vec![track(Kind::Audio, "aac", "jpn"), track(Kind::Audio, "aac", "eng")];
+        let media = Media { path: "a.mkv".into(), matroska: true, duration: 3., start: 0., tracks, attachments: 0, chapters: 0 };
+        let mut job = Job { media, keep_chapters: true, keep_attachments: true, trim: None, edits: Default::default() };
+        assert_eq!(default_mark(&job, 0), "");
+        job.set_default(0, true);
+        assert_eq!((default_mark(&job, 0), default_mark(&job, 1)), (" (default)", ""));
     }
 
     #[test]

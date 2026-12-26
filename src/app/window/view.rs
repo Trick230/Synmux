@@ -587,13 +587,20 @@ fn file_row(r: Row, pos: usize, total: usize, headed: bool, c: Colors, this: &Me
         })
 }
 
-fn track_row(i: usize, t: &Track, id: u64, locked: bool, o: &Options, c: Colors, this: &Me) -> impl IntoElement {
+/// `pos`: its place in the output's order; `mark`: said after its columns; `edit`: whether its edit line is open,
+/// None where there is no such button.
+#[allow(clippy::too_many_arguments)]
+fn track_row(pos: usize, i: usize, t: &Track, mark: &str, edit: Option<bool>, id: u64, locked: bool, o: &Options, c: Colors, this: &Me) -> impl IntoElement {
     let convert = o.mode == Mode::Convert;
     let mut parts = text::track_label(t);
+    if let Some(last) = parts.last_mut() {
+        last.push_str(mark);
+    }
     if let Some(name) = t.file.as_ref().and_then(|f| f.file_name()) {
         parts.push(name.to_string_lossy().into_owned());
     }
     let label = parts.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join(", ");
+    let said = label.clone();
     // the kind, the language and the format line up from row to row
     let widths = [56., 40., 88.].into_iter().chain(std::iter::repeat(0.));
     let columns = widths.zip(parts).map(|(w, p)| (w, p.into())).collect();
@@ -689,8 +696,33 @@ fn track_row(i: usize, t: &Track, id: u64, locked: bool, o: &Options, c: Colors,
                             .glyph(cross(c.dim))
                             .on_click(act(this, move |t, _, _| t.remove_track(id, i))),
                     )
+                })
+                // last, so that Tab goes from it into the line it opens
+                .when_some(edit, |d, open| {
+                    let said = format!("{} name and flags of {said}", if open { "Close the" } else { "Edit the" });
+                    d.child(
+                        IconButton::new(format!("track-edit-{id}-{i}"), said)
+                            .glyph(pencil(if open { c.accent } else { c.dim }))
+                            .on_click(act(this, move |t, w, cx| t.toggle_track(id, i, pos, w, cx))),
+                    )
                 }),
         )
+}
+
+/// A line under the tracks for a file the output gets besides them: what it is and a button that takes it out.
+fn added_line(key: String, what: &str, file: &Path, locked: bool, c: Colors, remove: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let said = format!("{what}: {name}");
+    div()
+        .flex_none()
+        .h(px(theme::HEIGHT))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(said.clone()))
+        .child(IconButton::new(key, format!("Remove {said}")).enabled(!locked).glyph(cross(c.dim)).on_click(remove))
+        .into_any_element()
 }
 
 /// FLAC_BITS by name.
@@ -971,7 +1003,10 @@ impl MainWindow {
                 )
                 // Extract is for the tracks a source already has
                 .when(o.mode == Mode::Convert, |d| {
-                    d.child(Btn::new("add-track", "Add track...").enabled(can).on_click(act(this, move |t, w, cx| t.browse(Dialog::Track(id), w, cx))))
+                    let items = vec!["Track".into(), "Attachment".into(), "Chapters file".into()];
+                    d.child(Dropdown::menu("tracks-add", "Add...", items).width(90.).of(Some(id)).enabled(can).on_select(act1(this, move |t, to: usize, w, cx| {
+                        t.browse([Dialog::Track(id), Dialog::Attach(id), Dialog::Chapters(id)][to], w, cx)
+                    })))
                 })
                 .when(sources > 1, |d| {
                     d.child(Btn::new("apply-all", "Apply to all").enabled(can).on_click(act(this, |t, _, _| t.apply_to_all())))
@@ -986,25 +1021,40 @@ impl MainWindow {
                 }
                 let mut rows: Vec<gpui::AnyElement> = vec![];
                 let line = |b: CheckBox| div().flex_none().h(px(theme::HEIGHT)).flex().items_center().child(div().flex_1().min_w(px(0.)).child(b)).into_any_element();
-                for (i, t) in job.media.tracks.iter().enumerate() {
-                    rows.push(track_row(i, t, id, locked, o, c, this).into_any_element());
+                for (pos, i) in job.track_order().into_iter().enumerate() {
+                    rows.push(self.track_item(pos, i, job, id, locked, c, this));
                 }
                 if job.media.chapters > 0 {
                     rows.push(line(
                         CheckBox::new(format!("chapters-{id}"), format!("Chapters ({})", job.media.chapters), job.keep_chapters)
                             .enabled(!locked)
-                            .on_change(act1(this, move |t, on: bool, _, _| t.edit(id, |j| j.keep_chapters = on))),
+                            .on_change(act1(this, move |t, on: bool, _, _| t.edit_tracks(id, |j| j.keep_chapters = on))),
                     ));
                 }
                 if job.media.attachments > 0 {
                     rows.push(line(
                         CheckBox::new(format!("attachments-{id}"), format!("Attachments ({})", job.media.attachments), job.keep_attachments)
                             .enabled(!locked)
-                            .on_change(act1(this, move |t, on: bool, _, _| t.edit(id, |j| j.keep_attachments = on))),
+                            .on_change(act1(this, move |t, on: bool, _, _| t.edit_tracks(id, |j| j.keep_attachments = on))),
                     ));
                 }
+                // Extract writes the source's tracks as they are
+                if o.mode == Mode::Convert {
+                    for (k, file) in job.edits.attach.iter().enumerate() {
+                        let path = file.clone();
+                        let remove = act(this, move |t, _, _| t.remove_attachment(id, &path));
+                        rows.push(added_line(format!("attach-remove-{id}-{k}"), "Attachment", file, locked, c, remove));
+                    }
+                    if let Some(file) = &job.edits.chapters {
+                        let remove = act(this, move |t, _, _| t.set_chapters_file(id, None));
+                        rows.push(added_line(format!("chapters-file-remove-{id}"), "Chapters file", file, locked, c, remove));
+                    }
+                    if o.container == Container::Mp4 && !job.edits.attach.is_empty() {
+                        rows.push(div().flex_none().text_color(c.dim).child(text::NO_MP4_ATTACHMENTS).into_any_element());
+                    }
+                }
                 panel = panel.child(
-                    div().id("tracks").max_h(px(170.)).flex().flex_col().gap(px(4.)).overflow_y_scroll().children(rows),
+                    div().id("tracks").max_h(px(170.)).flex().flex_col().gap(px(4.)).overflow_y_scroll().track_scroll(&self.track_scroll).children(rows),
                 );
             }
             Some(Picked { error: Some(e), .. }) => {
@@ -1014,6 +1064,102 @@ impl MainWindow {
             None => {}
         }
         panel
+    }
+
+    /// One track of the list: its row, which is dragged or moved with alt-up and alt-down, and the line with
+    /// its name and flags when that is open. Extract has neither.
+    #[allow(clippy::too_many_arguments)]
+    fn track_item(&self, pos: usize, i: usize, job: &Job, id: u64, locked: bool, c: Colors, this: &Me) -> AnyElement {
+        let o = &self.shown;
+        let t = &job.media.tracks[i];
+        let edits = o.mode == Mode::Convert;
+        let movable = edits && !locked;
+        let open = edits && self.track_open.as_ref().is_some_and(|o| o.id == id && o.at == i && o.holds(job));
+        let row = track_row(pos, i, t, text::default_mark(job, i), edits.then_some(open), id, locked, o, c, this);
+        let name = text::track_label(t).into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", ");
+        let drag = TrackDrag { id, pos, track: i, name: name.into() };
+        let accent = c.accent;
+        let keys = this.downgrade();
+        div()
+            .id(ElementId::from(SharedString::from(format!("track-item-{id}-{i}"))))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            // before the controls of the row, which have their own use for up and down
+            .when(movable, |d| {
+                d.capture_key_down(move |e: &KeyDownEvent, _, cx| {
+                    let up = match e.keystroke.key.as_str() {
+                        "up" if e.keystroke.modifiers.alt => true,
+                        "down" if e.keystroke.modifiers.alt => false,
+                        _ => return,
+                    };
+                    widgets::set_keyboard(true, cx);
+                    cx.stop_propagation();
+                    keys.update(cx, |t, cx| {
+                        t.step_track(id, i, up);
+                        cx.notify();
+                    })
+                    .ok();
+                })
+            })
+            .when(open, |d| {
+                let close = this.downgrade();
+                d.on_key_down(move |e: &KeyDownEvent, window, cx| {
+                    if e.keystroke.key != "escape" {
+                        return;
+                    }
+                    widgets::set_keyboard(true, cx);
+                    let closed = close.update(cx, |t, cx| {
+                        // a countdown to shut down is cancelled first, further up
+                        if t.counting() {
+                            return false;
+                        }
+                        t.close_track(window, cx);
+                        cx.notify();
+                        true
+                    });
+                    if closed.unwrap_or(false) {
+                        cx.stop_propagation();
+                    }
+                })
+            })
+            .child(
+                div()
+                    .id(ElementId::from(SharedString::from(format!("track-drag-{id}-{i}"))))
+                    .flex_none()
+                    .when(movable, |d| d.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone())))
+                    // the line is on the side the dragged row will land
+                    .drag_over::<TrackDrag>(move |s, from, _, _| match from.pos.cmp(&pos) {
+                        std::cmp::Ordering::Greater => s.border_t_2().border_color(accent),
+                        std::cmp::Ordering::Less => s.border_b_2().border_color(accent),
+                        std::cmp::Ordering::Equal => s,
+                    })
+                    .on_drop(act_on(this, move |t, from: &TrackDrag| {
+                        if from.id == id {
+                            t.move_track(id, from.track, pos);
+                        }
+                    }))
+                    .child(row),
+            )
+            .when(open, |d| {
+                let flag = |key: &str, label: &'static str, on: bool| CheckBox::new(format!("{key}-{id}-{i}"), label, on).enabled(!locked);
+                d.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .pl(px(24.))
+                        .child(div().flex_none().text_color(c.dim).child("Name"))
+                        .child(div().flex_1().min_w(px(120.)).flex().child(self.title_box.clone()))
+                        .child(div().flex_none().child(flag("default", "Default", t.default).on_change(act1(this, move |t, on: bool, _, _| t.set_default(id, i, on)))))
+                        .when(t.kind != Kind::Video, |d| {
+                            d.child(div().flex_none().child(flag("forced", "Forced", t.forced).on_change(act1(this, move |t, on: bool, _, _| t.set_forced(id, i, on)))))
+                        }),
+                )
+            })
+            .into_any_element()
     }
 
     /// The kept part of the selected source: its start and end, and what is wrong or where a copied video is
@@ -1822,6 +1968,49 @@ impl Render for SourceDrag {
     }
 }
 
+/// A track's row under the pointer while it is dragged.
+#[derive(Clone)]
+struct TrackDrag {
+    id: u64,
+    pos: usize,
+    track: usize,
+    name: SharedString,
+}
+
+impl Render for TrackDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = theme::colors(cx);
+        div().px(px(8.)).py(px(4.)).rounded(px(theme::RADIUS)).border_1().border_color(c.accent).bg(c.ctl).text_color(c.text).text_size(px(13.)).child(self.name.clone())
+    }
+}
+
+/// The mark of the button that edits a track.
+fn pencil(color: Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let at = |x: f32, y: f32| b.origin + point(px(x), px(y));
+            let mut path = PathBuilder::stroke(px(1.3)).with_style(PathStyle::Stroke(StrokeOptions {
+                line_width: 1.3,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..StrokeOptions::default()
+            }));
+            path.move_to(at(1., 11.));
+            path.line_to(at(2., 8.));
+            path.line_to(at(9., 1.));
+            path.line_to(at(11., 3.));
+            path.line_to(at(4., 10.));
+            path.line_to(at(1., 11.));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(12.))
+    .h(px(12.))
+}
+
 /// The six dots of a grip.
 fn dots(color: Rgba) -> impl IntoElement {
     canvas(
@@ -1933,6 +2122,7 @@ impl Render for MainWindow {
         let running = self.running;
         self.sync_options(window, cx);
         self.sync_trim(window, cx);
+        self.sync_title(window, cx);
         self.sync_real(cx);
         let snap = self.snapshot();
         let to_check = snap.rows.iter().filter(|r| r.check).count();
@@ -2113,6 +2303,19 @@ impl Render for MainWindow {
                 Pane::Tracks => self.tracks_tab(panel, &snap.picked, sources, c, &this),
                 Pane::Filters => self.filters_tab(panel, c, &this),
             };
+            // the Tracks tab has its own words for several selected
+            let said = match tab {
+                Pane::Tracks => (selected > 1 && !locked).then(|| text::selected_files_note(selected)),
+                _ => said,
+            };
+            // fonts and chapters files dropped here are for the source shown
+            let takes = snap.picked.as_ref().filter(|p| tab == Pane::Tracks && convert && p.job.is_some() && !p.running).map(|p| p.id);
+            let panel = div().id("panel").flex().flex_col().child(panel).when_some(takes, |d, id| {
+                d.on_drop(cx.listener(move |t, paths: &ExternalPaths, _, cx| {
+                    t.drop_on_tracks(id, paths.paths(), cx);
+                    cx.notify();
+                }))
+            });
             let middle = ScrollView::new("middle")
                 .fill(16., 12.)
                 .child(list)
@@ -2122,8 +2325,7 @@ impl Render for MainWindow {
                         .flex_col()
                         .gap(px(6.))
                         .child(tabs)
-                        // the Tracks tab changes the main source alone
-                        .when_some(said.filter(|_| tab != Pane::Tracks), |d, said| d.child(div().text_color(c.dim).child(said)))
+                        .when_some(said, |d, said| d.child(div().text_color(c.dim).child(said)))
                         .child(panel),
                 );
             (top, middle)
