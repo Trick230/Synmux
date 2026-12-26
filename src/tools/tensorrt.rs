@@ -487,6 +487,18 @@ pub fn sha256_file(path: &Path, ctl: &Control) -> Result<String, Error> {
 }
 
 #[cfg(not(windows))]
-pub fn sha256_file(_: &Path, _: &Control) -> Result<String, Error> {
-    Ok(String::new())
+pub fn sha256_file(path: &Path, ctl: &Control) -> Result<String, Error> {
+    use sha2::{Digest, Sha256};
+    let failed = |e: std::io::Error| Error::Failed(format!("Cannot read {}: {e}", path.display()));
+    let mut file = File::open(path).map_err(failed)?;
+    let (mut hash, mut buf) = (Sha256::new(), vec![0u8; 1 << 20]);
+    loop {
+        if ctl.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        match file.read(&mut buf).map_err(failed)? {
+            0 => return Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect()),
+            n => hash.update(&buf[..n]),
+        }
+    }
 }

@@ -136,7 +136,7 @@ fn trim(models: &Path, keep: &Path, limit: u64) {
             break;
         }
         // a file that is held cannot be removed
-        if path != keep && std::fs::remove_file(&path).is_ok() {
+        if path != keep && engine::removable(&path).is_some_and(|_free| std::fs::remove_file(&path).is_ok()) {
             let _ = std::fs::remove_file(path.with_extension("ok"));
             total -= size;
         }
@@ -302,7 +302,9 @@ impl<'a> Runner<'a> {
         // an engine from before may be damaged: compiled again next time
         if there && matches!(no, No::Broken(_)) {
             drop(file);
-            let _ = std::fs::remove_file(path);
+            if let Some(_free) = engine::removable(path) {
+                let _ = std::fs::remove_file(path);
+            }
         }
         Ok(Err(no))
     }
@@ -474,7 +476,7 @@ mod tests {
         assert!(!at("old").exists() && !at("old").with_extension("ok").exists() && at("new").exists());
         trim(&dir, &at("current"), 0);
         assert!(!at("new").exists() && at("current").exists());
-        assert_eq!(at("held").exists(), cfg!(windows));
+        assert!(at("held").exists());
         let left = at("current").with_extension("tmp");
         std::fs::write(&left, "").unwrap();
         sweep(&dir).unwrap();

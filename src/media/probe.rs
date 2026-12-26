@@ -592,11 +592,35 @@ pub fn ffmpeg_info(tools: &Tools, path: &Path) -> Result<FfInfo, String> {
     Ok(info)
 }
 
+/// How many pictures or packets each track of an MKV has, by the statistics mkvmerge wrote in its tags.
+/// For the mkvmerge of a Linux system, which may be too old to tell them; empty on Windows, where it comes with Synmux.
+pub fn counted_pictures(tools: &Tools, path: &Path) -> Vec<Option<u64>> {
+    if cfg!(windows) {
+        return Vec::new();
+    }
+    capture(&tools.ffmpeg, &["-hide_banner".as_ref(), "-i".as_ref(), path.as_os_str()]).map_or_else(|_| Vec::new(), |c| parse_counts(&c.stderr))
+}
+
+fn parse_counts(text: &str) -> Vec<Option<u64>> {
+    let mut counts: Vec<Option<u64>> = Vec::new();
+    for line in text.lines().map(str::trim_start) {
+        if line.starts_with("Stream #0:") {
+            counts.push(None);
+        } else if let (Some(last), Some((key, n))) = (counts.last_mut(), line.split_once(':')) {
+            // the key may end in a language: NUMBER_OF_FRAMES-eng
+            if key.trim_end().split('-').next() == Some("NUMBER_OF_FRAMES") {
+                *last = n.trim().parse().ok();
+            }
+        }
+    }
+    counts
+}
+
 /// None when mkvmerge cannot read the file at all.
 pub fn mkv_info(tools: &Tools, path: &Path) -> Option<MkInfo> {
     let mut arg = std::ffi::OsString::from("=");
     arg.push(path);
-    let c = capture(&tools.mkvmerge, &["--ui-language".as_ref(), "en".as_ref(), "-J".as_ref(), arg.as_os_str()]).ok()?;
+    let c = capture(&tools.mkvmerge, &["--ui-language".as_ref(), tools::ENGLISH.as_ref(), "-J".as_ref(), arg.as_os_str()]).ok()?;
     parse_mkvmerge(&c.stdout).ok().filter(|i| i.supported)
 }
 
@@ -1259,6 +1283,13 @@ Input #0, aac, from 'a.aac':
         assert_eq!(clean_lang("--language"), "und");
         assert_eq!(clean_lang("en;rm"), "und");
         assert_eq!(clean_lang(""), "und");
+    }
+
+    #[test]
+    fn counts_in_the_tags() {
+        let said = "  Metadata:\n    NUMBER_OF_FRAMES: 9\n  Stream #0:0: Video: h264\n      Metadata:\n        NUMBER_OF_FRAMES: 24\n        _STATISTICS_TAGS: BPS NUMBER_OF_FRAMES\n\
+                      Stream #0:1(eng): Audio: aac\n  Stream #0:2: Subtitle: ass\n        NUMBER_OF_FRAMES-eng: 3\n";
+        assert_eq!(parse_counts(said), [Some(24), None, Some(3)]);
     }
 
     #[test]

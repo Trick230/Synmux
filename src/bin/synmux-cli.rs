@@ -111,7 +111,14 @@ fn width() -> usize {
 
 #[cfg(not(windows))]
 fn width() -> usize {
-    80
+    // SAFETY: a zeroed struct that the call fills
+    unsafe {
+        let mut size: libc::winsize = std::mem::zeroed();
+        match libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut size) {
+            0 if size.ws_col > 0 => size.ws_col.into(),
+            _ => 80,
+        }
+    }
 }
 
 /// Ctrl+C, Ctrl+Break and the console's end cancel the run. With no job to end, the keys leave at once.
@@ -138,7 +145,35 @@ fn handle_ctrl() {
 }
 
 #[cfg(not(windows))]
-fn handle_ctrl() {}
+fn handle_ctrl() {
+    // SAFETY: a mask made here. Blocked before any other thread starts, the signals wait for the one below.
+    let set = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            // one that whoever started this has ignored (nohup) stays ignored
+            if libc::sigaction(s, std::ptr::null(), &mut now) == 0 && now.sa_sigaction != libc::SIG_IGN {
+                libc::sigaddset(&mut set, s);
+            }
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    };
+    std::thread::spawn(move || {
+        let mut signal = 0;
+        // SAFETY: the same mask, and a number that the call fills
+        while unsafe { libc::sigwait(&set, &mut signal) } == 0 {
+            if !RUNNING.load(Ordering::SeqCst) {
+                let _ = writeln!(std::io::stderr(), "Cancelled");
+                std::process::exit(130);
+            }
+            if let Some(c) = CONTROL.get() {
+                c.cancel();
+            }
+        }
+    });
+}
 
 fn clock(seconds: u64) -> String {
     match seconds / 3600 {

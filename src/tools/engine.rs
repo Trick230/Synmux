@@ -713,6 +713,7 @@ pub(crate) fn delete_dir(path: &Path) -> bool {
     if name.ends_with(".del") {
         return std::fs::remove_dir_all(path).is_ok();
     }
+    let Some(_free) = removable(path) else { return false };
     let del = path.with_file_name(format!("{name}.del"));
     std::fs::rename(path, &del).is_ok() && std::fs::remove_dir_all(&del).is_ok()
 }
@@ -738,6 +739,7 @@ pub(crate) fn folders(root: &Path, marker: &str, keep: &dyn Fn(&str) -> bool) ->
             (is_id(&name) && path.join(marker).is_file() && !keep(&name)).then_some(path)
         })
         .collect();
+    out.sort();
     // old .del folders first: they would block the rename
     out.sort_by_key(|p| p.extension().is_none_or(|e| e != "del"));
     out
@@ -1455,8 +1457,9 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 
 #[cfg(not(windows))]
-pub fn sha256_hex(_: &[u8]) -> String {
-    String::new()
+pub fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// No error boxes from a child that lacks a DLL or crashes: children inherit the mode.
@@ -1568,8 +1571,15 @@ pub(crate) fn free_space(dir: &Path) -> Option<u64> {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn free_space(_: &Path) -> Option<u64> {
-    None
+pub(crate) fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a NUL terminated path and a zeroed struct that the call fills.
+    unsafe {
+        let mut s: libc::statvfs = std::mem::zeroed();
+        // some network file systems tell nothing
+        (libc::statvfs(path.as_ptr(), &mut s) == 0 && s.f_blocks > 0).then(|| s.f_bavail * s.f_frsize)
+    }
 }
 
 /// Opens a file so that it, and the folders above it, cannot be renamed or removed.
@@ -1579,9 +1589,44 @@ pub(crate) fn hold(path: &Path) -> std::io::Result<File> {
     OpenOptions::new().read(true).share_mode(1).open(path) // FILE_SHARE_READ only
 }
 
+/// Opens a file with a lock that `removable` respects, in any copy of the program; nothing else is kept from it.
 #[cfg(not(windows))]
 pub(crate) fn hold(path: &Path) -> std::io::Result<File> {
-    File::open(path)
+    use std::os::unix::fs::MetadataExt;
+    let file = File::open(path)?;
+    // a file system without locks holds nothing
+    if let Err(std::fs::TryLockError::WouldBlock) = file.try_lock_shared() {
+        return Err(std::io::ErrorKind::WouldBlock.into());
+    }
+    match file.metadata()?.nlink() {
+        0 => Err(std::io::ErrorKind::NotFound.into()), // removed in between
+        _ => Ok(file),
+    }
+}
+
+/// Whether nothing holds `path`, or a file directly in it: Windows refuses to remove those by itself. While what this
+/// returns lives, nothing can hold them either.
+#[cfg(not(windows))]
+pub(crate) fn removable(path: &Path) -> Option<Vec<File>> {
+    let files: Vec<PathBuf> = match std::fs::read_dir(path) {
+        Ok(entries) => entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).map(|e| e.path()).collect(),
+        Err(_) => vec![path.to_path_buf()],
+    };
+    let mut locked = Vec::new();
+    // for writing where it can be: NFS asks it of this lock
+    let open = |p: &PathBuf| OpenOptions::new().read(true).write(true).open(p).or_else(|_| File::open(p)).ok();
+    for file in files.iter().filter_map(open) {
+        if let Err(std::fs::TryLockError::WouldBlock) = file.try_lock() {
+            return None;
+        }
+        locked.push(file);
+    }
+    Some(locked)
+}
+
+#[cfg(windows)]
+pub(crate) fn removable(_: &Path) -> Option<()> {
+    Some(())
 }
 
 #[cfg(windows)]
@@ -1672,7 +1717,6 @@ mod tests {
         assert_eq!(digest("a\n", "3.14.1"), sha256_hex(text.as_bytes()));
     }
 
-    #[cfg(windows)]
     #[test]
     fn sha256_of_a_known_text() {
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
@@ -1714,6 +1758,19 @@ mod tests {
         std::fs::remove_file(root.join("state.txt")).unwrap();
         std::fs::create_dir(root.join("state.txt")).unwrap();
         assert!(read_state(&root).is_err());
+    }
+
+    #[test]
+    fn a_held_folder_is_not_deleted() {
+        let root = dir("held");
+        folder(&root, A, &[MARKER]);
+        let marker = hold(&root.join(A).join(MARKER)).unwrap();
+        assert!(!delete_dir(&root.join(A)) && root.join(A).join(MARKER).is_file());
+        // not only dropped: a program that another test is starting may have it open too for a moment
+        #[cfg(not(windows))]
+        marker.unlock().unwrap();
+        drop(marker);
+        assert!(delete_dir(&root.join(A)) && !root.join(A).exists());
     }
 
     #[test]

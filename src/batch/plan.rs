@@ -401,8 +401,9 @@ mod tests {
         assert!(sources(&[d.path("a")], None).is_err());
         assert_eq!(sources(&[d.path("a/1.mkv")], None).unwrap().sources.len(), 1);
         // the folder's script is left out, and said; the file is one source however it is named
-        let plan = d.sources(&["a", "a/1.mkv", "a/1.MKV\""], "out").unwrap();
-        assert_eq!((plan.sources.len(), plan.warnings.len()), (if cfg!(windows) { 1 } else { 2 }, 1));
+        let again = if cfg!(windows) { "a/1.MKV\"" } else { "a/./1.mkv" };
+        let plan = d.sources(&["a", "a/1.mkv", again], "out").unwrap();
+        assert_eq!((plan.sources.len(), plan.warnings.len()), (1, 1));
         assert_eq!(d.sources(&["a/s.vpy"], "out").unwrap().sources.len(), 1);
     }
 

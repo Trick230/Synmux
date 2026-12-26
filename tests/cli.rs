@@ -320,6 +320,36 @@ fn ctrl_break_stops_and_leaves_no_temporary_folder() {
     assert!(err.ends_with("Cancelled: 0 done, 0 failed, 2 not done\n"), "{err}");
 }
 
+/// Ctrl+C or a request to end cancels as Ctrl+Break does; killed, it takes the encoders with it.
+#[cfg(not(windows))]
+#[test]
+fn a_signal_stops_and_no_encoder_outlives_it() {
+    let Some(c) = ctx("signal") else { return };
+    c.write("settings.txt", "video=x265\naudio=copy\nx265.preset=9\nauto_quality=0\n");
+    c.clip("in/1.mkv", "1280x720", "20");
+    // synmux-cli's encoders work in the temporary folder of the job
+    let encoders = || {
+        let at_work = |p: PathBuf| std::fs::read_link(p.join("cwd")).is_ok_and(|d| d.starts_with(&c.dir)) && std::fs::read_to_string(p.join("comm")).is_ok_and(|n| n.trim() == "x265");
+        std::fs::read_dir("/proc").unwrap().flatten().filter(|e| at_work(e.path())).count()
+    };
+    for (signal, code) in [("-INT", Some(130)), ("-TERM", Some(130)), ("-KILL", None)] {
+        let mut cli = c.command(&["in", "-o", "out"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let start = Instant::now();
+        while encoders() == 0 && start.elapsed() < Duration::from_secs(30) && cli.try_wait().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let at_work = encoders() > 0;
+        assert!(Command::new("kill").args([signal, &cli.id().to_string()]).status().unwrap().success());
+        let o = cli.wait_with_output().unwrap();
+        assert!(at_work, "{signal}: not at work");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!((o.status.code(), encoders()), (code, 0), "{signal}: {}", String::from_utf8_lossy(&o.stderr));
+        if code.is_some() {
+            assert!(c.files("out").is_empty(), "{signal}: {:?}", c.files("out"));
+        }
+    }
+}
+
 #[test]
 fn what_a_watch_refuses() {
     let Some(c) = ctx("refused") else { return };

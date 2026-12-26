@@ -49,8 +49,8 @@ fn options() -> Options {
         height: 576,
         grain: true,
         grain_strength: 7,
-        model: Some("D:\\m\\my model.onnx".into()),
-        script: Some("D:\\s\\my script.vpy".into()),
+        model: Some(if cfg!(windows) { "D:\\m\\my model.onnx" } else { "/m/my model.onnx" }.into()),
+        script: Some(if cfg!(windows) { "D:\\s\\my script.vpy" } else { "/s/my script.vpy" }.into()),
         sdr: true,
         order: [Filter::Sharpen, Filter::Resize, Filter::Model2, Filter::Model, Filter::Aa, Filter::Dehalo, Filter::Denoise],
         ..Filters::default()
@@ -256,6 +256,8 @@ fn a_damaged_file_is_kept_aside() {
         assert!(opened.saver.is_some() && opened.read.rows.is_empty() && opened.message.unwrap().contains(kept));
         assert!(!path.exists());
         assert_eq!(std::fs::read_to_string(dir.join(kept)).unwrap(), text);
+        // not only dropped: a program that another test is starting may have it open too for a moment
+        opened.lock.unwrap().unlock().unwrap();
     }
 }
 

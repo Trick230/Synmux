@@ -31,6 +31,9 @@ pub struct Tools {
     pub(crate) held: Vec<Arc<File>>,
 }
 
+/// English, as MKVToolNix names it: on Windows by the language alone, elsewhere by the locale.
+pub const ENGLISH: &str = if cfg!(windows) { "en" } else { "en_US" };
+
 fn exe(dir: &Path, sub: &str, name: &str) -> PathBuf {
     let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
     dir.join(sub).join(file)
@@ -166,6 +169,18 @@ pub fn command(exe: &Path) -> Command {
     {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    // a child does not keep blocked the signals that synmux-cli blocks to wait for them
+    #[cfg(not(windows))]
+    // SAFETY: only system calls that are allowed between fork and exec, on a mask made there.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        c.pre_exec(|| {
+            let mut none: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut none);
+            libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+            Ok(())
+        });
     }
     c
 }

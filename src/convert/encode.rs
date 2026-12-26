@@ -8,6 +8,7 @@ use crate::convert::trim::{Cut, Range};
 use crate::filters::filter;
 use crate::media::model::{AudioCodec, Color, Content, Deint, Kind, Mastering, Mode, Options, Rate, RateMode, Rotate, Track, VideoCodec, VideoInfo, VideoOptions, Volume};
 use crate::convert::quality;
+use crate::tools;
 
 fn os(s: &str) -> OsString {
     OsString::from(s)
@@ -1237,7 +1238,7 @@ fn yn(b: bool) -> &'static str {
 
 /// The mkvmerge options, one string per argument (they go into a JSON @file). `order`: (input, tid) in output order.
 pub fn mux_args(out: &str, inputs: &[MuxInput], order: &[(usize, u32)], timestamp_scale: Option<u32>) -> Vec<String> {
-    let mut a: Vec<String> = ["--gui-mode", "--ui-language", "en", "-o", out].iter().map(|s| s.to_string()).collect();
+    let mut a: Vec<String> = ["--gui-mode", "--ui-language", tools::ENGLISH, "-o", out].iter().map(|s| s.to_string()).collect();
     if let Some(s) = timestamp_scale {
         a.push("--timestamp-scale".into());
         a.push(s.to_string());
@@ -1377,7 +1378,7 @@ pub enum Retime {
 
 /// The mkvmerge options of the pass that changes the speed of `src`, whose track ids are `tracks`' positions.
 pub fn speed_args(out: &str, src: &str, tracks: &[Retime], ordered: bool, chapters: bool, r: (u32, u32), timestamp_scale: Option<u32>) -> Vec<String> {
-    let mut a: Vec<String> = ["--gui-mode", "--ui-language", "en", "-o", out].iter().map(|s| s.to_string()).collect();
+    let mut a: Vec<String> = ["--gui-mode", "--ui-language", tools::ENGLISH, "-o", out].iter().map(|s| s.to_string()).collect();
     if let Some(s) = timestamp_scale {
         a.push("--timestamp-scale".into());
         a.push(s.to_string());
@@ -1515,9 +1516,9 @@ mod tests {
         assert_eq!(speed_filter((2, 1), 0, true), "adelay=1024S:all=1,atempo=0.5");
         assert_eq!(speed_filter((5, 2), 0, true).matches("atempo=0.632").count(), 2);
         let args = speed_args("fast.mkv", "out.mkv", &[Retime::Rate((24000, 1001)), Retime::Kept, Retime::Times], false, true, r, Some(10000));
-        let want = "--gui-mode --ui-language en -o fast.mkv --timestamp-scale 10000 --default-duration 0:24000/1001p \
+        let want = "--gui-mode --ui-language EN -o fast.mkv --timestamp-scale 10000 --default-duration 0:24000/1001p \
                     --sync 2:0,1001/960 --chapter-sync 0,1001/960 out.mkv";
-        assert_eq!(args.join(" "), want);
+        assert_eq!(args.join(" "), want.replace("EN", tools::ENGLISH));
     }
 
     fn decode(path: &Path, index: u32, info: &VideoInfo, ten_bit: bool, fps: (u32, u32)) -> Vec<OsString> {
@@ -1953,7 +1954,7 @@ mod tests {
             },
         ];
         let a = mux_args("o.mkv.part", &inputs, &[(0, 0), (1, 1), (1, 2)], Some(10000));
-        let s = a.join(" ");
+        let s = a.join(" ").replace(tools::ENGLISH, "en");
         assert!(s.starts_with("--gui-mode --ui-language en -o o.mkv.part --timestamp-scale 10000 --video-tracks 0 -A -S --language 0:eng --track-name 0:T"));
         assert!(s.contains("--default-duration 0:24000/1001p --aspect-ratio 0:64/27 --color-range 0:1 --color-matrix-coefficients 0:9"));
         assert!(s.contains("--max-content-light 0:1000 --max-frame-light 0:400 --chromaticity-coordinates 0:0.68,0.32,0.265,0.69,0.15,0.06"));

@@ -175,6 +175,69 @@ pub(super) mod winjob {
     }
 }
 
+/// Children where there are no job objects: each leads a process group, signalled as one, and dies with this program.
+#[cfg(not(windows))]
+mod group {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command};
+    use std::sync::{mpsc, Mutex, OnceLock};
+
+    type Order = (Command, mpsc::Sender<std::io::Result<Child>>);
+
+    /// Starts `cmd` as the leader of a group. The system kills it when the thread that started it ends, so one that
+    /// lasts as long as the program starts them all. `cmd` is dropped by the time this returns.
+    pub fn spawn(mut cmd: Command) -> std::io::Result<Child> {
+        static STARTER: OnceLock<Mutex<mpsc::Sender<Order>>> = OnceLock::new();
+        let starter = STARTER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Order>();
+            std::thread::spawn(move || {
+                for (mut cmd, answer) in rx {
+                    let child = cmd.spawn();
+                    drop(cmd);
+                    let _ = answer.send(child);
+                }
+            });
+            Mutex::new(tx)
+        });
+        let parent = std::process::id();
+        cmd.process_group(0);
+        // SAFETY: only system calls that are allowed between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // the program ended before that
+                if libc::getppid() as u32 != parent {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+        let gone = || std::io::Error::other("the thread that starts programs ended");
+        let (tx, rx) = mpsc::channel();
+        starter.lock().unwrap_or_else(|e| e.into_inner()).send((cmd, tx)).map_err(|_| gone())?;
+        rx.recv().map_err(|_| gone())?
+    }
+
+    /// `leader` must not have been waited for: until then nothing else gets its number.
+    pub fn signal(leader: u32, signal: i32) {
+        // SAFETY: a plain call.
+        unsafe {
+            libc::kill(-(leader as i32), signal);
+        }
+    }
+
+    /// Whether the child ended; it is not waited for yet.
+    pub fn ended(leader: u32) -> bool {
+        // SAFETY: a zeroed struct that the call fills; its pid stays 0 when nothing ended.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(libc::P_PID, leader, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) == 0 && info.si_pid() != 0
+        }
+    }
+}
+
 /// Asks Windows to run `child` at full speed: a process without a window may be treated as background work, held
 /// to a low clock and the efficiency cores. Windows versions without the setting refuse it, and nothing is lost.
 #[cfg(windows)]
@@ -214,7 +277,7 @@ struct Guard {
     #[cfg(windows)]
     job: Option<winjob::Job>,
     #[cfg(not(windows))]
-    pids: Vec<u32>,
+    pids: Vec<u32>, // the children not waited for yet, each the leader of its group
     paused: Option<Instant>, // since when
     lost: Duration,          // the pauses that are over
     #[cfg(windows)]
@@ -279,8 +342,8 @@ impl Control {
             j.terminate();
         }
         #[cfg(not(windows))]
-        for p in g.pids.drain(..) {
-            let _ = Command::new("kill").arg("-9").arg(p.to_string()).status();
+        for p in &g.pids {
+            group::signal(*p, libc::SIGKILL);
         }
         #[cfg(windows)]
         g.held.clear();
@@ -373,7 +436,7 @@ impl Control {
         }
         #[cfg(not(windows))]
         for p in &g.pids {
-            let _ = Command::new("kill").arg("-STOP").arg(p.to_string()).status();
+            group::signal(*p, libc::SIGSTOP);
         }
         g.paused = Some(at);
         Ok(())
@@ -389,7 +452,7 @@ impl Control {
         winjob::resume(&mut g.held);
         #[cfg(not(windows))]
         for p in &g.pids {
-            let _ = Command::new("kill").arg("-CONT").arg(p.to_string()).status();
+            group::signal(*p, libc::SIGCONT);
         }
         g.lost += since.elapsed();
         self.0 .1.notify_all();
@@ -416,6 +479,15 @@ impl Control {
     pub(crate) fn try_wait(&self, child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
         #[allow(unused_mut, unused_variables)]
         let mut g = self.lock();
+        // what it left behind ends with it
+        #[cfg(not(windows))]
+        if g.pids.contains(&child.id()) {
+            // one that ends from here on is for the next call, with its group
+            if !group::ended(child.id()) {
+                return Ok(None);
+            }
+            group::signal(child.id(), libc::SIGKILL);
+        }
         let r = child.try_wait();
         #[cfg(not(windows))]
         if let Ok(Some(_)) = r {
@@ -428,6 +500,10 @@ impl Control {
     pub(crate) fn kill_wait(&self, child: &mut Child) {
         #[allow(unused_mut, unused_variables)]
         let mut g = self.lock();
+        #[cfg(not(windows))]
+        if g.pids.contains(&child.id()) {
+            group::signal(child.id(), libc::SIGKILL);
+        }
         let _ = child.kill();
         let _ = child.wait();
         #[cfg(not(windows))]
@@ -440,14 +516,18 @@ impl Control {
 
     /// Checks the flag, starts the child and puts it in the job, all under the lock. `cmd` is dropped here, so
     /// the parent's copies of the pipe ends are closed and EOF can come.
-    pub(crate) fn spawn(&self, mut cmd: Command, name: &str) -> Result<Child, Fail> {
+    pub(crate) fn spawn(&self, #[allow(unused_mut)] mut cmd: Command, name: &str) -> Result<Child, Fail> {
         #[allow(unused_mut)]
         let mut g = self.unpaused(self.lock());
         if g.cancelled {
             return Err(Fail::Cancelled);
         }
+        #[cfg(windows)]
         let spawned = cmd.spawn();
+        #[cfg(windows)]
         drop(cmd);
+        #[cfg(not(windows))]
+        let spawned = group::spawn(cmd);
         #[allow(unused_mut)]
         let mut child = spawned.map_err(|e| Fail::msg(format!("Cannot start {name}: {e}")))?;
         #[cfg(windows)]
@@ -922,6 +1002,8 @@ pub(super) fn run_task_with(ctl: &Control, cmd: Command, answer: &Path, limit: D
 /// `run_task_with` whose processes get at most `memory` bytes (0: no limit, and Windows only); also whether they
 /// came close to it.
 pub(super) fn run_task_limited(ctl: &Control, mut cmd: Command, answer: &Path, limit: Duration, memory: usize, tick: &mut dyn FnMut()) -> R<(Option<i32>, String, Option<String>, bool)> {
+    #[cfg(not(windows))]
+    let _ = memory;
     let out = std::fs::File::create(answer).map_err(|e| Fail::msg(format!("Filters: {e}")))?;
     cmd.stdin(Stdio::null()).stdout(out).stderr(Stdio::piped());
     let mut child = ctl.spawn(cmd, "Filters")?;
@@ -979,21 +1061,25 @@ pub(crate) fn capture_scoped(ctl: &Control, cmd: Command) -> Result<probe::Captu
 /// `capture_scoped` that stops what has not ended after `limit`; `rigaya`: also what hangs on its closing error.
 pub(super) fn capture_within(ctl: &Control, mut cmd: Command, limit: Duration, rigaya: bool) -> Result<probe::Captured, String> {
     // the end of it: a script that prints for ever must not fill the memory
-    fn drain(mut s: impl Read + Send + 'static, closing: Arc<AtomicBool>) -> JoinHandle<String> {
-        std::thread::spawn(move || {
-            let (mut kept, mut buf) = (Vec::new(), [0u8; 8192]);
+    fn drain(mut s: impl Read + Send + 'static, closing: Arc<AtomicBool>) -> (Arc<Mutex<Vec<u8>>>, JoinHandle<()>) {
+        let all = Arc::new(Mutex::new(Vec::new()));
+        let kept = all.clone();
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
             while let Ok(n @ 1..) = s.read(&mut buf) {
+                let mut kept = lock(&kept);
                 kept.extend_from_slice(&buf[..n]);
                 // the line may come in two reads
                 if closing_error(&String::from_utf8_lossy(&kept[kept.len().saturating_sub(n + 64)..])) {
                     closing.store(true, Ordering::Relaxed);
                 }
                 if kept.len() > 2 << 20 {
-                    kept.drain(..kept.len() - (1 << 20));
+                    let over = kept.len() - (1 << 20);
+                    kept.drain(..over);
                 }
             }
-            String::from_utf8_lossy(&kept).into_owned()
-        })
+        });
+        (all, reader)
     }
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let cancelled = || "Cancelled".to_string();
@@ -1028,8 +1114,20 @@ pub(super) fn capture_within(ctl: &Control, mut cmd: Command, limit: Duration, r
     if status.is_err() {
         ctl.kill_wait(&mut child);
     }
-    // the scope closed every copy of the pipes
-    let said = |t: Option<JoinHandle<String>>| t.and_then(|t| t.join().ok()).unwrap_or_default();
+    // the scope closed every copy of the pipes; a group does not hold what left it (setsid), so that is not waited for
+    let ended = Instant::now();
+    let said = |t: Option<(Arc<Mutex<Vec<u8>>>, JoinHandle<()>)>| {
+        t.map_or_else(String::new, |(kept, reader)| {
+            while !cfg!(windows) && !reader.is_finished() && ended.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if cfg!(windows) || reader.is_finished() {
+                let _ = reader.join();
+            }
+            let kept = lock(&kept);
+            String::from_utf8_lossy(&kept).into_owned()
+        })
+    };
     let (stdout, stderr) = (said(out), said(err));
     let status = status?;
     if ctl.cancelled() {
@@ -1129,6 +1227,66 @@ mod tests {
         let query = "Get-CimInstance Win32_Process -Filter \"Name='PING.EXE'\" | Where-Object CommandLine -like '*-n 47 *' | ForEach-Object Name";
         let left = Command::new("powershell").args(["-NoProfile", "-Command", query]).output().unwrap();
         assert!(left.status.success() && left.stdout.is_empty(), "{}", String::from_utf8_lossy(&left.stdout));
+        remove_tmp(&dir);
+    }
+
+    /// How many processes have `word` in their command line.
+    #[cfg(not(windows))]
+    fn running(word: &str) -> usize {
+        let lines = std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| std::fs::read(e.path().join("cmdline")).ok());
+        lines.filter(|l| l.split(|b| *b == 0).any(|a| a == word.as_bytes())).count()
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_task_over_its_limit_ends_with_its_children() {
+        let dir = make_tmp(&std::env::temp_dir()).unwrap();
+        let task = |script: &str, limit| {
+            let mut cmd = tools::command(Path::new("sh"));
+            cmd.args(["-c", script]);
+            run_task(&Control::new(), cmd, &dir.join("answer.txt"), Duration::from_millis(limit))
+        };
+        let e = task("sleep 4711 & sleep 4711", 500);
+        assert!(matches!(&e, Err(Fail::Msg(m)) if m.contains("took longer than")), "{e:?}");
+        // and what a task that ends leaves behind
+        let e = task("sleep 4711 & echo done", 5000);
+        assert!(matches!(&e, Ok((Some(0), said, _)) if said == "done\n"), "{e:?}");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(running("4711"), 0);
+        remove_tmp(&dir);
+    }
+
+    /// What leaves the group and keeps the pipe is not waited for.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_script_s_daemon_does_not_hold_its_answer() {
+        let mut cmd = tools::command(Path::new("sh"));
+        cmd.args(["-c", "echo said; setsid sleep 6 & sleep 0.2"]);
+        let began = Instant::now();
+        let c = capture_scoped(&Control::new(), cmd).unwrap();
+        assert_eq!((c.stdout.as_str(), c.code), ("said\n", 0));
+        assert!(began.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_paused_task_does_not_run_out_of_time() {
+        let dir = make_tmp(&std::env::temp_dir()).unwrap();
+        let mut cmd = tools::command(Path::new("sh"));
+        cmd.args(["-c", "for i in 1 2 3 4 5 6 7 8; do sleep 0.1; done"]);
+        let ctl = Control::new();
+        let other = ctl.clone();
+        let began = Instant::now();
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            other.pause().unwrap();
+            std::thread::sleep(Duration::from_millis(2500));
+            other.resume();
+        });
+        let e = run_task(&ctl, cmd, &dir.join("answer.txt"), Duration::from_secs(2));
+        held.join().unwrap();
+        assert!(matches!(&e, Ok((Some(0), ..))), "{e:?}");
+        assert!(began.elapsed() > Duration::from_secs(3), "it went on during the pause");
         remove_tmp(&dir);
     }
 

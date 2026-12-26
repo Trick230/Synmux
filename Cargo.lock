@@ -4707,6 +4707,7 @@ dependencies = [
  "raw-window-handle",
  "rfd",
  "serde_json",
+ "sha2",
  "unicode-segmentation",
  "windows-sys 0.61.2",
  "yeslogic-fontconfig-sys",

@@ -47,7 +47,9 @@ pub use files::{make_ready, model_stamp, move_noreplace, place, read_script, Not
 pub use pth::pytorch_ready;
 use pth::{converted as torch, models_dir};
 use files::{check_model, make_tmp, mark_tmp, remove_tmp, script_gone, OWN_SCRIPT, PROBE_LIMIT, SCRIPT};
-use process::{capture_within, lock, make_pipe, reader, run_task, run_task_limited, run_task_with, winjob, Flavor, Proc, Prog, BAD_CPU, NO_AMF, NO_QSV, R, UPDATE_CPU};
+use process::{capture_within, lock, make_pipe, reader, run_task, run_task_limited, run_task_with, Flavor, Proc, Prog, BAD_CPU, NO_AMF, NO_QSV, R, UPDATE_CPU};
+#[cfg(windows)]
+use process::winjob;
 pub use join::join;
 pub use kept::Kept;
 #[doc(hidden)]
@@ -939,7 +941,7 @@ impl<'a> Runner<'a> {
         let side = a(&self.tmp.join("side.mkv"));
         if readable {
             let mut args: Vec<OsString> =
-                ["--gui-mode", "--ui-language", "en", "-o", "side.mkv", "--no-audio", "--no-video", "--no-subtitles", "--no-buttons", "--no-track-tags", "--no-global-tags"]
+                ["--gui-mode", "--ui-language", tools::ENGLISH, "-o", "side.mkv", "--no-audio", "--no-video", "--no-subtitles", "--no-buttons", "--no-track-tags", "--no-global-tags"]
                     .iter()
                     .map(|s| os(s))
                     .collect();
@@ -1902,6 +1904,8 @@ impl<'a> Runner<'a> {
         if info.tracks.iter().filter(|t| t.kind.is_some()).count() != order.len() {
             return Err(Fail::msg("The muxed file lacks tracks"));
         }
+        // not every mkvmerge tells the count it writes in the tags
+        let counts = if info.tracks.iter().any(|t| t.kind == Some(Kind::Video) && t.frames.is_none()) { probe::counted_pictures(&self.tools, &a(mkv)) } else { Vec::new() };
         let media = &self.job.media;
         // output position k (in `order`) is the k-th track listed in the file
         for &(i, sent) in frames {
@@ -1910,7 +1914,7 @@ impl<'a> Runner<'a> {
             if t.and_then(|t| t.kind) != Some(Kind::Video) || media.tracks[i].kind != Kind::Video {
                 return Err(Fail::msg("The muxed file's tracks are not as planned"));
             }
-            match t.and_then(|t| t.frames) {
+            match t.and_then(|t| t.frames).or_else(|| *counts.get(pos)?) {
                 Some(n) if n == sent => {}
                 Some(n) => return Err(Fail::msg(format!("Video incomplete: {n} of {sent} frames reached the file"))),
                 None => return Err(Fail::msg("Cannot verify the video frame count")),
@@ -2007,7 +2011,7 @@ impl<'a> Runner<'a> {
         let mut attach_results: Vec<(String, String)> = Vec::new();
         let mut n = 0;
         for (gi, g) in groups.iter().enumerate() {
-            let mut tr_args: Vec<OsString> = vec![os("--ui-language"), os("en"), os("--gui-mode"), g.path.clone().into_os_string(), os("tracks")];
+            let mut tr_args: Vec<OsString> = vec![os("--ui-language"), os(tools::ENGLISH), os("--gui-mode"), g.path.clone().into_os_string(), os("tracks")];
             let mut pending: Vec<(String, String)> = Vec::new();
             for &(i, tid) in &g.tids {
                 let t = &media.tracks[i];
@@ -2034,7 +2038,7 @@ impl<'a> Runner<'a> {
             }
             if g.primary && g.chapters {
                 let name = format!("chapters{gi}.xml");
-                let args = [os("--ui-language"), os("en"), os("--gui-mode"), g.path.clone().into_os_string(), os("chapters"), os(&name)];
+                let args = [os("--ui-language"), os(tools::ENGLISH), os("--gui-mode"), g.path.clone().into_os_string(), os("chapters"), os(&name)];
                 self.begin("Extracting");
                 let p = self.run_tool("mkvextract", &tl.mkvextract, &args, Flavor::Mkv, 0.0)?;
                 if !matches!(p.code(), Some(0) | Some(1)) {
@@ -2047,7 +2051,7 @@ impl<'a> Runner<'a> {
             }
             if g.primary && !g.attachments.is_empty() {
                 let names = files::attachment_names(&g.attachments.iter().map(|x| (x.id, x.name.clone())).collect::<Vec<_>>());
-                let mut args = vec![os("--ui-language"), os("en"), os("--gui-mode"), g.path.clone().into_os_string(), os("attachments")];
+                let mut args = vec![os("--ui-language"), os(tools::ENGLISH), os("--gui-mode"), g.path.clone().into_os_string(), os("attachments")];
                 let mut tmp_names = Vec::new();
                 for x in &g.attachments {
                     let t = format!("att{}", x.id);

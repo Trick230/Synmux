@@ -145,7 +145,11 @@ fn new_folder(root: &Path) -> std::io::Result<(PathBuf, File)> {
             o.write(true).create_new(true);
             #[cfg(windows)]
             std::os::windows::fs::OpenOptionsExt::share_mode(&mut o, 1); // FILE_SHARE_READ
-            o.open(dir.join(MARKER))
+            let marker = o.open(dir.join(MARKER))?;
+            // the lock is a second step there, and fails when a sweep came in between
+            #[cfg(not(windows))]
+            let marker = engine::hold(&dir.join(MARKER)).inspect(|_| drop(marker))?;
+            Ok(marker)
         });
         match made {
             Ok(marker) => return Ok((dir, marker)),

@@ -249,8 +249,9 @@ mod tests {
 
     #[test]
     fn the_converted_model_is_named_by_the_source_and_the_recipe() {
-        let dir = models_dir(&Tools::at(Path::new("C:\\app\\runtime\\tools")));
-        assert_eq!(dir, Path::new("C:\\app\\runtime\\models"));
+        let app = Path::new(if cfg!(windows) { "C:\\app\\runtime" } else { "/app/runtime" });
+        let dir = models_dir(&Tools::at(&app.join("tools")));
+        assert_eq!(dir, app.join("models"));
         let onnx = kept_at(&dir, "ab");
         assert_eq!(onnx, dir.join(format!("ab-{}-{CONVERTER_REV}.onnx", pytorch::VERSION)));
         assert_eq!(onnx.with_extension("check"), dir.join(format!("ab-{}-{CONVERTER_REV}.check", pytorch::VERSION)));

@@ -263,7 +263,7 @@ impl Op<'_> {
         c.args(["-o", "out.mkv", "--chapters", "chapters.txt", "clip.mkv"]);
         self.ok(c, work, "mkvmerge", TEST_TIME)?;
         let mut c = tools::command(&tools.mkvmerge);
-        c.args(["--ui-language", "en", "-J", "out.mkv"]);
+        c.args(["--ui-language", tools::ENGLISH, "-J", "out.mkv"]);
         let info = probe::parse_mkvmerge(&self.ok(c, work, "mkvmerge", MIN)?.stdout)?;
         if !info.supported || info.tracks.len() != 1 || info.chapters != 1 {
             return Err(Error::Failed("mkvmerge -J does not describe the muxed file".into()));

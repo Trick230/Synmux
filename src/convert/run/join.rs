@@ -87,7 +87,7 @@ struct Said {
 fn said(tools: &Tools, path: &Path) -> Option<Said> {
     let mut arg = os("=");
     arg.push(path);
-    let c = probe::capture(&tools.mkvmerge, &["--ui-language".as_ref(), "en".as_ref(), "-J".as_ref(), arg.as_os_str()]).ok()?;
+    let c = probe::capture(&tools.mkvmerge, &["--ui-language".as_ref(), tools::ENGLISH.as_ref(), "-J".as_ref(), arg.as_os_str()]).ok()?;
     let v: serde_json::Value = serde_json::from_str(&c.stdout).ok()?;
     let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
     let list = |key: &str| v[key].as_array().cloned().unwrap_or_default();
@@ -275,7 +275,7 @@ impl Runner<'_> {
             if from.extension().is_none_or(|e| !e.eq_ignore_ascii_case("mkv") && !e.eq_ignore_ascii_case("webm")) {
                 let mut input = os("=");
                 input.push(&from);
-                let mut args: Vec<String> = ["--gui-mode", "--ui-language", "en", "-o", "chapters.mkv", "-A", "-D", "-S", "--no-attachments", "--no-global-tags"].map(String::from).to_vec();
+                let mut args: Vec<String> = ["--gui-mode", "--ui-language", tools::ENGLISH, "-o", "chapters.mkv", "-A", "-D", "-S", "--no-attachments", "--no-global-tags"].map(String::from).to_vec();
                 args.push(input.to_string_lossy().into_owned());
                 self.mkvmerge_opts(args)?;
                 from = self.tmp.join("chapters.mkv");
@@ -342,7 +342,7 @@ impl Runner<'_> {
     fn append(&mut self, media: &[Media], parts: &[Part], pulls: &[f64], chapters: Option<&str>, attached: &(Vec<String>, Vec<Vec<String>>)) -> R<()> {
         let id = |k: usize, n: usize| media[k].tracks[n].mkv_id.unwrap_or(0);
         let pairs: Vec<String> = (1..media.len()).flat_map(|k| (0..media[k].tracks.len()).map(move |n| format!("{k}:{}:{}:{}", id(k, n), k - 1, id(k - 1, n)))).collect();
-        let mut args: Vec<String> = ["--gui-mode", "--ui-language", "en", "-o", "out.mkv", "--title", &parts[0].said.title, "--append-mode", "file", "--append-to"].map(String::from).to_vec();
+        let mut args: Vec<String> = ["--gui-mode", "--ui-language", tools::ENGLISH, "-o", "out.mkv", "--title", &parts[0].said.title, "--append-mode", "file", "--append-to"].map(String::from).to_vec();
         args.push(pairs.join(","));
         if let Some(xml) = chapters {
             std::fs::write(self.tmp.join("chapters.xml"), xml).map_err(|e| Fail::msg(format!("Cannot write the chapters: {e}")))?;
@@ -423,6 +423,7 @@ impl Runner<'_> {
                 let count = self.count_packets(&p.path, own.index)?;
                 // a header's figure may be stale
                 let tag = p.said.tracks.iter().find(|x| Some(x.0) == own.mkv_id).and_then(|x| x.2);
+                let tag = tag.or_else(|| *probe::counted_pictures(&self.tools, &p.path).get(own.index as usize)?);
                 if let Some(tag) = tag.filter(|&tag| tag > count) {
                     self.notes.push(format!("{}: has {count} of the {tag} pictures its header says; it may be damaged or cut", p.name));
                 }

@@ -69,7 +69,7 @@ impl Runner<'_> {
         self.begin_hold("Analysing");
         // as in the join: mkvmerge reads whatever it takes, mkvextract writes it as XML
         std::fs::write(self.tmp.join("given.srt"), "1\r\n00:00:00,000 --> 00:00:01,000\r\n-\r\n").map_err(|e| Fail::msg(format!("Cannot write the chapters: {e}")))?;
-        let mut args: Vec<String> = ["--gui-mode", "--ui-language", "en", "-o", "given.mkv"].map(String::from).to_vec();
+        let mut args: Vec<String> = ["--gui-mode", "--ui-language", tools::ENGLISH, "-o", "given.mkv"].map(String::from).to_vec();
         if std::str::from_utf8(&bytes).is_ok() {
             args.extend(["--chapter-charset".into(), "UTF-8".into()]);
         }
