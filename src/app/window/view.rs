@@ -907,6 +907,30 @@ impl MainWindow {
         })
     }
 
+    /// The row under the top row while a folder is watched.
+    fn watch_row(&self, converting: bool, c: Colors) -> Option<Div> {
+        let w = self.watching.as_ref()?;
+        let (state, note) = text::watching(converting, w.unreadable, w.copying, w.done, w.note.as_deref(), w.notes);
+        let part = || div().min_w(px(0.)).overflow_hidden().whitespace_nowrap();
+        let row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(div().flex_none().child("Watching"))
+            // a long folder gives way first
+            .child(part().min_w(px(120.)).text_ellipsis_middle().child(w.dir.display().to_string()))
+            .when(!state.is_empty(), |d| d.child(div().flex_none().text_color(c.dim).child(state)));
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(row)
+                .when(!note.is_empty(), |d| d.child(part().text_ellipsis().text_color(c.warn).child(note))),
+        )
+    }
+
     /// What is written and where.
     fn output_tab(&self, mut panel: Section, own_codecs: &[AudioCodec], c: Colors, this: &Me, cx: &mut Context<Self>) -> Section {
         let o = &self.options;
@@ -1634,9 +1658,13 @@ impl Render for MainWindow {
                 )
                 .child(div().flex_1())
                 .when(o.mode == Mode::Convert, |d| d.child(self.profile_menu(window, &this)))
-                .child(Dropdown::menu("add", "Add", vec!["Files...".into(), "Folder...".into()]).width(90.).on_select(act1(
+                .child(Dropdown::menu("add", "Add", vec!["Files...".into(), "Folder...".into(), "Watch folder...".into()]).width(90.).on_select(act1(
                     &this,
-                    |t, i: usize, w, cx| t.browse(if i == 0 { Dialog::Files } else { Dialog::Folder }, w, cx),
+                    |t, i: usize, w, cx| match i {
+                        0 => t.browse(Dialog::Files, w, cx),
+                        1 => t.browse(Dialog::Folder, w, cx),
+                        _ => t.ask_watch(w, cx),
+                    },
                 )))
                 .when(sources > 0, |d| {
                     d.child(Btn::new("clear", "Clear").on_click(act(&this, |t, w, cx| {
@@ -1729,6 +1757,10 @@ impl Render for MainWindow {
         };
 
         let profile_row = if self.settings { None } else { self.profile_ask(c, &this, cx) };
+        // a watch with nothing to convert has no progress to show
+        let idle = self.idle_watch();
+        let progress = running && !idle;
+        let watch_row = if self.settings { None } else { self.watch_row(!idle, c) };
 
         // ---- the footer
         let last_output = self.last_output();
@@ -1749,7 +1781,7 @@ impl Render for MainWindow {
             if snap.failed > 0 {
                 s.push_str(&format!(", {} failed", snap.failed));
             }
-            if let Some(total) = snap.total {
+            if let Some(total) = snap.total.filter(|_| !idle) {
                 s.push_str(&format!("{}about {} left for all", text::GAP, text::clock(total)));
             }
             (s, false)
@@ -1778,12 +1810,12 @@ impl Render for MainWindow {
             )
             // the percentage and the rail only while a run is live; their room stays, so nothing moves
             .child(
-                div().flex_none().w(px(36.)).flex().justify_end().text_size(px(12.)).text_color(c.dim).when(running, |d| {
+                div().flex_none().w(px(36.)).flex().justify_end().text_size(px(12.)).text_color(c.dim).when(progress, |d| {
                     d.child(text::percent(overall))
                 }),
             )
             .child(
-                div().relative().flex_none().w(px(200.)).h(px(4.)).rounded(px(2.)).when(running, |d| {
+                div().relative().flex_none().w(px(200.)).h(px(4.)).rounded(px(2.)).when(progress, |d| {
                     d.bg(c.track).child(div().absolute().top_0().left_0().h_full().w(relative(overall)).rounded(px(2.)).bg(c.accent))
                 }),
             )
@@ -1835,6 +1867,7 @@ impl Render for MainWindow {
             .text_size(px(13.))
             .child(top)
             .children(profile_row)
+            .children(watch_row)
             // what is between the top row and the footer scrolls when the window is too low for it
             .child(middle)
             .child(footer)
