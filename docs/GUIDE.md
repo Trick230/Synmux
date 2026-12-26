@@ -30,9 +30,11 @@ encoder is driven, the notes a job can show, and the test suite.
 
 ## Adding files
 
-Use **Add** (files or a folder), or drop files and folders on the list. A folder is read one
-level deep, in natural order (`ep2` before `ep10`). The same menu has [Watch folder](#watch-folder) and
-[Join files](#joining-files).
+Use **Add files** (or click the empty list), or drop files and folders on the list. The arrow beside
+**Add files** has **Folder...**, [Watch folder](#watch-folder) and [Join files](#joining-files). A folder
+is read one level deep, in natural order (`ep2` before `ep10`). **Start** can be pressed while files are
+still being read: the run starts once they are, unless a file is to check, and **Cancel** takes it back.
+With files to check, the button beside **Start** says **Check 1 file** (or how many) and shows them.
 
 | Kind | Extensions |
 | --- | --- |
@@ -43,7 +45,7 @@ level deep, in natural order (`ep2` before `ep10`). The same menu has [Watch fol
 An external file goes to a source by itself when its name is the source's name, alone or
 followed by `.`, `-`, `_`, a space, `[` or `(`: `Show 01.eng.srt` goes with `Show 01.mkv`, and
 `Show 010.srt` does not. The language comes from the rest of the name, as a code or an English
-word (`en`, `eng`, `English`, `pt-BR`), and can be changed in the list. **Add...** adds one
+word (`en`, `eng`, `English`, `pt-BR`), and can be changed in the list. **Add track** adds one
 by hand; Extract does not have it.
 
 One source in the list is a single job; several are a batch, done one after the other.
@@ -67,7 +69,7 @@ out, with a note; add them as files or drop them on the list.
   index file beside the video.
 - Its picture must keep one size and format, and have a constant frame rate.
 - Its video cannot be copied: choose a video codec. Subtitles, or the audio of a `.vpy`, come from
-  **Add...**.
+  **Add track**.
 - Edited it? Remove it and add it again: a script that changed since it was added is refused.
 - An error part way fails the job and shows the script's message. AviSynth+ draws the errors of its
   runtime filters (`ConditionalFilter`, `ScriptClip`) on the picture instead, so those are not noticed.
@@ -94,8 +96,8 @@ selects a source, Ctrl+click adds or removes one, Shift+click takes a range and 
 sources added together start selected together. The tabs show the source clicked last, and a change
 goes to every selected source that is not running: only what you changed, the rest of each one stays.
 
-**Duplicate** converts one file in more than one way: the button on a row, or Ctrl+D for the selected
-sources. The copy goes right below, with the same options, tracks and trim, and is then the selected
+**Duplicate** converts one file in more than one way: the button on a row (shown under the pointer and on
+the one selected row), or Ctrl+D for the selected sources. The copy goes right below, with the same options, tracks and trim, and is then the selected
 one. An audio or subtitle file that matches the video goes to every copy. A source that is still being
 read or could not be read cannot be copied, and nothing can be while a folder is watched. Copies made
 during a run join it, and like any changed source are not started for 5 seconds.
@@ -126,14 +128,14 @@ during a run changes what comes next.
 
 - **Pause** stops the encoders where they are, and **Resume** lets them go on. Paused time does not
   count in the times shown, nor towards any time limit. The preview can be opened while paused.
-- **More** > **Skip this one** cancels the current file, removes its temporary files and goes on.
-- **More** > **Stop after this one** ends the run once the current file is done; the others stay
+- **Queue** > **Skip this one** cancels the current file, removes its temporary files and goes on.
+- **Queue** > **Stop after this one** ends the run once the current file is done; the others stay
   waiting. **Go on after this one** takes it back.
 
 A join has only **Cancel**. **Retry failed**, at the top of the list when a file has failed, queues
 every failed file: with no run it starts just those, and during a run they join it.
 
-**When done** (Windows): **More**, beside **Start** and also there during a run, offers **When done:
+**When done** (Windows): **Queue**, beside **Start** and also there during a run, offers **When done:
 nothing**, **sleep** or **shut down**. It is off at every launch and is never saved. While it is not
 nothing, a line under the top row says so, with **Do nothing** to drop it.
 
@@ -153,8 +155,8 @@ nothing, a line under the top row says so, with **Do nothing** to drop it.
 
 ## Trim
 
-In Convert, **Start** and **End** at the top of the **Tracks** tab keep only that part of the selected
-source. An empty box means the file's own start or end. A time is typed as `83.4`, `1:23` or
+In Convert, **Trim** at the bottom of the **Tracks** tab opens **Start** and **End**, which keep only that
+part of the selected source; **Whole file** empties both. An empty box means the file's own start or end. A time is typed as `83.4`, `1:23` or
 `0:01:23.456`, and at least 1 second must be kept. In the [Preview](#preview), **Set** puts the
 picture on screen in either box: as the first one kept or the last one kept. The source file is never
 changed. The times belong to one source: **Apply to all** does not copy them, they are not saved in the
@@ -180,7 +182,7 @@ What to expect from some files:
 
 ## Profiles
 
-The **Profiles** menu is in Convert mode, beside **Add**. It is off while the source shown is being
+The **Profiles** menu is in Convert mode, beside **Add files**. It is off while the source shown is being
 converted, while a watch is on, and when profiles are off (see below).
 
 - Choosing a name applies that profile to the options of the selected sources.
@@ -304,7 +306,7 @@ Two or more files are put into one MKV without re-encoding.
   check passes. A file whose header says more pictures than it has is joined, with a note that it may be
   damaged or cut.
 
-**In the window:** **Add** > **Join files...** and choose them. The parts are listed in natural order of
+**In the window:** the arrow beside **Add files** > **Join files...** and choose them. The parts are listed in natural order of
 their names, where you can move or remove them. The result is `NAME (joined).mkv`, after the first part's
 name, in the output folder if one is set and beside the first part otherwise; a taken name gets ` (2)`.
 **Join** starts, **Cancel** stops it, and the finished file is added to the list.
@@ -325,7 +327,7 @@ Converts the videos that appear in a folder, one at a time, until you stop it. T
 are converted too, unless they have their result. It only converts, and needs an output folder other than
 the watched one.
 
-**In the window:** **Add** > **Watch folder...**. The watch keeps the options it was started with, and they
+**In the window:** the arrow beside **Add files** > **Watch folder...**. The watch keeps the options it was started with, and they
 cannot be changed while it is on. A row shows what the watch is doing, and **Cancel** stops
 the current source and the watch. **Pause** and **Skip this one** work on the current source, a
 skipped one is not converted again by this watch, and **Stop after this one** ends the watch after it.
@@ -390,9 +392,9 @@ cannot be read.
 | HEVC, AV1 (Intel) | 1 to 51 | 22 | veryfast to veryslow | veryslow | on |
 
 Lower quality numbers are better. Each encoder keeps its own choices when you switch. The quality
-number is shown when **Auto quality** is off; it is also used when Auto quality cannot be.
+number is shown when **Auto** is off; it is also used when Auto quality cannot be.
 
-**More options** opens the content, the preset, 10-bit and the extra encoder arguments. While it is
+**Advanced** opens the content, the preset, 10-bit and the extra encoder arguments. While it is
 closed, what is set there is listed beside it.
 
 **Content** (Anime, Film, Grain) sets the encoder's fine tuning and the range Auto quality may
@@ -525,7 +527,7 @@ FLAC loses nothing at any compression; more of it takes longer and saves a littl
 
 In Tracks, a track can have its own format, with its own options.
 
-These are in **More options** and apply to every track that is encoded:
+These are in **Advanced** and apply to every track that is encoded:
 
 - **Channels**: Stereo mixes tracks with more than two channels down, at a level that cannot clip.
 - **Volume**: Normalize measures the track first, then moves all of it by the same amount so that its
@@ -644,6 +646,7 @@ A finished job can carry a note about what was changed or left out.
 | Where | Keys |
 | --- | --- |
 | Anywhere | Tab and Shift+Tab move the focus |
+| Main page, Match files | Ctrl+O adds files, Ctrl+Enter is **Start** (it never cancels) |
 | Source list | Up and Down select, Shift+Up and Shift+Down extend, Ctrl+A selects all, Ctrl+D duplicates the selected sources, Alt+Up and Alt+Down move them, Delete removes them |
 | Buttons, checkboxes | Space (buttons also Enter) |
 | Dropdowns | Enter, Space or Down open; Up and Down choose; Escape closes |
@@ -1026,9 +1029,9 @@ many tools were not checked yet. After an update, its result takes the place of 
 A dot shows on the gear when an update is available, in the warning colour when x265 is for another
 processor, which the summary then says.
 
-Each tool has a line with its version and its state: **Up to date** (with the days
-since the last check, after the first day), a version **available**, a version **skipped**, **For another
-processor** (see below), or **Not checked yet**. A line has **Update** only when there is something to
+Each tool has a line with its version and, when there is something to say, its state: a version
+**available**, a version **skipped**, **For another processor** (see below), or **Not checked yet**. A tool
+that is up to date shows only its version: the line above the list says so. A line has **Update** only when there is something to
 do, or **Install** when the tool is missing.
 
 Covered: FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC, VCEEncC, QSVEncC, qaac, opusenc, dovi_tool,

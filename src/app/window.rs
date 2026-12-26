@@ -29,7 +29,7 @@ use crate::app::widgets::{self, TextBox, TextBoxEvent};
 use ending::Ending;
 use filters::Filters;
 use joining::Joining;
-use matching::Matching;
+use matching::{judge, Matching};
 use saving::Saving;
 use watching::Watching;
 use worker::{shutdown, work};
@@ -230,6 +230,8 @@ struct MainWindow {
     tab: Pane,          // of the panel under the list
     settings: bool,     // the settings page is shown
     more: bool,         // the Output tab's less used options
+    trim_open: bool,    // the Tracks tab's trim rows
+    start_when_read: bool, // Start was pressed while files were still read
     tool_items: Option<Vec<synmux::tools::updates::Item>>, // what those rows show
     listing: u32,       // the last read of them
     preview: Option<WindowHandle<preview::PreviewWindow>>,
@@ -514,6 +516,8 @@ impl MainWindow {
                 // to the source the box was filled for, which need not be the selected one any more
                 if let (TextBoxEvent::Changed, Some(id)) = (ev, this.boxes_for) {
                     this.boxes_held[side] = b.read(cx).text().to_string();
+                    // rows open only for a bad trim stay while it is typed right
+                    this.trim_open = true;
                     this.set_trim(id, side, this.boxes_held[side].clone());
                     cx.notify();
                 }
@@ -543,6 +547,8 @@ impl MainWindow {
             tab: Pane::Output,
             settings: false,
             more: false,
+            trim_open: false,
+            start_when_read: false,
             tool_items: None,
             listing: 0,
             preview: None,
@@ -621,6 +627,8 @@ impl MainWindow {
         this.check_model_file(cx);
         this.find_hardware(cx);
         this.load_list(cx);
+        // all that is read says so: the one place that sees the last of it
+        cx.observe_self(|this, cx| this.start_if_read(cx)).detach();
         this
     }
 
@@ -668,6 +676,35 @@ impl MainWindow {
 
     fn can_start(&self) -> bool {
         !self.running && self.joining.is_none() && !self.blocked && !self.busy() && !self.filters.clicked() && self.todo() > 0 && !self.bad_trims(queue::runnable)
+    }
+
+    /// Nothing but the files still being read is in the way of a Start.
+    fn waits_for_read(&self) -> bool {
+        self.busy() && !self.running && self.joining.is_none() && !self.blocked && !self.filters.clicked() && !self.bad_trims(queue::runnable)
+    }
+
+    /// The files are read: a Start pressed meanwhile is carried out, or says why not.
+    fn start_if_read(&mut self, cx: &mut Context<Self>) {
+        if !self.start_when_read || self.busy() {
+            return;
+        }
+        self.start_when_read = false;
+        // start() emptied it: what is there now is news from the wait, and stops the run
+        if !self.message.is_empty() {
+            cx.notify();
+            return;
+        }
+        let held = self.running || self.joining.is_some() || self.blocked || self.filters.clicked();
+        let away = self.browsing || self.settings || self.profile_row.is_some();
+        let to_check = judge(&self.list.lock().unwrap(), true).iter().filter(|found| !found.is_empty()).count();
+        match text::deferred_start(held, away, to_check, self.can_start(), self.todo()) {
+            text::Deferred::Start => self.start(cx),
+            text::Deferred::Again => self.message = "Not started: press Start again".into(),
+            text::Deferred::Check(n) => self.message = format!("Not started: {} to check", text::count_files(n)),
+            text::Deferred::Nothing => self.message = "Not started: nothing to run".into(),
+            text::Deferred::Drop => {}
+        }
+        cx.notify();
     }
 
     /// A source a run would take has a trim it cannot run with.
@@ -1593,6 +1630,7 @@ impl MainWindow {
 
     /// Everything but the source that is running.
     fn clear(&mut self, cx: &mut Context<Self>) {
+        self.start_when_read = false;
         let mut l = self.list.lock().unwrap();
         l.iter().filter(|e| !running(e)).for_each(|e| e.read.cancel());
         l.retain(running);
@@ -1923,6 +1961,12 @@ impl MainWindow {
     /// one at a time on a worker thread. Each has its own options, checked there.
     fn start(&mut self, cx: &mut Context<Self>) {
         if !self.can_start() {
+            if self.waits_for_read() {
+                self.start_when_read = true;
+                self.message.clear();
+                self.cancel_ending();
+                cx.notify();
+            }
             return;
         }
         self.profile_row = None;
@@ -2056,6 +2100,7 @@ impl MainWindow {
 
     /// Puts a new run's handle in the slot, for its thread to be started with.
     fn new_run(&mut self) -> (Control, Arc<AtomicBool>) {
+        self.start_when_read = false;
         self.join_note = None;
         self.cancel_ending();
         // only an automatic check can be live here: it makes way, without being waited for
@@ -2302,6 +2347,7 @@ pub fn run(hidden: bool) {
                 let saved = view.clone();
                 window.on_window_should_close(cx, move |_, cx| {
                     saved.update(cx, |t, cx| {
+                        t.start_when_read = false;
                         t.save_at_exit();
                         t.close_list();
                         t.cancel();
@@ -2318,7 +2364,10 @@ pub fn run(hidden: bool) {
                 cx.on_app_quit(move |cx| {
                     if !cx.windows().is_empty() {
                         quit_view.read(cx).save_at_exit();
-                        quit_view.update(cx, |t, _| t.close_list());
+                        quit_view.update(cx, |t, _| {
+                            t.start_when_read = false;
+                            t.close_list();
+                        });
                         // cancelled first, so both stop at once
                         quit_view.read(cx).filters.cancel();
                         quit_view.read(cx).cancel_reads();

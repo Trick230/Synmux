@@ -144,6 +144,7 @@ impl MainWindow {
             })
             .collect();
         self.settings = false;
+        self.start_when_read = false;
         self.profile_row = None;
         self.join_note = None;
         self.joining = Some(Joining {

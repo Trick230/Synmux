@@ -20,8 +20,7 @@ fn focus_of(id: &ElementId, own: Option<gpui::FocusHandle>, enabled: bool, windo
     focus
 }
 
-/// The one button style: 32px, flat and solid. One of a set of choices that is not the chosen one is
-/// an outline instead.
+/// The one button style: 32px and flat, quiet (an outline) unless it is the page's one solid button.
 /// Enter and Space press it.
 #[derive(IntoElement)]
 pub struct Btn {
@@ -33,11 +32,13 @@ pub struct Btn {
     on_click: Option<OnClick>,
     min_width: Option<f32>,
     focus: Option<gpui::FocusHandle>,
+    warn: bool,
+    disclosure: Option<(bool, AnyElement)>,
 }
 
 impl Btn {
     pub fn new(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Self {
-        Btn { id: id.into(), text: text.into(), label: None, enabled: true, solid: true, on_click: None, min_width: None, focus: None }
+        Btn { id: id.into(), text: text.into(), label: None, enabled: true, solid: false, on_click: None, min_width: None, focus: None, warn: false, disclosure: None }
     }
 
     /// What it is announced as, when the text says too little.
@@ -71,12 +72,26 @@ impl Btn {
         self.on_click = Some(Rc::new(f));
         self
     }
+
+    /// A line that opens or closes a part of the page: no outline, `chevron` before the text.
+    pub fn disclosure(mut self, open: bool, chevron: impl IntoElement) -> Self {
+        self.disclosure = Some((open, chevron.into_any_element()));
+        self
+    }
+
+    /// Border and text in the warning colour: there is something to look at.
+    pub fn warn(mut self, warn: bool) -> Self {
+        self.warn = warn;
+        self
+    }
 }
 
 impl RenderOnce for Btn {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = theme::colors(cx);
-        let Btn { id, text, label, enabled, solid, on_click, min_width, focus } = self;
+        let Btn { id, text, label, enabled, solid, on_click, min_width, focus, warn, disclosure } = self;
+        let (open, chevron) = disclosure.map(|(open, chevron)| (Some(open), Some(chevron))).unwrap_or_default();
+        let plain = open.is_some();
         let focus = focus_of(&id, focus, enabled, window, cx);
         let ring = enabled && focus.is_focused(window) && super::keyboard(cx);
         let press = move |window: &mut Window, cx: &mut App| {
@@ -93,16 +108,19 @@ impl RenderOnce for Btn {
             .relative()
             .flex_none()
             .h(px(theme::HEIGHT))
-            .min_w(px(min_width.unwrap_or(90.)))
-            .px(px(12.))
+            .min_w(px(min_width.unwrap_or(if plain { 0. } else { 90. })))
+            .px(px(if plain { 4. } else { 12. }))
             .rounded(px(theme::RADIUS))
             .flex()
             .items_center()
             .justify_center()
-            .bg(rest)
+            .gap(px(6.))
+            .when(!plain, |d| d.bg(rest))
             .child(fill)
             .role(Role::Button)
             .aria_label(label.unwrap_or_else(|| text.clone()))
+            .when_some(open, |d, open| d.aria_expanded(open))
+            .children(chevron)
             .when(enabled, |d| {
                 d.track_focus(&focus)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| set_keyboard(false, cx))
@@ -129,6 +147,8 @@ impl RenderOnce for Btn {
                         c.on_accent
                     } else if !enabled {
                         c.disabled
+                    } else if warn {
+                        c.warn
                     } else {
                         c.text
                     })
@@ -141,7 +161,8 @@ impl RenderOnce for Btn {
                     (true, true) => super::inner_ring(c),
                     (true, false) => line,
                     (false, true) => line.border(px(2.)).border_color(c.accent),
-                    (false, false) => line.border(px(1.)).border_color(c.ctl_line),
+                    (false, false) if plain => line,
+                    (false, false) => line.border(px(1.)).border_color(if warn { c.warn } else { c.ctl_line }),
                 }
             })
     }
@@ -158,11 +179,18 @@ pub struct IconButton {
     width: f32,
     with: Option<With>,
     enabled: bool,
+    reveal: Option<SharedString>,
 }
 
 impl IconButton {
     pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
-        IconButton { id: id.into(), label: label.into(), glyph: None, focus: None, on_click: None, width: 32., with: None, enabled: true }
+        IconButton { id: id.into(), label: label.into(), glyph: None, focus: None, on_click: None, width: 32., with: None, enabled: true, reveal: None }
+    }
+
+    /// Shows only while the group is hovered, or with the keyboard focus; it keeps its room.
+    pub fn reveal(mut self, group: impl Into<SharedString>) -> Self {
+        self.reveal = Some(group.into());
+        self
     }
 
     pub fn enabled(mut self, enabled: bool) -> Self {
@@ -195,7 +223,7 @@ impl IconButton {
 impl RenderOnce for IconButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = theme::colors(cx);
-        let IconButton { id, label, glyph, focus, on_click, width, with, enabled } = self;
+        let IconButton { id, label, glyph, focus, on_click, width, with, enabled, reveal } = self;
         let focus = focus_of(&id, focus, enabled, window, cx);
         let ring = enabled && focus.is_focused(window) && super::keyboard(cx);
         let press = move |window: &mut Window, cx: &mut App| {
@@ -237,6 +265,7 @@ impl RenderOnce for IconButton {
             })
             .children(glyph)
             .when(ring, |d| d.child(div().absolute().inset_0().rounded(px(theme::RADIUS)).border_2().border_color(c.accent)))
+            .when_some(reveal.filter(|_| !ring), |d, group| d.opacity(0.).group_hover(group, |s| s.opacity(1.)))
             .map(|d| match with {
                 Some(f) => f(d),
                 None => d,

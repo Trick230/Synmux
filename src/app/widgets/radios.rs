@@ -10,7 +10,7 @@ use crate::app::theme;
 
 type OnChange = Rc<dyn Fn(i32, &mut Window, &mut App)>;
 
-/// A switch between two choices, the chosen one solid; one focus stop: the arrows pick.
+/// A switch between two choices, the chosen one a step off the box; one focus stop: the arrows pick.
 #[derive(IntoElement)]
 pub struct Radios {
     id: SharedString,
@@ -77,12 +77,12 @@ impl RenderOnce for Radios {
                 .items_center()
                 .whitespace_nowrap()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if selected {
-                    c.on_accent
-                } else if enabled {
-                    c.dim
-                } else {
+                .text_color(if !enabled {
                     c.disabled
+                } else if selected {
+                    c.text
+                } else {
+                    c.dim
                 })
                 // the fill fades from the old choice to the new one
                 .child(
@@ -90,7 +90,7 @@ impl RenderOnce for Radios {
                         .absolute()
                         .inset_0()
                         .rounded(px(theme::RADIUS - 2.))
-                        .bg(if enabled { c.accent } else { c.disabled })
+                        .bg(c.pick)
                         .with_spring("chosen", SpringAnimation::new(super::QUICK).to(selected), |d, p| d.opacity(p.0.clamp(0., 1.))),
                 )
                 .when(!selected && enabled, |d| d.group_hover(group, |s| s.text_color(c.text)))
@@ -104,7 +104,7 @@ impl RenderOnce for Radios {
                     })
                 })
                 .child(text)
-                .when(focused && selected, |d| d.child(super::inner_ring(c)))
+                .when(focused && selected, |d| d.child(div().absolute().inset_0().rounded(px(theme::RADIUS - 2.)).border_2().border_color(c.accent)))
         };
 
         div()

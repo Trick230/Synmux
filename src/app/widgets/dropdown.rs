@@ -87,17 +87,24 @@ pub struct Dropdown {
     enabled: bool,
     on_select: Option<OnSelect>,
     menu: bool,
+    bare: bool,
     of: Option<u64>,
 }
 
 impl Dropdown {
     pub fn new(id: impl Into<SharedString>, label: impl Into<SharedString>, items: Vec<SharedString>, index: usize) -> Self {
-        Dropdown { id: id.into(), label: label.into(), items, index, width: 160., min_width: 40., stretch: false, enabled: true, on_select: None, menu: false, of: None }
+        Dropdown { id: id.into(), label: label.into(), items, index, width: 160., min_width: 40., stretch: false, enabled: true, on_select: None, menu: false, bare: false, of: None }
     }
 
     /// The same list under a button that always shows `caption`: no item is the chosen one.
     pub fn menu(id: impl Into<SharedString>, caption: impl Into<SharedString>, items: Vec<SharedString>) -> Self {
         Dropdown { menu: true, ..Dropdown::new(id, caption, items, 0) }
+    }
+
+    /// A narrow menu that shows only its chevron: the caption is what it is announced as.
+    pub fn bare(mut self) -> Self {
+        (self.bare, self.width, self.min_width) = (true, 28., 28.);
+        self
     }
 
     /// What a menu's items act on: an open list closes when that changes.
@@ -126,7 +133,7 @@ impl Dropdown {
 impl RenderOnce for Dropdown {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = theme::colors(cx);
-        let Dropdown { id, label, items, index, width, min_width, stretch, enabled, on_select, menu, of } = self;
+        let Dropdown { id, label, items, index, width, min_width, stretch, enabled, on_select, menu, bare, of } = self;
         let state = window.use_keyed_state(ElementId::from(id.clone()), cx, State::new);
         let (open, hi, at, count, was_of, focus, scroll, control) = {
             let s = state.read(cx);
@@ -149,10 +156,14 @@ impl RenderOnce for Dropdown {
             state.update(cx, |s, cx| s.close(cx));
         }
         let open = open && enabled && !moved;
-        let shown = if menu { label.clone() } else { items.get(index).cloned().unwrap_or_default() };
-        // the menu is a button, and solid like one
+        let shown = match (menu, bare) {
+            (true, true) => SharedString::default(),
+            (true, false) => label.clone(),
+            _ => items.get(index).cloned().unwrap_or_default(),
+        };
+        // the menu is a button, and quiet like one
         let (rest, hover, down, ink, mark) = if menu {
-            (if enabled { c.accent } else { c.disabled }, c.accent_hover, c.accent_press, c.on_accent, c.on_accent)
+            (c.ctl, c.ctl_hover, c.ctl_press, if enabled { c.text } else { c.disabled }, if enabled { c.dim } else { c.disabled })
         } else if enabled {
             (c.edit, c.ctl_hover, c.ctl_press, c.text, c.dim)
         } else {
@@ -223,7 +234,7 @@ impl RenderOnce for Dropdown {
             .flex_row()
             .items_center()
             .gap(px(6.))
-            .px(px(if menu { 12. } else { 8. }))
+            .px(px(if bare { 0. } else if menu { 12. } else { 8. }))
             .when(menu, |d| d.justify_center())
             .bg(rest)
             .role(Role::ComboBox)
@@ -232,29 +243,30 @@ impl RenderOnce for Dropdown {
             .aria_expanded(open)
             .child(fill)
             .child(measure)
-            .child(
-                div()
-                    .when(!menu, |d| d.flex_1().min_w(px(20.)))
-                    .when(menu, |d| d.min_w(px(0.)).font_weight(FontWeight::SEMIBOLD))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_color(ink)
-                    .child(shown),
-            )
-            .child(chevron)
-            // the border, drawn over the content: 2px accent with the keyboard focus
-            .when(!menu, |d| {
+            .when(!bare, |d| {
                 d.child(
                     div()
-                        .absolute()
-                        .inset_0()
-                        .rounded(px(theme::RADIUS))
-                        .border(px(if ring { 2. } else { 1. }))
-                        .border_color(if ring { c.accent } else { c.edit_line }),
+                        .id("dd-text")
+                        .when(!menu, |d| d.flex_1().min_w(px(20.)))
+                        .when(menu, |d| d.min_w(px(0.)).font_weight(FontWeight::SEMIBOLD))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_color(ink)
+                        .when(menu && enabled, |d| d.group_active("dd", |s| s.text_color(c.dim)))
+                        .child(shown),
                 )
             })
-            .when(menu && ring, |d| d.child(super::inner_ring(c)));
+            .child(chevron)
+            // the border, drawn over the content: 2px accent with the keyboard focus
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(theme::RADIUS))
+                    .border(px(if ring { 2. } else { 1. }))
+                    .border_color(if ring { c.accent } else if menu { c.ctl_line } else { c.edit_line }),
+            );
         if enabled {
             root = root.track_focus(&focus);
         }

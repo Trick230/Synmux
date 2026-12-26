@@ -16,6 +16,7 @@ pub struct CheckBox {
     id: ElementId,
     label: SharedString,
     columns: Vec<(f32, SharedString)>,
+    said: Option<SharedString>,
     checked: bool,
     enabled: bool,
     on_change: Option<OnChange>,
@@ -23,7 +24,13 @@ pub struct CheckBox {
 
 impl CheckBox {
     pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>, checked: bool) -> Self {
-        CheckBox { id: id.into(), label: label.into(), columns: vec![], checked, enabled: true, on_change: None }
+        CheckBox { id: id.into(), label: label.into(), columns: vec![], said: None, checked, enabled: true, on_change: None }
+    }
+
+    /// What it is announced as, when the label says too little.
+    pub fn said(mut self, said: impl Into<SharedString>) -> Self {
+        self.said = Some(said.into());
+        self
     }
 
     pub fn enabled(mut self, enabled: bool) -> Self {
@@ -46,7 +53,7 @@ impl CheckBox {
 impl RenderOnce for CheckBox {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = theme::colors(cx);
-        let CheckBox { id, label, columns, checked, enabled, on_change } = self;
+        let CheckBox { id, label, columns, said, checked, enabled, on_change } = self;
         let focus = window.use_keyed_state(id.clone(), cx, |_, cx| cx.focus_handle().tab_stop(true)).read(cx).clone();
         let ring = enabled && focus.is_focused(window) && super::keyboard(cx);
         if !enabled && focus.is_focused(window) {
@@ -111,7 +118,7 @@ impl RenderOnce for CheckBox {
             .flex_row()
             .items_center()
             .role(Role::CheckBox)
-            .aria_label(label.clone())
+            .aria_label(said.unwrap_or_else(|| label.clone()))
             .aria_toggled(if checked { Toggled::True } else { Toggled::False })
             .when(enabled, |d| {
                 d.track_focus(&focus)

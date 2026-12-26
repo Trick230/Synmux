@@ -94,6 +94,7 @@ impl MainWindow {
             self.message = why.into();
             return;
         }
+        self.start_when_read = false;
         self.profile_row = None;
         let Some(options) = self.run_options(cx) else { return };
         // Start waits meanwhile

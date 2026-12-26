@@ -376,7 +376,7 @@ pub fn in_use(f: &Filters) -> Vec<&'static str> {
     before.into_iter().filter_map(on).chain(f.rows().into_iter().map(Row::label)).chain(after.into_iter().filter_map(on)).collect()
 }
 
-/// What is set behind the closed "More options" button. `used`: the codecs some audio is re-encoded to.
+/// What is set behind the closed "Advanced" line. `used`: the codecs some audio is re-encoded to.
 pub fn more_set(o: &Options, used: &[AudioCodec]) -> Vec<String> {
     let mut set = Vec::new();
     if o.video != VideoCodec::Copy {
@@ -557,19 +557,64 @@ pub fn matched(pairs: &[Pair]) -> String {
     parts.join(", ")
 }
 
-/// "50 files, 2 to check, 1 not used"; a part that counts none is left out.
-pub fn list_note(files: usize, check: usize, unused: usize) -> String {
+/// "1 file", "3 files".
+pub fn count_files(n: usize) -> String {
+    format!("{n} file{}", if n == 1 { "" } else { "s" })
+}
+
+/// "50 files, 1 not used"; a part that counts none is left out.
+pub fn list_note(files: usize, unused: usize) -> String {
     let mut parts = vec![];
     if files > 0 {
-        parts.push(format!("{files} file{}", if files == 1 { "" } else { "s" }));
-    }
-    if check > 0 {
-        parts.push(format!("{check} to check"));
+        parts.push(count_files(files));
     }
     if unused > 0 {
         parts.push(format!("{unused} not used"));
     }
     parts.join(", ")
+}
+
+/// What all the rows of a group say, for its header to say it once; each is (not read yet, a warning, what it says).
+/// None: they differ, one is still to be read, or there is only one. Warnings are left out: their rows keep them.
+pub fn common_info<'a>(rows: &[(bool, bool, &'a str)]) -> Option<&'a str> {
+    if rows.len() < 2 || rows.iter().any(|r| r.0) {
+        return None;
+    }
+    let mut said = rows.iter().filter(|r| !r.1).map(|r| r.2);
+    let first = said.next().filter(|s| !s.is_empty())?;
+    said.all(|s| s == first).then_some(first)
+}
+
+/// What a Start pressed while files were still read does once they are.
+#[derive(Debug, PartialEq)]
+pub enum Deferred {
+    Start,
+    Check(usize), // that many files are to be checked first
+    Nothing,      // nothing to run
+    Again,        // the user is elsewhere: to be pressed again
+    Drop,
+}
+
+/// `held`: something else runs by then, such as a join; `away`: a dialog, the settings or a profile question is
+/// open; `todo`: the sources a Start would run.
+pub fn deferred_start(held: bool, away: bool, to_check: usize, can_start: bool, todo: usize) -> Deferred {
+    match () {
+        _ if held => Deferred::Drop,
+        _ if away => Deferred::Again,
+        _ if to_check > 0 => Deferred::Check(to_check),
+        _ if can_start => Deferred::Start,
+        _ if todo == 0 => Deferred::Nothing,
+        _ => Deferred::Drop,
+    }
+}
+
+/// What stands beside the closed "Trim" line.
+pub fn trim_note(job: &Job) -> String {
+    let at = |s: f64| time(s).split('.').next().unwrap_or_default().to_string();
+    match job.trim.and_then(|t| trim::check(t, job.media.duration).ok()) {
+        Some((start, end, _)) => format!("{} to {}", at(start), at(end)),
+        None => "Whole file".into(),
+    }
 }
 
 /// The row a key moves `row` past: the one above or below it among those in use.
@@ -605,9 +650,43 @@ mod tests {
         assert_eq!(problems(&found), "only video?, paired in order, names differ, 3:10 longer, 0:31 shorter, missing subtitle (por)");
         assert_eq!(problems(&[]), "");
 
-        assert_eq!(list_note(50, 2, 1), "50 files, 2 to check, 1 not used");
-        assert_eq!(list_note(1, 0, 0), "1 file");
-        assert_eq!(list_note(0, 0, 3), "3 not used");
+        assert_eq!(list_note(50, 1), "50 files, 1 not used");
+        assert_eq!(list_note(1, 0), "1 file");
+        assert_eq!(list_note(0, 3), "3 not used");
+    }
+
+    #[test]
+    fn a_header_says_what_all_its_rows_say() {
+        let (a, b) = ((false, false, "+1 audio"), (false, false, "+2 audio"));
+        let warn = (false, true, "names differ");
+        assert_eq!(common_info(&[a, a, warn]), Some("+1 audio"));
+        assert_eq!(common_info(&[a, b]), None);
+        assert_eq!(common_info(&[a]), None);
+        assert_eq!(common_info(&[a, a, (true, false, "Reading...")]), None);
+        assert_eq!(common_info(&[(false, false, ""), (false, false, "")]), None);
+        assert_eq!(common_info(&[warn, warn]), None);
+    }
+
+    #[test]
+    fn a_start_pressed_while_reading() {
+        assert_eq!(deferred_start(false, false, 0, true, 2), Deferred::Start);
+        assert_eq!(deferred_start(false, false, 3, true, 2), Deferred::Check(3));
+        assert_eq!(deferred_start(false, false, 0, false, 0), Deferred::Nothing);
+        // a bad trim and the like say so themselves
+        assert_eq!(deferred_start(false, false, 0, false, 2), Deferred::Drop);
+        assert_eq!(deferred_start(true, false, 3, true, 2), Deferred::Drop);
+        assert_eq!(deferred_start(false, true, 3, true, 2), Deferred::Again);
+        // what runs already stays silent, wherever the user is
+        assert_eq!(deferred_start(true, true, 0, true, 2), Deferred::Drop);
+    }
+
+    #[test]
+    fn the_closed_trim_line() {
+        let media = Media { path: "a.mkv".into(), matroska: true, duration: 60., start: 0., tracks: vec![], attachments: 0, chapters: 0 };
+        let mut job = Job { media, keep_chapters: true, keep_attachments: true, trim: None, edits: Default::default() };
+        assert_eq!(trim_note(&job), "Whole file");
+        job.trim = trim_of(&["5".into(), "20".into()], 60.);
+        assert_eq!(trim_note(&job), "0:00:05 to 0:00:20");
     }
 
     fn track(kind: Kind, codec: &str, lang: &str) -> Track {

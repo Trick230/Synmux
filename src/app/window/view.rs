@@ -21,7 +21,7 @@ use synmux::media::model::{
 };
 
 use super::filters::{status_text, summary, Op};
-use super::matching::{judge, pressable};
+use super::matching::judge;
 use super::{grouped, text, Dialog, MainWindow, Pane, ProfileRow, Tab, TabPrev};
 use crate::app::theme::{self, Colors};
 use crate::app::widgets::{self, Btn, CheckBox, Dropdown, IconButton, Radios, ScrollView, Section, Stepper, Tabs, TextBox};
@@ -44,6 +44,16 @@ enum ProfileAct {
     SaveAs,
     Update,
     Delete,
+}
+
+/// What an item of the footer's "Queue" menu does.
+#[derive(Clone, Copy)]
+enum QueueAct {
+    Skip,
+    StopAfter,
+    Then(Then),
+    Match,
+    Clear,
 }
 
 /// The menu's caption: the name, cut so that " (changed)" always fits after it.
@@ -195,6 +205,8 @@ struct Row {
     info: String, // what a row of one line says after the name
     info_warn: bool,
     check: bool, // it is to be checked
+    unread: bool, // it is still being read, or a script not asked for yet
+    lone: bool,   // it is the one selected row
 }
 
 /// The selected source, for the Tracks tab.
@@ -231,6 +243,7 @@ impl MainWindow {
             Snap { rows: vec![], picked: None, runs: 0, done: 0, failed: 0, retry: false, overall: 0., total: None, own_codecs: vec![], burned: false, grouped: grouped(&l), problems: vec![] };
         let mut sum = 0.;
         let mut timed = vec![];
+        let one = self.sel.ids().len() == 1;
         // a file is not missed while files are still being read
         let problems = judge(&l, !self.busy());
         for (e, found) in l.iter().zip(&problems) {
@@ -334,6 +347,8 @@ impl MainWindow {
                 info,
                 info_warn,
                 check: !found.is_empty(),
+                unread: e.job.is_none() && e.error.is_none(),
+                lone: one && selected,
             });
         }
         if snap.runs > 0 {
@@ -347,29 +362,23 @@ impl MainWindow {
     }
 }
 
-/// The line before the rows of one profile: a click selects them, the chevron hides or shows them.
+/// The line before the rows of one profile: a click selects them, the chevron hides or shows them. `flat`: the one
+/// line of a list without groups, which has no chevron. `each`: what all its rows say.
 #[allow(clippy::too_many_arguments)]
-fn group_header(profile: Option<String>, nth: usize, ids: Vec<u64>, check: usize, closed: bool, selected: bool, first: bool, c: Colors, this: &Me, window: &mut Window, cx: &mut App) -> AnyElement {
+fn group_header(profile: Option<String>, nth: usize, ids: Vec<u64>, each: Option<String>, flat: bool, closed: bool, selected: bool, first: bool, c: Colors, this: &Me, window: &mut Window, cx: &mut App) -> AnyElement {
     let name = profile.clone().unwrap_or_else(|| "No profile".into());
     let title = match &profile {
-        Some(_) => format!("{name} \u{b7} {} file{}", ids.len(), if ids.len() == 1 { "" } else { "s" }),
+        Some(_) => format!("{name} \u{b7} {}", text::count_files(ids.len())),
+        None if flat => text::count_files(ids.len()),
         None => name,
     };
-    let note = if check > 0 { format!("{check} to check") } else { String::new() };
-    let said = if check > 0 { format!("{title}, {note}") } else { title.clone() };
+    let each = each.map(|info| format!("{info} each"));
+    let said = each.as_ref().map_or_else(|| title.clone(), |each| format!("{title}, {each}"));
     let id = ElementId::from(SharedString::from(format!("group-{nth}-{profile:?}")));
     let focus = window.use_keyed_state(id.clone(), cx, |_, cx| cx.focus_handle().tab_stop(true)).read(cx).clone();
     let ring = focus.is_focused(window) && widgets::keyboard(cx);
     let (select, keys, fold) = (this.downgrade(), this.downgrade(), this.downgrade());
     let (clicked, pressed, key) = (ids.clone(), ids, profile.clone());
-    let to_check = div().id("check").flex_none().text_color(c.warn).child(note.clone());
-    let to_check = if check == 0 {
-        to_check.into_any_element()
-    } else {
-        let key = ElementId::from(SharedString::from(format!("check-{nth}-{profile:?}")));
-        let open = |t: &mut MainWindow, w: &mut Window, cx: &mut Context<MainWindow>| t.open_matching(true, w, cx);
-        pressable(to_check.aria_label(SharedString::from(note)), key, c, this, window, cx, open).into_any_element()
-    };
     div()
         .id(id)
         .track_focus(&focus)
@@ -386,7 +395,7 @@ fn group_header(profile: Option<String>, nth: usize, ids: Vec<u64>, check: usize
         .text_color(c.dim)
         .role(Role::Button)
         .aria_label(SharedString::from(said))
-        .aria_expanded(!closed)
+        .when(!flat, |d| d.aria_expanded(!closed))
         .when(first, |d| d.rounded_t(px(theme::RADIUS)))
         .when(!selected, |d| d.hover(|s| s.bg(c.ctl_hover)))
         // selected rows hidden by it show here
@@ -407,31 +416,33 @@ fn group_header(profile: Option<String>, nth: usize, ids: Vec<u64>, check: usize
             widgets::set_keyboard(true, cx);
             match e.keystroke.key.as_str() {
                 "enter" | "space" => keys.update(cx, |t, cx| t.select_group(pressed.clone(), cx)).ok(),
-                "left" => keys.update(cx, |t, cx| t.collapse(&key, true, cx)).ok(),
-                "right" => keys.update(cx, |t, cx| t.collapse(&key, false, cx)).ok(),
+                "left" if !flat => keys.update(cx, |t, cx| t.collapse(&key, true, cx)).ok(),
+                "right" if !flat => keys.update(cx, |t, cx| t.collapse(&key, false, cx)).ok(),
                 _ => return,
             };
             cx.stop_propagation();
         })
-        .child(
-            div()
-                .id("chevron")
-                .flex_none()
-                .size(px(16.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(chevron(closed, c.dim))
-                .on_click(move |e, _, cx| {
-                    // or the click would reach the header and select the group
-                    cx.stop_propagation();
-                    if !e.is_keyboard() {
-                        fold.update(cx, |t, cx| t.collapse(&profile, !closed, cx)).ok();
-                    }
-                }),
-        )
+        .when(!flat, |d| {
+            d.child(
+                div()
+                    .id("chevron")
+                    .flex_none()
+                    .size(px(16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(chevron(closed, c.dim))
+                    .on_click(move |e, _, cx| {
+                        // or the click would reach the header and select the group
+                        cx.stop_propagation();
+                        if !e.is_keyboard() {
+                            fold.update(cx, |t, cx| t.collapse(&profile, !closed, cx)).ok();
+                        }
+                    }),
+            )
+        })
         .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
-        .child(to_check)
+        .when_some(each, |d, each| d.child(div().flex_none().max_w(px(300.)).overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::NORMAL).child(each)))
         .when(ring, |d| d.child(div().absolute().inset_0().border_2().border_color(c.accent)))
         .into_any_element()
 }
@@ -482,8 +493,16 @@ fn file_row(r: Row, pos: usize, total: usize, headed: bool, c: Colors, this: &Me
     };
     let drag = SourceDrag { id, pos, name: r.name.clone().into() };
     let accent = c.accent;
+    // a row's buttons show under the pointer, on the one selected row and with the keyboard on them
+    let group = SharedString::from(format!("row-{id}"));
+    let hides = !r.lone;
+    let quiet = {
+        let group = group.clone();
+        move |b: IconButton| if hides { b.reveal(group.clone()) } else { b }
+    };
     div()
         .id(ElementId::from(SharedString::from(format!("source-{id}"))))
+        .group(group)
         .relative()
         .flex_none()
         .h(px(if compact { 28. } else { 48. }))
@@ -565,14 +584,14 @@ fn file_row(r: Row, pos: usize, total: usize, headed: bool, c: Colors, this: &Me
             )
         })
         .when(r.copies, |d| {
-            d.child(small(IconButton::new(format!("duplicate-{id}"), format!("Duplicate {said}")).glyph(two_pages(c.dim)).on_click(duplicate)))
+            d.child(small(quiet(IconButton::new(format!("duplicate-{id}"), format!("Duplicate {said}")).glyph(two_pages(c.dim)).on_click(duplicate))))
         })
         .when(!r.running, |d| {
-            d.child(small(
+            d.child(small(quiet(
                 IconButton::new(format!("remove-{id}"), format!("Remove {said}"))
                     .glyph(cross(c.dim))
                     .on_click(remove),
-            ))
+            )))
         })
         .when_some(r.progress, |d, p| {
             d.child(
@@ -954,6 +973,8 @@ impl MainWindow {
                 };
                 let (status, color) = match item.needs_files {
                     true => ("Needs Apple's files".to_string(), c.warn),
+                    // the line above the list says it for all that are up to date
+                    false if item.status == Status::Current => (String::new(), color),
                     false => (status_text(&item.status, item.asked, now), color),
                 };
                 row.child(cell(110., version))
@@ -1005,7 +1026,7 @@ impl MainWindow {
                 // Extract is for the tracks a source already has
                 .when(o.mode == Mode::Convert, |d| {
                     let items = vec!["Track".into(), "Attachment".into(), "Chapters file".into()];
-                    d.child(Dropdown::menu("tracks-add", "Add...", items).width(90.).of(Some(id)).enabled(can).on_select(act1(this, move |t, to: usize, w, cx| {
+                    d.child(Dropdown::menu("tracks-add", "Add track", items).width(112.).of(Some(id)).enabled(can).on_select(act1(this, move |t, to: usize, w, cx| {
                         t.browse([Dialog::Track(id), Dialog::Attach(id), Dialog::Chapters(id)][to], w, cx)
                     })))
                 })
@@ -1017,9 +1038,6 @@ impl MainWindow {
         match picked {
             Some(Picked { id, job: Some(job), running: locked, .. }) => {
                 let (id, locked) = (*id, *locked);
-                if o.mode == Mode::Convert && job.media.duration > 0. {
-                    panel = self.trim_rows(panel, job, id, locked, c, this);
-                }
                 let mut rows: Vec<gpui::AnyElement> = vec![];
                 let line = |b: CheckBox| div().flex_none().h(px(theme::HEIGHT)).flex().items_center().child(div().flex_1().min_w(px(0.)).child(b)).into_any_element();
                 for (pos, i) in job.track_order().into_iter().enumerate() {
@@ -1057,6 +1075,9 @@ impl MainWindow {
                 panel = panel.child(
                     div().id("tracks").max_h(px(170.)).flex().flex_col().gap(px(4.)).overflow_y_scroll().track_scroll(&self.track_scroll).children(rows),
                 );
+                if o.mode == Mode::Convert && job.media.duration > 0. {
+                    panel = self.trim_rows(panel, job, id, locked, c, this);
+                }
             }
             Some(Picked { error: Some(e), .. }) => {
                 panel = panel.child(div().text_color(c.warn).child(e.lines().next().unwrap_or("").to_string()));
@@ -1170,6 +1191,20 @@ impl MainWindow {
         let field = |b: &Entity<TextBox>| div().flex_none().flex().w(px(120.)).child(b.clone());
         let bad = text::bad_trim(job, self.shown.mode);
         let length = text::trimmed(job, self.shown.mode).unwrap_or(job.media.duration);
+        // a trim that cannot run is never hidden
+        let open = self.trim_open || bad.is_some();
+        let panel = panel.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(Btn::new("trim", "Trim").disclosure(open, chevron(!open, c.dim)).on_click(act(this, |t, _, _| t.trim_open = !t.trim_open)))
+                .when(!open, |d| d.child(div().min_w(px(0.)).text_color(c.dim).child(text::trim_note(job)))),
+        );
+        if !open {
+            return panel;
+        }
         let panel = panel.child(
             div()
                 .flex()
@@ -1180,7 +1215,7 @@ impl MainWindow {
                 .child(field(&self.trim_boxes[0]))
                 .child(cap("End"))
                 .child(field(&self.trim_boxes[1]))
-                .child(Btn::new("trim-clear", "Clear").enabled(!locked && job.trim.is_some()).on_click(act(this, move |t, _, cx| {
+                .child(Btn::new("trim-clear", "Whole file").enabled(!locked && job.trim.is_some()).on_click(act(this, move |t, _, cx| {
                     t.set_trim(id, 0, String::new());
                     t.set_trim(id, 1, String::new());
                     cx.notify();
@@ -1360,18 +1395,19 @@ impl MainWindow {
                         },
                     )))
                     .when(encoding, |d| {
-                        d.child(
-                            CheckBox::new("auto-quality", "Auto quality", o.auto_quality)
-                                .enabled(!locked)
-                                .on_change(act1(this, |t, on: bool, _, _| t.edit_options(|o| o.auto_quality = on))),
-                        )
-                        .when(!o.auto_quality, |d| {
+                        d.when(!o.auto_quality, |d| {
                             d.child(cap("Quality")).child(
                                 Stepper::new("quality", "Quality", vo.quality, lo, hi)
                                     .enabled(!locked)
                                     .on_change(act1(this, |t, v: i32, _, _| t.edit_options(|o| o.vo_mut().quality = v))),
                             )
                         })
+                        .child(
+                            CheckBox::new("auto-quality", "Auto", o.auto_quality)
+                                .said("Auto quality")
+                                .enabled(!locked)
+                                .on_change(act1(this, |t, on: bool, _, _| t.edit_options(|o| o.auto_quality = on))),
+                        )
                     }),
             );
             if o.video == VideoCodec::SvtAv1 && cpu() != Cpu::Avx2 {
@@ -1484,8 +1520,8 @@ impl MainWindow {
             row()
                 .child(spacer())
                 .child(
-                    Btn::new("more-options", if more { "Fewer options" } else { "More options" })
-                        .min_width(160.)
+                    Btn::new("more-options", "Advanced")
+                        .disclosure(more, chevron(!more, c.dim))
                         .on_click(act(this, |t, _, _| t.more = !t.more)),
                 )
                 .when(!more && !set.is_empty(), |d| {
@@ -2179,22 +2215,23 @@ impl Render for MainWindow {
                 )
                 .child(div().flex_1())
                 .when(o.mode == Mode::Convert, |d| d.child(self.profile_menu(window, &this)))
-                .child(Dropdown::menu("add", "Add", vec!["Files...".into(), "Folder...".into(), "Watch folder...".into(), "Join files...".into()]).width(90.).on_select(act1(
-                    &this,
-                    |t, i: usize, w, cx| match i {
-                        0 => t.browse(Dialog::Files, w, cx),
-                        1 => t.browse(Dialog::Folder, w, cx),
-                        2 => t.ask_watch(w, cx),
-                        _ => t.ask_join(w, cx),
-                    },
-                )))
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .gap(px(2.))
+                        .child(Btn::new("add-files", "Add files").on_click(act(&this, |t, w, cx| t.browse(Dialog::Files, w, cx))))
+                        .child(Dropdown::menu("add", "More ways to add", vec!["Folder...".into(), "Watch folder...".into(), "Join files...".into()]).bare().on_select(act1(
+                            &this,
+                            |t, i: usize, w, cx| match i {
+                                0 => t.browse(Dialog::Folder, w, cx),
+                                1 => t.ask_watch(w, cx),
+                                _ => t.ask_join(w, cx),
+                            },
+                        ))),
+                )
                 .when(snap.retry, |d| d.child(Btn::new("retry", "Retry failed").enabled(self.can_retry()).on_click(act(&this, |t, _, cx| t.retry_failed(cx)))))
-                .when(sources > 0 || unused > 0, |d| {
-                    d.child(Btn::new("clear", "Clear").on_click(act(&this, |t, w, cx| {
-                        t.clear(cx);
-                        w.focus(&t.focus, cx);
-                    })))
-                })
                 .when(cfg!(windows), |d| {
                     let new = self.versions().is_some_and(|(_, new)| new);
                     d.child(
@@ -2211,18 +2248,24 @@ impl Render for MainWindow {
             let ring = self.list_focus.is_focused(window) && widgets::keyboard(cx);
             let body = if sources == 0 {
                 div()
+                    .id("empty-list")
                     .flex_1()
                     .flex()
                     .items_center()
                     .justify_center()
+                    .rounded(px(theme::RADIUS))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c.ctl_hover))
                     .text_color(c.dim)
-                    .child("Drop videos or folders here")
+                    .child("Drop videos or folders here, or click to add files")
+                    .on_click(cx.listener(|t, _, window, cx| t.browse(Dialog::Files, window, cx)))
                     .into_any_element()
             } else {
                 let headed = snap.grouped;
                 let mut rows: Vec<AnyElement> = vec![];
                 let mut seen: Vec<Option<String>> = vec![];
                 let mut left = snap.rows.into_iter().enumerate().peekable();
+                let compact = sources > 4;
                 while let Some(first) = left.next() {
                     let profile = first.1.profile.clone();
                     let mut run = vec![first];
@@ -2230,16 +2273,27 @@ impl Render for MainWindow {
                         run.push(next);
                     }
                     let closed = headed && self.collapsed.contains(&profile);
-                    if headed {
+                    let each = if compact {
+                        let said: Vec<(bool, bool, &str)> = run.iter().map(|(_, r)| (r.unread, r.info_warn, r.info.as_str())).collect();
+                        text::common_info(&said).map(String::from)
+                    } else {
+                        None
+                    };
+                    // a list without groups has a header only for what all its rows say
+                    let flat = !headed && each.is_some();
+                    if each.is_some() {
+                        run.iter_mut().filter(|(_, r)| !r.info_warn).for_each(|(_, r)| r.info.clear());
+                    }
+                    if headed || flat {
                         // the running row, which stays put, can split a group in two
                         let nth = seen.iter().filter(|p| **p == profile).count();
                         seen.push(profile.clone());
                         let ids = run.iter().map(|(_, r)| r.id).collect();
-                        let check = run.iter().filter(|(_, r)| r.check).count();
-                        rows.push(group_header(profile, nth, ids, check, closed, closed && run.iter().any(|(_, r)| r.selected), run[0].0 == 0, c, &this, window, cx));
+                        let named = profile.filter(|_| headed);
+                        rows.push(group_header(named, nth, ids, each, flat, closed, closed && run.iter().any(|(_, r)| r.selected), run[0].0 == 0, c, &this, window, cx));
                     }
                     if !closed {
-                        rows.extend(run.into_iter().map(|(i, r)| file_row(r, i, sources, headed, c, &this).into_any_element()));
+                        rows.extend(run.into_iter().map(|(i, r)| file_row(r, i, sources, headed || flat, c, &this).into_any_element()));
                     }
                 }
                 ScrollView::new("sources").child(div().flex().flex_col().children(rows)).into_any_element()
@@ -2345,7 +2399,7 @@ impl Render for MainWindow {
         let jobs = running && joining.is_none();
         let paused = self.paused();
         let stops = jobs && self.run_control().is_some_and(|c| c.stop_after());
-        // what "More" acts on: the source this frame shows as running
+        // what "Queue" acts on: the source this frame shows as running
         let at = self.list.lock().unwrap().iter().find(|e| matches!(e.state, State::Running { .. })).map(|e| e.id);
         let last_output = self.last_output();
         let offer = joining.is_none() && self.watching.is_none() && !self.ending.choices.is_empty();
@@ -2353,16 +2407,16 @@ impl Render for MainWindow {
             let hint = if cfg!(windows) { " (see Settings)" } else { "" };
             (format!("Missing tools: {}{hint}", self.missing.join(", ")), true)
         };
-        // the footer says how many are to check: a click on it shows them
-        let mut checks = false;
         let two = {
             let l = self.list.lock().unwrap();
             l.iter().any(|e| e.path != l[0].path)
         };
         let openable = joining.is_none() && matching.is_none() && !self.settings;
-        let pairable = (two || unused > 0) && openable;
-        // beside a run's controls it is in "More"
+        // with files to check it is the way to them, whatever there is to match
+        let pairable = (two || unused > 0 || to_check > 0) && openable;
+        // beside a run's controls it is in "Queue"
         let matchable = pairable && !jobs;
+        let match_text: SharedString = if to_check > 0 { format!("Check {}", text::count_files(to_check)).into() } else { "Match files".into() };
         // a live join's stage is not covered by a message
         let (status, warn) = if let Some(j) = joining.filter(|j| j.live().is_some()) {
             j.status()
@@ -2372,6 +2426,8 @@ impl Render for MainWindow {
             missing()
         } else if !self.message.is_empty() {
             (self.message.clone(), true)
+        } else if self.start_when_read {
+            ("Starts when the files are read".into(), false)
         } else if let Some(j) = joining {
             j.status()
         } else if let Some(progress) = self.filters.progress().filter(|_| self.filters.clicked()) {
@@ -2380,10 +2436,6 @@ impl Render for MainWindow {
             let mut s = format!("{} of {}", snap.done, snap.runs);
             if snap.failed > 0 {
                 s.push_str(&format!(", {} failed", snap.failed));
-            }
-            if to_check > 0 && !jobs {
-                checks = true;
-                s.push_str(&format!(", {to_check} to check"));
             }
             if unused > 0 && !jobs {
                 s.push_str(&format!(", {unused} not used"));
@@ -2404,8 +2456,7 @@ impl Render for MainWindow {
             let off: Vec<&str> = self.settings_off.iter().chain(&self.profiles_off).map(String::as_str).collect();
             (off.join("; "), true)
         } else if to_check > 0 || unused > 0 {
-            checks = to_check > 0;
-            (text::list_note(good, to_check, unused), false)
+            (text::list_note(good, unused), false)
         } else if good > 0 {
             let l = self.list.lock().unwrap();
             let rows: Vec<&Options> = l.iter().filter(|e| e.error.is_none()).map(|e| &e.options).collect();
@@ -2417,7 +2468,7 @@ impl Render for MainWindow {
         };
         let can_start = self.can_start();
         let overall = joining.and_then(|j| j.live()).map_or(snap.overall, |(_, done)| done).clamp(0., 1.);
-        let mut said = div()
+        let said = div()
             .id("footer-status")
             .flex_1()
             .min_w(px(0.))
@@ -2425,15 +2476,13 @@ impl Render for MainWindow {
             .whitespace_nowrap()
             .text_ellipsis()
             .text_color(if warn { c.warn } else { c.dim })
-            .child(status.clone());
-        if checks && openable {
-            said = pressable(said.aria_label(SharedString::from(status)), "footer-status".into(), c, &this, window, cx, |t, w, cx| {
-                t.open_matching(true, w, cx)
-            });
-        }
+            .child(status);
         let footer = row()
             .child(said)
-            .when(matchable, |d| d.child(Btn::new("match-files", "Match files").on_click(act(&this, |t, w, cx| t.open_matching(false, w, cx)))))
+            .when(matchable, |d| {
+                let button = Btn::new("match-files", match_text.clone()).warn(to_check > 0);
+                d.child(button.on_click(act(&this, move |t, w, cx| t.open_matching(to_check > 0, w, cx))))
+            })
             // the percentage and the rail only while a run is live; their room stays, so nothing moves,
             // unless "Match files" and the text need it
             .child(
@@ -2459,46 +2508,60 @@ impl Render for MainWindow {
                 )
             })
             // the run's own items first; the choice for after the queue is there before a run too
-            .when(jobs || offer, |d| {
-                let mut items: Vec<SharedString> = vec![];
+            .map(|d| {
+                // on the settings page only while a run is live
+                if self.settings && !running {
+                    return d;
+                }
+                let mut menu: Vec<(QueueAct, SharedString)> = vec![];
                 if jobs && !idle {
-                    items.push("Skip this one".into());
-                    items.push(if stops { "Go on after this one" } else { "Stop after this one" }.into());
+                    menu.push((QueueAct::Skip, "Skip this one".into()));
+                    menu.push((QueueAct::StopAfter, if stops { "Go on after this one" } else { "Stop after this one" }.into()));
                 }
-                let own = items.len();
-                let choices = if offer { self.ending.choices.clone() } else { vec![] };
-                items.extend(choices.iter().map(|then| {
-                    SharedString::from(match then {
-                        Then::Nothing => "When done: nothing",
-                        Then::Sleep => "When done: sleep",
-                        Then::ShutDown => "When done: shut down",
-                    })
-                }));
-                let after = own + choices.len();
+                if offer {
+                    menu.extend(self.ending.choices.iter().map(|&then| {
+                        let text = match then {
+                            Then::Nothing => "When done: nothing",
+                            Then::Sleep => "When done: sleep",
+                            Then::ShutDown => "When done: shut down",
+                        };
+                        (QueueAct::Then(then), text.into())
+                    }));
+                }
                 if jobs && pairable {
-                    items.push("Match files".into());
+                    menu.push((QueueAct::Match, match_text.clone()));
                 }
-                let some = !items.is_empty();
-                d.child(Dropdown::menu("run-more", "More", items).width(80.).enabled(some).of(at).on_select(act1(&this, move |t, i: usize, w, cx| {
-                    if i >= after {
-                        t.open_matching(false, w, cx);
-                        return;
-                    }
-                    if i >= own {
-                        t.choose_then(choices[i - own], cx);
-                        return;
-                    }
-                    let Some(id) = at else { return };
-                    if i == 0 {
-                        t.skip(id);
-                    } else {
-                        t.toggle_stop_after(id);
-                    }
-                })))
+                if openable && (sources > 0 || unused > 0) {
+                    menu.push((QueueAct::Clear, "Clear list".into()));
+                }
+                let (acts, items): (Vec<QueueAct>, Vec<SharedString>) = menu.into_iter().unzip();
+                d.when(!items.is_empty(), |d| {
+                    d.child(Dropdown::menu("run-more", "Queue", items).width(90.).of(at).on_select(act1(&this, move |t, i: usize, w, cx| {
+                        match acts[i] {
+                            QueueAct::Skip => {
+                                if let Some(id) = at {
+                                    t.skip(id);
+                                }
+                            }
+                            QueueAct::StopAfter => {
+                                if let Some(id) = at {
+                                    t.toggle_stop_after(id);
+                                }
+                            }
+                            QueueAct::Then(then) => t.choose_then(then, cx),
+                            QueueAct::Match => t.open_matching(to_check > 0, w, cx),
+                            QueueAct::Clear => {
+                                t.clear(cx);
+                                w.focus(&t.focus, cx);
+                            }
+                        }
+                    })))
+                })
             })
-            .child(match joining {
+            .when(!self.settings || running, |d| d.child(match joining {
                 // an id of its own: the focus does not stay on it for Start when the page closes
                 Some(j) => Btn::new("join", if running { "Cancel" } else { "Join" })
+                    .solid(!running)
                     .min_width(120.)
                     .enabled(running || (j.can_join() && !self.blocked))
                     .on_click(act(&this, |t, _, cx| {
@@ -2508,17 +2571,21 @@ impl Render for MainWindow {
                             t.start_join(cx);
                         }
                     })),
-                None => Btn::new("start", if running { "Cancel" } else { "Start" })
+                // pressed while the files are read, it says Cancel too and takes that back
+                None => Btn::new("start", if running || self.start_when_read { "Cancel" } else { "Start" })
+                    .solid(!(running || self.start_when_read))
                     .min_width(if running { 90. } else { 120. })
-                    .enabled(running || can_start)
+                    .enabled(running || self.start_when_read || can_start || self.waits_for_read())
                     .on_click(act(&this, |t, _, cx| {
                         if t.running {
                             t.cancel();
+                        } else if t.start_when_read {
+                            t.start_when_read = false;
                         } else {
                             t.start(cx);
                         }
                     })),
-            });
+            }));
 
         div()
             .id("root")
@@ -2547,6 +2614,29 @@ impl Render for MainWindow {
                     t.close_profile_row(window, cx);
                     cx.notify();
                 }
+            }))
+            // Ctrl+O and Ctrl+Enter, before a focused button or box can take them
+            .capture_key_down(cx.listener(|t, e: &KeyDownEvent, window, cx| {
+                let m = &e.keystroke.modifiers;
+                if !m.secondary(cx) || m.shift || m.alt {
+                    return;
+                }
+                match e.keystroke.key.as_str() {
+                    "o" if t.joining.is_none() && !t.settings => {
+                        if !e.is_held {
+                            t.browse(Dialog::Files, window, cx);
+                        }
+                    }
+                    // never Cancel, not even through a button that has the focus
+                    "enter" => {
+                        if !e.is_held && !t.running && t.joining.is_none() && !t.settings && t.profile_row.is_none() {
+                            t.start(cx);
+                        }
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+                cx.notify();
             }))
             // the whole window takes files and folders
             .on_drop(cx.listener(|t, paths: &ExternalPaths, _, cx| {
