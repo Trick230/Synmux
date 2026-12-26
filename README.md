@@ -35,6 +35,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 - **Burned-in subtitles.** Draw one subtitle track into the picture, from text or picture subtitles, with ASS styles and fonts kept.
 - **Scripts as sources.** Convert `.vpy` and `.avs` scripts like any video, with VapourSynth from the filter engine and optional AviSynth+.
 - **Tools kept current.** Updates FFmpeg, MKVToolNix and the encoders from their sources, each new version tested before use; your own files are never changed.
+- **Command line.** `synmux-cli` runs the same conversions from a script or a scheduled task, with a saved profile or the options last used.
 
 ## Status
 
@@ -42,7 +43,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 | --- | --- |
 | NVENC AV1, 1500-frame 1080p test pattern, RTX 4060, 24 threads | ~400 fps end to end (decode alone ~2390 fps); measured at 36a5baa with the older, lighter settings, not re-measured with the average cap |
 | A/V onset of a test beep, Opus and AAC, MKV and MP4, audio starting 0.5 s late | within 0.1 ms of the source (measured at 36a5baa) |
-| Tests passing | lib 159, bin 91, updates 83, engine 26, tensorrt 9, pipeline 235 (8 more are ignored by default: they need an NVIDIA GPU, a long run or large downloads) |
+| Tests passing | lib 245, bin 51, cli 5 at 820a20f; from an older run: updates 83, engine 26, tensorrt 9, pipeline 235 (8 more are ignored by default: they need an NVIDIA GPU, a long run or large downloads) |
 
 Method: the NVENC job is the ignored `nvenc_throughput_over_the_pipe` test in `tests/pipeline.rs`, two interleaved runs; the onset cases are the `late_audio_*` tests, using generated clips with a 1 kHz beep.
 
@@ -57,7 +58,7 @@ Building needs PowerShell 7 and a prepared toolchain folder, named by `SYNMUX_TO
 ```pwsh
 $env:SYNMUX_TOOLCHAIN = 'C:\path\to\toolchain'
 ./build.ps1                       # release build, offline, into build/cargo
-# the exe is copied to build/app/synmux.exe
+# synmux.exe and synmux-cli.exe are copied to build/app
 ./build.ps1 package               # the same, plus the portable zip in build/package
 ```
 
@@ -79,6 +80,8 @@ qaac encodes with Apple's libraries. Synmux does not include or download them, s
 ## Usage
 
 Open `synmux.exe` (`build/app/synmux.exe` after a build), add sources, choose the options, and start the batch. Cancel stops every child process.
+
+Scripts and scheduled tasks can run the same conversions with `synmux-cli.exe`: [Command line](docs/GUIDE.md#command-line).
 
 | Option | Default | Description |
 | --- | --- | --- |
@@ -120,20 +123,24 @@ The settings are kept in `settings.txt` beside `synmux.exe`, and the named profi
 
 ```pwsh
 ./build.ps1 check                       # cargo check
-./build.ps1 test                        # all tests (lib, bin, updates, engine, pipeline)
+./build.ps1 test                        # all tests
 ./build.ps1 test --test pipeline        # the pipeline tests, with the real tools
+./build.ps1 test --test cli             # the command line, with the real tools
 ./build.ps1 test --test engine          # the filter engine, with fake tools
 ./build.ps1 test --test updates         # the tool updates, with fake downloads
 ```
 
 | Path | Contents |
 | --- | --- |
-| `src/main.rs`, `src/app/` | Window: the GPUI front end, lists, widgets, themes, settings file, named profiles, the preview window |
+| `src/main.rs`, `src/app/` | Window: the GPUI front end, lists, widgets, themes, the preview window |
+| `src/bin/synmux-cli.rs` | The command-line program: console output, Ctrl+C |
+| `src/batch/` | Batch (library): the settings file, named profiles, the list's rules, the command line's arguments and plan |
 | `src/media/` | Sources (library): options, probing, file naming; how an `.avs` is opened and a `.vpy` is read |
 | `src/convert/` | Conversion (library): the job runner, encoder arguments, chunked encoding, automatic quality, scenes |
 | `src/filters/` | Video filters (library): the plan and script arguments, crop detection, the VapourSynth script; the preview's one-picture request |
 | `src/tools/` | Tools (library): tool lookup; the filter engine's install, checks and self-test; tool updates |
 | `tests/pipeline.rs` | End-to-end tests with the real tools on generated clips |
+| `tests/cli.rs` | `synmux-cli` itself on small generated clips, with the real tools |
 | `tests/engine.rs`, `tests/updates.rs` | Filter engine and tool update tests with fake tools and no network; the real installs are ignored by default |
 
 ## Limitations
@@ -163,4 +170,4 @@ The settings are kept in `settings.txt` beside `synmux.exe`, and the named profi
 
 ## License
 
-Released under the [MIT License](LICENSE). The portable zip carries the licences of the libraries inside the exe, in `licenses`. The tools it runs have their own licenses.
+Released under the [MIT License](LICENSE). The portable zip carries the licences of the libraries inside the two programs, in `licenses`. The tools it runs have their own licenses.

@@ -40,7 +40,7 @@ Set-Item "Env:CC_$t" 'clang-cl'; Set-Item "Env:CXX_$t" 'clang-cl'; Set-Item "Env
 Set-Item "Env:CFLAGS_$t" $inc; Set-Item "Env:CXXFLAGS_$t" $inc
 $env:GPUI_FXC_PATH = Join-Path $tc 'bin/fxc.exe'
 
-# The licences of every crate and of the Rust library linked into the exe; the same text is written once.
+# The licences of every crate and of the Rust library linked into the exes; the same text is written once.
 function Get-Notices {
     $cargo = "$rustBin/cargo.exe"
     $encoding = [Console]::OutputEncoding
@@ -80,12 +80,26 @@ function Get-Notices {
     if (-not (Test-Path $library)) { throw "missing: $library" }
 
     $rule = '=' * 80
-    $out = "synmux.exe contains the open source software below, under these licences.`n`n" + ($list -join "`n") + "`n"
+    $out = "synmux.exe and synmux-cli.exe contain the open source software below, under these licences.`n`n" + ($list -join "`n") + "`n"
     foreach ($t in $texts.Keys) { $out += "`n$rule`n$($texts[$t] -join ', ')`n$rule`n`n$t`n" }
     @{ Text = $out; Library = $library }
 }
 
-# build/package/Synmux-<version>-windows-x64.zip: the exe, an empty tools folder and the licences.
+# Copies both exes, or neither when one is missing or cannot be replaced.
+function Copy-Exes($from, $to) {
+    $names = 'synmux.exe', 'synmux-cli.exe'
+    foreach ($n in $names) {
+        if (-not (Test-Path "$from/$n")) { throw "not built: $from/$n" }
+        if (Test-Path "$to/$n") {
+            try { [IO.File]::Open("$to/$n", 'Open', 'ReadWrite', 'None').Close() }
+            catch { throw "cannot replace $to/$n (is it running?): $($_.Exception.Message)" }
+        }
+    }
+    New-Item -ItemType Directory -Force $to | Out-Null
+    foreach ($n in $names) { Copy-Item -Force "$from/$n" $to }
+}
+
+# build/package/Synmux-<version>-windows-x64.zip: the two exes, an empty tools folder and the licences.
 function New-Package {
     $version = [regex]::Match([IO.File]::ReadAllText("$root/Cargo.toml"), '(?m)^version = "([^"]+)"').Groups[1].Value
     if (-not $version) { throw 'no version in Cargo.toml' }
@@ -97,7 +111,7 @@ function New-Package {
     if ((Test-Path "$dir/settings.txt") -or (Get-ChildItem "$dir/tools" -ErrorAction SilentlyContinue)) { throw "$dir was used as the app: move it away first" }
     foreach ($old in $dir, $zip, "$zip.sha256") { if (Test-Path $old) { Remove-Item -Recurse -Force $old } }
     New-Item -ItemType Directory -Force "$dir/tools", "$dir/licenses" | Out-Null
-    Copy-Item "$root/build/app/synmux.exe" $dir
+    Copy-Item "$root/build/app/synmux.exe", "$root/build/app/synmux-cli.exe" $dir
     Copy-Item "$root/docs/portable.txt" "$dir/README.txt"
     Copy-Item "$root/LICENSE" "$dir/licenses/Synmux.txt"
     $notices = Get-Notices
@@ -115,11 +129,7 @@ try {
     & "$rustBin/cargo.exe" $Task --release --target $triple @CargoArgs
     $code = $LASTEXITCODE
     if ($code -eq 0 -and $Task -eq 'build' -and -not $CargoArgs) {
-        $exe = Join-Path $env:CARGO_TARGET_DIR "$triple/release/synmux.exe"
-        if (Test-Path $exe) {
-            New-Item -ItemType Directory -Force (Join-Path $root 'build/app') | Out-Null
-            Copy-Item -Force $exe (Join-Path $root 'build/app/synmux.exe')
-        }
+        Copy-Exes (Join-Path $env:CARGO_TARGET_DIR "$triple/release") (Join-Path $root 'build/app')
     }
     if ($code -eq 0 -and $package) { New-Package }
     exit $code
