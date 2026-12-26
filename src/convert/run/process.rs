@@ -219,7 +219,7 @@ struct Guard {
     lost: Duration,          // the pauses that are over
     #[cfg(windows)]
     held: Vec<std::os::windows::io::OwnedHandle>, // the suspended processes
-    current: Option<Control>, // of a run: the job it is at
+    current: Option<(u64, Control)>, // of a run: the job it is at, and its source
     stop_after: bool,         // of a run: no other job is taken
     aside: bool,              // nothing it finds is kept for later
     temp: Option<Temp>,       // of a job
@@ -271,7 +271,7 @@ impl Control {
     pub fn cancel(&self) {
         let mut g = self.lock();
         g.cancelled = true;
-        if let Some(c) = &g.current {
+        if let Some((_, c)) = &g.current {
             c.cancel();
         }
         #[cfg(windows)]
@@ -290,23 +290,26 @@ impl Control {
         self.0 .1.notify_all();
     }
 
-    /// The Control of a run's next job: cancelled or paused already when the run is, and its clock is the run's.
-    /// The run's lock is held: a cancel cannot fall between two jobs.
-    pub fn job(&self) -> Control {
+    /// The Control of a run's next job, of source `id`: cancelled or paused already when the run is, and its clock is
+    /// the run's. None: the run stops after the job before. The run's lock is held: a cancel cannot fall between two jobs.
+    pub fn job(&self, id: u64) -> Option<Control> {
         let mut g = self.lock();
+        if g.stop_after {
+            return None;
+        }
         let job = Control::new();
         {
             let mut j = job.lock();
             (j.cancelled, j.paused, j.lost) = (g.cancelled, g.paused, g.lost);
         }
-        g.current = Some(job.clone());
-        job
+        g.current = Some((id, job.clone()));
+        Some(job)
     }
 
-    /// Cancels the job a run is at; the run goes on.
-    pub fn skip(&self) {
+    /// Cancels the job a run is at, if it is source `id`'s; the run goes on.
+    pub fn skip(&self, id: u64) {
         let g = self.lock();
-        if let Some(c) = &g.current {
+        if let Some((_, c)) = g.current.as_ref().filter(|c| c.0 == id) {
             c.cancel();
         }
     }
@@ -314,7 +317,7 @@ impl Control {
     /// The temporary folder of the job a run is at.
     pub fn temp(&self) -> Option<Temp> {
         let g = self.lock();
-        g.current.as_ref().and_then(|c| c.lock().temp.clone())
+        g.current.as_ref().and_then(|c| c.1.lock().temp.clone())
     }
 
     pub(crate) fn set_temp(&self, temp: Option<Temp>) {
@@ -325,8 +328,12 @@ impl Control {
         self.lock().stop_after
     }
 
-    pub fn set_stop_after(&self, on: bool) {
-        self.lock().stop_after = on;
+    /// Turns "stop after this job" on or off, if the run is still at source `id`'s.
+    pub fn toggle_stop_after(&self, id: u64) {
+        let mut g = self.lock();
+        if g.current.as_ref().is_some_and(|c| c.0 == id) {
+            g.stop_after = !g.stop_after;
+        }
     }
 
     pub fn is_aside(&self) -> bool {
@@ -348,7 +355,7 @@ impl Control {
             return Ok(());
         }
         let at = Instant::now();
-        if let Some(c) = &g.current {
+        if let Some((_, c)) = &g.current {
             c.pause()?;
         }
         #[cfg(windows)]
@@ -357,7 +364,7 @@ impl Control {
             match held {
                 Ok(held) => g.held = held,
                 Err(e) => {
-                    if let Some(c) = &g.current {
+                    if let Some((_, c)) = &g.current {
                         c.resume();
                     }
                     return Err(e);
@@ -375,7 +382,7 @@ impl Control {
     pub fn resume(&self) {
         let mut g = self.lock();
         let Some(since) = g.paused.take() else { return };
-        if let Some(c) = &g.current {
+        if let Some((_, c)) = &g.current {
             c.resume();
         }
         #[cfg(windows)]
@@ -392,6 +399,12 @@ impl Control {
     pub fn now(&self) -> Instant {
         let g = self.lock();
         g.paused.unwrap_or_else(Instant::now) - g.lost
+    }
+
+    /// How long the pauses took, the one that is on included.
+    pub(crate) fn lost(&self) -> Duration {
+        let g = self.lock();
+        g.lost + g.paused.map_or(Duration::ZERO, |since| since.elapsed())
     }
 
     /// Work of our own waits here while paused.
@@ -540,6 +553,8 @@ pub(super) struct Proc {
     pub(super) flavor: Flavor,
     pub(super) child: Child,
     pub(super) ctl: Control,
+    /// When it was started, by `ctl.now()`, and what the pauses had taken by then.
+    pub(super) began: (Instant, Duration),
     pub(super) tail: Arc<Mutex<VecDeque<String>>>,
     pub(super) prog: Arc<Mutex<Prog>>,
     pub(super) readers: Vec<JoinHandle<()>>,
@@ -779,6 +794,16 @@ impl Proc {
             Some(l) => l.chars().take(240).collect(),
             None => format!("{}: exit code {}", self.name, self.code().unwrap_or(-1)),
         }
+    }
+
+    /// The pictures a second to show: `said`, its own, is an average over wall time, so after a pause it is worked
+    /// out from `frames` instead.
+    pub(super) fn fps(&self, said: f32, frames: u64) -> f32 {
+        let (at, lost) = self.began;
+        if frames == 0 || self.ctl.lost() == lost {
+            return said;
+        }
+        (frames as f64 / self.ctl.now().duration_since(at).as_secs_f64().max(0.001)) as f32
     }
 
     pub(super) fn ok(&self) -> bool {
@@ -1110,7 +1135,8 @@ mod tests {
     #[test]
     fn a_pause_is_left_out_of_the_clock() {
         let run = Control::new();
-        let job = run.job();
+        let job = run.job(1).unwrap();
+        let wall = Instant::now();
         let before = run.now();
         run.pause().unwrap();
         let at = (run.now(), job.now());
@@ -1120,14 +1146,15 @@ mod tests {
         run.resume();
         assert!(!run.paused() && !job.paused());
         // a job started afterwards reads the same clock
-        let next = run.job();
+        let next = run.job(2).unwrap();
         for c in [&run, &job, &next] {
-            assert!(c.now().duration_since(before) < Duration::from_millis(200));
+            // the 200 ms of the pause are not in it, however slow the machine is
+            assert!(c.now().duration_since(before) + Duration::from_millis(200) <= wall.elapsed());
         }
         // a cancel reaches the job at hand and every later one
         run.pause().unwrap();
         run.cancel();
-        assert!(next.cancelled() && !next.paused() && run.job().cancelled());
+        assert!(next.cancelled() && !next.paused() && run.job(3).unwrap().cancelled());
     }
 
     #[cfg(windows)]

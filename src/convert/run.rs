@@ -506,6 +506,7 @@ impl<'a> Runner<'a> {
         cmd.stdout(stdout.unwrap_or_else(Stdio::piped));
         let offers_update = name == "x265" && updates::offers_update(Path::new(cmd.get_program()), updates::cpu());
         let mut child = self.ctl.spawn(cmd, name)?;
+        let began = (self.ctl.now(), self.ctl.lost());
         let tail = Arc::new(Mutex::new(VecDeque::new()));
         let prog = Arc::new(Mutex::new(Prog::default()));
         let mut readers = Vec::new();
@@ -522,6 +523,7 @@ impl<'a> Runner<'a> {
             flavor,
             child,
             ctl: self.ctl.clone(),
+            began,
             tail,
             prog,
             readers,
@@ -560,7 +562,7 @@ impl<'a> Runner<'a> {
                     Flavor::Mkv => g.pct / 100.0,
                     _ => 0.0,
                 };
-                (f, g.fps)
+                (f, p.fps(g.fps, g.frames))
             };
             self.tick(frac, fps);
             if all {

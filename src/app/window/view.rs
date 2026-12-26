@@ -1900,6 +1900,8 @@ impl Render for MainWindow {
         let jobs = running && joining.is_none();
         let paused = self.paused();
         let stops = jobs && self.run_control().is_some_and(|c| c.stop_after());
+        // what "More" acts on: the source this frame shows as running
+        let at = self.list.lock().unwrap().iter().find(|e| matches!(e.state, State::Running { .. })).map(|e| e.id);
         let last_output = self.last_output();
         let missing = || {
             let hint = if cfg!(windows) { " (see Settings)" } else { "" };
@@ -1983,11 +1985,12 @@ impl Render for MainWindow {
                         .enabled(!self.resuming)
                         .on_click(act(&this, |t, _, cx| t.toggle_pause(cx))),
                 )
-                .child(Dropdown::menu("run-more", "More", vec!["Skip this one".into(), toggle.into()]).width(80.).on_select(act1(&this, |t, i: usize, _, _| {
+                .child(Dropdown::menu("run-more", "More", vec!["Skip this one".into(), toggle.into()]).width(80.).enabled(!idle).of(at).on_select(act1(&this, move |t, i: usize, _, _| {
+                    let Some(id) = at else { return };
                     if i == 0 {
-                        t.skip();
+                        t.skip(id);
                     } else {
-                        t.toggle_stop_after();
+                        t.toggle_stop_after(id);
                     }
                 })))
             })
