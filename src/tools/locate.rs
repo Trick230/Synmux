@@ -35,7 +35,11 @@ pub struct Tools {
 pub const ENGLISH: &str = if cfg!(windows) { "en" } else { "en_US" };
 
 fn exe(dir: &Path, sub: &str, name: &str) -> PathBuf {
-    let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    let file = match name {
+        _ if cfg!(windows) => format!("{name}.exe"),
+        "NVEncC64" | "VCEEncC64" | "QSVEncC64" => name.trim_end_matches("64").to_lowercase(),
+        _ => name.to_string(),
+    };
     dir.join(sub).join(file)
 }
 
@@ -77,7 +81,7 @@ impl Tools {
     }
 
     /// First existing of $SYNMUX_TOOLS, <exe dir>/tools, then runtime/tools of any ancestor of the exe. Updated tools
-    /// are used in place of the originals.
+    /// are used in place of the originals; off Windows, what is in none of these is looked for in the PATH.
     pub fn find() -> Tools {
         crate::tools::updates::overlay(Tools::originals())
     }
@@ -102,8 +106,13 @@ impl Tools {
 
     /// Names (file names) of the tools that are not there.
     pub fn missing(&self) -> Vec<String> {
-        [&self.ffmpeg, &self.mkvmerge, &self.mkvextract, &self.x264, &self.x265, &self.svtav1, &self.nvencc, &self.qaac, &self.opusenc]
-            .iter()
+        // on Linux there is no qaac, few have NVEncC and the 5fish SVT-AV1 needs a recent system: those that are asked
+        // for say so themselves
+        let windows = [&self.svtav1, &self.nvencc, &self.qaac].into_iter().filter(|_| cfg!(windows));
+        [&self.ffmpeg, &self.mkvmerge, &self.mkvextract, &self.x264, &self.x265]
+            .into_iter()
+            .chain(windows)
+            .chain([&self.opusenc])
             .filter(|p| !p.exists())
             .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
             .collect()
@@ -116,6 +125,29 @@ impl Tools {
             .filter(|p| !p.exists())
             .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
             .collect()
+    }
+
+    /// Points the programs that are not in the tools folder at the system's own, where `path` (the PATH) has them.
+    /// Not SVT-AV1: the options used are those of the 5fish build, which the usual one refuses.
+    pub(crate) fn or_system(&mut self, path: &std::ffi::OsStr) {
+        let program = |f: &PathBuf| {
+            #[cfg(unix)]
+            let runs = |m: &std::fs::Metadata| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0;
+            #[cfg(not(unix))]
+            let runs = |_: &std::fs::Metadata| true;
+            std::fs::metadata(f).is_ok_and(|m| m.is_file() && runs(&m))
+        };
+        let programs = [
+            &mut self.ffmpeg, &mut self.mkvmerge, &mut self.mkvextract, &mut self.x264, &mut self.x265,
+            &mut self.nvencc, &mut self.vceencc, &mut self.qsvencc, &mut self.opusenc, &mut self.dovi_tool, &mut self.hdr10plus_tool,
+        ];
+        for p in programs.into_iter().filter(|p| !p.is_file()) {
+            let Some(name) = p.file_name() else { continue };
+            // a relative entry would mean another folder for each child
+            if let Some(found) = std::env::split_paths(path).filter(|d| d.is_absolute()).map(|d| d.join(name)).find(program) {
+                *p = found;
+            }
+        }
     }
 
     /// The same tools with absolute paths, so they still resolve when a child runs in another folder.
@@ -140,6 +172,25 @@ impl Tools {
             root: a(&self.root),
             held: self.held.clone(),
         }
+    }
+}
+
+/// What a program said without its colours: rigaya's encoders write them into a pipe too, off Windows.
+pub(crate) fn without_colours(said: &str) -> std::borrow::Cow<'_, str> {
+    if !said.contains("\x1b[") {
+        return said.into();
+    }
+    let mut parts = said.split("\x1b[");
+    let first = parts.next().unwrap_or_default().to_string();
+    // "31mFailed": the numbers and the letter that ends them
+    parts.fold(first, |all, p| all + p.trim_start_matches(|c: char| c.is_ascii_digit() || c == ';').get(1..).unwrap_or_default()).into()
+}
+
+/// A program every system has: Windows keeps its own in the system folder.
+pub(crate) fn system_command(name: &str) -> Command {
+    match cfg!(windows) {
+        true => command(&crate::tools::engine::system_dir().join(format!("{name}.exe"))),
+        false => command(Path::new(name)),
     }
 }
 
@@ -183,4 +234,39 @@ pub fn command(exe: &Path) -> Command {
         });
     }
     c
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colours_are_taken_out() {
+        assert_eq!(without_colours("\x1b[31mFailed\n\x1b[39;1mto load\x1b[0m"), "Failed\nto load");
+        assert_eq!(without_colours("[31m] plain"), "[31m] plain");
+        assert_eq!(without_colours("cut \x1b[é"), "cut ");
+    }
+
+    #[test]
+    fn what_is_not_in_the_tools_folder_comes_from_the_path() {
+        let dir = std::env::temp_dir().join(format!("synmux-locate-{}", std::process::id()));
+        let put = |f: &str| {
+            let p = dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "").unwrap();
+            std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            p
+        };
+        let (own, x264, vce) = (put("tools/ffmpeg/ffmpeg"), put("b/x264"), put("b/vceencc"));
+        put("a/ffmpeg");
+        put("a/SvtAv1EncApp");
+        std::fs::create_dir_all(dir.join("a/x264")).unwrap(); // a folder is no program
+        std::fs::write(dir.join("a/vceencc"), "").unwrap(); // nor is what cannot run
+        let mut t = Tools::at(&dir.join("tools"));
+        t.or_system(&std::env::join_paths([Path::new("relative"), &dir.join("a"), &dir.join("b")]).unwrap());
+        assert_eq!((&t.ffmpeg, &t.x264, &t.vceencc), (&own, &x264, &vce));
+        assert_eq!(t.x265, dir.join("tools/x265/x265"));
+        assert_eq!(t.missing(), ["mkvmerge", "mkvextract", "x265", "opusenc"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -1,0 +1,223 @@
+// The tool updates on Linux: the site is a fake, tar and the programs are real. No network.
+#![cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use synmux::convert::run::Control;
+use synmux::tools::engine::{sha256_hex, Done, Error, Real, Steps};
+use synmux::tools::updates::*;
+use synmux::tools::Tools;
+
+/// Answers curl for the releases it has; the rest runs.
+struct Site(Vec<Release>);
+
+struct Release {
+    repo: &'static str,
+    tag: String,
+    file: String,
+    data: Vec<u8>,
+}
+
+impl Release {
+    fn url(&self) -> String {
+        format!("https://github.com/{}/releases/download/{}/{}", self.repo, self.tag, self.file)
+    }
+
+    fn json(&self) -> String {
+        let day = "2026-01-01T00:00:00Z";
+        serde_json::json!([{
+            "tag_name": self.tag, "draft": false, "prerelease": false, "published_at": day,
+            "assets": [{ "name": self.file, "updated_at": day, "digest": format!("sha256:{}", sha256_hex(&self.data)),
+                         "size": self.data.len(), "browser_download_url": self.url() }],
+        }])
+        .to_string()
+    }
+}
+
+impl Steps for Site {
+    fn run(&self, cmd: Command, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
+        if cmd.get_program() != "curl" {
+            return Real.run(cmd, name, timeout, ctl);
+        }
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let (to, url) = (&args[args.iter().position(|a| a == "-o").unwrap() + 1], args.last().unwrap());
+        let asked = |r: &&Release| url.contains(&format!("/repos/{}/releases?", r.repo));
+        let data = match (self.0.iter().find(asked), self.0.iter().find(|r| r.url() == *url)) {
+            (Some(r), _) => r.json().into_bytes(),
+            (_, Some(r)) => r.data.clone(),
+            _ => return Ok(Done { code: Some(22), stdout: String::new(), stderr: "404".into() }),
+        };
+        std::fs::write(to, data).unwrap();
+        Ok(Done { code: Some(0), stdout: String::new(), stderr: String::new() })
+    }
+
+    fn cpu(&self) -> Cpu {
+        Cpu::Avx2
+    }
+
+    fn run_input(&self, cmd: Command, input: &Path, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
+        Real.run_input(cmd, input, name, timeout, ctl)
+    }
+}
+
+struct Folder(PathBuf);
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// An empty tools folder but for ffmpeg; None without one.
+fn folder(name: &str) -> Option<(Folder, Tools)> {
+    let ffmpeg = Tools::find().ffmpeg;
+    if !ffmpeg.is_file() {
+        eprintln!("SKIP {name}: no ffmpeg");
+        return None;
+    }
+    let dir = Folder(std::env::temp_dir().join(format!("synmux-updates-{}-{name}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(dir.0.join("ffmpeg")).unwrap();
+    std::os::unix::fs::symlink(ffmpeg, dir.0.join("ffmpeg/ffmpeg")).unwrap();
+    let tools = Tools::at(&dir.0);
+    Some((dir, tools))
+}
+
+/// A tar.gz with the script as `member`, "./name" or "name" as the real one has it.
+fn archive(dir: &Path, member: &str, script: &str) -> Vec<u8> {
+    use std::os::unix::fs::PermissionsExt;
+    let at = dir.join("pack");
+    std::fs::create_dir_all(&at).unwrap();
+    std::fs::write(at.join(member), format!("#!/bin/sh\n{script}")).unwrap();
+    std::fs::set_permissions(at.join(member), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let o = Command::new("tar").arg("-czC").arg(&at).arg(member).stdin(Stdio::null()).output().unwrap();
+    assert!(o.status.success());
+    std::fs::remove_dir_all(&at).unwrap();
+    o.stdout
+}
+
+fn hdr10plus(dir: &Path, version: &str) -> Release {
+    // "inject" keeps the data beside the clip, and "extract" gives it back
+    let script = format!(
+        "case $1 in\n--version) echo hdr10plus_tool {version} ;;\ninject) cp $3 $7; cp $5 kept ;;\nextract) cp kept $3 ;;\nesac\n"
+    );
+    Release {
+        repo: "quietvoid/hdr10plus_tool",
+        tag: version.into(),
+        file: format!("hdr10plus_tool-{version}-x86_64-unknown-linux-musl.tar.gz"),
+        data: archive(dir, "./hdr10plus_tool", &script),
+    }
+}
+
+fn update(site: &Site, tools: &Tools, kind: Kind) -> Vec<(Tool, Outcome)> {
+    update_with(site, tools, kind, &Control::new(), &mut |_, _| {}).unwrap().tools
+}
+
+#[test]
+fn a_tool_is_installed_used_and_updated() {
+    let Some((dir, tools)) = folder("install") else { return };
+    let one = Kind::One(Tool::Hdr10plusTool);
+    let new = |v: &str| vec![(Tool::Hdr10plusTool, Outcome::Updated { version: v.into() })];
+    let mut site = Site(vec![hdr10plus(&dir.0, "1.7.2")]);
+    assert_eq!(update(&site, &tools, one), new("1.7.2"));
+    let used = overlay(tools.clone());
+    assert!(used.hdr10plus_tool.starts_with(dir.0.join("hdr10plus_tool")) && used.hdr10plus_tool.is_file());
+    let item = list_with(&site, &tools, &Control::new()).into_iter().find(|i| i.tool == Tool::Hdr10plusTool).unwrap();
+    assert!((item.present, item.system) == (true, false) && item.version == "1.7.2" && item.status == Status::Current, "{item:?}");
+    assert_eq!(update(&site, &tools, one), [(Tool::Hdr10plusTool, Outcome::UpToDate)]);
+    // the version in use stays until it is let go of
+    site.0 = vec![hdr10plus(&dir.0, "1.8.0")];
+    assert_eq!(update(&site, &tools, one), new("1.8.0"));
+    assert!(used.hdr10plus_tool.is_file());
+    let old = used.hdr10plus_tool.clone();
+    drop(used);
+    clean(&tools);
+    assert!(!old.exists() && overlay(tools.clone()).hdr10plus_tool.is_file());
+    // what was changed on the way is refused
+    site.0 = vec![hdr10plus(&dir.0, "1.9.0")];
+    struct Changed(Site);
+    impl Steps for Changed {
+        fn run(&self, cmd: Command, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
+            let to = cmd.get_args().skip_while(|a| *a != "-o").nth(1).map(PathBuf::from);
+            let archive = cmd.get_program() == "curl" && cmd.get_args().last().is_some_and(|u| u.to_string_lossy().ends_with(".tar.gz"));
+            let done = self.0.run(cmd, name, timeout, ctl)?;
+            if archive {
+                std::fs::write(to.unwrap(), "another file").unwrap();
+            }
+            Ok(done)
+        }
+    }
+    let r = update_with(&Changed(site), &tools, one, &Control::new(), &mut |_, _| {}).unwrap().tools;
+    assert!(matches!(&r[0].1, Outcome::Failed(m) if m.contains("does not match its sha256")), "{r:?}");
+}
+
+#[test]
+fn a_build_for_a_newer_linux_says_so_and_is_not_tried_again_by_itself() {
+    let Some((dir, tools)) = folder("glibc") else { return };
+    let script = "echo \"$0: /lib/libm.so.6: version \\`GLIBC_9.99' not found (required by $0)\" >&2\nexit 1\n";
+    let site = Site(vec![Release {
+        repo: "5fish/SVT-AV1",
+        tag: "v4.3.1".into(),
+        file: "Linux_x86-64_x86-64-v3+znver2.tar.xz".into(),
+        data: archive(&dir.0, "SvtAv1EncApp", script), // tar looks at what it is, not at its name
+    }]);
+    let r = update(&site, &tools, Kind::One(Tool::SvtAv1));
+    assert!(matches!(&r[0].1, Outcome::Failed(m) if m.ends_with("it needs a newer Linux than this one (glibc 9.99)")), "{r:?}");
+    let mut other = hdr10plus(&dir.0, "1.7.2");
+    let script = "echo \"$0: error while loading shared libraries: libva.so.2: cannot open shared object file\" >&2\nexit 127\n";
+    other.data = archive(&dir.0, "./hdr10plus_tool", script);
+    let r = update(&Site(vec![other]), &tools, Kind::One(Tool::Hdr10plusTool));
+    assert!(matches!(&r[0].1, Outcome::Failed(m) if m.ends_with("it needs libva.so.2, which this system does not have")), "{r:?}");
+    let r = update(&site, &tools, Kind::All);
+    let of = |t: Tool| &r.iter().find(|x| x.0 == t).unwrap().1;
+    assert_eq!(*of(Tool::SvtAv1), Outcome::Skipped);
+    assert_eq!(*of(Tool::DoviTool), Outcome::NotInstalled);
+    assert!(r.iter().all(|x| x.0.managed()) && r.len() == 7, "{r:?}");
+}
+
+#[test]
+fn the_systems_own_tools_are_listed_and_not_updated() {
+    let Some((dir, tools)) = folder("system") else { return };
+    // also where Synmux cannot write: "tmp" is a file
+    let bin = dir.0.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(dir.0.join("tmp"), "").unwrap();
+    std::fs::write(bin.join("x264"), "#!/bin/sh\necho x264 0.165.3222 abc\n").unwrap();
+    std::fs::set_permissions(bin.join("x264"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::set_var("PATH", std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap());
+    let items = list_with(&Site(Vec::new()), &tools, &Control::new());
+    assert!(!items.iter().any(|i| matches!(i.tool, Tool::Qaac | Tool::Avisynth | Tool::Bestsource)));
+    let x264 = items.iter().find(|i| i.tool == Tool::X264).unwrap();
+    assert!(x264.present && x264.system && x264.version == "0.165.3222", "{x264:?}");
+    let e = update_with(&Site(Vec::new()), &tools, Kind::One(Tool::X264), &Control::new(), &mut |_, _| {});
+    assert!(matches!(&e, Err(Error::Failed(m)) if m == "x264 comes from the system"), "{e:?}");
+}
+
+/// The archives of the real releases, in the folder $SYNMUX_TEST_ARCHIVES as <owner>/<repo>/<tag>/<file>.
+#[test]
+#[ignore]
+fn the_real_archives_install() {
+    let root = PathBuf::from(std::env::var_os("SYNMUX_TEST_ARCHIVES").expect("SYNMUX_TEST_ARCHIVES"));
+    let Some((_dir, tools)) = folder("real") else { return };
+    let repos = [
+        (Tool::Ffmpeg, "FFmpeg-Builds/FFmpeg-Builds"),
+        (Tool::SvtAv1, "5fish/SVT-AV1"),
+        (Tool::Nvencc, "rigaya/NVEnc"),
+        (Tool::Vceencc, "rigaya/VCEEnc"),
+        (Tool::Qsvencc, "rigaya/QSVEnc"),
+        (Tool::DoviTool, "quietvoid/dovi_tool"),
+        (Tool::Hdr10plusTool, "quietvoid/hdr10plus_tool"),
+    ];
+    let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+    for (tool, repo) in repos {
+        let Some(tag) = std::fs::read_dir(root.join(repo)).ok().and_then(|mut d| d.next()).map(|e| e.unwrap().path()) else { continue };
+        let file = std::fs::read_dir(&tag).unwrap().next().unwrap().unwrap().path();
+        let site = Site(vec![Release { repo, tag: name(&tag), file: name(&file), data: std::fs::read(&file).unwrap() }]);
+        eprintln!("{:?}", update(&site, &tools, Kind::One(tool)));
+    }
+    for i in list_with(&Site(Vec::new()), &tools, &Control::new()) {
+        eprintln!("{i:?}");
+    }
+}

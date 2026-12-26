@@ -146,8 +146,7 @@ The settings are kept in `settings.txt` beside `synmux.exe`, and the named profi
 
 ## Limitations
 
-- Linux is untested: the code is there, but it has never been built or run.
-- The filter engine and the tool updates are Windows only.
+- On Linux (x64), conversions have been tested, but not with a graphics card. The filter engine and AAC (qaac) are Windows only. x264, x265, opusenc and MKVToolNix come from the system's package manager; Settings installs the rest, and SVT-AV1's build needs glibc 2.43.
 - Every source is decoded to 4:2:0 before the filters, so 4:2:2 colour is reduced first; in interlaced video whose height is not divisible by 4 this can blur colour between fields.
 - A video that uses the engine is encoded in one piece, never in chunks.
 - Copied video is trimmed only at key pictures, and a few files cannot be trimmed without re-encoding: see [Trim](docs/GUIDE.md#trim).

@@ -319,6 +319,14 @@ impl Op<'_> {
 
     /// Whether `ffmpeg` encodes something with the graphics `tool` is for.
     pub(super) fn has_card(&self, tool: Tool, ffmpeg: &Path) -> Result<(), Error> {
+        // here they also encode through the open driver, which ffmpeg is not asked to use
+        #[cfg(not(windows))]
+        if tool.is_rigaya() {
+            return match graphics(tool) {
+                true => Ok(()),
+                false => Err(Error::Failed(if tool == Tool::Vceencc { NO_AMD } else { NO_INTEL }.into())),
+            };
+        }
         let (names, why) = match tool {
             Tool::Vceencc => (["h264_amf", "hevc_amf", "av1_amf"], NO_AMD),
             _ => (["h264_qsv", "hevc_qsv", "av1_qsv"], NO_INTEL),
@@ -333,4 +341,17 @@ impl Op<'_> {
         }
         Err(Error::Failed(why.into()))
     }
+}
+
+/// Whether the PC has graphics of the brand `tool` is for, by the kernel's list.
+#[cfg(not(windows))]
+pub(super) fn graphics(tool: Tool) -> bool {
+    let vendor = match tool {
+        Tool::Vceencc => "0x1002",
+        Tool::Qsvencc => "0x8086",
+        _ => return engine::nvidia_driver(),
+    };
+    let nodes = std::fs::read_dir("/sys/class/drm").into_iter().flatten().flatten();
+    let nodes = nodes.filter(|e| e.file_name().to_string_lossy().starts_with("renderD"));
+    nodes.filter_map(|e| std::fs::read_to_string(e.path().join("device/vendor")).ok()).any(|v| v.trim() == vendor)
 }

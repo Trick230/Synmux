@@ -680,6 +680,7 @@ pub(super) fn missing_font(asked: &str, used: &str) -> bool {
 }
 
 fn handle_line(flavor: Flavor, line: &str, tail: &Mutex<VecDeque<String>>, prog: &Mutex<Prog>) {
+    let line = tools::without_colours(line);
     let line = line.trim();
     if line.is_empty() {
         return;

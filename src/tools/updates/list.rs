@@ -261,6 +261,40 @@ impl Tool {
         Tool::Bestsource,
     ];
 
+    /// Whether Synmux installs and updates it here. On Linux the others have no build of their own at these sources.
+    pub fn managed(self) -> bool {
+        use Tool::*;
+        cfg!(windows) || matches!(self, Ffmpeg | SvtAv1 | Nvencc | Vceencc | Qsvencc | DoviTool | Hdr10plusTool)
+    }
+
+    /// The tools this system can use: the rest are Windows programs.
+    pub(super) fn here() -> impl Iterator<Item = Tool> {
+        Tool::ALL.into_iter().filter(|t| cfg!(windows) || !matches!(t, Tool::Qaac | Tool::Avisynth | Tool::Bestsource))
+    }
+
+    /// What tar takes out of the archive.
+    pub(super) fn tar(self) -> &'static [&'static str] {
+        match self {
+            _ if cfg!(windows) => self.spec().tar,
+            Tool::Ffmpeg => &["--strip-components", "2", "--wildcards", "*/bin/ffmpeg"],
+            Tool::SvtAv1 => &["SvtAv1EncApp"],
+            Tool::Nvencc => &["--strip-components", "3", "./usr/bin/nvencc"],
+            Tool::Vceencc => &["--strip-components", "3", "./usr/bin/vceencc"],
+            Tool::Qsvencc => &["--strip-components", "3", "./usr/bin/qsvencc"],
+            Tool::DoviTool => &["./dovi_tool"],
+            Tool::Hdr10plusTool => &["./hdr10plus_tool"],
+            _ => &[],
+        }
+    }
+
+    /// What comes before the version it prints.
+    pub(super) fn prefix(self) -> &'static str {
+        match self {
+            Tool::Vceencc if !cfg!(windows) => "VCEEncC (x64) ",
+            _ => self.spec().prefix,
+        }
+    }
+
     /// A library for script sources: no program to start, no version to read from it, no file of the user's own.
     pub(super) fn is_dll(self) -> bool {
         matches!(self, Tool::Avisynth | Tool::Bestsource)
@@ -268,7 +302,7 @@ impl Tool {
 
     /// Needs Microsoft's Visual C++ DLLs, which come with it.
     pub(super) fn needs_vcrt(self) -> bool {
-        matches!(self, Tool::SvtAv1 | Tool::DoviTool | Tool::Hdr10plusTool | Tool::Avisynth)
+        cfg!(windows) && matches!(self, Tool::SvtAv1 | Tool::DoviTool | Tool::Hdr10plusTool | Tool::Avisynth)
     }
 
     /// VCEEncC and QSVEncC: of use with one brand of graphics only.

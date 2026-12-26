@@ -1,7 +1,6 @@
 // Updates of the command-line tools, in each tool's folder: each version is a new folder, used only after its
 // sha256 matched (opusenc has none published) and it passed its self-test. The files put in the tools folder by
-// hand are never touched.
-// Windows only.
+// hand are never touched. On Linux only some of them are installed (`Tool::managed`); the rest are the system's.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
@@ -10,9 +9,11 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::convert::encode::{self, Program};
+#[cfg(not(windows))]
+use crate::tools::engine;
 use crate::tools::engine::{
     busy, curl, delete_dir, free_space, hex64, hold, is_id, new_dir, now, real_dir, reparse, save_state, sha256_hex,
-    system_dir, tail, unpack_vcrt, value, write_synced, Done, Error, Real, Steps, DAY, FREE_NEEDED, MIN, PASSED, VCRT_DLLS,
+    tail, unpack_vcrt, value, write_synced, Done, Error, Real, Steps, DAY, FREE_NEEDED, MIN, PASSED, VCRT_DLLS,
     VCRT_FILE, VCRT_URL,
 };
 use crate::media::model::{Color, Content, RateMode, VideoCodec};
@@ -25,6 +26,8 @@ mod checks;
 mod list;
 mod sites;
 
+#[cfg(not(windows))]
+use checks::graphics;
 pub use list::{cpu, Cpu, Tool};
 use list::{DECODERS, ENCODERS, FILTERS};
 use sites::{from_id, github, libopus, mkv_date, mkv_sha, mkv_versions, number, old_enough, rarewares, version_in, Candidate};
@@ -41,7 +44,6 @@ const DOWNLOAD_TIME: Duration = Duration::from_secs(30 * 60);
 const UNPACK_TIME: Duration = Duration::from_secs(10 * 60);
 const CHECK_TIME: Duration = Duration::from_secs(10);
 const NO_GPU: &str = "NVEncC cannot be tested without an NVIDIA GPU";
-const NOT_AVAILABLE: &str = "Tool updates are not available on this system";
 const NO_DEMUXER: &str = "The FFmpeg in use cannot open AviSynth scripts: update it first";
 const NO_AVISYNTH: &str = "AviSynth+ is needed to test BestSource: install it first";
 const OLD_AVISYNTH: &str = "AviSynth+ has no Visual C++ files, which it needs to test BestSource: update it first";
@@ -92,6 +94,10 @@ pub struct Item {
     pub asked: u64,
     /// qaac only: Apple's DLLs are not there for it.
     pub needs_files: bool,
+    /// The one in use is the system's own.
+    pub system: bool,
+    /// Off Windows: the PC has the graphics it is for.
+    pub card: bool,
 }
 
 /// Whether the version in use is the newest, as far as the last check knows.
@@ -337,15 +343,13 @@ fn add_dlls(from: &Path, bin: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Points each tool at its current update and keeps that folder from being removed.
+/// Points each tool at its current update and keeps that folder from being removed. Off Windows, what is in neither
+/// place is the system's.
 #[doc(hidden)]
 pub fn overlay(mut tools: Tools) -> Tools {
-    if !cfg!(windows) {
-        return tools;
-    }
     let root = updates_root(&tools);
     let own = originals(&tools);
-    for tool in Tool::ALL {
+    for tool in Tool::ALL.into_iter().filter(|t| t.managed()) {
         let dir = tool_dir(&root, tool);
         let stamp = stamp(tool, &own);
         // a second look: an update may have replaced the state and removed the folder in between
@@ -358,6 +362,9 @@ pub fn overlay(mut tools: Tools) -> Tools {
             }
         }
     }
+    if !cfg!(windows) {
+        tools.or_system(&std::env::var_os("PATH").unwrap_or_default());
+    }
     tools
 }
 
@@ -368,12 +375,9 @@ pub fn check_due(tools: &Tools) -> bool {
 
 #[doc(hidden)]
 pub fn check_due_for(tools: &Tools, cpu: Cpu, has_vcrt: bool) -> bool {
-    if !cfg!(windows) {
-        return false;
-    }
     let root = updates_root(tools);
     let own = originals(tools);
-    Tool::ALL.into_iter().any(|tool| {
+    Tool::ALL.into_iter().filter(|t| t.managed()).any(|tool| {
         let dir = tool_dir(&root, tool);
         read_state(&dir).is_ok_and(|s| {
             let used = choose(&dir, tool, &s, &stamp(tool, &own));
@@ -388,7 +392,7 @@ pub fn check_due_for(tools: &Tools, cpu: Cpu, has_vcrt: bool) -> bool {
 /// Removes the old versions, once the caller no longer holds them.
 pub fn clean(tools: &Tools) {
     let root = updates_root(tools);
-    if !cfg!(windows) || !root.is_dir() {
+    if !root.is_dir() {
         return;
     }
     let Ok(Some(_lock)) = busy(&root) else { return };
@@ -402,7 +406,7 @@ pub fn clean(tools: &Tools) {
     };
     // before the old versions go; a copy that fails leaves them, as `leftovers` keeps what is only there
     let _ = share_apple_files(&overlay(originals(tools)).qaac, &tool_dir(&root, Tool::Qaac));
-    for tool in Tool::ALL {
+    for tool in Tool::ALL.into_iter().filter(|t| t.managed()) {
         let dir = tool_dir(&root, tool);
         if let Ok(s) = read_state(&dir) {
             for p in leftovers(&dir, tool, &s) {
@@ -564,21 +568,54 @@ impl Op<'_> {
         Ok(tmp)
     }
 
+    /// Where a program is asked for its version. The system's are listed where nothing can be written, too.
+    fn probe_dir(&self) -> Result<PathBuf, Error> {
+        self.tmp().or_else(|e| if cfg!(windows) { Err(e) } else { Ok(std::env::temp_dir()) })
+    }
+
     /// The version `exe` prints.
     fn probe(&self, tool: Tool, exe: &Path) -> Result<Option<String>, Error> {
         Ok(self.probe_code(tool, exe)?.0)
+    }
+
+    /// What a program needs and this Linux does not have, by what the loader says.
+    fn lacks(&self, tool: Tool, exe: &Path) -> Result<Option<String>, Error> {
+        if cfg!(windows) {
+            return Ok(None);
+        }
+        let mut c = tools::command(exe);
+        c.arg(tool.spec().probe);
+        let said = self.run(c, &self.tmp()?, tool.name(), MIN)?.stderr;
+        let named = |before: &str, end: char| Some(said.split_once(before)?.1.split_once(end)?.0.to_string());
+        let glibc = named("version `GLIBC_", '\'').map(|v| format!("it needs a newer Linux than this one (glibc {v})"));
+        Ok(glibc.or_else(|| named("error while loading shared libraries: ", ':').map(|l| format!("it needs {l}, which this system does not have"))))
+    }
+
+    /// The version of the system's own, whose numbers are not those of the builds installed here.
+    fn system_version(&self, tool: Tool, exe: &Path) -> Result<String, Error> {
+        if let Some(v) = self.probe(tool, exe)? {
+            return Ok(tool.label(&v));
+        }
+        if tool != Tool::Ffmpeg {
+            return Ok(String::new());
+        }
+        let mut c = tools::command(exe);
+        c.arg(tool.spec().probe);
+        let done = self.run(c, &self.probe_dir()?, tool.name(), MIN)?;
+        let text = format!("{}\n{}", done.stdout, done.stderr);
+        Ok(["ffmpeg version ", "ffmpeg version n"].iter().find_map(|p| version_in(&text, p)).unwrap_or_default())
     }
 
     /// The same with the exit code.
     fn probe_code(&self, tool: Tool, exe: &Path) -> Result<(Option<String>, Option<i32>), Error> {
         let mut c = tools::command(exe);
         c.arg(tool.spec().probe);
-        match self.run(c, &self.tmp()?, tool.name(), MIN) {
+        match self.run(c, &self.probe_dir()?, tool.name(), MIN) {
             Ok(d) => {
                 let text = format!("{}\n{}", d.stdout, d.stderr);
                 let version = match tool {
                     Tool::Opus => text.split_once("(using libopus ").and_then(|(_, r)| libopus(r.split_once(')')?.0)),
-                    _ => version_in(&text, tool.spec().prefix),
+                    _ => version_in(&text, tool.prefix()),
                 };
                 Ok((version, d.code))
             }
@@ -737,6 +774,10 @@ impl Op<'_> {
         }
         // the libraries for scripts, VCEEncC, QSVEncC and the HDR tools only by their own click
         if used == Use::Nothing && (tool.is_dll() || tool.is_rigaya() || tool.is_hdr()) && !matches!(kind, Kind::One(_)) {
+            return Ok(Outcome::NotInstalled);
+        }
+        // Linux systems come without NVEncC: "Update all" does not ask for it where there is no driver
+        if used == Use::Nothing && !cfg!(windows) && tool == Tool::Nvencc && kind == Kind::All && !self.steps.nvenc() {
             return Ok(Outcome::NotInstalled);
         }
         // nothing is asked of GitHub for a card that is not there
@@ -940,16 +981,26 @@ impl Op<'_> {
         stage("Unpacking", 0.6);
         let bin = folder.join("bin");
         std::fs::create_dir(&bin).map_err(|e| cannot("create the tool folder", e))?;
-        let mut tar = tools::command(&system_dir().join("tar.exe"));
-        tar.args(["-xf", "..\\tmp\\archive"]).args(tool.spec().tar);
+        // rigaya's Linux builds are in Debian packages, which tar does not open
+        let inner = match cfg!(windows) {
+            true => None,
+            false => deb_data(&archive, &tmp).map_err(|e| cannot("unpack the download", e))?,
+        };
+        let mut tar = tools::system_command("tar");
+        tar.arg("-xf").arg(Path::new("..").join("tmp").join(inner.unwrap_or("archive"))).args(tool.tar());
+        if !cfg!(windows) {
+            // root would give the files to whoever packed them
+            tar.arg("--no-same-owner");
+        }
         let done = self.run(tar, &bin, "Unpacking", UNPACK_TIME)?;
         if done.code != Some(0) {
             let why = format!("unpacking: {}", tail(&done.stderr));
             // a full disk, or a tar that cannot read xz: the PC's fault
-            let mut tar = tools::command(&system_dir().join("tar.exe"));
+            let mut tar = tools::system_command("tar");
             tar.arg("--version");
+            // elsewhere xz is a program, looked for before anything is downloaded
             let pc = free_space(&self.root).is_some_and(|n| n < FREE_NEEDED)
-                || !self.run(tar, &bin, "Unpacking", MIN)?.stdout.contains("liblzma");
+                || cfg!(windows) && !self.run(tar, &bin, "Unpacking", MIN)?.stdout.contains("liblzma");
             return Err(if pc { Why::Pc(why) } else { Why::Bad(why) });
         }
         if tool == Tool::Bestsource {
@@ -976,12 +1027,18 @@ impl Op<'_> {
             return Err(Why::Bad("its signature is not valid".into()));
         }
         if tool == Tool::Nvencc && !exists {
+            if let Some(why) = self.lacks(tool, &new_tools.nvencc)? {
+                return Err(Why::Bad(why));
+            }
             self.has_gpu(&new_tools.nvencc)?;
         }
         if !tool.is_dll() {
             let started = Instant::now();
             let version = self.probe(tool, &tool.exe(&new_tools))?;
             if version.as_deref().and_then(number).as_ref() != Some(&c.number) {
+                if let Some(why) = self.lacks(tool, &tool.exe(&new_tools))? {
+                    return Err(Why::Bad(why));
+                }
                 // nothing read, and nothing from the current one either: the PC's fault
                 let pc = version.is_none()
                     && (started.elapsed() >= MIN || (exists && self.probe(tool, &tool.exe(&in_use))?.is_none()));
@@ -990,7 +1047,7 @@ impl Op<'_> {
             }
         }
         // asked of a new one only: the one in use may be the user's own
-        if tool == Tool::Ffmpeg && !self.has_avisynth_demuxer(&new_tools.ffmpeg)? {
+        if cfg!(windows) && tool == Tool::Ffmpeg && !self.has_avisynth_demuxer(&new_tools.ffmpeg)? {
             return Err(Why::Bad("it cannot open AviSynth scripts".into()));
         }
         let tested = match bare && needs_files(self.steps, &new_tools.qaac, &tmp, self.ctl)? {
@@ -1001,6 +1058,10 @@ impl Op<'_> {
             Ok(()) => {}
             Err(Error::Cancelled) => return Err(Why::Cancelled),
             Err(Error::Failed(why)) if timed_out(&why) => return Err(Why::Pc(why)),
+            // the system's ffmpeg, too old or without what the test needs
+            Err(Error::Failed(why)) if !cfg!(windows) && tool != Tool::Ffmpeg && why.starts_with("ffmpeg failed") => {
+                return Err(Why::Pc(format!("{} cannot be tested with this ffmpeg: {why}", tool.name())));
+            }
             Err(Error::Failed(why)) => {
                 if exists {
                     match self.test(tool, &in_use, &tmp.join("again")) {
@@ -1066,15 +1127,54 @@ impl Op<'_> {
             let in_use = overlay(self.originals.clone());
             self.tmp().and_then(|tmp| needs_files(self.steps, &in_use.qaac, &tmp, self.ctl)).unwrap_or(false)
         };
+        // only looked for elsewhere when Synmux has none
+        let system = match used {
+            Use::Nothing if !cfg!(windows) => Some(tool.files(&overlay(self.originals.clone()))).filter(|f| f.iter().all(|p| p.is_file())),
+            _ => None,
+        };
+        let version = match &system {
+            Some(files) => self.system_version(tool, &files[0]).unwrap_or_default(),
+            None => tool.label(&in_use),
+        };
         Item {
             tool,
             name: tool.name(),
-            present: used != Use::Nothing,
-            version: tool.label(&in_use),
+            present: used != Use::Nothing || system.is_some(),
+            version,
             status,
             asked,
             needs_files,
+            system: system.is_some(),
+            #[cfg(windows)]
+            card: true,
+            #[cfg(not(windows))]
+            card: !(tool.is_rigaya() || tool == Tool::Nvencc) || graphics(tool),
         }
+    }
+}
+
+/// Takes the files out of a Debian package, which is an `ar` archive, to `dir`: their archive's name there. None: it is
+/// not such a package.
+fn deb_data(archive: &Path, dir: &Path) -> std::io::Result<Option<&'static str>> {
+    use std::io::{Read, Seek, SeekFrom};
+    const NAME: &str = "data";
+    let bad = || std::io::Error::other("the Debian package is damaged");
+    let mut file = std::fs::File::open(archive)?;
+    let mut magic = [0; 8];
+    if file.read(&mut magic)? < magic.len() || &magic != b"!<arch>\n" {
+        return Ok(None);
+    }
+    // name (16), time, owner, group and mode (32), size (10), two bytes; what follows is padded to an even size
+    let mut head = [0; 60];
+    loop {
+        file.read_exact(&mut head).map_err(|_| bad())?;
+        let text = |r: std::ops::Range<usize>| std::str::from_utf8(&head[r]).map(str::trim).map_err(|_| bad());
+        let size: u64 = text(48..58)?.parse().map_err(|_| bad())?;
+        if text(0..16)?.starts_with("data.tar") {
+            let copied = std::io::copy(&mut file.take(size), &mut std::fs::File::create(dir.join(NAME))?)?;
+            return if copied == size { Ok(Some(NAME)) } else { Err(bad()) };
+        }
+        file.seek(SeekFrom::Current(i64::try_from(size + size % 2).map_err(|_| bad())?))?;
     }
 }
 
@@ -1189,7 +1289,7 @@ pub fn list(tools: &Tools, control: &Control) -> Vec<Item> {
 #[doc(hidden)]
 pub fn list_with(steps: &dyn Steps, tools: &Tools, control: &Control) -> Vec<Item> {
     let op = op(steps, tools, control);
-    Tool::ALL.into_iter().map(|t| op.item(t)).collect()
+    Tool::here().map(|t| op.item(t)).collect()
 }
 
 /// Updates the tools. `progress` gets the stage and a fraction 0..1. One tool failing does not stop the others.
@@ -1206,8 +1306,13 @@ pub fn update_with(
     control: &Control,
     progress: &mut dyn FnMut(String, f32),
 ) -> Result<Report, Error> {
+    // Windows has its own curl and tar
     if !cfg!(windows) {
-        return Err(Error::Failed(NOT_AVAILABLE.into()));
+        let there = |name: &str| std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|d| d.join(name).is_file());
+        let lacking: Vec<&str> = ["curl", "tar", "xz"].into_iter().filter(|p| !there(p)).collect();
+        if !lacking.is_empty() {
+            return Err(Error::Failed(format!("Install {} with the system's package manager first", lacking.join(", "))));
+        }
     }
     let op = op(steps, tools, control);
     let Some(_lock) = busy(&op.root)? else { return Ok(Report { busy: true, tools: Vec::new() }) };
@@ -1221,8 +1326,9 @@ pub fn update_with(
         false => None,
     };
     let wanted = match kind {
+        Kind::One(tool) if !tool.managed() => return Err(Error::Failed(format!("{} comes from the system", tool.name()))),
         Kind::One(tool) => vec![tool],
-        _ => Tool::ALL.to_vec(),
+        _ => Tool::ALL.into_iter().filter(|t| t.managed()).collect(),
     };
     let mut report = Report::default();
     for (i, &tool) in wanted.iter().enumerate() {
@@ -1279,5 +1385,30 @@ mod tests {
     #[test]
     fn an_unsigned_file_is_not_signed() {
         assert!(!super::signed(&std::env::current_exe().unwrap()));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_files_of_a_debian_package() {
+        let dir = std::env::temp_dir().join(format!("synmux-deb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = |name: &str, data: &str| format!("{name:<16}{:<32}{:<10}`\n{data}{}", "0", data.len(), if data.len() % 2 == 1 { "\n" } else { "" });
+        let read = |text: &str| {
+            std::fs::write(dir.join("archive"), text).unwrap();
+            deb_data(&dir.join("archive"), &dir).map(|n| n.map(|n| std::fs::read_to_string(dir.join(n)).unwrap()))
+        };
+        let head = format!("!<arch>\n{}{}", part("debian-binary", "2.0"), part("control.tar.xz", "odd"));
+        assert_eq!(read(&(head.clone() + &part("data.tar.zst", "files"))).unwrap().as_deref(), Some("files"));
+        // no files, cut short, a size that is none
+        assert!(read(&head).is_err());
+        assert!(read(&(head.clone() + &part("data.tar.xz", "files")[..62])).is_err());
+        assert!(read(&(head + &part("x", "files").replace("5  ", "-5 "))).is_err());
+        // not a package
+        assert!(read("\u{1}7z").unwrap().is_none() && read("").unwrap().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

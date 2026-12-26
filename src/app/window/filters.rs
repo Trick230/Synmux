@@ -448,7 +448,8 @@ impl MainWindow {
     }
 
     pub(super) fn start_filters(&mut self, op: Op, cx: &mut Context<Self>) {
-        if !cfg!(windows) || self.running || self.filters.live.is_some() {
+        // elsewhere there is no filter engine to install yet
+        if !(cfg!(windows) || op.tools()) || self.running || self.filters.live.is_some() {
             return;
         }
         let clicked = !matches!(op, Op::Check | Op::Tools(Kind::Check));

@@ -2338,9 +2338,7 @@ pub fn run(hidden: bool) {
                     t.auto_check(cx);
                     t.clean_old(cx);
                     // for the gear's dot and the settings page
-                    if cfg!(windows) {
-                        t.read_tools(cx);
-                    }
+                    t.read_tools(cx);
                 });
                 // the options are saved when the window is asked to close, and a live run is stopped
                 // (the code after run() waits for it)

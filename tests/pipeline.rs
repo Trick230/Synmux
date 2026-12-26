@@ -38,9 +38,13 @@ fn root() -> PathBuf {
 fn ctx(name: &str, need: &[&str]) -> Option<Ctx> {
     let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let t = Tools::find();
+    // `missing` leaves these out on Linux
+    let quiet = [&t.svtav1, &t.nvencc, &t.qaac].into_iter().filter(|p| !cfg!(windows) && !p.exists());
+    let quiet = quiet.filter_map(|p| Some(p.file_name()?.to_string_lossy().into_owned()));
     let miss: Vec<String> = t
         .missing()
         .into_iter()
+        .chain(quiet)
         .filter(|m| {
             let m = m.to_lowercase();
             m.starts_with("ffmpeg") || m.starts_with("mkvmerge") || m.starts_with("mkvextract") || need.iter().any(|n| m.starts_with(&n.to_lowercase()))
@@ -488,7 +492,9 @@ fn main() {
             .unwrap();
         std::process::exit(s.code().unwrap_or(1));
     }
-    eprintln!("Failed to allocate the surfaces.");
+    // off Windows it writes colours into a pipe too
+    let (red, end) = if cfg!(windows) { ("", "") } else { ("\x1b[31m", "\x1b[0m") };
+    eprintln!("{red}Failed to allocate the surfaces.{end}");
     if mode == "hang" {
         eprintln!("Finished with error in VCEEncC.");
         std::thread::sleep(std::time::Duration::from_secs(120));
@@ -505,7 +511,8 @@ fn built(c: &Ctx, dir: &Path, name: &str, code: &str) -> PathBuf {
     std::fs::write(dir.join("ffmpeg.txt"), c.t.ffmpeg.to_str().unwrap()).unwrap();
     // linked as build.ps1 has cargo link
     let mut rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
-    rustc.args(["--edition", "2021", "--target", "x86_64-pc-windows-msvc", "-o"]).arg(&exe).arg(dir.join("main.rs"));
+    let target: &[&str] = if cfg!(windows) { &["--target", "x86_64-pc-windows-msvc"] } else { &[] };
+    rustc.args(["--edition", "2021"]).args(target).arg("-o").arg(&exe).arg(dir.join("main.rs"));
     if let Ok(linker) = std::env::var("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER") {
         rustc.arg(format!("-Clinker={linker}"));
     }
@@ -556,7 +563,7 @@ fn a_stand_in_vceencc_is_used_tried_and_stopped() {
     // two-dash arguments: no trial; it says its error and never exits
     let started = std::time::Instant::now();
     let error = failed(go(&c, "hang", "--pa").0);
-    assert!(error.contains("Failed to allocate the surfaces.") && !error.contains("Finished with error"), "{error}");
+    assert!(!error.contains('\x1b') && error.contains("Failed to allocate the surfaces.") && !error.contains("Finished with error"), "{error}");
     assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
 
     c.t.vceencc = c.dir.join("none.exe");
@@ -2342,7 +2349,7 @@ fn tools_are_found_from_the_exe_location() {
     let t = Tools::find();
     assert!(t.ffmpeg.is_absolute() || t.ffmpeg.exists() || !t.missing().is_empty());
     let all = Tools::at(Path::new("X:/none"));
-    assert_eq!(all.missing().len(), 9);
+    assert_eq!(all.missing().len(), if cfg!(windows) { 9 } else { 6 });
 }
 
 #[test]

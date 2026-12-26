@@ -952,11 +952,19 @@ impl MainWindow {
                 let row = row().flex_wrap().min_h(px(theme::HEIGHT)).child(cell(90., item.name.to_string()));
                 if !item.present {
                     let row = row.child(cell(110., "Not installed".into()).text_color(c.dim));
+                    #[cfg(windows)]
                     let found = |codecs: [VideoCodec; 3]| codecs.iter().any(|c| self.hardware.contains(c));
                     let why = match tool {
+                        _ if !tool.managed() => Some("Install it with the system's package manager"),
                         Tool::SvtAv1 if cpu() != Cpu::Avx2 => Some("Needs a processor with AVX2"),
                         // they cannot be tested, nor used, without their brand of graphics
+                        // off Windows ffmpeg's encoders do not tell
+                        Tool::Nvencc if !item.card => Some("Needs an NVIDIA graphics card"),
+                        Tool::Vceencc if !item.card => Some("Needs an AMD graphics card"),
+                        Tool::Qsvencc if !item.card => Some("Needs Intel graphics"),
+                        #[cfg(windows)]
                         Tool::Vceencc if !found([VideoCodec::AmfAv1, VideoCodec::AmfHevc, VideoCodec::AmfH264]) => Some("Needs an AMD graphics card"),
+                        #[cfg(windows)]
                         Tool::Qsvencc if !found([VideoCodec::QsvAv1, VideoCodec::QsvHevc, VideoCodec::QsvH264]) => Some("Needs Intel graphics"),
                         _ => None,
                     };
@@ -964,6 +972,12 @@ impl MainWindow {
                         Some(why) => row.child(div().flex_1().min_w(px(0.)).text_color(c.dim).child(why)),
                         None => row.child(cell(210., String::new())).child(button("update", "Install", update)),
                     };
+                }
+                // the system's own, or put there by hand: Synmux can only put its own beside it, where it has one
+                if item.system || !tool.managed() {
+                    let version = if item.version.is_empty() { "Unknown version".to_string() } else { item.version.clone() };
+                    let row = row.child(cell(110., version)).child(cell(210., if item.system { "The system's" } else { "" }.into()).text_color(c.dim));
+                    return row.when(tool.managed() && item.card, |d| d.child(button("update", "Install Synmux's", update)));
                 }
                 let version = if item.version.is_empty() { "Unknown version".to_string() } else { item.version.clone() };
                 let color = match item.status {
@@ -996,7 +1010,7 @@ impl MainWindow {
     /// One line for all that is installed, and whether an update is among it.
     fn versions(&self) -> Option<(String, bool)> {
         let items = self.tool_items.as_deref()?;
-        let tools = items.iter().filter(|i| i.present).map(|i| (&i.status, i.asked));
+        let tools = items.iter().filter(|i| i.present && !i.system && i.tool.managed()).map(|i| (&i.status, i.asked));
         summary(tools.chain(self.filters.installed.as_ref().map(|e| (&e.status, e.asked))), engine::now())
     }
 
@@ -2198,7 +2212,9 @@ impl Render for MainWindow {
             let middle = ScrollView::new("settings-page")
                 .fill(16., 12.)
                 .child(Section::new("Tools").child(self.tools_row(row(), c, &this)).children(self.tool_rows(c, &this)))
-                .child(Section::new("Filter engine").child(self.filters_row(row(), c, &this)).children(self.tensorrt_row(c, &this)).children(self.pytorch_row(c, &this)));
+                .when(cfg!(windows), |d| {
+                    d.child(Section::new("Filter engine").child(self.filters_row(row(), c, &this)).children(self.tensorrt_row(c, &this)).children(self.pytorch_row(c, &this)))
+                });
             (top, middle)
         } else {
             // ---- top row
@@ -2232,7 +2248,7 @@ impl Render for MainWindow {
                         ))),
                 )
                 .when(snap.retry, |d| d.child(Btn::new("retry", "Retry failed").enabled(self.can_retry()).on_click(act(&this, |t, _, cx| t.retry_failed(cx)))))
-                .when(cfg!(windows), |d| {
+                .map(|d| {
                     let new = self.versions().is_some_and(|(_, new)| new);
                     d.child(
                         IconButton::new("open-settings", "Settings")
@@ -2404,8 +2420,7 @@ impl Render for MainWindow {
         let last_output = self.last_output();
         let offer = joining.is_none() && self.watching.is_none() && !self.ending.choices.is_empty();
         let missing = || {
-            let hint = if cfg!(windows) { " (see Settings)" } else { "" };
-            (format!("Missing tools: {}{hint}", self.missing.join(", ")), true)
+            (format!("Missing tools: {} (see Settings)", self.missing.join(", ")), true)
         };
         let two = {
             let l = self.list.lock().unwrap();

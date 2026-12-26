@@ -455,7 +455,7 @@ impl Drain {
             std::thread::sleep(Duration::from_millis(10));
         }
         let v = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        String::from_utf8_lossy(&v).into_owned()
+        tools::without_colours(&String::from_utf8_lossy(&v)).into_owned()
     }
 }
 
@@ -936,7 +936,7 @@ impl From<Error> for Verdict {
 
 /// curl saving to `to`, run in `dir`; the URL is the last argument, added by the caller.
 pub(crate) fn curl(dir: &Path, to: &Path, timeout: Duration) -> Command {
-    let mut c = tools::command(&system_dir().join("curl.exe"));
+    let mut c = tools::system_command("curl");
     c.current_dir(dir);
     c.args(["-q", "--fail", "--location", "--silent", "--show-error", "--proto", "=https", "--proto-redir", "=https"]);
     c.args(["--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "60", "--max-time"]);
@@ -1537,8 +1537,18 @@ fn organization(_: &Path) -> Option<String> {
 }
 
 /// Whether the NVIDIA driver's encoder library is there.
+#[cfg(windows)]
 pub fn nvidia_driver() -> bool {
     system_dir().join("nvEncodeAPI64.dll").is_file()
+}
+
+#[cfg(not(windows))]
+pub fn nvidia_driver() -> bool {
+    // SAFETY: a NUL terminated name; the handle is only closed.
+    unsafe {
+        let library = libc::dlopen(c"libnvidia-encode.so.1".as_ptr(), libc::RTLD_LAZY);
+        !library.is_null() && libc::dlclose(library) == 0
+    }
 }
 
 #[cfg(windows)]

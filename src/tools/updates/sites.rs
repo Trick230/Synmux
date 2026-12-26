@@ -71,6 +71,28 @@ fn digits(s: &str) -> bool {
 }
 
 /// The version part of an asset's name, if it is the one wanted; "" where the tag tells the version.
+#[cfg(not(windows))]
+fn asset(tool: Tool, _: Cpu, name: &str) -> Option<&str> {
+    let between = |start: &str, end: &str| name.strip_prefix(start)?.strip_suffix(end);
+    let dotted = |v: &&str| number(v).is_some();
+    match tool {
+        Tool::Ffmpeg => {
+            let (n, hash) = between("ffmpeg-N-", "-linux64-gpl.tar.xz")?.split_once("-g")?;
+            (digits(n) && !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(n)
+        }
+        // those with ffms2 need the system's
+        Tool::SvtAv1 => ["Linux_x86-64_x86-64-v3.tar.xz", "Linux_x86-64_x86-64-v3+znver2.tar.xz"].contains(&name).then_some(""),
+        Tool::Nvencc => between("nvencc_", "_amd64.deb").filter(dotted).map(|_| ""),
+        Tool::Vceencc => between("vceencc_", "_amd64.deb").filter(dotted).map(|_| ""),
+        Tool::Qsvencc => between("qsvencc_", "_amd64.deb").filter(dotted).map(|_| ""),
+        Tool::DoviTool => between("dovi_tool-", "-x86_64-unknown-linux-musl.tar.gz").filter(dotted).map(|_| ""),
+        Tool::Hdr10plusTool => between("hdr10plus_tool-", "-x86_64-unknown-linux-musl.tar.gz").filter(dotted).map(|_| ""),
+        _ => None,
+    }
+}
+
+/// The version part of an asset's name, if it is the one wanted; "" where the tag tells the version.
+#[cfg(windows)]
 fn asset(tool: Tool, cpu: Cpu, name: &str) -> Option<&str> {
     let between = |start: &str, end: &str| name.strip_prefix(start)?.strip_suffix(end);
     let dotted = |v: &&str| number(v).is_some();
@@ -302,5 +324,38 @@ mod tests {
         }
         let n = |name: &str| number(&libopus(name).unwrap()).unwrap();
         assert!(n("1.6.1") < n("1.6.1-2-gab") && n("1.6.1-2-gab") < n("1.6.1-11-gab") && n("1.6.1-11-gab") < n("1.7"));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_linux_builds() {
+        let one = |tool, name| asset(tool, Cpu::Avx2, name);
+        assert_eq!(one(Tool::Ffmpeg, "ffmpeg-N-130956-g65a7c554fe-linux64-gpl.tar.xz"), Some("130956"));
+        for (tool, name) in [
+            (Tool::SvtAv1, "Linux_x86-64_x86-64-v3+znver2.tar.xz"),
+            (Tool::Nvencc, "nvencc_9.45_amd64.deb"),
+            (Tool::Vceencc, "vceencc_9.25_amd64.deb"),
+            (Tool::Qsvencc, "qsvencc_8.41_amd64.deb"),
+            (Tool::DoviTool, "dovi_tool-2.3.5-x86_64-unknown-linux-musl.tar.gz"),
+            (Tool::Hdr10plusTool, "hdr10plus_tool-1.7.2-x86_64-unknown-linux-musl.tar.gz"),
+        ] {
+            assert_eq!(one(tool, name), Some(""), "{name}");
+        }
+        for (tool, name) in [
+            (Tool::Ffmpeg, "ffmpeg-N-130956-g65a7c554fe-linux64-gpl-shared.tar.xz"),
+            (Tool::Ffmpeg, "ffmpeg-N-130956-g65a7c554fe-linuxarm64-gpl.tar.xz"),
+            (Tool::Ffmpeg, "ffmpeg-n8.1.4-49-gaa9f7a5289-linux64-gpl-8.1.tar.xz"),
+            (Tool::SvtAv1, "Linux_x86-64_ffms2_x86-64-v3+znver2.tar.xz"),
+            (Tool::SvtAv1, "Windows_x86-64_x86-64-v3+znver2.tar.xz"),
+            (Tool::Vceencc, "VCEEncC_9.25_x64.7z"),
+            (Tool::DoviTool, "dovi_tool-2.3.5-aarch64-unknown-linux-musl.tar.gz"),
+            (Tool::X264, "x264-0.165-x64-clang.7z"),
+        ] {
+            assert_eq!(one(tool, name), None, "{name}");
+        }
     }
 }
