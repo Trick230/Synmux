@@ -23,10 +23,12 @@ use synmux::tools::Tools;
 use crate::app::theme::{self, Theme};
 use crate::app::widgets::{self, TextBox, TextBoxEvent};
 use filters::Filters;
+use joining::Joining;
 use watching::Watching;
 use worker::{shutdown, work};
 
 mod filters;
+mod joining;
 mod preview;
 mod text;
 mod view;
@@ -103,6 +105,7 @@ enum Dialog {
     Script,
     SaveScript,
     Watch,
+    Join,
     /// Whose model is asked for.
     Model(Row),
 }
@@ -141,6 +144,8 @@ struct MainWindow {
     slot: Slot,
     running: bool,
     watching: Option<Watching>, // the live run is a watch
+    joining: Option<Joining>,   // the join page is shown; a live run is then its join
+    join_note: Option<String>,  // what the last join noted about its result
     filters: Filters,
     tab: Pane,          // of the panel under the list
     settings: bool,     // the settings page is shown
@@ -318,6 +323,8 @@ impl MainWindow {
             slot,
             running: false,
             watching: None,
+            joining: None,
+            join_note: None,
             sig: 0,
             poll: None,
             focus,
@@ -395,7 +402,7 @@ impl MainWindow {
     }
 
     fn can_start(&self) -> bool {
-        !self.running && !self.blocked && !self.busy() && !self.filters.clicked() && self.todo() > 0 && !self.bad_trims(queue::runnable)
+        !self.running && self.joining.is_none() && !self.blocked && !self.busy() && !self.filters.clicked() && self.todo() > 0 && !self.bad_trims(queue::runnable)
     }
 
     /// A source a run would take has a trim it cannot run with.
@@ -411,6 +418,9 @@ impl MainWindow {
         self.list.lock().unwrap().iter().for_each(|e| e.read.cancel());
         if let Some(r) = &self.real {
             r.control.cancel();
+        }
+        if let Some(j) = &self.joining {
+            j.cancel_reads();
         }
     }
 
@@ -448,8 +458,8 @@ impl MainWindow {
             }
             let id = self.next_id;
             self.next_id += 1;
-            // a source added while a run is live joins it
-            let live = self.running;
+            // a source added while a run is live joins it; a join has no worker that would take it
+            let live = self.running && self.joining.is_none();
             self.list.lock().unwrap().push(Entry {
                 id,
                 path: path.clone(),
@@ -579,12 +589,16 @@ impl MainWindow {
         if self.browsing {
             return;
         }
-        // scripted UI runs answer the script and model dialogs themselves (`pick:PATH`)
+        // scripted UI runs answer the script, model and join dialogs themselves (`pick:PATH`)
         #[cfg(feature = "drive")]
-        if matches!(what, Dialog::Script | Dialog::SaveScript | Dialog::Watch | Dialog::Model(_)) {
+        if matches!(what, Dialog::Script | Dialog::SaveScript | Dialog::Watch | Dialog::Join | Dialog::Model(_)) {
             if let Some(path) = crate::app::drive::PICK.lock().unwrap().take() {
                 return match what {
                     Dialog::Watch => self.watch_folder(path, cx),
+                    Dialog::Join => {
+                        let paths = path.to_string_lossy().split('|').map(PathBuf::from).collect();
+                        self.open_join(paths, window, cx)
+                    }
                     Dialog::Model(row) => self.picked_model(row, path, cx),
                     _ => self.picked_script(what, path, cx),
                 };
@@ -603,6 +617,10 @@ impl MainWindow {
                     dialog.add_filter("Audio and subtitles", &exts[..]).add_filter("All files", &["*"]).pick_files().await
                 }
                 Dialog::Folder | Dialog::Output | Dialog::Watch => dialog.pick_folder().await.map(|f| vec![f]),
+                Dialog::Join => {
+                    let exts: Vec<&str> = files::VIDEO_EXT.to_vec();
+                    dialog.add_filter("Video", &exts[..]).add_filter("All files", &["*"]).pick_files().await
+                }
                 Dialog::Script => dialog.add_filter("VapourSynth script", &["vpy"]).pick_file().await.map(|f| vec![f]),
                 Dialog::SaveScript => dialog.add_filter("VapourSynth script", &["vpy"]).save_file().await.map(|f| vec![f]),
                 Dialog::Model(_) => dialog
@@ -639,6 +657,11 @@ impl MainWindow {
                             t.watch_folder(p, cx);
                         }
                     }
+                    Dialog::Join => {
+                        if !picked.is_empty() {
+                            t.open_join(picked, window, cx);
+                        }
+                    }
                     Dialog::Model(row) => {
                         if let Some(p) = picked.into_iter().next() {
                             t.picked_model(row, p, cx);
@@ -650,6 +673,14 @@ impl MainWindow {
             .ok();
         })
         .detach();
+    }
+
+    /// The menu's "Join files...".
+    fn ask_join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.join_refused() {
+            Some(why) => self.message = why.into(),
+            None => self.browse(Dialog::Join, window, cx),
+        }
     }
 
     /// To the settings page or back. The window takes the focus, as what had it is gone.
@@ -805,6 +836,7 @@ impl MainWindow {
         l.retain(running);
         self.selected = l.first().map(|e| e.id);
         self.message.clear();
+        self.join_note = None;
         cx.notify();
     }
 
@@ -1027,6 +1059,21 @@ impl MainWindow {
                 l[i].in_run = true;
             }
         }
+        let (control, finished) = self.new_run();
+        let (list, tools, kept) = (self.list.clone(), self.tools.clone(), self.kept.clone());
+        self.watching = watch.map(|w| Watching::new(w, control.clone(), cx));
+        let watch = self.watching.as_ref().map(|w| w.watch.clone());
+        std::thread::spawn(move || {
+            let _done = Done(finished);
+            kept.end();
+            work(&list, &tools, &options, &control, watch.as_deref());
+        });
+        self.follow(cx);
+    }
+
+    /// Puts a new run's handle in the slot, for its thread to be started with.
+    fn new_run(&mut self) -> (Control, Arc<AtomicBool>) {
+        self.join_note = None;
         // only an automatic check can be live here: it makes way, without being waited for
         self.filters.cancel();
         // the preview's worker too
@@ -1037,14 +1084,11 @@ impl MainWindow {
         let control = Control::new();
         let finished = Arc::new(AtomicBool::new(false));
         *self.slot.lock().unwrap() = Some(RunHandle { control: control.clone(), finished: finished.clone() });
-        let (list, tools, kept) = (self.list.clone(), self.tools.clone(), self.kept.clone());
-        self.watching = watch.map(|w| Watching::new(w, control.clone(), cx));
-        let watch = self.watching.as_ref().map(|w| w.watch.clone());
-        std::thread::spawn(move || {
-            let _done = Done(finished);
-            kept.end();
-            work(&list, &tools, &options, &control, watch.as_deref());
-        });
+        (control, finished)
+    }
+
+    /// Follows the run whose thread was started, until it is over.
+    fn follow(&mut self, cx: &mut Context<Self>) {
         self.running = true;
         self.sig = self.signature();
         // only while a run is live
@@ -1087,6 +1131,10 @@ impl MainWindow {
                 State::Cancelled => 4u8.hash(&mut h),
             }
         }
+        if let Some((stage, progress)) = self.joining.as_ref().and_then(|j| j.live()) {
+            stage.hash(&mut h);
+            ((progress * 1000.) as u32).hash(&mut h);
+        }
         h.finish()
     }
 
@@ -1097,6 +1145,7 @@ impl MainWindow {
         if over {
             self.running = false;
             self.watching = None;
+            self.join_ended(cx);
             self.auto_check(cx);
         }
         if over || sig != self.sig {

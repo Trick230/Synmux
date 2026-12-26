@@ -1,4 +1,5 @@
-// What the window draws: the main page (top row, list, tabs), the settings page and the footer.
+// What the window draws: the main page (top row, list, tabs), the settings page and the footer; the join page is in
+// joining.rs.
 use std::path::Path;
 
 use gpui::{
@@ -62,7 +63,7 @@ fn profile_caption(name: &str, changed: bool, window: &Window) -> SharedString {
 }
 
 /// A handler for a button: runs on the window and repaints it.
-fn act(this: &Me, f: impl Fn(&mut MainWindow, &mut Window, &mut Context<MainWindow>) + 'static) -> impl Fn(&mut Window, &mut App) + 'static {
+pub(super) fn act(this: &Me, f: impl Fn(&mut MainWindow, &mut Window, &mut Context<MainWindow>) + 'static) -> impl Fn(&mut Window, &mut App) + 'static {
     let t = this.downgrade();
     move |window, cx| {
         t.update(cx, |t, cx| {
@@ -1560,7 +1561,7 @@ fn dots(color: Rgba) -> impl IntoElement {
 }
 
 /// The mark of the buttons that remove a row.
-fn cross(color: Rgba) -> impl IntoElement {
+pub(super) fn cross(color: Rgba) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |b, _, window, _| {
@@ -1634,7 +1635,10 @@ impl Render for MainWindow {
         // every source but those that could not be read
         let good = self.list.lock().unwrap().iter().filter(|e| e.error.is_none()).count();
 
-        let (top, middle) = if self.settings {
+        let joining = self.joining.as_ref();
+        let (top, middle) = if let Some(j) = joining {
+            self.join_page(j, c, &this)
+        } else if self.settings {
             let top = row()
                 .child(Btn::new("settings-back", "Back").on_click(act(&this, |t, w, cx| t.show_settings(false, w, cx))))
                 .child("Settings");
@@ -1658,12 +1662,13 @@ impl Render for MainWindow {
                 )
                 .child(div().flex_1())
                 .when(o.mode == Mode::Convert, |d| d.child(self.profile_menu(window, &this)))
-                .child(Dropdown::menu("add", "Add", vec!["Files...".into(), "Folder...".into(), "Watch folder...".into()]).width(90.).on_select(act1(
+                .child(Dropdown::menu("add", "Add", vec!["Files...".into(), "Folder...".into(), "Watch folder...".into(), "Join files...".into()]).width(90.).on_select(act1(
                     &this,
                     |t, i: usize, w, cx| match i {
                         0 => t.browse(Dialog::Files, w, cx),
                         1 => t.browse(Dialog::Folder, w, cx),
-                        _ => t.ask_watch(w, cx),
+                        2 => t.ask_watch(w, cx),
+                        _ => t.ask_join(w, cx),
                     },
                 )))
                 .when(sources > 0, |d| {
@@ -1756,11 +1761,13 @@ impl Render for MainWindow {
             (top, middle)
         };
 
-        let profile_row = if self.settings { None } else { self.profile_ask(c, &this, cx) };
+        let profile_row = if self.settings || joining.is_some() { None } else { self.profile_ask(c, &this, cx) };
         // a watch with nothing to convert has no progress to show
         let idle = self.idle_watch();
         let progress = running && !idle;
-        let watch_row = if self.settings { None } else { self.watch_row(!idle, c) };
+        let watch_row = if self.settings || joining.is_some() { None } else { self.watch_row(!idle, c) };
+        let note = self.join_note.clone().filter(|_| !self.settings && joining.is_none());
+        let note_row = note.map(|n| div().flex_none().text_color(c.warn).child(n));
 
         // ---- the footer
         let last_output = self.last_output();
@@ -1768,12 +1775,17 @@ impl Render for MainWindow {
             let hint = if cfg!(windows) { " (see Settings)" } else { "" };
             (format!("Missing tools: {}{hint}", self.missing.join(", ")), true)
         };
-        let (status, warn) = if profiles::is_error(&self.message) {
+        // a live join's stage is not covered by a message
+        let (status, warn) = if let Some(j) = joining.filter(|j| j.live().is_some()) {
+            j.status()
+        } else if profiles::is_error(&self.message) {
             (self.message.clone(), true)
         } else if self.blocked {
             missing()
         } else if !self.message.is_empty() {
             (self.message.clone(), true)
+        } else if let Some(j) = joining {
+            j.status()
         } else if let Some(progress) = self.filters.progress().filter(|_| self.filters.clicked()) {
             (progress, false)
         } else if snap.runs > 0 {
@@ -1796,7 +1808,7 @@ impl Render for MainWindow {
             (String::new(), false)
         };
         let can_start = self.can_start();
-        let overall = snap.overall.clamp(0., 1.);
+        let overall = joining.and_then(|j| j.live()).map_or(snap.overall, |(_, done)| done).clamp(0., 1.);
         let footer = row()
             .child(
                 div()
@@ -1822,8 +1834,19 @@ impl Render for MainWindow {
             .when_some(last_output, |d, dir| {
                 d.child(Btn::new("open-folder", "Open folder").on_click(move |_, _| open_dir(&dir)))
             })
-            .child(
-                Btn::new("start", if running { "Cancel" } else { "Start" })
+            .child(match joining {
+                // an id of its own: the focus does not stay on it for Start when the page closes
+                Some(j) => Btn::new("join", if running { "Cancel" } else { "Join" })
+                    .min_width(120.)
+                    .enabled(running || (j.can_join() && !self.blocked))
+                    .on_click(act(&this, |t, _, cx| {
+                        if t.running {
+                            t.cancel();
+                        } else {
+                            t.start_join(cx);
+                        }
+                    })),
+                None => Btn::new("start", if running { "Cancel" } else { "Start" })
                     .min_width(120.)
                     .enabled(running || can_start)
                     .on_click(act(&this, |t, _, cx| {
@@ -1833,7 +1856,7 @@ impl Render for MainWindow {
                             t.start(cx);
                         }
                     })),
-            );
+            });
 
         div()
             .id("root")
@@ -1846,17 +1869,26 @@ impl Render for MainWindow {
                 widgets::set_keyboard(true, cx);
                 window.focus_prev(cx);
             }))
-            // Esc leaves the settings page or closes the profiles' row (an open dropdown keeps it to itself)
+            // Esc leaves the settings or join page or closes the profiles' row (an open dropdown keeps it to itself)
             .on_key_down(cx.listener(|t, e: &KeyDownEvent, window, cx| {
                 if t.settings && e.keystroke.key == "escape" {
                     t.show_settings(false, window, cx);
+                } else if t.joining.is_some() && e.keystroke.key == "escape" {
+                    t.close_join(window, cx);
                 } else if t.profile_row.is_some() && e.keystroke.key == "escape" {
                     t.close_profile_row(window, cx);
                     cx.notify();
                 }
             }))
             // the whole window takes files and folders
-            .on_drop(cx.listener(|t, paths: &ExternalPaths, _, cx| t.add_paths(paths.paths().to_vec(), cx)))
+            .on_drop(cx.listener(|t, paths: &ExternalPaths, _, cx| {
+                if t.joining.is_none() {
+                    t.add_paths(paths.paths().to_vec(), cx);
+                } else if !t.running {
+                    t.message = "Join files: go back to add sources".into();
+                    cx.notify();
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -1868,6 +1900,7 @@ impl Render for MainWindow {
             .child(top)
             .children(profile_row)
             .children(watch_row)
+            .children(note_row)
             // what is between the top row and the footer scrolls when the window is too low for it
             .child(middle)
             .child(footer)

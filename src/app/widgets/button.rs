@@ -150,11 +150,17 @@ pub struct IconButton {
     on_click: Option<OnClick>,
     width: f32,
     with: Option<With>,
+    enabled: bool,
 }
 
 impl IconButton {
     pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
-        IconButton { id: id.into(), label: label.into(), glyph: None, focus: None, on_click: None, width: 32., with: None }
+        IconButton { id: id.into(), label: label.into(), glyph: None, focus: None, on_click: None, width: 32., with: None, enabled: true }
+    }
+
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
     }
 
     pub fn width(mut self, width: f32) -> Self {
@@ -182,8 +188,7 @@ impl IconButton {
 impl RenderOnce for IconButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = theme::colors(cx);
-        let IconButton { id, label, glyph, focus, on_click, width, with } = self;
-        let enabled = true;
+        let IconButton { id, label, glyph, focus, on_click, width, with, enabled } = self;
         let focus = focus_of(&id, focus, enabled, window, cx);
         let ring = enabled && focus.is_focused(window) && super::keyboard(cx);
         let press = move |window: &mut Window, cx: &mut App| {

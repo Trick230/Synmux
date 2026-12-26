@@ -31,7 +31,8 @@ encoder is driven, the notes a job can show, and the test suite.
 ## Adding files
 
 Use **Add** (files or a folder), or drop files and folders on the list. A folder is read one
-level deep, in natural order (`ep2` before `ep10`).
+level deep, in natural order (`ep2` before `ep10`). The same menu has [Watch folder](#watch-folder) and
+[Join files](#joining-files).
 
 | Kind | Extensions |
 | --- | --- |
@@ -238,13 +239,8 @@ filters that cannot run); 130 cancelled.
 
 ## Joining files
 
-`--join` puts two or more files, in the order given, into one MKV without re-encoding:
+Two or more files are put into one MKV without re-encoding.
 
-```pwsh
-./synmux-cli.exe --join -o D:\Done\film.mkv D:\Video\part1.mkv D:\Video\part2.mkv
-```
-
-- `-o` is the result file and ends in `.mkv`; a taken name gets ` (2)`. Only `-q` can be added.
 - The files must match: the same number, kind and order of tracks; video codec, profile, pixel format,
   size, aspect, frame rate, scan type, rotation and colours; sound codec, rate and channels; the same
   languages where both say one; identical ASS or VobSub styles and sound headers (Opus aside). Files without video and FLAC sound cannot be joined.
@@ -254,6 +250,19 @@ filters that cannot run); 130 cancelled.
   A file that ends more than 1 s before its stated length is refused too. Nothing is kept unless every
   check passes. A file whose header says more pictures than it has is joined, with a note that it may be
   damaged or cut.
+
+**In the window:** **Add** > **Join files...** and choose them. The parts are listed in natural order of
+their names, where you can move or remove them. The result is `NAME (joined).mkv`, after the first part's
+name, in the output folder if one is set and beside the first part otherwise; a taken name gets ` (2)`.
+**Join** starts, **Cancel** stops it, and the finished file is added to the list.
+
+**Command line:** `--join` takes the files in the order given:
+
+```pwsh
+./synmux-cli.exe --join -o D:\Done\film.mkv D:\Video\part1.mkv D:\Video\part2.mkv
+```
+
+- `-o` is the result file and ends in `.mkv`; a taken name gets ` (2)`. Only `-q` can be added.
 
 Exit code: 0 done, 1 the join failed, 2 nothing was started, 130 cancelled.
 

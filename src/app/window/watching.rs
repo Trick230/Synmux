@@ -64,6 +64,8 @@ impl MainWindow {
     fn watch_refused(&self) -> Option<&'static str> {
         if self.running {
             Some("Watch folder: cancel the run first")
+        } else if self.joining.is_some() {
+            Some("Watch folder: go back from joining first")
         } else if self.busy() {
             Some("Watch folder: wait until the files are read")
         } else if self.blocked {

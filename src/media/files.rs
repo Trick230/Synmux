@@ -246,8 +246,13 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 
 /// The folder results go to: `out_dir`, or the source's folder.
 pub fn out_folder(job: &Job, o: &Options) -> PathBuf {
+    folder_for(&job.media.path, o)
+}
+
+/// `out_folder` for a source that is only a path.
+pub fn folder_for(source: &Path, o: &Options) -> PathBuf {
     if o.out_dir.trim().is_empty() {
-        job.media.path.parent().map(Path::to_path_buf).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| PathBuf::from("."))
+        source.parent().map(Path::to_path_buf).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| PathBuf::from("."))
     } else {
         PathBuf::from(o.out_dir.trim())
     }
