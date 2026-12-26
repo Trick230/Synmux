@@ -186,13 +186,13 @@ fn convert(torch: &pytorch::PyTorch, e: &Engine, ctl: &Control, path: &Path, siz
             Ok(done) => done,
             Err(Fail::Cancelled) => return Err(Fail::Cancelled),
             Err(Fail::Msg(why)) => {
-                eprintln!("{file}: {why}");
+                let _ = writeln!(std::io::stderr(), "{file}: {why}");
                 return Err(Fail::Msg(refusal(None, &file)));
             }
         };
         let line = out.lines().rev().find_map(|l| l.strip_prefix("SYNMUX-RESULT "));
         if line != Some("ok") {
-            eprintln!("{file}: {code:?}: {}", line.map(str::to_string).or(said).unwrap_or_default().replace(char::is_control, " "));
+            let _ = writeln!(std::io::stderr(), "{file}: {code:?}: {}", line.map(str::to_string).or(said).unwrap_or_default().replace(char::is_control, " "));
             let word = line.and_then(|l| l.split(' ').nth(1));
             // a process that died at its limit says nothing, or only that it failed
             let word = if full && matches!(word, None | Some("failed")) { Some("memory") } else { word };

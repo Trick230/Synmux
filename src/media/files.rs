@@ -54,33 +54,41 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     (a.len() - i).cmp(&(b.len() - j))
 }
 
+fn add(p: PathBuf, videos: &mut Vec<PathBuf>, extras: &mut Vec<PathBuf>) {
+    let e = ext_of(&p);
+    let list = if VIDEO_EXT.contains(&e.as_str()) {
+        videos
+    } else if EXTRA_EXT.contains(&e.as_str()) {
+        extras
+    } else {
+        return;
+    };
+    if !list.contains(&p) {
+        list.push(p);
+    }
+}
+
+/// Adds the videos and extras among a folder's files, in natural order, and counts the scripts left out.
+pub fn add_folder(mut files: Vec<PathBuf>, videos: &mut Vec<PathBuf>, extras: &mut Vec<PathBuf>) -> usize {
+    files.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+    let mut scripts = 0;
+    for f in files {
+        scripts += usize::from(script_format(&f).is_some());
+        add(f, videos, extras);
+    }
+    scripts
+}
+
 /// Videos and extras in `paths`; a folder counts one level deep. Everything else is ignored. A script is a program:
 /// it is a video only when named itself, never for being in a folder. The last value counts the scripts left out.
 pub fn expand(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>, usize) {
     let (mut videos, mut extras, mut scripts) = (Vec::new(), Vec::new(), 0);
-    let add = |p: PathBuf, videos: &mut Vec<PathBuf>, extras: &mut Vec<PathBuf>| {
-        let e = ext_of(&p);
-        let list = if VIDEO_EXT.contains(&e.as_str()) {
-            videos
-        } else if EXTRA_EXT.contains(&e.as_str()) {
-            extras
-        } else {
-            return;
-        };
-        if !list.contains(&p) {
-            list.push(p);
-        }
-    };
     for p in paths {
         if p.is_dir() {
-            let mut files: Vec<PathBuf> = std::fs::read_dir(p)
+            let files: Vec<PathBuf> = std::fs::read_dir(p)
                 .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|f| f.is_file()).collect())
                 .unwrap_or_default();
-            files.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
-            for f in files {
-                scripts += usize::from(script_format(&f).is_some());
-                add(f, &mut videos, &mut extras);
-            }
+            scripts += add_folder(files, &mut videos, &mut extras);
         } else if p.is_file() {
             if script_format(p).is_none() {
                 add(p.clone(), &mut videos, &mut extras);
@@ -245,25 +253,25 @@ pub fn out_folder(job: &Job, o: &Options) -> PathBuf {
     }
 }
 
-/// The result's path: the source's stem + .mkv/.mp4 in the output folder; "stem (2).mkv" ... when that exists,
-/// is in `taken` or is the source itself. Never an existing file.
-pub fn output_path(job: &Job, o: &Options, taken: &[PathBuf]) -> PathBuf {
-    let dir = out_folder(job, o);
-    let ext = match o.container {
+/// The first name tried for a source's result: its stem + .mkv/.mp4.
+pub fn result_name(source: &Path, container: Container) -> String {
+    let ext = match container {
         Container::Mkv => "mkv",
         Container::Mp4 => "mp4",
     };
-    let stem = {
-        let c = clean_name(&crate::media::model::stem(&job.media.path));
-        if c.is_empty() {
-            "output".to_string()
-        } else {
-            c
-        }
-    };
+    let c = clean_name(&crate::media::model::stem(source));
+    let stem = if c.is_empty() { "output" } else { &c };
+    format!("{stem}.{ext}")
+}
+
+/// The result's path: `result_name` in the output folder; "stem (2).mkv" ... when that exists,
+/// is in `taken` or is the source itself. Never an existing file.
+pub fn output_path(job: &Job, o: &Options, taken: &[PathBuf]) -> PathBuf {
+    let dir = out_folder(job, o);
+    let first = result_name(&job.media.path, o.container);
     let mut n = 1;
     loop {
-        let name = if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} ({n}).{ext}") };
+        let name = if n == 1 { first.clone() } else { with_counter(&first, n) };
         let p = dir.join(name);
         if !p.exists() && !taken.iter().any(|t| same_path(t, &p)) && !same_path(&p, &job.media.path) {
             return p;
