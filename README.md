@@ -22,7 +22,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 
 ## Highlights
 
-- **One file or a batch.** Add sources to a list, set the options once and apply them to all.
+- **One file or a batch.** Add sources to a list, set the options once and apply them to all, or [watch a folder](docs/GUIDE.md#watch-folder) and convert the videos that appear in it.
 - **Named profiles.** Save the encoder, quality, audio, container and filter options under a name and bring them back from a menu.
 - **Convert or Extract.** Encode and mux into one file, or write each kept track to its own file, with chapters XML and attachments.
 - **Trim.** Keep only the part between a start and an end time: exact to the picture when the video is encoded, at key pictures when it is copied.
@@ -43,7 +43,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 | --- | --- |
 | NVENC AV1, 1500-frame 1080p test pattern, RTX 4060, 24 threads | ~400 fps end to end (decode alone ~2390 fps); measured at 36a5baa with the older, lighter settings, not re-measured with the average cap |
 | A/V onset of a test beep, Opus and AAC, MKV and MP4, audio starting 0.5 s late | within 0.1 ms of the source (measured at 36a5baa) |
-| Tests passing | lib 245, bin 51, cli 5 at 820a20f; from an older run: updates 83, engine 26, tensorrt 9, pipeline 235 (8 more are ignored by default: they need an NVIDIA GPU, a long run or large downloads) |
+| Tests passing | lib 258, bin 52, cli 7; from an older run: updates 83, engine 26, tensorrt 9, pipeline 235 (8 more are ignored by default: they need an NVIDIA GPU, a long run or large downloads) |
 
 Method: the NVENC job is the ignored `nvenc_throughput_over_the_pipe` test in `tests/pipeline.rs`, two interleaved runs; the onset cases are the `late_audio_*` tests, using generated clips with a 1 kHz beep.
 

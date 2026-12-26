@@ -100,6 +100,13 @@ fn list(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(found)
 }
 
+/// A folder argument without the quote left at its end: cmd turns "D:\x\" into D:\x".
+pub fn unquoted(arg: &OsStr) -> &OsStr {
+    let bytes = arg.as_encoded_bytes();
+    // SAFETY: cut right before an ASCII character, which the encoding allows
+    bytes.strip_suffix(b"\"").map_or(arg, |b| unsafe { OsStr::from_encoded_bytes_unchecked(b) })
+}
+
 /// The sources the arguments name, each with its extra files. `out`: the output folder, None: beside each.
 pub fn sources<S: AsRef<OsStr>>(args: &[S], out: Option<&Path>) -> Result<Plan, String> {
     let mut videos: Vec<PathBuf> = vec![];
@@ -107,11 +114,7 @@ pub fn sources<S: AsRef<OsStr>>(args: &[S], out: Option<&Path>) -> Result<Plan, 
     let mut scripts = 0;
     let mut warnings: Vec<String> = vec![];
     for arg in args {
-        let arg = arg.as_ref();
-        // cmd turns "D:\x\" into D:\x"
-        let bytes = arg.as_encoded_bytes();
-        // SAFETY: cut right before an ASCII character, which the encoding allows
-        let arg = bytes.strip_suffix(b"\"").map_or(arg, |b| unsafe { OsStr::from_encoded_bytes_unchecked(b) });
+        let arg = unquoted(arg.as_ref());
         let shown = arg.to_string_lossy();
         let path = std::path::absolute(arg).map_err(|e| format!("\"{shown}\": {e}"))?;
         let meta = std::fs::metadata(&path).map_err(|e| {

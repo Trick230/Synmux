@@ -319,3 +319,159 @@ fn ctrl_break_stops_and_leaves_no_temporary_folder() {
     assert_eq!((code, out.as_str()), (130, ""), "{err}");
     assert!(err.ends_with("Cancelled: 0 done, 0 failed, 2 not done\n"), "{err}");
 }
+
+#[test]
+fn what_a_watch_refuses() {
+    let Some(c) = ctx("refused") else { return };
+    std::fs::create_dir(c.path("in")).unwrap();
+    c.write("one.mkv", "x");
+    c.refused(&["--watch", "in"], "needs an output folder");
+    c.refused(&["--watch", "in", "-o", "in"], "the watched folder itself");
+    // the quote cmd leaves at the end of "D:\In\"
+    c.refused(&["--watch", "in\"", "-o", "in"], "the watched folder itself");
+    c.refused(&["--watch", "none", "-o", "out"], "cannot list");
+    c.refused(&["--watch", "in", "-o", "out", "--dry-run"], "cannot be used with --dry-run");
+    c.refused(&["--watch", "in", "-o", "out", "one.mkv"], "takes no files or other folders");
+    c.refused(&["--watch", "in", "-o", "out", "in"], "takes no files or other folders");
+    c.refused(&["--watch", "in", "--watch", "in", "-o", "out"], "given twice");
+    assert!(!c.path("out").exists());
+    c.write("settings.txt", "mode=extract\nvideo=copy\n");
+    c.refused(&["--watch", "in", "-o", "out"], "converting only");
+}
+
+/// synmux-cli --watch in a hidden console of its own (see the Ctrl+Break test): this test started
+/// again, which sends Ctrl+Break once the file `stop` is there. Its output goes to files.
+#[cfg(windows)]
+struct Watcher<'a> {
+    c: &'a Ctx,
+    inner: Option<std::process::Child>,
+}
+
+#[cfg(windows)]
+impl<'a> Watcher<'a> {
+    fn start(c: &'a Ctx) -> Watcher<'a> {
+        use std::os::windows::process::CommandExt;
+        for f in ["stop", "stdout.txt", "stderr.txt"] {
+            let _ = std::fs::remove_file(c.path(f));
+        }
+        let inner = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_watch_converts_what_appears", "--nocapture"])
+            .env(WATCH_INNER, &c.dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .spawn()
+            .unwrap();
+        Watcher { c, inner: Some(inner) }
+    }
+
+    fn text(&self, name: &str) -> String {
+        std::fs::read_to_string(self.c.path(name)).unwrap_or_default().replace('\r', "")
+    }
+
+    fn wait_for(&self, says: &str) {
+        let start = Instant::now();
+        while !self.text("stderr.txt").contains(says) {
+            assert!(start.elapsed() < Duration::from_secs(60), "no \"{says}\": {}", self.text("stderr.txt"));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Ends it: stdout and stderr.
+    fn stop(mut self) -> (String, String) {
+        self.c.write("stop", "");
+        let (code, out, err) = said(self.inner.take().unwrap().wait_with_output().unwrap());
+        assert!(code == 0 && out.contains("1 passed"), "{out}\n{err}\n{}", self.text("stderr.txt"));
+        (self.text("stdout.txt"), self.text("stderr.txt"))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Watcher<'_> {
+    fn drop(&mut self) {
+        if let Some(mut inner) = self.inner.take() {
+            self.c.write("stop", "");
+            let _ = inner.wait();
+        }
+    }
+}
+
+#[cfg(windows)]
+const WATCH_INNER: &str = "SYNMUX_CLI_TEST_WATCH";
+
+#[cfg(windows)]
+fn watch_inner(dir: &Path) {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
+    let file = |n: &str| std::fs::File::create(dir.join(n)).unwrap();
+    let mut cli = Command::new(CLI)
+        .args(["--watch", "in", "-o", "out"])
+        .current_dir(dir)
+        .env("SYNMUX_SETTINGS", dir.join("settings.txt"))
+        .env("SYNMUX_TOOLS", Tools::find().dir())
+        .stdin(Stdio::null())
+        .stdout(file("stdout.txt"))
+        .stderr(file("stderr.txt"))
+        .creation_flags(0x200) // CREATE_NEW_PROCESS_GROUP
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !dir.join("stop").exists() && start.elapsed() < Duration::from_secs(150) && cli.try_wait().unwrap().is_none() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let running = cli.try_wait().unwrap().is_none();
+    let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, cli.id()) };
+    let stop = Instant::now();
+    while cli.try_wait().unwrap().is_none() && stop.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if cli.try_wait().unwrap().is_none() {
+        let _ = cli.kill();
+    }
+    let code = cli.wait().unwrap().code();
+    assert!(running && sent != 0, "ended by itself or not sent");
+    assert_eq!(code, Some(130));
+}
+
+/// Takes about a minute: the watch lists every 5 s and waits 10 s for a file to stay the same.
+#[cfg(windows)]
+#[test]
+fn a_watch_converts_what_appears() {
+    use std::io::Write;
+    if let Some(dir) = std::env::var_os(WATCH_INNER) {
+        return watch_inner(Path::new(&dir));
+    }
+    let Some(c) = ctx("watch") else { return };
+    let a = c.small("in/a.mkv");
+    c.srt("in/a.srt", "Hi");
+    let whole = std::fs::read(c.clip("whole.mkv", "160x90", "3")).unwrap();
+    let originals = [std::fs::read(&a).unwrap(), std::fs::read(c.path("in/a.srt")).unwrap()];
+    let w = Watcher::start(&c);
+    w.wait_for("Watching ");
+    // a copy in progress: it grows every 3 s, closed in between
+    for part in whole.chunks(whole.len() / 6 + 1) {
+        std::fs::OpenOptions::new().create(true).append(true).open(c.path("in/b.mkv")).unwrap().write_all(part).unwrap();
+        assert!(!c.path("out/b.mkv").exists());
+        std::thread::sleep(Duration::from_secs(3));
+    }
+    assert!(!c.path("out/b.mkv").exists(), "{}", w.text("stderr.txt"));
+    w.wait_for("[2] b.mkv\nDone in");
+    w.wait_for("waiting for new videos");
+    let (out, err) = w.stop();
+    assert_eq!(out, lines(&[c.path("out/a.mkv"), c.path("out/b.mkv")]), "{err}");
+    assert!(err.contains("[1] a.mkv\n  + a.srt\nDone in") && err.ends_with("Cancelled: 2 done, 0 failed\n"), "{err}");
+    assert!(c.info("out/a.mkv").contains("Subtitle") && c.info("out/b.mkv").contains("Duration: 00:00:03"));
+    assert_eq!(originals, [std::fs::read(&a).unwrap(), std::fs::read(c.path("in/a.srt")).unwrap()]);
+    assert_eq!(std::fs::read(c.path("in/b.mkv")).unwrap(), whole);
+    assert_eq!(c.files("in"), ["a.mkv", "a.srt", "b.mkv"]);
+    assert_eq!(c.files("out"), ["a.mkv", "b.mkv"]);
+    // again over the same folders: nothing to do
+    let w = Watcher::start(&c);
+    w.wait_for("waiting for new videos");
+    std::thread::sleep(Duration::from_secs(17));
+    let (out, err) = w.stop();
+    assert_eq!(out, "", "{err}");
+    assert!(err.contains("2 already done\n") && err.ends_with("Cancelled: 0 done, 0 failed\n"), "{err}");
+    assert_eq!(c.files("out"), ["a.mkv", "b.mkv"]);
+}

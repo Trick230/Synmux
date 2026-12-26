@@ -9,6 +9,7 @@ pub struct Args {
     pub dry_run: bool,
     pub profiles: bool,
     pub quiet: bool,
+    pub watch: Option<OsString>,
     pub paths: Vec<OsString>,
 }
 
@@ -55,7 +56,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String>
             _ => return Err(format!("unknown option {}", arg.to_string_lossy())),
         };
         let twice = || format!("{name} is given twice");
-        if matches!(name, "--profile" | "--out") {
+        if matches!(name, "--profile" | "--out" | "--watch") {
             let value = match joined {
                 Some(v) => v.to_os_string(),
                 // another option is not a value
@@ -66,6 +67,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String>
             };
             let taken = if name == "--out" {
                 a.out.replace(value).is_some()
+            } else if name == "--watch" {
+                a.watch.replace(value).is_some()
             } else {
                 a.profile.replace(value.into_string().map_err(|_| "the profile's name is not valid text".to_string())?).is_some()
             };
@@ -93,7 +96,18 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String>
     if a.profiles && !a.paths.is_empty() {
         return Err("--profiles takes no files".into());
     }
-    if !a.profiles && a.paths.is_empty() {
+    if a.watch.is_some() {
+        let wrong = if a.profiles {
+            Some("--profiles and --watch cannot be used together")
+        } else if a.dry_run {
+            Some("--watch cannot be used with --dry-run")
+        } else {
+            (!a.paths.is_empty()).then_some("--watch takes no files or other folders")
+        };
+        if let Some(wrong) = wrong {
+            return Err(wrong.into());
+        }
+    } else if !a.profiles && a.paths.is_empty() {
         return Err("give a file or a folder".into());
     }
     Ok(Parsed::Run(a))
@@ -123,6 +137,7 @@ mod tests {
             dry_run: true,
             quiet: true,
             profiles: false,
+            watch: None,
             paths: vec!["a.mkv".into(), "-".into(), "b=c.mkv".into()],
         };
         assert_eq!(run(&["-p", "My = one", "a.mkv", "-o", "D:\\a=b", "--skip-existing", "--dry-run", "-q", "-", "b=c.mkv"]), full);
@@ -130,6 +145,10 @@ mod tests {
         assert_eq!(run(&["--profile", "My = one", "--out", "D:\\a=b", "--skip-existing", "--dry-run", "-q", "a.mkv", "-", "b=c.mkv"]), full);
         assert_eq!(run(&["--out=", "a"]).out, Some("".into()));
         assert!(run(&["--profiles"]).profiles);
+        for args in [&["--watch", "in", "-o", "out", "--skip-existing"][..], &["--watch=in", "--out=out", "--skip-existing"]] {
+            let a = run(args);
+            assert_eq!((a.watch, a.paths.len(), a.skip_existing), (Some("in".into()), 0, true));
+        }
         for (args, is) in [(["-h"], Parsed::Help), (["--help"], Parsed::Help), (["-V"], Parsed::Version), (["--version"], Parsed::Version)] {
             assert_eq!(p(&args), Ok(is));
         }
@@ -156,6 +175,12 @@ mod tests {
             (vec!["--profiles", "a"], "--profiles takes no files"),
             (vec!["-q"], "give a file or a folder"),
             (vec![], "give a file or a folder"),
+            (vec!["--watch"], "--watch needs a value"),
+            (vec!["--watch", "a", "--watch=b"], "--watch is given twice"),
+            (vec!["--watch", "a", "b"], "--watch takes no files or other folders"),
+            (vec!["--watch", "a", "--", "b"], "--watch takes no files or other folders"),
+            (vec!["--watch", "a", "--dry-run"], "--watch cannot be used with --dry-run"),
+            (vec!["--watch", "a", "--profiles"], "--profiles and --watch cannot be used together"),
         ] {
             assert_eq!(p(&args), Err(says.to_string()), "{args:?}");
         }

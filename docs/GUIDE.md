@@ -10,6 +10,7 @@ encoder is driven, the notes a job can show, and the test suite.
 - [Profiles](#profiles)
 - [Extract](#extract)
 - [Command line](#command-line)
+- [Watch folder](#watch-folder)
 - [Video options](#video-options)
 - [Auto quality](#auto-quality)
 - [Parallel chunks](#parallel-chunks)
@@ -184,11 +185,13 @@ $done = ./synmux-cli.exe -p "Anime AV1" -o D:\Done D:\Video\ep1.mkv
 | `-o`, `--out FOLDER` | Where the results go; made if missing |
 | `--skip-existing` | Leave out a source whose result is already there |
 | `--dry-run` | Say what would be done: no source is read or converted, nothing is made |
+| `--watch FOLDER` | Convert the videos that appear in the folder, until Ctrl+C: [Watch folder](#watch-folder) |
 | `--profiles` | List the saved profiles |
 | `-q`, `--quiet` | No progress and no line per source; notes, failures and the totals are still said |
 | `-h`, `--help`, `-V`, `--version` | Help, version |
 
-`--` ends the options. A value that starts with `-` needs the `--profile=value` or `--out=value` form.
+`--` ends the options. A value that starts with `-` needs the `--profile=value`, `--out=value` or `--watch=value`
+form.
 
 **Options used**
 
@@ -230,6 +233,57 @@ $done = ./synmux-cli.exe -p "Anime AV1" -o D:\Done D:\Video\ep1.mkv
 Exit code: 0 all done, skipped or nothing to convert; 1 at least one source failed; 2 nothing was started
 (wrong use, a path that does not exist, unreadable settings or profile, FFmpeg or MKVToolNix missing,
 filters that cannot run); 130 cancelled.
+
+## Watch folder
+
+Converts the videos that appear in a folder, one at a time, until you stop it. The videos already there
+are converted too, unless they have their result. It only converts, and needs an output folder other than
+the watched one.
+
+**In the window:** **Add** > **Watch folder...**. A row shows what the watch is doing, and **Cancel** stops
+the current source and the watch. Files added by hand meanwhile join the run, and sources already waiting,
+failed or cancelled in the list are converted too. It is not turned on again at the next start.
+
+**Command line:**
+
+```pwsh
+./synmux-cli.exe -p "Anime AV1" -o D:\Done --watch D:\In
+```
+
+It takes no files or other folders and no `--dry-run`; `--skip-existing` is implied. Lines are numbered
+`[1]`, `[2]`..., with no totals in advance. Ctrl+C ends it with exit code 130, also when sources failed;
+2 means it was not started. `--quiet` also leaves out what the watch is doing, but not that a folder
+cannot be read.
+
+**What is converted**
+
+- Videos directly in the folder, not in subfolders. Scripts are left out.
+- A video is converted once its size and time have stayed the same for 10 seconds and no program has it
+  open for writing. The folder is looked at every 5 seconds; `synmux-cli` does not look while it converts.
+- External audio and subtitle files whose names match go with the video. They must be there by the time
+  the video is ready: one still being written is waited for, one that comes later is not added.
+- The options are those in force when the watch was turned on.
+- A video whose result (`<source name>.mkv`, or `.mp4`) is in the output folder is not converted again. Of
+  two videos with the same result name, only one is converted, and the other is named in a note.
+- A new file under the name of one already converted in this watch is ignored, without a note.
+- A source that fails is tried again when its files change, or at the next watch. One that changed while it
+  was converted counts as failed: check its result. The next try makes a `(2)` beside it. If you stop the watch
+  before that try, delete the bad result, or the next watch takes the video as done.
+- A folder that cannot be read (a drive or network gone) is tried again; the watch stays on.
+- Originals are never moved, changed or deleted.
+
+**Limits**
+
+- The window refuses to start the watch while the list has sources of that folder that are not done, and
+  while watching, videos of that folder cannot be added by hand.
+- A watch is a run: tool installs and updates and the preview wait until it ends.
+- A download that stops with its file closed and under its final name looks finished: use the program's
+  folder or ending for incomplete files.
+- Results moved away are converted again at the next watch.
+- Two copies of Synmux watching one folder can convert a video twice.
+- With a full disk the sources fail one after the other, and are not tried again until the next watch.
+- A sleeping PC pauses the watch.
+- Off Windows nothing tells whether a file is open for writing; only the 10 seconds protect it.
 
 ## Video options
 
