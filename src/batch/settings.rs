@@ -166,7 +166,7 @@ fn look(exe_dir: &Path, temp: &Path, usual: Option<PathBuf>) -> (Option<PathBuf>
 }
 
 /// Run from inside a zip: what is beside the exe is thrown away.
-fn in_temp(exe_dir: &Path, temp: &Path) -> bool {
+pub(crate) fn in_temp(exe_dir: &Path, temp: &Path) -> bool {
     matches!((exe_dir.canonicalize(), temp.canonicalize()), (Ok(d), Ok(t)) if d.starts_with(&t))
 }
 
@@ -210,7 +210,8 @@ fn choose(
         return usual;
     }
     let here = exe_dir.join("settings.txt");
-    if here.try_exists().unwrap_or(true) || bring(exe_dir, usual.as_deref(), holds, rename).is_ok() {
+    let bring = || !crate::tools::installed(exe_dir) && bring(exe_dir, usual.as_deref(), holds, rename).is_ok();
+    if here.try_exists().unwrap_or(true) || bring() {
         Some(here)
     } else {
         usual

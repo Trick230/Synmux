@@ -53,6 +53,33 @@ fn own<'a>(dir: &Path, new: &'a str, old: &'a str, names: &[&str]) -> &'a str {
     if !all(new) && all(old) { old } else { new }
 }
 
+/// Whether the program is in a folder of the system: nothing is kept beside it, not even by root, who could write there.
+pub(crate) fn installed(exe_dir: &Path) -> bool {
+    cfg!(not(windows)) && ["/usr", "/opt", "/nix"].iter().any(|d| exe_dir.starts_with(d))
+}
+
+/// Where the tools of a program that cannot have them beside it go: installed, run from a mounted or unpacked AppImage,
+/// or in a folder this user cannot write to.
+#[cfg(not(windows))]
+fn own_place(exe_dir: &Path, temp: &Path, data: Option<PathBuf>) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let writable = || {
+        // SAFETY: a NUL terminated path.
+        std::ffi::CString::new(exe_dir.as_os_str().as_bytes()).is_ok_and(|p| unsafe { libc::access(p.as_ptr(), libc::W_OK) } == 0)
+    };
+    if !installed(exe_dir) && !crate::batch::settings::in_temp(exe_dir, temp) && writable() {
+        return None;
+    }
+    Some(data?.join("synmux").join("tools"))
+}
+
+#[cfg(not(windows))]
+fn data_dir() -> Option<PathBuf> {
+    // a relative one is to be ignored
+    let var = |k: &str| std::env::var_os(k).map(PathBuf::from).filter(|p| p.is_absolute());
+    var("XDG_DATA_HOME").or_else(|| Some(var("HOME")?.join(".local/share")))
+}
+
 impl Tools {
     /// The tools in `dir`.
     pub fn at(dir: &Path) -> Tools {
@@ -88,8 +115,9 @@ impl Tools {
         self.root.clone()
     }
 
-    /// First existing of $SYNMUX_TOOLS, <exe dir>/tools, then runtime/tools of any ancestor of the exe. Updated tools
-    /// are used in place of the originals; off Windows, what is in none of these is looked for in the PATH.
+    /// First existing of $SYNMUX_TOOLS, <exe dir>/tools, then runtime/tools of any ancestor of the exe; off Windows,
+    /// a program that is installed or in an AppImage has the user's own folder in place of the last. Updated tools are used in place of the originals;
+    /// off Windows, what is in none of these is looked for in the PATH.
     pub fn find() -> Tools {
         crate::tools::updates::overlay(Tools::originals())
     }
@@ -103,11 +131,17 @@ impl Tools {
         if beside.is_dir() {
             return Tools::at(&beside);
         }
-        for a in exe_dir.ancestors() {
+        // above an AppImage is /tmp, where anyone could put programs for this one to run
+        let own = cfg!(not(windows)) && (installed(&exe_dir) || crate::batch::settings::in_temp(&exe_dir, &std::env::temp_dir()));
+        for a in exe_dir.ancestors().filter(|_| !own) {
             let d = a.join("runtime").join("tools");
             if d.is_dir() {
                 return Tools::at(&d);
             }
+        }
+        #[cfg(not(windows))]
+        if let Some(d) = own_place(&exe_dir, &std::env::temp_dir(), data_dir()) {
+            return Tools::at(&d);
         }
         Tools::at(&beside)
     }
@@ -300,6 +334,30 @@ mod tests {
         assert_eq!(without_colours("\x1b[31mFailed\n\x1b[39;1mto load\x1b[0m"), "Failed\nto load");
         assert_eq!(without_colours("[31m] plain"), "[31m] plain");
         assert_eq!(without_colours("cut \x1b[é"), "cut ");
+    }
+
+    #[test]
+    fn an_installed_program_keeps_its_tools_in_the_users_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("synmux-own-place-{}", std::process::id()));
+        let (exe, temp, data) = (root.join("app"), root.join("temp"), root.join("data"));
+        for d in [&exe, &temp.join("mount")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let place = |exe: &Path| own_place(exe, &temp, Some(data.clone()));
+        let own = Some(data.join("synmux/tools"));
+        assert_eq!(place(&exe), None);
+        assert_eq!(place(Path::new("/usr/bin")), own);
+        assert_eq!(place(Path::new("/opt/synmux")), own);
+        assert_eq!(place(&temp.join("mount")), own);
+        assert_eq!(own_place(Path::new("/usr/bin"), &temp, None), None);
+        std::fs::set_permissions(&exe, PermissionsExt::from_mode(0o555)).unwrap();
+        // SAFETY: a plain call. root writes anywhere
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(place(&exe), own);
+        }
+        std::fs::set_permissions(&exe, PermissionsExt::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
