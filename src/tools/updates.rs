@@ -272,7 +272,8 @@ enum Misfit {
 
 fn misfit(dir: &Path, tool: Tool, used: &Use, cpu: Cpu) -> Option<Misfit> {
     let Use::Update(id) = used else { return None };
-    if tool != Tool::X265 {
+    // the Linux build is one for all processors
+    if tool != Tool::X265 || !cfg!(windows) {
         return None;
     }
     match Cpu::named(&passed(dir, id, "build")) {
@@ -293,7 +294,7 @@ fn install_of(exe: &Path) -> Option<&Path> {
 #[doc(hidden)]
 pub fn offers_update(exe: &Path, cpu: Cpu) -> bool {
     let build = |d: &Path| value(&std::fs::read_to_string(d.join(PASSED)).unwrap_or_default(), "build").and_then(Cpu::named);
-    cpu != Cpu::Avx2 && install_of(exe).is_some_and(|d| build(d).is_none())
+    cfg!(windows) && cpu != Cpu::Avx2 && install_of(exe).is_some_and(|d| build(d).is_none())
 }
 
 /// Whether the x265 at `exe` is an update built for more than `cpu` has.
@@ -652,12 +653,12 @@ impl Op<'_> {
     }
 
     fn latest(&self, tool: Tool) -> Result<Option<Candidate>, Error> {
-        let spec = tool.spec();
-        if tool == Tool::Opus {
+        if tool == Tool::Opus && cfg!(windows) {
             return Ok(rarewares(&self.read(&format!("{RAREWARES}opus.php"))?, now())?);
         }
         if tool != Tool::Mkvtoolnix {
-            let url = format!("https://api.github.com/repos/{}/releases?per_page={}", spec.repo, spec.per_page);
+            let (repo, count) = tool.source();
+            let url = format!("https://api.github.com/repos/{repo}/releases?per_page={count}");
             return Ok(github(tool, self.steps.cpu(), &self.read(&url)?, now())?);
         }
         let versions = mkv_versions(&self.read(MKV_URL)?);
@@ -807,7 +808,7 @@ impl Op<'_> {
         };
         s.asked = now();
         let asked_on = s.cpu.clone();
-        if tool == Tool::X265 {
+        if tool == Tool::X265 && cfg!(windows) {
             s.cpu = cpu.name().into();
         }
         let before = std::mem::take(&mut s.latest_sha256);
@@ -826,8 +827,8 @@ impl Op<'_> {
             self.save(&dir, &s)?;
             return Ok(if skipped { Outcome::Skipped } else { Outcome::UpToDate });
         };
-        // opusenc has no published hash: the daily check also waits since it first saw the download
-        if check && tool == Tool::Opus && now().abs_diff(s.seen) < AGE {
+        // opusenc has no published hash on Windows: the daily check also waits since it first saw the download
+        if check && cfg!(windows) && tool == Tool::Opus && now().abs_diff(s.seen) < AGE {
             self.save(&dir, &s)?;
             return Ok(Outcome::UpToDate);
         }
@@ -966,8 +967,8 @@ impl Op<'_> {
             s.retry_after = now() + 7 * DAY;
             cannot("read the download", e)
         })?;
-        // opusenc has no published hash: only that it is a zip
-        if tool == Tool::Opus {
+        // opusenc has no published hash on Windows: only that it is a zip
+        if tool == Tool::Opus && cfg!(windows) {
             if !data.starts_with(b"PK\x03\x04") {
                 return Err(Why::Pc("opusenc: the download is not a zip file".into()));
             }
@@ -1096,7 +1097,7 @@ impl Op<'_> {
                 .map_err(|e| cannot("finish the update", e))?;
         }
         let build = match tool {
-            Tool::X265 => format!("build={}\n", self.steps.cpu().name()),
+            Tool::X265 if cfg!(windows) => format!("build={}\n", self.steps.cpu().name()),
             _ => String::new(),
         };
         write_synced(&folder.join(PASSED), &format!("version={}\nsha256={}\n{build}", c.version, c.sha256))

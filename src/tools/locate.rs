@@ -106,7 +106,7 @@ impl Tools {
 
     /// Names (file names) of the tools that are not there.
     pub fn missing(&self) -> Vec<String> {
-        // on Linux there is no qaac, few have NVEncC and the 5fish SVT-AV1 needs a recent system: those that are asked
+        // on Linux there is no qaac, few have NVEncC and none the 5fish SVT-AV1: those that are asked
         // for say so themselves
         let windows = [&self.svtav1, &self.nvencc, &self.qaac].into_iter().filter(|_| cfg!(windows));
         [&self.ffmpeg, &self.mkvmerge, &self.mkvextract, &self.x264, &self.x265]

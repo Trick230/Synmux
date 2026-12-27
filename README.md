@@ -117,7 +117,7 @@ The settings are kept in `settings.txt` beside `synmux.exe`, and the named profi
 
 - The conversions make no network connection: every encoder runs locally.
 - Tool updates contact GitHub, mkvtoolnix.download and www.rarewares.org; the filter engine contacts python.org (on Linux GitHub) and PyPI, and the optional TensorRT install also pypi.nvidia.com; the optional PyTorch models install uses PyPI only. A tool or engine you do not have is installed only by a click; what is installed is updated automatically unless **Update automatically** in Settings is cleared (on by default). Behind a proxy, set `HTTPS_PROXY`. No video or file name is sent.
-- Tools are never bundled: the app downloads them, checks each download against its published SHA-256 (MKVToolNix's signature too; opusenc has no published hash, see [Tool updates](docs/GUIDE.md#tool-updates)), and runs only the files it finds in the lookup order above. Filter engine packages are downloaded the same way.
+- Tools are never bundled: the app downloads them, checks each download against its published SHA-256 (MKVToolNix's signature too; opusenc has no published hash on Windows, see [Tool updates](docs/GUIDE.md#tool-updates)), and runs only the files it finds in the lookup order above. Filter engine packages are downloaded the same way.
 - `build/` (build output) and `runtime/` (your tools) are git-ignored and are never committed.
 
 ## Development
@@ -146,7 +146,7 @@ The settings are kept in `settings.txt` beside `synmux.exe`, and the named profi
 
 ## Limitations
 
-- On Linux (x64), conversions have been tested, but not with a graphics card. AI models, AviSynth scripts and AAC (qaac) are Windows only; the other filters ran on the processor there. x264, x265, opusenc and MKVToolNix come from the system's package manager; Settings installs the rest, and SVT-AV1's build needs glibc 2.43.
+- On Linux (x64), conversions have been tested, but not with a graphics card. AI models, AviSynth scripts and AAC (qaac) are Windows only; the other filters ran on the processor there. MKVToolNix comes from the system's package manager; Settings installs the rest.
 - Every source is decoded to 4:2:0 before the filters, so 4:2:2 colour is reduced first; in interlaced video whose height is not divisible by 4 this can blur colour between fields.
 - A video that uses the engine is encoded in one piece, never in chunks.
 - Copied video is trimmed only at key pictures, and a few files cannot be trimmed without re-encoding: see [Trim](docs/GUIDE.md#trim).

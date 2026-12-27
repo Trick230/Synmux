@@ -261,10 +261,30 @@ impl Tool {
         Tool::Bestsource,
     ];
 
-    /// Whether Synmux installs and updates it here. On Linux the others have no build of their own at these sources.
+    /// Whether Synmux installs and updates it here. On Linux MKVToolNix comes from the system.
     pub fn managed(self) -> bool {
-        use Tool::*;
-        cfg!(windows) || matches!(self, Ffmpeg | SvtAv1 | Nvencc | Vceencc | Qsvencc | DoviTool | Hdr10plusTool)
+        cfg!(windows) || !matches!(self, Tool::Mkvtoolnix | Tool::Qaac | Tool::Avisynth | Tool::Bestsource)
+    }
+
+    /// The name of its Linux builds in synmux-tools: its project has none, or only for the newest systems.
+    pub(super) fn built(self) -> Option<&'static str> {
+        match self {
+            _ if cfg!(windows) => None,
+            Tool::X264 => Some("x264"),
+            Tool::X265 => Some("x265"),
+            Tool::SvtAv1 => Some("svtav1"),
+            Tool::Opus => Some("opusenc"),
+            _ => None,
+        }
+    }
+
+    /// Its repository on GitHub, and how many releases to ask for.
+    pub(super) fn source(self) -> (&'static str, u32) {
+        match self.built() {
+            // all the tools share one list
+            Some(_) => ("Trick230/synmux-tools", 100),
+            None => (self.spec().repo, self.spec().per_page),
+        }
     }
 
     /// The tools this system can use: the rest are Windows programs.
@@ -277,7 +297,10 @@ impl Tool {
         match self {
             _ if cfg!(windows) => self.spec().tar,
             Tool::Ffmpeg => &["--strip-components", "2", "--wildcards", "*/bin/ffmpeg"],
+            Tool::X264 => &["x264"],
+            Tool::X265 => &["x265"],
             Tool::SvtAv1 => &["SvtAv1EncApp"],
+            Tool::Opus => &["opusenc"],
             Tool::Nvencc => &["--strip-components", "3", "./usr/bin/nvencc"],
             Tool::Vceencc => &["--strip-components", "3", "./usr/bin/vceencc"],
             Tool::Qsvencc => &["--strip-components", "3", "./usr/bin/qsvencc"],

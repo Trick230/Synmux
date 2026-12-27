@@ -80,14 +80,12 @@ fn asset(tool: Tool, _: Cpu, name: &str) -> Option<&str> {
             let (n, hash) = between("ffmpeg-N-", "-linux64-gpl.tar.xz")?.split_once("-g")?;
             (digits(n) && !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(n)
         }
-        // those with ffms2 need the system's
-        Tool::SvtAv1 => ["Linux_x86-64_x86-64-v3.tar.xz", "Linux_x86-64_x86-64-v3+znver2.tar.xz"].contains(&name).then_some(""),
         Tool::Nvencc => between("nvencc_", "_amd64.deb").filter(dotted).map(|_| ""),
         Tool::Vceencc => between("vceencc_", "_amd64.deb").filter(dotted).map(|_| ""),
         Tool::Qsvencc => between("qsvencc_", "_amd64.deb").filter(dotted).map(|_| ""),
         Tool::DoviTool => between("dovi_tool-", "-x86_64-unknown-linux-musl.tar.gz").filter(dotted).map(|_| ""),
         Tool::Hdr10plusTool => between("hdr10plus_tool-", "-x86_64-unknown-linux-musl.tar.gz").filter(dotted).map(|_| ""),
-        _ => None,
+        _ => between(tool.built()?, "-linux-x64.tar.xz")?.strip_prefix('-').filter(dotted),
     }
 }
 
@@ -137,7 +135,7 @@ fn asset(tool: Tool, cpu: Cpu, name: &str) -> Option<&str> {
 pub(super) fn github(tool: Tool, cpu: Cpu, json: &str, now: u64) -> Result<Option<Candidate>, String> {
     let v: Value = serde_json::from_str(json).map_err(|e| format!("Unexpected answer from GitHub: {e}"))?;
     let list = v.as_array().ok_or("Unexpected answer from GitHub")?;
-    let repo = tool.spec().repo;
+    let repo = tool.source().0;
     let old = |v: &Value| old_enough(v.as_str().and_then(date), now);
     let release = |r: &Value| {
         if r["draft"].as_bool() != Some(false) || r["prerelease"].as_bool() != Some(false) || !old(&r["published_at"]) {
@@ -159,6 +157,8 @@ pub(super) fn github(tool: Tool, cpu: Cpu, json: &str, now: u64) -> Result<Optio
             return None;
         }
         let version = if in_name.is_empty() { tag.strip_prefix('v').unwrap_or(tag) } else { in_name };
+        // told as it is read from the program
+        let version = if tool == Tool::Opus { &libopus(version)? } else { version };
         let sha = a["digest"].as_str()?.strip_prefix("sha256:").filter(|s| hex64(s))?;
         let url = a["browser_download_url"].as_str()?;
         let want = format!("https://github.com/{repo}/releases/download/{tag}/{name}");
@@ -336,7 +336,6 @@ mod tests {
         let one = |tool, name| asset(tool, Cpu::Avx2, name);
         assert_eq!(one(Tool::Ffmpeg, "ffmpeg-N-130956-g65a7c554fe-linux64-gpl.tar.xz"), Some("130956"));
         for (tool, name) in [
-            (Tool::SvtAv1, "Linux_x86-64_x86-64-v3+znver2.tar.xz"),
             (Tool::Nvencc, "nvencc_9.45_amd64.deb"),
             (Tool::Vceencc, "vceencc_9.25_amd64.deb"),
             (Tool::Qsvencc, "qsvencc_8.41_amd64.deb"),
@@ -345,12 +344,18 @@ mod tests {
         ] {
             assert_eq!(one(tool, name), Some(""), "{name}");
         }
+        assert_eq!(one(Tool::X264, "x264-0.165.3223+44-linux-x64.tar.xz"), Some("0.165.3223+44"));
+        assert_eq!(one(Tool::X265, "x265-4.3+22+73-linux-x64.tar.xz"), Some("4.3+22+73"));
+        assert_eq!(one(Tool::SvtAv1, "svtav1-4.3.261231-linux-x64.tar.xz"), Some("4.3.261231"));
+        assert_eq!(one(Tool::Opus, "opusenc-1.6.1-linux-x64.tar.xz"), Some("1.6.1"));
         for (tool, name) in [
+            (Tool::X264, "x265-4.3+22+73-linux-x64.tar.xz"),
+            (Tool::X265, "x265-4.3+22+73-source.tar.xz"),
+            (Tool::Mkvtoolnix, "mkvtoolnix-96.0-linux-x64.tar.xz"),
             (Tool::Ffmpeg, "ffmpeg-N-130956-g65a7c554fe-linux64-gpl-shared.tar.xz"),
             (Tool::Ffmpeg, "ffmpeg-N-130956-g65a7c554fe-linuxarm64-gpl.tar.xz"),
             (Tool::Ffmpeg, "ffmpeg-n8.1.4-49-gaa9f7a5289-linux64-gpl-8.1.tar.xz"),
-            (Tool::SvtAv1, "Linux_x86-64_ffms2_x86-64-v3+znver2.tar.xz"),
-            (Tool::SvtAv1, "Windows_x86-64_x86-64-v3+znver2.tar.xz"),
+            (Tool::SvtAv1, "Linux_x86-64_x86-64-v3+znver2.tar.xz"),
             (Tool::Vceencc, "VCEEncC_9.25_x64.7z"),
             (Tool::DoviTool, "dovi_tool-2.3.5-aarch64-unknown-linux-musl.tar.gz"),
             (Tool::X264, "x264-0.165-x64-clang.7z"),

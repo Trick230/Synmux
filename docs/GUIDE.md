@@ -1062,6 +1062,12 @@ MKVToolNix comes from [mkvtoolnix.download](https://mkvtoolnix.download), and op
 [RareWares](https://www.rarewares.org/opus.php) (the x64 build). Its version is that of its libopus,
 so a new build of opus-tools alone is not an update.
 
+On Linux, x264, x265, SVT-AV1 and opusenc come from [synmux-tools](https://github.com/Trick230/synmux-tools): the
+same projects' releases (opusenc: libopus's own), built and tested there because they publish nothing for Linux, or only
+for the newest systems. One x265 serves every processor. MKVToolNix comes from the system's package manager. A tool the
+system has, except SVT-AV1, is used until **Install Synmux's** is clicked, or **Update all**, which adds Synmux's own
+FFmpeg, x264, x265 and opusenc beside the system's.
+
 **Processor**
 
 - x265 is fetched for the processor: the AVX2 clang build (with BMI2 and FMA), else the AVX clang build,
@@ -1083,7 +1089,7 @@ so a new build of opus-tools alone is not an update.
 - At most once a day (except for an x265 that cannot run here), when the app opens or a run ends, and
   never during a conversion.
 - FFmpeg is updated at most every 30 days, the others every 7.
-- A version is used only 3 days after it was published. For opusenc the page gives only a date, so the
+- A version is used only 3 days after it was published. For opusenc on Windows the page gives only a date, so the
   3 days count from the end of that day, and the automatic check also waits 3 days after it first
   saw that link and date. A click does not wait for that.
 
@@ -1093,7 +1099,7 @@ so a new build of opus-tools alone is not an update.
 - SVT-AV1, AviSynth+, dovi_tool and hdr10plus_tool need Microsoft's Visual C++ files, so they bring them in their own folder: the
   same ones the filter engine uses, signed by Microsoft. An older install gets them on a PC without the
   Visual C++ runtime. If they cannot be fetched and Windows has that runtime, the tool is installed without them.
-- **opusenc has no published hash**, so its download is not verified against one. What is checked
+- **On Windows opusenc has no published hash**, so its download is not verified against one. What is checked
   instead: it comes over HTTPS from www.rarewares.org with no redirect, is at most 30 MB, is a zip
   without links, reports the libopus version of the page and passes the self-test. The 3 days and your
   antivirus are the other protections.

@@ -157,9 +157,9 @@ fn a_build_for_a_newer_linux_says_so_and_is_not_tried_again_by_itself() {
     let Some((dir, tools)) = folder("glibc") else { return };
     let script = "echo \"$0: /lib/libm.so.6: version \\`GLIBC_9.99' not found (required by $0)\" >&2\nexit 1\n";
     let site = Site(vec![Release {
-        repo: "5fish/SVT-AV1",
-        tag: "v4.3.1".into(),
-        file: "Linux_x86-64_x86-64-v3+znver2.tar.xz".into(),
+        repo: "Trick230/synmux-tools",
+        tag: "svtav1-4.3.1".into(),
+        file: "svtav1-4.3.1-linux-x64.tar.xz".into(),
         data: archive(&dir.0, "SvtAv1EncApp", script), // tar looks at what it is, not at its name
     }]);
     let r = update(&site, &tools, Kind::One(Tool::SvtAv1));
@@ -173,7 +173,7 @@ fn a_build_for_a_newer_linux_says_so_and_is_not_tried_again_by_itself() {
     let of = |t: Tool| &r.iter().find(|x| x.0 == t).unwrap().1;
     assert_eq!(*of(Tool::SvtAv1), Outcome::Skipped);
     assert_eq!(*of(Tool::DoviTool), Outcome::NotInstalled);
-    assert!(r.iter().all(|x| x.0.managed()) && r.len() == 7, "{r:?}");
+    assert!(r.iter().all(|x| x.0.managed()) && r.len() == 10, "{r:?}");
 }
 
 #[test]
@@ -191,11 +191,12 @@ fn the_systems_own_tools_are_listed_and_not_updated() {
     assert!(!items.iter().any(|i| matches!(i.tool, Tool::Qaac | Tool::Avisynth | Tool::Bestsource)));
     let x264 = items.iter().find(|i| i.tool == Tool::X264).unwrap();
     assert!(x264.present && x264.system && x264.version == "0.165.3222", "{x264:?}");
-    let e = update_with(&Site(Vec::new()), &tools, Kind::One(Tool::X264), &Control::new(), &mut |_, _| {});
-    assert!(matches!(&e, Err(Error::Failed(m)) if m == "x264 comes from the system"), "{e:?}");
+    let e = update_with(&Site(Vec::new()), &tools, Kind::One(Tool::Mkvtoolnix), &Control::new(), &mut |_, _| {});
+    assert!(matches!(&e, Err(Error::Failed(m)) if m == "MKVToolNix comes from the system"), "{e:?}");
 }
 
-/// The archives of the real releases, in the folder $SYNMUX_TEST_ARCHIVES as <owner>/<repo>/<tag>/<file>.
+/// The archives of the real releases, in the folder $SYNMUX_TEST_ARCHIVES as <owner>/<repo>/<tag>/<file>. Those of
+/// synmux-tools share a repository: their tags start with the tool's name.
 #[test]
 #[ignore]
 fn the_real_archives_install() {
@@ -203,7 +204,10 @@ fn the_real_archives_install() {
     let Some((_dir, tools)) = folder("real") else { return };
     let repos = [
         (Tool::Ffmpeg, "FFmpeg-Builds/FFmpeg-Builds"),
-        (Tool::SvtAv1, "5fish/SVT-AV1"),
+        (Tool::X264, "Trick230/synmux-tools"),
+        (Tool::X265, "Trick230/synmux-tools"),
+        (Tool::SvtAv1, "Trick230/synmux-tools"),
+        (Tool::Opus, "Trick230/synmux-tools"),
         (Tool::Nvencc, "rigaya/NVEnc"),
         (Tool::Vceencc, "rigaya/VCEEnc"),
         (Tool::Qsvencc, "rigaya/QSVEnc"),
@@ -212,7 +216,15 @@ fn the_real_archives_install() {
     ];
     let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
     for (tool, repo) in repos {
-        let Some(tag) = std::fs::read_dir(root.join(repo)).ok().and_then(|mut d| d.next()).map(|e| e.unwrap().path()) else { continue };
+        let start = match tool {
+            Tool::X264 => "x264-",
+            Tool::X265 => "x265-",
+            Tool::SvtAv1 => "svtav1-",
+            Tool::Opus => "opusenc-",
+            _ => "",
+        };
+        let tags = std::fs::read_dir(root.join(repo)).into_iter().flatten().map(|e| e.unwrap().path());
+        let Some(tag) = tags.into_iter().find(|t| name(t).starts_with(start)) else { continue };
         let file = std::fs::read_dir(&tag).unwrap().next().unwrap().unwrap().path();
         let site = Site(vec![Release { repo, tag: name(&tag), file: name(&file), data: std::fs::read(&file).unwrap() }]);
         eprintln!("{:?}", update(&site, &tools, Kind::One(tool)));
