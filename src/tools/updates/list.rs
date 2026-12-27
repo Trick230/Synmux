@@ -141,7 +141,7 @@ const SPECS: [Spec; 14] = [
         name: "SVT-AV1",
         dir: "svtav1",
         repo: "5fish/SVT-AV1",
-        per_page: 60,
+        per_page: 100,
         tar: &["SvtAv1EncApp.exe"],
         probe: "--version",
         prefix: "SVT-AV1 [5fish] v",

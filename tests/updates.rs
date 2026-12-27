@@ -1640,6 +1640,73 @@ fn svt_av1_names_with_ffms2_and_an_error_without_a_failure() {
 }
 
 #[test]
+fn a_missing_svt_av1_falls_back_to_the_previous_series() {
+    let tool = Tool::SvtAv1;
+    let newest = sha256_hex(&release("4.3.2").archive(tool));
+    let pre = || Release { prerelease: true, ..release("2.3.3") };
+    let listed = || vec![release("4.3.2"), release("4.3.1"), pre(), release("2.3.2"), release("2.3.1")];
+    let missing = |name: &str, svt_error: &[&str]| {
+        let mut t = Folder::new(name);
+        let f = Fake::new();
+        t.remove(tool);
+        f.set(tool, listed());
+        f.svt_error.borrow_mut().extend(svt_error.iter().map(|v| v.to_string()));
+        (t, f)
+    };
+    let (t, f) = missing("fallback", &["4.3.2", "4.3.1"]);
+    assert_eq!(t.one(&f, tool), updated(tool, "2.3.2"));
+    assert_eq!((t.used(tool).as_str(), f.count("download")), ("2.3.2", 2));
+    assert_eq!(t.state(tool, "skip"), newest);
+    assert_eq!(t.item(&f, tool).status, Status::Skipped("4.3.2".into()));
+    // the bad one is not downloaded again by itself
+    f.offline.borrow_mut().extend(TOOLS.iter().map(|x| x.0).filter(|x| *x != tool));
+    t.installed_ago(tool, 8);
+    t.tomorrow(tool);
+    assert_eq!((t.check(&f, tool), f.count("download")), (Outcome::Skipped, 2));
+    // a fixed one gets in by itself
+    f.set(tool, [vec![release("4.3.3")], listed()].concat());
+    t.installed_ago(tool, 8);
+    t.set_state(tool, "retry_after", "0");
+    t.tomorrow(tool);
+    assert_eq!(t.check(&f, tool), updated(tool, "4.3.3"));
+
+    let (t, f) = missing("fallback-good", &[]);
+    assert_eq!(t.one(&f, tool), updated(tool, "4.3.2"));
+    assert_eq!(f.count("download"), 1);
+
+    let (t, f) = missing("fallback-both", &["4.3.2"]);
+    f.bad.borrow_mut().push("2.3.2".into());
+    let why = failed(t.one(&f, tool));
+    assert!(why.contains("Svt[error]"), "{why}");
+    assert!(t.folders(tool).is_empty());
+    assert_eq!((t.state(tool, "skip"), f.count("download")), (newest.clone(), 2));
+    // the newest is skipped: "Update all" goes straight to the older one
+    f.offline.borrow_mut().extend(TOOLS.iter().map(|x| x.0).filter(|x| *x != tool));
+    let why = failed(t.up(&f, Kind::All).unwrap().tools.remove(tool as usize).1);
+    assert!(!why.contains("Svt[error]"), "{why}");
+    assert_eq!((t.state(tool, "skip"), f.count("download")), (newest.clone(), 3));
+    f.bad.borrow_mut().clear();
+    assert_eq!(t.up(&f, Kind::All).unwrap().tools.remove(tool as usize).1, updated(tool, "2.3.2"));
+    assert_eq!((t.state(tool, "skip"), f.count("download")), (newest, 4));
+
+    // one that works is never replaced by an older series
+    let t = Folder::new("fallback-own");
+    let f = Fake::new();
+    f.set(tool, listed());
+    f.svt_error.borrow_mut().push("4.3.2".into());
+    assert!(failed(t.one(&f, tool)).contains("Svt[error]"));
+    assert_eq!(f.count("download"), 1);
+
+    let mut t = Folder::new("fallback-x264");
+    let f = Fake::new();
+    t.remove(Tool::X264);
+    f.set(Tool::X264, vec![release("0.165.101"), release("0.164.1")]);
+    f.bad.borrow_mut().push("0.165.101".into());
+    failed(t.one(&f, Tool::X264));
+    assert_eq!(f.count("download"), 1);
+}
+
+#[test]
 fn one_x265_build_is_chosen_among_its_siblings() {
     let tool = Tool::X265;
     for sibling in ["avx-clang22.1.8", "avx512-clang22.1.8", "avx2-msvc19.51", "haswell-gcc16.2.0"] {
@@ -2466,6 +2533,30 @@ fn real_install_of_the_libraries() {
     let media = probe::probe(&used, &dir.join("clip.avs")).unwrap();
     let video = media.tracks.iter().find_map(|t| t.video.as_ref()).unwrap();
     assert_eq!((video.width, video.height, video.fps), (320, 240, Some((24, 1))));
+}
+
+#[test]
+#[ignore = "downloads SVT-AV1 from GitHub"]
+fn real_install_of_svt_av1() {
+    let live = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/tools");
+    let installs = ["updates/ffmpeg", "ffmpeg"].into_iter().flat_map(|d| std::fs::read_dir(live.join(d)).into_iter().flatten().flatten());
+    let ffmpeg = installs
+        .map(|e| e.path().join("bin/ffmpeg.exe"))
+        .filter(|p| p.is_file())
+        .max_by_key(|p| p.components().rev().nth(2).map(|c| c.as_os_str().to_owned()));
+    let dir = new_folder("upd-svt");
+    println!("tools: {}", dir.display());
+    std::fs::create_dir_all(dir.join("ffmpeg")).unwrap();
+    std::fs::copy(ffmpeg.expect("no updated ffmpeg"), dir.join("ffmpeg/ffmpeg.exe")).unwrap();
+    let tools = Tools::at(&dir).absolute();
+    let mut progress = |s: String, p: f32| println!("{p:.2} {s}");
+    let r = update(&tools, Kind::One(Tool::SvtAv1), &Control::new(), &mut progress).unwrap();
+    println!("{r:?}");
+    assert!(matches!(r.tools[0].1, Outcome::Updated { .. }), "{r:?}");
+    let used = overlay(tools.clone()).svtav1;
+    assert!(used.starts_with(&dir) && used.is_file(), "{used:?}");
+    let item = list(&tools, &Control::new()).into_iter().find(|i| i.tool == Tool::SvtAv1).unwrap();
+    println!("{item:?}");
 }
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {

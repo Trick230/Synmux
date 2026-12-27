@@ -132,8 +132,9 @@ fn asset(tool: Tool, cpu: Cpu, name: &str) -> Option<&str> {
     }
 }
 
-/// The greatest version among a repository's releases that can be used.
-pub(super) fn github(tool: Tool, cpu: Cpu, json: &str, now: u64) -> Result<Option<Candidate>, String> {
+/// The greatest version among a repository's releases that can be used and, for SVT-AV1, the greatest one of an
+/// older series (the first two numbers).
+pub(super) fn github(tool: Tool, cpu: Cpu, json: &str, now: u64) -> Result<(Option<Candidate>, Option<Candidate>), String> {
     let v: Value = serde_json::from_str(json).map_err(|e| format!("Unexpected answer from GitHub: {e}"))?;
     let list = v.as_array().ok_or("Unexpected answer from GitHub")?;
     let repo = tool.source().0;
@@ -178,7 +179,14 @@ pub(super) fn github(tool: Tool, cpu: Cpu, json: &str, now: u64) -> Result<Optio
     if !list.iter().any(|r| r["assets"].as_array().is_some_and(|a| a.iter().any(named))) {
         return Err("No usable release found on GitHub".into());
     }
-    Ok(list.iter().filter_map(release).max_by(|a, b| a.number.cmp(&b.number)))
+    let mut usable: Vec<_> = list.iter().filter_map(release).collect();
+    usable.sort_by(|a, b| a.number.cmp(&b.number));
+    let newest = usable.pop();
+    let older = newest
+        .as_ref()
+        .filter(|_| tool == Tool::SvtAv1)
+        .and_then(|n| usable.into_iter().rfind(|c| c.number.iter().take(2).lt(n.number.iter().take(2))));
+    Ok((newest, older))
 }
 
 /// The versions MKVToolNix's listing has folders for, the greatest first.

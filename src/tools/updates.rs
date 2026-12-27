@@ -651,14 +651,14 @@ impl Op<'_> {
         Ok(String::from_utf8_lossy(&text?).into_owned())
     }
 
-    fn latest(&self, tool: Tool) -> Result<Option<Candidate>, Error> {
+    fn latest(&self, tool: Tool) -> Result<(Option<Candidate>, Option<Candidate>), Error> {
         if tool != Tool::Mkvtoolnix {
             let (repo, count) = tool.source();
             let url = format!("https://api.github.com/repos/{repo}/releases?per_page={count}");
             return Ok(github(tool, self.steps.cpu(), &self.read(&url)?, now())?);
         }
         if !cfg!(windows) {
-            return self.latest_appimage();
+            return Ok((self.latest_appimage()?, None));
         }
         let versions = mkv_versions(&self.read(MKV_URL)?);
         if versions.is_empty() {
@@ -672,9 +672,9 @@ impl Op<'_> {
             }
             let sha256 = mkv_sha(&self.read(&format!("{folder}sha256sums.txt"))?, &file)
                 .ok_or_else(|| Error::Failed(format!("MKVToolNix lists no sha256 for {file}")))?;
-            return Ok(Some(Candidate { url: format!("{folder}{file}"), version, number, sha256, max: MKV_MAX }));
+            return Ok((Some(Candidate { url: format!("{folder}{file}"), version, number, sha256, max: MKV_MAX }), None));
         }
-        Ok(None)
+        Ok((None, None))
     }
 
     /// MKVToolNix's own Linux build.
@@ -834,7 +834,7 @@ impl Op<'_> {
             self.save(&dir, &s)?;
             return Ok(Outcome::Own);
         }
-        let found = match self.latest(tool) {
+        let (found, older) = match self.latest(tool) {
             Ok(c) => c,
             Err(e) => {
                 if e != Error::Cancelled {
@@ -860,35 +860,44 @@ impl Op<'_> {
             None => installed.is_none_or(|i| c.number > i),
         });
         let skipped = newer.as_ref().is_some_and(|c| c.sha256 == s.skip && !matches!(kind, Kind::One(_)));
-        let Some(c) = newer.filter(|_| !skipped) else {
+        // with none here yet, the previous series stands in for a newest one that fails
+        let mut older = older.filter(|c| used == Use::Nothing && (c.sha256 != s.skip || matches!(kind, Kind::One(_))));
+        let Some(mut c) = newer.and_then(|c| if skipped { older.take() } else { Some(c) }) else {
             self.save(&dir, &s)?;
             return Ok(if skipped { Outcome::Skipped } else { Outcome::UpToDate });
         };
         // after a cancel: still due, but what was found is known
         let cancelled = State { checked, cpu: asked_on, ..s.clone() };
-        match self.install(tool, &dir, &mut s, &used, &c, cannot_run, check, stage) {
-            Ok(()) => {
-                // after an automatic update a conversion may still use the old one: a later pass removes it
-                if !check {
-                    for p in leftovers(&dir, tool, &s) {
-                        delete_dir(&p);
+        let mut failure = None;
+        loop {
+            match self.install(tool, &dir, &mut s, &used, &c, cannot_run, check, stage) {
+                Ok(()) => {
+                    // after an automatic update a conversion may still use the old one: a later pass removes it
+                    if !check {
+                        for p in leftovers(&dir, tool, &s) {
+                            delete_dir(&p);
+                        }
                     }
+                    return Ok(Outcome::Updated { version: tool.label(&c.version) });
                 }
-                Ok(Outcome::Updated { version: tool.label(&c.version) })
-            }
-            Err(Why::Cancelled) => {
-                let _ = self.save(&dir, &cancelled);
-                Err(Error::Cancelled)
-            }
-            Err(Why::Pc(why)) => {
-                self.save(&dir, &s)?;
-                Err(Error::Failed(why))
-            }
-            Err(Why::Bad(why)) => {
-                s.skip = c.sha256.clone();
-                s.retry_after = now() + 7 * DAY;
-                self.save(&dir, &s)?;
-                Err(Error::Failed(format!("The new {} failed: {why}", tool.name())))
+                Err(Why::Cancelled) => {
+                    let _ = self.save(&dir, &cancelled);
+                    return Err(Error::Cancelled);
+                }
+                Err(Why::Pc(why)) => {
+                    self.save(&dir, &s)?;
+                    return Err(Error::Failed(why));
+                }
+                Err(Why::Bad(why)) => {
+                    // the newest's, also when the older one fails
+                    s.skip = s.latest_sha256.clone();
+                    s.retry_after = now() + 7 * DAY;
+                    self.save(&dir, &s)?;
+                    let why = format!("The new {} failed: {why}", tool.name());
+                    let Some(next) = older.take() else { return Err(Error::Failed(failure.unwrap_or(why))) };
+                    failure = Some(why);
+                    c = next;
+                }
             }
         }
     }

@@ -1104,7 +1104,7 @@ FFmpeg, MKVToolNix, x264, x265 and opusenc beside the system's.
 - The archive is unpacked into a new folder inside the tool's folder, and must pass a self-test with the
   app's own arguments. Then it is used. qaac without Apple's files skips the conversion test.
 - If the self-test fails, the version in use stays. The automatic check waits 7 days and does not
-  try that version again.
+  try that version again. With no SVT-AV1 at all, the newest of the previous series (2.3 before 4.3) is tried instead.
 - **Update all** leaves a skipped version out too. The tool's own **Update** tries it again.
 - When a tool cannot be found at its source, Settings says so instead of the summary.
 - Only the version in use is kept. The old copy is removed right after an update you clicked, and
