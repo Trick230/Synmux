@@ -324,7 +324,9 @@ for g in $live; do kill -9 "-$g"; done"#;
         // SAFETY: a zeroed struct that the call fills; its pid stays 0 when nothing ended.
         unsafe {
             let mut info: libc::siginfo_t = std::mem::zeroed();
-            libc::waitid(libc::P_PID, leader, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) == 0 && info.si_pid() != 0
+            let asked = libc::waitid(libc::P_PID, leader, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) == 0;
+            // macOS answers for a stopped one too
+            asked && info.si_pid() != 0 && matches!(info.si_code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED)
         }
     }
 }
