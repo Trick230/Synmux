@@ -88,7 +88,7 @@ cp /tmp/window.png "$out/$name.png" || true
 tail -20 /tmp/window.log
 DISPLAY=:9 xwininfo -root -tree | grep '"Synmux'
 [ -z "$black" ]
-echo "drawn with $(grep -oE 'libvulkan_lvp|libEGL_mesa' "/proc/$(pgrep -x synmux)/maps" | sort -u | tr '\n' ' ')"
+echo "drawn with $(as_user grep -oE 'libvulkan_lvp|libEGL_mesa' "/proc/$(pgrep -x synmux)/maps" | sort -u | tr '\n' ' ')"
 [ -n "$folder" ] || [ -e "$home/.config/synmux/settings.txt" ] || echo "no settings saved yet"
 pkill -x synmux
 wait %2 || true
