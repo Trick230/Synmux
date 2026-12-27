@@ -40,9 +40,16 @@ jobs:
       - run: bash packaging/linux/build.sh
       - run: readelf -d target/release/synmux target/release/synmux-cli | grep NEEDED
       - name: Install the tools the conversions need
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p "$RUNNER_TEMP/tools"
-          SYNMUX_TEST_TOOLS=$RUNNER_TEMP/tools cargo test --release --locked --test updates_linux -- --ignored --exact what_a_conversion_needs_installs
+          SYNMUX_TEST_TOOLS=$RUNNER_TEMP/tools cargo test --release --locked --test updates_linux -- --ignored --exact ffmpeg_and_mkvtoolnix_install
+          # Synmux takes no build younger than three days, so x264 is put there as one's own
+          tag=$(gh release list -R Trick230/synmux-tools --limit 100 --json tagName -q '[.[].tagName | select(startswith("x264-"))][0]')
+          gh release download "$tag" -R Trick230/synmux-tools -p '*-linux-x64.tar.xz' -D "$RUNNER_TEMP/x264"
+          tar -xf "$RUNNER_TEMP"/x264/*.tar.xz -C "$RUNNER_TEMP/x264"
+          install -Dm755 "$(find "$RUNNER_TEMP/x264" -name x264 -type f)" "$RUNNER_TEMP/tools/x264/x264"
           tar -cf build/package/linux/tools.tar -C "$RUNNER_TEMP/tools" .
       - uses: actions/upload-artifact@v7
         with:

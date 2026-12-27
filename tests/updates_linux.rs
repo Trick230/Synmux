@@ -250,9 +250,9 @@ fn mkvtoolnix_installs_from_its_site() {
 /// From their own sites into the folder $SYNMUX_TEST_TOOLS, which the package tests then use.
 #[test]
 #[ignore]
-fn what_a_conversion_needs_installs() {
+fn ffmpeg_and_mkvtoolnix_install() {
     let dir = PathBuf::from(std::env::var_os("SYNMUX_TEST_TOOLS").expect("SYNMUX_TEST_TOOLS"));
-    for tool in [Tool::Ffmpeg, Tool::Mkvtoolnix, Tool::X264] {
+    for tool in [Tool::Ffmpeg, Tool::Mkvtoolnix] {
         let r = update_with(&Real, &Tools::at(&dir), Kind::One(tool), &Control::new(), &mut |_, _| {}).unwrap().tools;
         assert!(matches!(&r[0].1, Outcome::Updated { .. }), "{r:?}");
     }
