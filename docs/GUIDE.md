@@ -396,6 +396,9 @@ cannot be read.
 Lower quality numbers are better. Each encoder keeps its own choices when you switch. The quality
 number is shown when **Auto** is off; it is also used when Auto quality cannot be.
 
+With SVT-AV1 4.3, presets 6 and up can report a rate control error: the video is complete but its quality may differ, and
+the result says so.
+
 **Advanced** opens the content, the preset, 10-bit and the extra encoder arguments. While it is
 closed, what is set there is listed beside it.
 

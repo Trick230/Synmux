@@ -755,12 +755,15 @@ impl<'a> Runner<'a> {
             self.note_fonts(p);
         }
         self.note_damage(&decp, g.out_us, dur);
-        Ok(Prog { out_us: g.out_us, fps: g.fps, frames, own_frames: false, dup: g.dup, drop: g.drop, pct: g.pct, peak: None, warnings: Vec::new(), fonts: Vec::new() })
+        Ok(Prog { out_us: g.out_us, fps: g.fps, frames, own_frames: false, dup: g.dup, drop: g.drop, pct: g.pct, peak: None, warnings: Vec::new(), fonts: Vec::new(), rate_error: false })
     }
 
     fn keep_build(&mut self, enc: &Proc) {
         if let Some(l) = lock(&enc.tail).iter().find(|l| l.contains("SVT [build]")) {
             self.seen.build = l.clone();
+        }
+        if lock(&enc.prog).rate_error {
+            self.note("SVT-AV1 reported a rate control error at this preset: the quality may differ. Presets 0 to 5 do not have it".into());
         }
     }
 

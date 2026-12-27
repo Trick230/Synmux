@@ -16,7 +16,7 @@ use crate::tools::engine::{
     tail, unpack_vcrt, value, write_synced, Done, Error, Real, Steps, DAY, FREE_NEEDED, MIN, PASSED, VCRT_DLLS,
     VCRT_FILE, VCRT_URL,
 };
-use crate::media::model::{Color, Content, RateMode, VideoCodec};
+use crate::media::model::{Color, Content, Mastering, RateMode, VideoCodec};
 use crate::media::probe;
 use crate::convert::run::{self, Control};
 use crate::media::script;

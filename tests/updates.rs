@@ -564,7 +564,7 @@ impl Steps for Fake {
         std::fs::write(cmd.get_current_dir().unwrap().join(out), "out").unwrap();
         let mut result = done(if no_files || self.bad.borrow().contains(&content(&cmd)) { 1 } else { 0 }, "");
         if name == "SvtAv1EncApp" {
-            assert!(args.windows(2).any(|a| a == ["--preset", "6"]), "{args:?}");
+            assert!(args.windows(2).any(|a| a == ["--preset", "2"]), "{args:?}");
             if self.svt_error.borrow().contains(&content(&cmd)) {
                 result.as_mut().unwrap().stderr = "Encoding          Svt[error]: balancing qstep based RC".into();
             }

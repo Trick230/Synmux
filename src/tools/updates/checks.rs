@@ -113,14 +113,16 @@ impl Op<'_> {
     fn test_encoder(&self, codec: VideoCodec, ten_bit: bool, exe: &Path, tools: &Tools, work: &Path) -> Result<(), Error> {
         let mut options = codec.defaults();
         options.ten_bit &= ten_bit;
-        // the preset at which SVT-AV1 4.3.261225 reports its broken rate control, and still exits 0
-        if codec == VideoCodec::SvtAv1 {
-            options.preset = codec.presets().iter().position(|p| *p == "6").unwrap_or(options.preset);
-        }
         self.clip(tools, work, options.ten_bit, &["-f", "yuv4mpegpipe", "-strict", "-1", "clip.y4m"])?;
         let out = format!("out.{}", encode::video_ext(codec));
+        let mut color = Color::default();
+        if codec == VideoCodec::SvtAv1 {
+            // the HDR options differ between its versions
+            color.mastering = Some(Mastering { r: (0.68, 0.32), g: (0.265, 0.69), b: (0.15, 0.06), white: (0.3127, 0.329), min: 0.0001, max: 1000.0 });
+            color.cll = Some((1000, 400));
+        }
         let mut c = tools::command(exe);
-        c.args(encode::encoder_args(codec, Program::Rigaya, &options, Content::Film, &Color::default(), (24, 1), &[], &out));
+        c.args(encode::encoder_args(codec, Program::Rigaya, &options, Content::Film, &color, (24, 1), &[], &out));
         let c = Self::prepare(c, work);
         // VCEEncC and QSVEncC can hang on an error
         let limit = if matches!(codec, VideoCodec::AmfH264 | VideoCodec::QsvH264) { MIN } else { TEST_TIME };
@@ -128,6 +130,7 @@ impl Op<'_> {
         if done.code != Some(0) {
             return Err(Error::Failed(format!("Encoding failed: {}", tail(&done.stderr))));
         }
+        // SVT-AV1 4.3 reports one at presets 6 and up, which the encode notes; the default preset is below them
         if let Some(line) = done.stderr.lines().find(|l| l.contains("Svt[error]")) {
             return Err(Error::Failed(format!("Encoding failed: {line}")));
         }

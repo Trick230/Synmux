@@ -220,7 +220,7 @@ fn opts(v: VideoCodec, ten_bit: bool, a: AudioCodec, cont: Container, out: &Path
     if v != VideoCodec::Copy {
         let fast = match v {
             VideoCodec::X264 | VideoCodec::X265 => 0,
-            VideoCodec::SvtAv1 => 12,
+            VideoCodec::SvtAv1 => 5, // 4.3 notes an error at 6 and up
             _ => 0,
         };
         let vo = o.vo_mut();
@@ -406,7 +406,7 @@ fn tags_case(name: &str, v: VideoCodec, need: &str, start: &str, has: &str) {
 
 #[test]
 fn tags_of_svt() {
-    tags_case("tags_svt", VideoCodec::SvtAv1, "SvtAv1", "SVT-AV1 ", "crf=40 / preset=12 / input-depth=10");
+    tags_case("tags_svt", VideoCodec::SvtAv1, "SvtAv1", "SVT-AV1 ", "crf=40 / preset=5 / input-depth=10");
 }
 
 #[test]

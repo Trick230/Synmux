@@ -644,6 +644,8 @@ pub(super) struct Prog {
     pub(super) warnings: Vec<String>,
     /// (asked for, used): the font libass first took for each name.
     pub(super) fonts: Vec<(String, String)>,
+    /// SVT-AV1 said that its rate control broke; it goes on and exits with 0.
+    pub(super) rate_error: bool,
 }
 
 const TAIL: usize = 40;
@@ -764,7 +766,13 @@ fn handle_line(flavor: Flavor, line: &str, tail: &Mutex<VecDeque<String>>, prog:
                 return;
             }
         }
-        Flavor::Plain => {}
+        Flavor::Plain => {
+            // hundreds of these would push the useful lines out of the tail
+            if line.contains("Svt[error]") && line.contains("balancing qstep") {
+                lock(prog).rate_error = true;
+                return;
+            }
+        }
     }
     let mut t = lock(tail);
     if t.len() >= TAIL {
@@ -1373,6 +1381,15 @@ mod tests {
         assert_eq!(lock(&prog).pct, 42.0);
         assert_eq!(lock(&prog).warnings, ["Something odd"]);
         assert_eq!(lock(&tail).len(), 2);
+    }
+
+    #[test]
+    fn svt_rate_control_errors_are_noted_and_stay_out_of_the_tail() {
+        let tail = Mutex::new(VecDeque::new());
+        let prog = Mutex::new(Prog::default());
+        handle_line(Flavor::Plain, "Svt[error]: balancing qstep based RC / Frame   3 / Supposedly unreachable code reached (!use_qstep_based_q_calc)", &tail, &prog);
+        assert!(lock(&prog).rate_error);
+        assert!(lock(&tail).is_empty());
     }
 
     #[test]

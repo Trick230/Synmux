@@ -715,9 +715,6 @@ pub fn encoder_args(
                     push(&mut a, &[flag, &n.to_string()]);
                 }
             }
-            if color.mastering.is_some() || color.cll.is_some() {
-                push(&mut a, &["--enable-hdr", "1"]);
-            }
             if let Some(m) = &color.mastering {
                 push(&mut a, &["--mastering-display", &mastering_float(m)]);
             }
