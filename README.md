@@ -4,7 +4,7 @@
 
 **Converts and remuxes video into MKV or MP4 by driving proven command-line encoders.**
 
-![Platform](https://img.shields.io/badge/platform-Windows-0078d4)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-0078d4)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 </div>
@@ -22,21 +22,15 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 
 ## Highlights
 
-- **One file or a batch.** Add sources to a list, set the options once and apply them to all, or [watch a folder](docs/GUIDE.md#watch-folder) and convert the videos that appear in it.
-- **Named profiles.** Save the encoder, quality, audio, container and filter options under a name and bring them back from a menu.
-- **Convert or Extract.** Encode and mux into one file, or write each kept track to its own file, with chapters XML and attachments.
-- **Trim.** Keep only the part between a start and an end time: exact to the picture when the video is encoded, at key pictures when it is copied.
-- **Frame rate.** Convert to a fixed rate at the same length, or change the speed with sound, subtitles and chapters following it. Off by default.
-- **Safe output.** Never overwrites: a taken name becomes `name (2).mkv`. Work happens in a temporary folder that is always removed.
-- **Checked results.** The output is verified after muxing (tracks present, frame count), so a damaged source is not reported as done.
-- **Hardware encoding.** H.264, HEVC and AV1 on NVIDIA, AMD and Intel graphics. They are listed only when your PC has them; the AMD and Intel ones are not tested on real hardware yet.
-- **HDR kept.** HDR10 mastering and light-level metadata go to x265, SVT-AV1 and the HEVC and AV1 hardware encoders. HDR10+ and Dolby Vision of an HEVC source are kept in 10-bit HEVC or AV1, or dropped with a note saying why; with HDR to SDR on they are dropped. Dolby Vision profile 5 is refused, since re-encoding it gives wrong colours.
-- **Video filters.** Deinterlace, deblock, crop, rotate, denoise, dehalo, anti-aliasing, AI models (ONNX; PyTorch files through an optional install), resize, sharpen, deband and grain, through the optional engine and off by default. Or a VapourSynth script of your own in their place. **HDR to SDR** turns HDR video into SDR without the engine, and can be used beside a script.
-- **Burned-in subtitles.** Draw one subtitle track into the picture, from text or picture subtitles, with ASS styles and fonts kept.
-- **Scripts as sources.** Convert `.vpy` and `.avs` scripts like any video, with VapourSynth from the filter engine and optional AviSynth+.
-- **Tools kept current.** Updates FFmpeg, MKVToolNix and the encoders from their sources, each new version tested before use; your own files are never changed.
-- **Joining.** The arrow beside **Add files** > **Join files...**, or `synmux-cli --join`, puts matching parts into one MKV without re-encoding, and checks every join by decoding it: [Joining files](docs/GUIDE.md#joining-files).
-- **Command line.** `synmux-cli` runs the same conversions from a script or a scheduled task, with a saved profile or the options last used.
+- **One file or a batch.** Set the options once and apply them to all, save them as a named profile, give a source its own, or [watch a folder](docs/GUIDE.md#watch-folder) and convert the videos that appear in it.
+- **Convert, extract or join.** Encode and mux into one file, write each kept track to its own file, or put matching parts into one MKV [without re-encoding](docs/GUIDE.md#joining-files).
+- **Hardware encoding.** H.264, HEVC and AV1 on NVIDIA, AMD and Intel graphics, listed only when your PC has them. The AMD and Intel ones are not tested on real hardware yet.
+- **HDR kept.** HDR10 metadata goes to x265, SVT-AV1 and the HEVC and AV1 hardware encoders. HDR10+ and Dolby Vision of an HEVC source are kept in 10-bit HEVC or AV1, or dropped with a note saying why. Or turn HDR into SDR.
+- **Video filters.** Deinterlace, crop, denoise, AI models (Windows only), resize, deband and more, all off by default, or a VapourSynth script of your own. Subtitles can be [burned in](docs/GUIDE.md#burned-in-subtitles).
+- **Trim and frame rate.** Keep only [a part of the video](docs/GUIDE.md#trim), convert to a fixed rate, or change the speed with sound, subtitles and chapters following it.
+- **Checked results.** Tracks and frame count are verified after muxing, so a damaged source is not reported as done. Nothing is overwritten: a taken name becomes `name (2).mkv`.
+- **Tools kept current.** FFmpeg, MKVToolNix and the encoders are updated from their sources, each new version tested before use. Your own files are never changed.
+- **Command line.** `synmux-cli` runs the same conversions from a script or a scheduled task.
 
 ## Status
 
@@ -44,7 +38,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 | --- | --- |
 | NVENC AV1, 1500-frame 1080p test pattern, RTX 4060, 24 threads | ~400 fps end to end (decode alone ~2390 fps); measured at 36a5baa with the older, lighter settings, not re-measured with the average cap |
 | A/V onset of a test beep, Opus and AAC, MKV and MP4, audio starting 0.5 s late | within 0.1 ms of the source (measured at 36a5baa) |
-| Tests passing | lib 258, bin 52, cli 7; from an older run: updates 83, engine 26, tensorrt 9, pipeline 235 (8 more are ignored by default: they need an NVIDIA GPU, a long run or large downloads) |
+| Tests passing (Windows) | lib 312, bins 84, cli 16, engine 26, updates 81, tensorrt 9, pytorch 6, pipeline 318 (10 more are ignored by default: they need an NVIDIA GPU, a long run or large downloads) |
 
 Method: the NVENC job is the ignored `nvenc_throughput_over_the_pipe` test in `tests/pipeline.rs`, two interleaved runs; the onset cases are the `late_audio_*` tests, using generated clips with a 1 kHz beep.
 
@@ -54,13 +48,19 @@ Content profiles, filter strengths, automatic quality and chunked encoding have 
 
 The portable build is a zip with one folder: extract it somewhere you can write to and open `synmux.exe`. It is made for an up-to-date 64-bit Windows 11; on Windows 10, which is not tested, the system `tar.exe` may be unable to unpack the tools. Then install the tools you want from Settings (the gear). There is no published download yet; `./build.ps1 package` makes the zip.
 
-Building needs PowerShell 7 and a prepared toolchain folder, named by `SYNMUX_TOOLCHAIN`. That folder holds a Rust GNU toolchain (`rust/rustup/toolchains/stable-x86_64-pc-windows-gnu`), LLVM tools (`mingw64/bin`: `lld-link`, `clang-cl`, `llvm-lib`), the MSVC CRT and SDK from xwin (`xwin/`) and `fxc.exe` (`bin/`).
+On Windows, building needs PowerShell 7 and a prepared toolchain folder, named by `SYNMUX_TOOLCHAIN`. That folder holds a Rust GNU toolchain (`rust/rustup/toolchains/stable-x86_64-pc-windows-gnu`), LLVM tools (`mingw64/bin`: `lld-link`, `clang-cl`, `llvm-lib`), the MSVC CRT and SDK from xwin (`xwin/`) and `fxc.exe` (`bin/`).
 
 ```pwsh
 $env:SYNMUX_TOOLCHAIN = 'C:\path\to\toolchain'
 ./build.ps1                       # release build, offline, into build/cargo
 # synmux.exe and synmux-cli.exe are copied to build/app
 ./build.ps1 package               # the same, plus the portable zip in build/package
+```
+
+On Linux (x64, glibc 2.35 or newer, as in Ubuntu 22.04) there is no package yet, so it is built with Rust and a C compiler. The programs are `synmux` and `synmux-cli`, in `target/release`:
+
+```sh
+cargo build --release --locked
 ```
 
 ### Tools layout
@@ -81,9 +81,9 @@ To put them there by hand instead, **Open folder** opens `tools/qaac/QTfiles64`.
 
 ## Usage
 
-Open `synmux.exe` (`build/app/synmux.exe` after a build), add sources, choose the options, and start the batch. Cancel stops every child process.
+Open Synmux (`build/app/synmux.exe` after a build on Windows), add sources, choose the options, and start the batch. Cancel stops every child process.
 
-Scripts and scheduled tasks can run the same conversions with `synmux-cli.exe`: [Command line](docs/GUIDE.md#command-line).
+Scripts and scheduled tasks can run the same conversions with `synmux-cli`: [Command line](docs/GUIDE.md#command-line).
 
 | Option | Default | Description |
 | --- | --- | --- |
@@ -93,9 +93,7 @@ Scripts and scheduled tasks can run the same conversions with `synmux-cli.exe`: 
 | Content | Anime | Anime, Film or Grain: the encoder's fine tuning and the range Auto quality searches |
 | Auto quality | off | Encodes short samples and picks the number by VMAF. NVENC also gets an average bitrate cap (3900 kb/s at 1080p) |
 | Audio | Copy | Copy, Opus (opusenc), AAC (qaac), FLAC; a source already in the target codec is copied unless its channels, volume or bit depth change |
-| Bitrate | 160 kb/s (AAC: 192 kb/s) | Stereo rate, 96 to 320 kb/s, scaled by channel count, or an approximate one, 128 to 320 kb/s, for AAC in VBR; the rate mode (VBR, constrained VBR, ABR, CBR) depends on the encoder. Each track can have its own format, mode and bitrate |
-| FLAC | Same as source, Normal | Bit depth (same as source, 16-bit or 24-bit) and compression (Fast, Normal, Maximum); also per track |
-| Channels and volume | Original | Mix down to stereo; normalize the peak to -1 dB, or a gain from -6 to +12 dB |
+| Bitrate | 160 kb/s (AAC: 192 kb/s) | Stereo rate, 96 to 320 kb/s, scaled by channel count, or an approximate one, 128 to 320 kb/s, for AAC in VBR; the rate mode (VBR, constrained VBR, ABR, CBR) depends on the encoder. Each track can have its own format, mode and bitrate, and its [channels and volume](docs/GUIDE.md#audio) changed |
 | Container | MKV | MKV or MP4 |
 
 Each source can pick its tracks, chapters and attachments. External audio and subtitle files whose names match the source are attached automatically, with the language taken from the file name. A subtitle track can also be burned into the picture: [Burned-in subtitles](docs/GUIDE.md#burned-in-subtitles).
@@ -104,20 +102,20 @@ In Convert, the **Tracks** tab also takes a **Start** and an **End** time for th
 
 The **Filters** tab works with any video encoder but Copy: **Add filter** adds the ones you want. None is on by default, so interlaced video stays interlaced unless you add **Deinterlace**. Denoise, dehalo, anti-aliasing, AI model (up to two), resize and sharpen can be put in another order by dragging; the rest run in a fixed order. They run through the optional filter engine (rotate alone does not need it): **Install** sets up Python 3.14, VapourSynth and filter plugins in `<tools folder>/filters`, separate from the rest of the system (about 440 MB downloaded, 1 GB on disk; on Linux without an NVIDIA card, 200 MB and 600 MB). It needs FFmpeg. **Load script...** runs your own VapourSynth script (`.vpy`) in place of the filters from denoise on: a script is a program, so only use ones you trust. **Preview...** shows one picture before and after the filters. Details: [Video filters](docs/GUIDE.md#video-filters), [Preview](docs/GUIDE.md#preview) and [Filter engine](docs/GUIDE.md#filter-engine).
 
-The settings are kept in `settings.txt` beside `synmux.exe`, and the named profiles in `profiles.txt` beside it, so copying the folder takes them along (`%APPDATA%\Synmux` if they cannot be put there in the first place). Everything else, with exact limits, file names and environment variables: **[docs/GUIDE.md](docs/GUIDE.md)**.
+The settings are kept in `settings.txt` beside the program, and the named profiles in `profiles.txt` beside it, so copying the folder takes them along (`%APPDATA%\Synmux`, or `~/.config/synmux` on Linux, if they cannot be put there in the first place). Everything else, with exact limits, file names and environment variables: **[docs/GUIDE.md](docs/GUIDE.md)**.
 
 ## How it works
 
 1. **Probe:** the source is read with mkvmerge -J and FFmpeg, for tracks, chapters, attachments and HDR side data.
 2. **Plan:** each track is copied or encoded, and the job is written to a temporary folder next to the output.
-3. **Encode:** the encoders run as child processes inside a Windows Job Object, so cancel or a crash ends them all. x264, x265 and SVT-AV1 encode longer tracks in [parallel chunks](docs/GUIDE.md#parallel-chunks), each checked against the source; NVENC encodes the track whole.
+3. **Encode:** the encoders run as child processes that end with Synmux: in a Job Object on Windows, in process groups on Linux. x264, x265 and SVT-AV1 encode longer tracks in [parallel chunks](docs/GUIDE.md#parallel-chunks), each checked against the source; NVENC encodes the track whole.
 4. **Mux:** mkvmerge assembles the result; tracks it cannot read go through FFmpeg first.
 5. **Verify:** the output is checked for its tracks and frame count before it is moved to its final name.
 
 ## Security and data
 
 - The conversions make no network connection: every encoder runs locally.
-- Tool updates contact GitHub and mkvtoolnix.download; the filter engine contacts python.org (on Linux GitHub) and PyPI, and the optional TensorRT install also pypi.nvidia.com; the optional PyTorch models install uses PyPI only. A tool or engine you do not have is installed only by a click; what is installed is updated automatically unless **Update automatically** in Settings is cleared (on by default). Behind a proxy, set `HTTPS_PROXY`. No video or file name is sent.
+- Tool updates contact GitHub and mkvtoolnix.download; the filter engine contacts python.org (on Linux GitHub) and PyPI, and on Windows the optional TensorRT install also pypi.nvidia.com; the optional PyTorch models install uses PyPI only. A tool or engine you do not have is installed only by a click; what is installed is updated automatically unless **Update automatically** in Settings is cleared (on by default). Behind a proxy, set `HTTPS_PROXY`. No video or file name is sent.
 - Tools are never bundled: the app downloads them, checks each download against its published SHA-256 (MKVToolNix's signature too, and on Linux its SHA-1), and runs only the files it finds in the lookup order above. Filter engine packages are downloaded the same way.
 - `build/` (build output) and `runtime/` (your tools) are git-ignored and are never committed.
 
@@ -143,11 +141,13 @@ The settings are kept in `settings.txt` beside `synmux.exe`, and the named profi
 | `src/tools/` | Tools (library): tool lookup; the filter engine's install, checks and self-test; tool updates |
 | `tests/pipeline.rs` | End-to-end tests with the real tools on generated clips |
 | `tests/cli.rs` | `synmux-cli` itself on small generated clips, with the real tools |
-| `tests/engine.rs`, `tests/updates.rs` | Filter engine and tool update tests with fake tools and no network; the real installs are ignored by default |
+| `tests/engine.rs`, `tests/updates.rs`, `tests/updates_linux.rs` | Filter engine and tool update tests with fake tools and no network; the real installs are ignored by default |
+| `tests/pytorch.rs`, `tests/tensorrt.rs` | The two optional installs for AI models, with fake tools |
 
 ## Limitations
 
-- On Linux (x64), conversions have been tested, but not with a graphics card. AI models are Windows only; the other filters ran on the processor there. AAC runs the Windows qaac in Wine. Settings installs the tools there too.
+- On Linux, conversions have been tested, but not with a graphics card, and the filters only on the processor. AI models are Windows only, and AAC runs the Windows qaac in Wine.
+- At presets 6 and above, SVT-AV1 4.3 can report a rate control error: the quality may differ, and Synmux adds a note.
 - Every source is decoded to 4:2:0 before the filters, so 4:2:2 colour is reduced first; in interlaced video whose height is not divisible by 4 this can blur colour between fields.
 - A video that uses the engine is encoded in one piece, never in chunks.
 - Copied video is trimmed only at key pictures, and a few files cannot be trimmed without re-encoding: see [Trim](docs/GUIDE.md#trim).

@@ -221,7 +221,7 @@ Writes each kept track to its own file, without encoding.
 
 ## Command line
 
-`synmux-cli.exe` runs the window's conversions from a terminal, a script or the Task Scheduler, with no
+`synmux-cli.exe` (`synmux-cli` on Linux) runs the window's conversions from a terminal, a script or the Task Scheduler, with no
 window. It sits beside `synmux.exe` and uses the same tools, settings and profiles, so a copy of it
 belongs in the same folder. It never writes the settings or profiles, and downloads, updates and installs
 nothing: set up the tools and profiles in the window first.
@@ -495,7 +495,7 @@ an endless `--keyint`), are always encoded whole. So are the hardware encoders.
 
 ## Audio
 
-Opus uses opusenc, AAC uses qaac and FLAC uses FFmpeg. A track already in the chosen format is
+Opus uses opusenc, AAC uses qaac (on Linux [in Wine](#tool-updates)) and FLAC uses FFmpeg. A track already in the chosen format is
 copied, unless Channels or Volume change its sound or a FLAC has another bit depth than the one asked for.
 Copy never touches the audio.
 
@@ -805,7 +805,8 @@ malicious file.
 #### PyTorch models
 
 **PyTorch models** in Settings, optional, installs PyTorch (for the processor), spandrel, ONNX and what they need
-from PyPI into `<tools folder>/pytorch`: 170 MB downloaded, about 500 MB on disk. It needs the filter engine.
+from PyPI into `<tools folder>/pytorch`: 170 MB downloaded, about 500 MB on disk. It needs the filter engine, and
+is Windows only, like the AI models.
 
 - A `.pth`, `.pt` or `.safetensors` model is converted to ONNX once, when first used (**Start**, the preview or
   **Save as script...**), on the processor. The file is at most 1 GB. The conversion uses at most half of the
@@ -821,7 +822,7 @@ from PyPI into `<tools folder>/pytorch`: 170 MB downloaded, about 500 MB on disk
 
 **TensorRT** in Settings installs NVIDIA's own engine for AI models, under
 [NVIDIA's licence](https://docs.nvidia.com/deeplearning/tensorrt/latest/reference/sla.html). Conversions then use
-it where it is faster; the preview and saved scripts stay on DirectML.
+it where it is faster; the preview and saved scripts stay on DirectML. It is Windows only.
 
 - Needs a GeForce GTX 16 or RTX card, or a professional one of the same age or newer, a recent driver, and
   4.5 GB of free space. The download is about 2 GB.
@@ -968,7 +969,7 @@ the system. Only the video filters that need VapourSynth use it; see [Video filt
 - A processor with SSE4.2 and POPCNT (Intel since 2008, AMD since 2011). Without them the engine's row says
   so, with no **Install**, and nothing installs or updates it by itself. With AVX2 the filters are faster.
 - FFmpeg in the tools folder: the self-test uses it.
-- About 460 MB downloaded and 1 GB on disk (on Linux without an NVIDIA driver 200 MB and 600 MB, as the CUDA
+- About 440 MB downloaded and 1 GB on disk (on Linux without an NVIDIA driver 200 MB and 600 MB, as the CUDA
   plugins are left out), with 3 GB free on the drive of the engine folder.
 - On Windows, a tools folder path of at most 100 characters.
 
@@ -1093,9 +1094,7 @@ FFmpeg, MKVToolNix, x264, x265 and opusenc beside the system's.
 - At most once a day (except for an x265 that cannot run here), when the app opens or a run ends, and
   never during a conversion.
 - FFmpeg is updated at most every 30 days, the others every 7.
-- A version is used only 3 days after it was published. For opusenc on Windows the page gives only a date, so the
-  3 days count from the end of that day, and the automatic check also waits 3 days after it first
-  saw that link and date. A click does not wait for that.
+- A version is used only 3 days after it was published, also when you click.
 
 **Installing**
 
@@ -1216,6 +1215,9 @@ tools/
 └── filters/                 the optional filter engine, installed from Settings
 ```
 
+On Linux the names have no `.exe`, the encoders for graphics cards are `nvencc`, `vceencc` and `qsvencc`, and
+AviSynth+ is `libavisynth.so`. Only qaac keeps `qaac64.exe`, which runs in Wine, and BestSource is the filter engine's.
+
 The older layout (`mkvtools`, `Video`, `Audio`, `updates`) still works.
 
 ## Testing
@@ -1227,8 +1229,12 @@ The older layout (`mkvtools`, `Video`, `Audio`, `updates`) still works.
 ./build.ps1 test --test engine          # filter engine, with fake tools and no network
 ./build.ps1 test --test updates         # tool updates, with fake downloads
 ./build.ps1 test --test cli             # the command line, with the real tools
-./build.ps1 test --test engine -- --ignored --nocapture     # real install, about 460 MB download
+./build.ps1 test --test tensorrt        # the TensorRT install, with fake tools
+./build.ps1 test --test pytorch         # the PyTorch models install, with fake tools
+./build.ps1 test --test engine -- --ignored --nocapture     # real install, about 440 MB download
 ```
+
+On Linux, `cargo test` takes the same arguments; `--test updates_linux` has the tool updates of its own there.
 
 The pipeline tests generate their own clips with FFmpeg and need the tools in place. A test whose
 tool or GPU is missing is skipped.
