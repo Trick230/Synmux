@@ -77,6 +77,8 @@ pub fn move_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
 /// leaves that empty file.
 #[cfg(any(target_os = "macos", all(test, unix)))]
 fn move_over_own(from: &Path, to: &Path) -> std::io::Result<()> {
+    // nothing to move: nothing is made
+    std::fs::symlink_metadata(from)?;
     drop(std::fs::OpenOptions::new().write(true).create_new(true).open(to)?);
     std::fs::rename(from, to).inspect_err(|_| {
         // a network share may report an error after the move was made: then `to` is the file itself
