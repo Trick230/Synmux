@@ -17,7 +17,7 @@ case $ID in
         export DEBIAN_FRONTEND=noninteractive
         quiet apt-get update
         [ -n "$portable" ] || quiet apt-get install -y --no-install-recommends "$file"
-        quiet apt-get install -y --no-install-recommends xvfb x11-utils mesa-vulkan-drivers fonts-dejavu-core procps \
+        quiet apt-get install -y --no-install-recommends xvfb x11-utils mesa-vulkan-drivers libegl1 libgl1-mesa-dri fonts-dejavu-core procps \
             ${portable:+libvulkan1 libfontconfig1 curl xz-utils} ${folder:+libxkbcommon0 libxkbcommon-x11-0}
         remove=(apt-get purge -y synmux) ;;
     fedora)
@@ -66,15 +66,29 @@ as_user "$ffmpeg" -v error -f lavfi -i testsrc2=s=320x240:d=2 -f lavfi -i sine=d
 as_user SYNMUX_SETTINGS="$home/work/settings.txt" "${cli[@]}" -q -o "$home/work/out" clip.mkv
 "$ffmpeg" -hide_banner -i "$(find out -name '*.mkv')" -f null - 2>&1 | grep -E 'Video: h264|frame= *50' | sort -u
 
+# drawn PICTURE COMMAND...: waits until the screen of :9, taken with ffmpeg by COMMAND, is not black.
+drawn() {
+    local picture=$1 light; shift
+    for _ in $(seq 30); do
+        sleep 1
+        "$@" -v error -f x11grab -video_size 1280x900 -i :9 -frames:v 1 -y "$picture" || continue
+        light=$("$@" -v error -i "$picture" -vf scale=1:1:flags=area,format=gray -f rawvideo - | od -An -tu1)
+        [ "${light:-0}" -lt 20 ] || return 0
+    done
+    echo "the window stayed black"
+    return 1
+}
 Xvfb :9 -screen 0 1280x900x24 -ac >/dev/null 2>&1 &
 sleep 2
-as_user DISPLAY=:9 "${window[@]}" >/tmp/window.log 2>&1 &
-sleep 15
-as_user DISPLAY=:9 "$ffmpeg" -v error -f x11grab -video_size 1280x900 -i :9 -frames:v 1 -y /tmp/window.png || echo "no picture"
+as_user DISPLAY=:9 SYNMUX_SCHEME=light "${window[@]}" >/tmp/window.log 2>&1 &
+black=
+drawn /tmp/window.png as_user DISPLAY=:9 "$ffmpeg" || black=1
 name=$ID-${VERSION_ID:-rolling}-$(basename "$file")
 cp /tmp/window.png "$out/$name.png" || true
 tail -20 /tmp/window.log
 DISPLAY=:9 xwininfo -root -tree | grep '"Synmux'
+[ -z "$black" ]
+echo "drawn with $(grep -oE 'libvulkan_lvp|libEGL_mesa' "/proc/$(pgrep -x synmux)/maps" | sort -u | tr '\n' ' ')"
 [ -n "$folder" ] || [ -e "$home/.config/synmux/settings.txt" ] || echo "no settings saved yet"
 pkill -x synmux
 wait %2 || true

@@ -4747,6 +4747,7 @@ dependencies = [
 name = "synmux"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "cab",
  "gpui",
  "gpui_platform",
