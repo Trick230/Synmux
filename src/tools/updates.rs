@@ -22,12 +22,14 @@ use crate::convert::run::{self, Control};
 use crate::media::script;
 use crate::tools::{self, Tools};
 
+mod apple;
 mod checks;
 mod list;
 mod sites;
 
 #[cfg(not(windows))]
 use checks::graphics;
+pub use apple::apple_files;
 pub use list::{cpu, Cpu, Tool};
 use list::{DECODERS, ENCODERS, FILTERS};
 use sites::{

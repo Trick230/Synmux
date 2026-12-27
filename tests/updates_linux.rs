@@ -266,3 +266,31 @@ fn an_unfinished_wine_folder_is_made_again() {
     assert_eq!(r, [(Tool::Qaac, Outcome::Updated { version: "3.09".into() })]);
     assert!(wine.join("synmux-ready").is_file() && !wine.join("z:").exists() && outside.join("kept").is_file());
 }
+
+/// The real iTunes installer in $SYNMUX_TEST_ITUNES gives a real qaac what it needs.
+#[test]
+#[ignore]
+fn an_itunes_installer_gives_qaac_its_files() {
+    let var = |n: &str| PathBuf::from(std::env::var_os(n).expect(n));
+    let Some((dir, tools)) = folder("itunes") else { return };
+    let data = std::fs::read(var("SYNMUX_TEST_ARCHIVES").join("nu774/qaac/v3.09/qaac_3.09.zip")).unwrap();
+    let site = Site(vec![Release { repo: "nu774/qaac", tag: "v3.09".into(), file: "qaac_3.09.zip".into(), data }]);
+    assert!(matches!(update(&site, &tools, Kind::One(Tool::Qaac))[0].1, Outcome::Updated { .. }));
+    let needs = || list_with(&site, &tools, &Control::new()).into_iter().find(|i| i.tool == Tool::Qaac).unwrap().needs_files;
+    assert!(needs());
+    let mut said = Vec::new();
+    let mut take = |from: &Path, ctl: &Control| apple_files(&tools, from, ctl, &mut |s, f| said.push((s, f)));
+    let e = take(&dir.0.join("ffmpeg/ffmpeg"), &Control::new()).unwrap_err().to_string();
+    assert!(e.contains("not the 64-bit iTunes installer"), "{e}");
+    let stopped = Control::new();
+    stopped.cancel();
+    assert!(matches!(take(&var("SYNMUX_TEST_ITUNES"), &stopped), Err(Error::Cancelled)));
+    let files = dir.0.join("qaac/QTfiles64");
+    let count = || std::fs::read_dir(&files).unwrap().count();
+    assert_eq!(count(), 0);
+    let began = std::time::Instant::now();
+    take(&var("SYNMUX_TEST_ITUNES"), &Control::new()).unwrap();
+    eprintln!("{:?}", began.elapsed());
+    assert!(!needs() && count() == 8 && !dir.0.join("tmp/itunes.msi").exists() && !dir.0.join("qaac/QTfiles64.new").exists());
+    assert!(said.windows(2).all(|w| w[0].1 <= w[1].1 || w[1].1 == 0.05), "{said:?}");
+}

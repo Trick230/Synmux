@@ -24,6 +24,8 @@ pub enum Op {
     Check,
     /// An update of the tools; `Kind::Check` is the automatic one.
     Tools(Kind),
+    /// Apple's files for qaac, out of `Filters::itunes`.
+    AppleFiles,
     TensorRt,
     TensorRtRemove,
     PyTorch,
@@ -33,7 +35,7 @@ pub enum Op {
 impl Op {
     /// It works on the command-line tools, not on the engine.
     pub fn tools(self) -> bool {
-        matches!(self, Op::Tools(_))
+        matches!(self, Op::Tools(_) | Op::AppleFiles)
     }
 
     pub fn tensorrt(self) -> bool {
@@ -88,6 +90,8 @@ pub struct Filters {
     pub note: Option<(String, bool)>,
     /// The same for the tools.
     pub tools_note: Option<(String, bool)>,
+    /// The iTunes installer last chosen.
+    pub itunes: PathBuf,
     pub slot: Slot,
     pub closing: bool,
     poll: Option<Task<()>>,
@@ -118,6 +122,7 @@ impl Filters {
             shown: Default::default(),
             note: None,
             tools_note: None,
+            itunes: PathBuf::new(),
             slot,
             closing: false,
             poll: None,
@@ -202,6 +207,7 @@ fn tools_note(op: Op, end: Option<&Ran>) -> Option<(String, bool)> {
                 Some(_) if auto => ("Could not check for updates".to_string(), false),
                 Some((name, m)) if m.starts_with(name) || m.starts_with("The new ") => (line(m), true),
                 Some((name, m)) => (format!("{name}: {}", line(m)), true),
+                None if op == Op::AppleFiles => ("qaac has Apple's files".to_string(), false),
                 None => match new.as_slice() {
                     [] => ("Up to date".to_string(), false),
                     [(name, version)] if matches!(op, Op::Tools(Kind::One(_))) => (format!("Installed {name} {version}"), false),
@@ -409,6 +415,16 @@ impl MainWindow {
         cx.notify();
     }
 
+    pub(super) fn picked_itunes(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        // a conversion or an update may have begun while the dialog was open
+        if self.running || self.filters.live.is_some() {
+            self.filters.tools_note = Some(("Synmux was busy: choose the installer again when it is done".to_string(), true));
+            return cx.notify();
+        }
+        self.filters.itunes = path;
+        self.start_filters(Op::AppleFiles, cx);
+    }
+
     /// What a script dialog answered.
     pub(super) fn picked_script(&mut self, asked: Asked, what: Dialog, path: PathBuf, cx: &mut Context<Self>) {
         self.filters.script_error = None;
@@ -467,6 +483,7 @@ impl MainWindow {
         let progress = Arc::new(Mutex::new(("Starting".to_string(), 0)));
         let end = End::default();
         let (tools, kept, at, result) = (self.tools.clone(), self.kept.clone(), progress.clone(), end.clone());
+        let itunes = self.filters.itunes.clone();
         std::thread::spawn(move || {
             let _done = Done(finished);
             let tools = tools; // let go of before the end is told
@@ -477,6 +494,7 @@ impl MainWindow {
             let mut report = |stage, f: f32| *at.lock().unwrap() = (stage, (f * 100.) as u32);
             let r = match op {
                 Op::Tools(kind) => Ran::Tools(updates::update(&tools, kind, &control, &mut report)),
+                Op::AppleFiles => Ran::Tools(updates::apple_files(&tools, &itunes, &control, &mut report)),
                 Op::TensorRt => Ran::Engine(tensorrt::install(&tools, &control, &mut report)),
                 Op::TensorRtRemove => Ran::Engine(tensorrt::remove(&tools)),
                 Op::PyTorch => Ran::Engine(pytorch::install(&tools, &control, &mut report)),

@@ -170,6 +170,8 @@ enum Dialog {
     Join,
     /// Whose model is asked for.
     Model(Row),
+    /// The iTunes installer, for qaac.
+    ITunes,
 }
 
 /// The tabs under the list, in their order.
@@ -1237,7 +1239,7 @@ impl MainWindow {
         };
         // scripted UI runs answer the script, model, join, attachment and chapters dialogs themselves (`pick:PATH`)
         #[cfg(feature = "drive")]
-        if matches!(what, Dialog::Script | Dialog::SaveScript | Dialog::Watch | Dialog::Join | Dialog::Model(_) | Dialog::Attach(_) | Dialog::Chapters(_)) {
+        if matches!(what, Dialog::Script | Dialog::SaveScript | Dialog::Watch | Dialog::Join | Dialog::Model(_) | Dialog::Attach(_) | Dialog::Chapters(_) | Dialog::ITunes) {
             if let Some(path) = crate::app::drive::PICK.lock().unwrap().take() {
                 return match what {
                     Dialog::Watch => self.watch_folder(path, cx),
@@ -1246,6 +1248,7 @@ impl MainWindow {
                         self.open_join(paths, window, cx)
                     }
                     Dialog::Model(row) => self.picked_model(&asked, row, path, cx),
+                    Dialog::ITunes => self.picked_itunes(path, cx),
                     Dialog::Attach(id) => {
                         let paths = path.to_string_lossy().split('|').map(PathBuf::from).collect();
                         self.add_attachments(id, others, paths);
@@ -1280,6 +1283,10 @@ impl MainWindow {
                 }
                 Dialog::Script => dialog.add_filter("VapourSynth script", &["vpy"]).pick_file().await.map(|f| vec![f]),
                 Dialog::SaveScript => dialog.add_filter("VapourSynth script", &["vpy"]).save_file().await.map(|f| vec![f]),
+                Dialog::ITunes => {
+                    let dialog = dialog.set_title("Choose the iTunes installer (iTunes64Setup.exe)");
+                    dialog.add_filter("iTunes installer", &["exe"]).pick_file().await.map(|f| vec![f])
+                }
                 Dialog::Model(_) => dialog
                     .set_title("Choose an AI model. Only use models you trust.")
                     .add_filter("AI model", &["onnx", "pth", "pt", "safetensors"])
@@ -1301,6 +1308,11 @@ impl MainWindow {
                     Dialog::Chapters(id) => {
                         if let Some(p) = picked.into_iter().next() {
                             t.set_chapters_file(id, Some(p));
+                        }
+                    }
+                    Dialog::ITunes => {
+                        if let Some(p) = picked.into_iter().next() {
+                            t.picked_itunes(p, cx);
                         }
                     }
                     Dialog::Output => {

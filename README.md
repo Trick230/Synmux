@@ -73,12 +73,11 @@ An encoder that is missing only disables its own choice. ffprobe is not needed. 
 
 qaac encodes with Apple's libraries. Synmux does not include or download them, since they are Apple's software.
 
-1. In Settings (the gear), click **Install** on qaac.
-2. Get the desktop iTunes installer from [apple.com](https://www.apple.com/itunes/download/win64) and install it. The Microsoft Store version [does not work with qaac](https://github.com/nu774/qaac/wiki/Installation).
-3. From its folder (usually `C:\Program Files\iTunes`; if they are not there, search the PC for `CoreAudioToolbox.dll` and use its folder), copy `ASL.dll`, `CoreAudioToolbox.dll`, `CoreFoundation.dll`, `icudt62.dll`, `libdispatch.dll`, `libicuin.dll`, `libicuuc.dll` and `objc.dll`.
-4. Click **Open folder** on qaac in Settings and paste them there (`tools/qaac/QTfiles64`).
+1. In Settings (the gear), click **Install** on qaac. On Linux it runs in Wine: install `wine` and `unzip` with the package manager first.
+2. Click **Get iTunes** there, which downloads the installer from [apple.com](https://www.apple.com/itunes/download/win64) in the browser. The Microsoft Store version [does not work with qaac](https://github.com/nu774/qaac/wiki/Installation).
+3. Click **Choose installer...** and pick the downloaded `iTunes64Setup.exe`. Synmux takes the files qaac needs out of it; iTunes is not installed, and the installer can be deleted afterwards.
 
-On Linux, qaac runs in Wine: install `wine` and `unzip` with the package manager before step 1, and copy the files of step 3 from a Windows PC.
+To put them there by hand instead, **Open folder** opens `tools/qaac/QTfiles64`. It needs `ASL.dll`, `CoreAudioToolbox.dll`, `CoreFoundation.dll`, `icudt62.dll`, `libdispatch.dll`, `libicuin.dll`, `libicuuc.dll` and `objc.dll`, which an installed iTunes has in its folder (usually `C:\Program Files\iTunes`).
 
 ## Usage
 
@@ -148,7 +147,7 @@ The settings are kept in `settings.txt` beside `synmux.exe`, and the named profi
 
 ## Limitations
 
-- On Linux (x64), conversions have been tested, but not with a graphics card. AI models are Windows only; the other filters ran on the processor there. AAC runs the Windows qaac in Wine, which has not been tested with Apple's files. Settings installs the tools there too.
+- On Linux (x64), conversions have been tested, but not with a graphics card. AI models are Windows only; the other filters ran on the processor there. AAC runs the Windows qaac in Wine. Settings installs the tools there too.
 - Every source is decoded to 4:2:0 before the filters, so 4:2:2 colour is reduced first; in interlaced video whose height is not divisible by 4 this can blur colour between fields.
 - A video that uses the engine is encoded in one piece, never in chunks.
 - Copied video is trimmed only at key pictures, and a few files cannot be trimmed without re-encoding: see [Trim](docs/GUIDE.md#trim).

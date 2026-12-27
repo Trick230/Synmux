@@ -32,6 +32,8 @@ type Me = Entity<MainWindow>;
 /// The languages an external track can be set to (the current one is added when it is another).
 const LANGS: [&str; 9] = ["und", "eng", "por", "pt-BR", "jpn", "spa", "fre", "ger", "ita"];
 
+/// Apple's own link to the desktop installer: the one of the Microsoft Store has no files for qaac.
+const ITUNES: &str = "https://www.apple.com/itunes/download/win64";
 const NO_ENGINE_YET: &str = if cfg!(windows) {
     "VapourSynth is not installed (440 MB download, 1 GB on disk)"
 } else {
@@ -1016,6 +1018,9 @@ impl MainWindow {
                     .child(cell(210., status).text_color(color))
                     .when(item.status != Status::Current, |d| d.child(button("update", "Update", update)))
                     .when(item.needs_files, |d| {
+                        let choose = act(this, |t, window, cx| t.browse(Dialog::ITunes, window, cx));
+                        let d = d.child(Btn::new("qaac-get", "Get iTunes").on_click(act(this, |_, _, cx| cx.open_url(ITUNES))));
+                        let d = d.child(Btn::new("qaac-itunes", "Choose installer...").enabled(free).on_click(choose));
                         d.child(Btn::new("qaac-folder", "Open folder").on_click(act(this, |t, _, _| {
                             // qaac looks beside its exe before the PATH
                             let beside = t.tools.qaac.with_file_name("QTfiles64");

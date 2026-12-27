@@ -1129,8 +1129,9 @@ FFmpeg, MKVToolNix, x264, x265 and opusenc beside the system's.
 **Missing tools**
 
 - A missing tool shows **Install**. qaac also needs Apple's DLLs, which Synmux does not bring: its line
-  says **Needs Apple's files**, and **Open folder** opens `tools/qaac/QTfiles64`, where they go (see
-  [README](../README.md#apples-files-for-aac)).
+  says **Needs Apple's files**. **Get iTunes** downloads Apple's installer in the browser, **Choose installer...**
+  takes the files out of it without installing it (it needs 1 GB of free space for a moment), and **Open folder**
+  opens `tools/qaac/QTfiles64`, where they go (see [README](../README.md#apples-files-for-aac)).
 - VCEEncC and QSVEncC show **Install** only with the graphics they are for; without them, their line
   says what is needed. Only their own **Install** adds them. After that they are updated like the rest.
 - AviSynth+ and BestSource are optional: only their own **Install** adds them, AviSynth+ first. After that
