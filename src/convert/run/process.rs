@@ -1403,6 +1403,32 @@ mod tests {
         assert!(began.elapsed() < Duration::from_secs(5));
     }
 
+    /// A stopped group goes on where it was, whatever ended in it in the meantime.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_stopped_group_goes_on() {
+        let mut seen = Vec::new();
+        for trap in ["", "trap '' HUP; "] {
+            for stop in [100, 130, 160, 190] {
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", &format!("{trap}for i in 1 2 3 4 5; do sleep 0.1; done")]);
+                let began = Instant::now();
+                let mut child = group::spawn(cmd).unwrap();
+                std::thread::sleep(Duration::from_millis(stop));
+                group::signal(child.id(), libc::SIGSTOP);
+                std::thread::sleep(Duration::from_millis(400));
+                let early = group::ended(child.id());
+                group::signal(child.id(), libc::SIGCONT);
+                while !group::ended(child.id()) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                group::forget(child.id());
+                seen.push((trap, stop, early, child.wait().unwrap(), began.elapsed()));
+            }
+        }
+        assert!(seen.iter().all(|(_, _, early, status, _)| !early && status.success()), "{seen:#?}");
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn a_paused_task_does_not_run_out_of_time() {

@@ -270,7 +270,8 @@ fn a_second_owner_neither_reads_nor_saves() {
     assert!(first.saver.unwrap().finish(one(built_row(None))).is_none());
     let second = open(&path);
     assert!(second.saver.is_none() && second.read.rows.is_empty() && second.message.unwrap().contains("Another Synmux"));
-    drop(first.lock);
+    // as above: not only dropped
+    first.lock.unwrap().unlock().unwrap();
     assert_eq!(open(&path).read.rows.len(), 1);
 }
 

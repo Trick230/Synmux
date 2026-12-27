@@ -4630,6 +4630,7 @@ fn staged(c: &Ctx, src: &Path, o: &Options) -> (PathBuf, String, Vec<String>) {
 const PREPARING: &str = "Preparing the model for this card";
 
 /// Work for the card: a chain of convolutions whose small result is added to the picture, which is then doubled.
+#[cfg(windows)]
 fn working_model(name: &str) -> Vec<u8> {
     const WIDE: usize = 64;
     let mut seed = 1u32;
