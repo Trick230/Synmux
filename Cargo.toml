@@ -49,6 +49,11 @@ sha2 = "0.11"
 yeslogic-fontconfig-sys = { version = "=6.0.2", features = ["dlopen"] }
 rfd = { version = "=0.18.0", default-features = false, features = ["xdg-portal"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
+libc = "0.2"
+sha2 = "0.11"
+
 # no panic = abort: tests and the app share one gpui build
 [profile.release]
 opt-level = 3

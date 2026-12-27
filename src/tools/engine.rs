@@ -527,7 +527,8 @@ impl Engine {
 
     /// Its BestSource off Windows, which AviSynth+ can load too.
     pub(crate) fn bestsource(&self) -> PathBuf {
-        self.vspipe.with_file_name("plugins").join("libbestsource.so")
+        let name = if cfg!(target_os = "macos") { "libbestsource.dylib" } else { "libbestsource.so" };
+        self.vspipe.with_file_name("plugins").join(name)
     }
 
     fn open(root: &Path, id: &str) -> Option<Engine> {
@@ -1674,7 +1675,8 @@ pub(crate) fn free_space(dir: &Path) -> Option<u64> {
     unsafe {
         let mut s: libc::statvfs = std::mem::zeroed();
         // some network file systems tell nothing
-        (libc::statvfs(path.as_ptr(), &mut s) == 0 && s.f_blocks > 0).then(|| s.f_bavail * s.f_frsize)
+        // the block counts are 32 bits on macOS
+        (libc::statvfs(path.as_ptr(), &mut s) == 0 && s.f_blocks > 0).then(|| u64::from(s.f_bavail) * u64::from(s.f_frsize))
     }
 }
 

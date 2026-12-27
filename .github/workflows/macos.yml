@@ -1,0 +1,32 @@
+# Builds Synmux on Apple silicon and runs the unit tests. Nothing is published.
+name: macOS
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["src/**", "tests/**", "Cargo.*", "packaging/macos/**", ".github/workflows/macos.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: macos-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: macos-${{ hashFiles('Cargo.lock') }}-
+      - run: rustup show
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked --no-run
+      # one unit test reads a real file with them
+      - run: brew install ffmpeg mkvtoolnix
+      - run: cargo test --release --locked --lib
+      - run: target/release/synmux-cli --help

@@ -63,6 +63,21 @@ fn privilege() -> Result<(), String> {
     Ok(())
 }
 
+/// Shutting down is not offered: nothing would ask the other programs first.
+#[cfg(all(target_os = "macos", not(any(feature = "drive", test))))]
+pub(super) fn choices() -> Vec<Then> {
+    vec![Then::Nothing, Then::Sleep]
+}
+
+#[cfg(all(target_os = "macos", not(any(feature = "drive", test))))]
+pub(super) fn run(then: Then) -> Result<(), String> {
+    match then {
+        Then::Nothing => Ok(()),
+        Then::Sleep => said("pmset", &["sleepnow"]).map(drop),
+        Then::ShutDown => Err("not available on macOS".into()),
+    }
+}
+
 #[cfg(any(feature = "drive", test))]
 pub(super) fn choices() -> Vec<Then> {
     vec![Then::Nothing, Then::Sleep, Then::ShutDown]
@@ -78,7 +93,7 @@ pub(super) fn run(then: Then) -> Result<(), String> {
 }
 
 /// What asks the programs before the session ends.
-#[cfg(not(any(windows, feature = "drive", test)))]
+#[cfg(all(target_os = "linux", not(any(feature = "drive", test))))]
 #[derive(Clone, Copy)]
 enum Session {
     Plasma,
@@ -87,7 +102,7 @@ enum Session {
     Xfce,
 }
 
-#[cfg(not(any(windows, feature = "drive", test)))]
+#[cfg(all(target_os = "linux", not(any(feature = "drive", test))))]
 fn session() -> Option<Session> {
     let all = [("org.kde.ksmserver", Session::Plasma), ("org.xfce.SessionManager", Session::Xfce), ("org.gnome.SessionManager", Session::Gnome)];
     let there = |name: &str| {
@@ -99,7 +114,7 @@ fn session() -> Option<Session> {
 
 /// What systemd's login service lets this user do without a password. Shutting down only where something can ask the
 /// other programs. It waits for other processes: off the UI thread.
-#[cfg(not(any(windows, feature = "drive", test)))]
+#[cfg(all(target_os = "linux", not(any(feature = "drive", test))))]
 pub(super) fn choices() -> Vec<Then> {
     let can = |what: &str| {
         let login = ["--system", "call", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", what];
@@ -115,7 +130,7 @@ pub(super) fn choices() -> Vec<Then> {
 }
 
 /// What a D-Bus call answers within the seconds, such as `b true`.
-#[cfg(not(any(windows, feature = "drive", test)))]
+#[cfg(all(target_os = "linux", not(any(feature = "drive", test))))]
 fn asked(seconds: u32, args: &[&str]) -> Result<String, String> {
     let limit = format!("--timeout={seconds}");
     said("busctl", &[&[limit.as_str()], args].concat())
@@ -134,7 +149,7 @@ fn said(program: &str, args: &[&str]) -> Result<String, String> {
 }
 
 /// Never forced: a program that tells the session of its unsaved work stops a shutdown, and so does no answer.
-#[cfg(not(any(windows, feature = "drive", test)))]
+#[cfg(all(target_os = "linux", not(any(feature = "drive", test))))]
 pub(super) fn run(then: Then) -> Result<(), String> {
     const LIMIT: u32 = 20;
     match then {

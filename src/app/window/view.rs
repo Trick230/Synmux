@@ -182,7 +182,7 @@ fn open_dir(dir: &Path) {
     #[cfg(windows)]
     let _ = std::process::Command::new("explorer").arg(dir).spawn();
     #[cfg(not(windows))]
-    if let Ok(mut child) = synmux::tools::command(Path::new("xdg-open")).arg(dir).spawn() {
+    if let Ok(mut child) = synmux::tools::command(Path::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" })).arg(dir).spawn() {
         // some wait until the file manager closes
         std::thread::spawn(move || child.wait());
     }
@@ -194,8 +194,16 @@ fn edit_script(path: &Path) {
     let _ = std::process::Command::new(engine::system_dir().join("notepad.exe")).arg(path).spawn();
 }
 
+/// TextEdit, never the file association, for the same reason.
+#[cfg(target_os = "macos")]
+fn edit_script(path: &Path) {
+    if let Ok(mut child) = synmux::tools::command(Path::new("open")).arg("-e").arg(path).spawn() {
+        std::thread::spawn(move || child.wait());
+    }
+}
+
 /// The first of the desktops' text editors that is there, for the same reason; without one, the script's folder.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn edit_script(path: &Path) {
     for editor in ["gnome-text-editor", "gedit", "kate", "kwrite", "mousepad", "xed", "pluma", "featherpad", "lxqt-notepad"] {
         if let Ok(mut child) = synmux::tools::command(Path::new(editor)).arg(path).spawn() {

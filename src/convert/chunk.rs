@@ -92,11 +92,31 @@ pub fn free_ram() -> Option<u64> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 pub fn free_ram() -> Option<u64> {
     let t = std::fs::read_to_string("/proc/meminfo").ok()?;
     let kb: u64 = t.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse().ok()?;
     Some(kb * 1024)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(deprecated)] // libc's mach calls
+pub fn free_ram() -> Option<u64> {
+    // asked once: each call adds a reference to the port
+    static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
+    // SAFETY: a plain call.
+    let host = *HOST.get_or_init(|| unsafe { libc::mach_host_self() });
+    // SAFETY: a zeroed struct that the call fills, its size in integers as the count.
+    unsafe {
+        let mut m: libc::vm_statistics64 = std::mem::zeroed();
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        let info = (&mut m as *mut libc::vm_statistics64).cast();
+        if libc::host_statistics64(host, libc::HOST_VM_INFO64, info, &mut count) != libc::KERN_SUCCESS {
+            return None;
+        }
+        let page = u64::try_from(libc::sysconf(libc::_SC_PAGESIZE)).ok()?;
+        Some((u64::from(m.free_count) + u64::from(m.inactive_count)) * page)
+    }
 }
 
 // ---------- the user's extra arguments ----------

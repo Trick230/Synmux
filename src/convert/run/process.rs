@@ -208,10 +208,61 @@ mod group {
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command};
     use std::sync::{mpsc, Mutex, OnceLock};
+    #[cfg(target_os = "macos")]
+    use std::{io::Write, process::ChildStdin, process::Stdio, sync::MutexGuard};
 
     type Order = (Command, mpsc::Sender<std::io::Result<Child>>);
 
-    /// Starts `cmd` as the leader of a group. The system kills it when the thread that started it ends, so one that
+    /// macOS has no death signal: a shell reads `+ PID` and `- PID` lines from a pipe that this program holds, and
+    /// kills the groups still listed when the pipe closes, which it does at a normal end too.
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    pub const WATCH: &str = r#"trap '' INT TERM HUP; live=' '
+while read -r op g; do
+    case $g in ''|0*|1|*[!0-9]*) continue;; esac
+    case $op in
+        +) live="$live$g ";;
+        -) case "$live" in *" $g "*) live="${live%% $g *} ${live#* $g }";; esac;;
+    esac
+done
+for g in $live; do kill -9 "-$g"; done"#;
+
+    /// The watcher's stdin; None when it could not be started.
+    #[cfg(target_os = "macos")]
+    static WATCHER: OnceLock<Option<Mutex<ChildStdin>>> = OnceLock::new();
+
+    #[cfg(target_os = "macos")]
+    fn watcher() -> Option<Mutex<ChildStdin>> {
+        let _held = hold_pipes();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", WATCH]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).current_dir("/").process_group(0);
+        cmd.spawn().ok()?.stdin.take().map(Mutex::new)
+    }
+
+    /// macOS makes a pipe and marks it close-on-exec in two calls: a child started in between would keep it open. Held
+    /// while pipes are made and children started; nothing else is waited for under it.
+    #[cfg(target_os = "macos")]
+    pub fn hold_pipes() -> MutexGuard<'static, ()> {
+        static PIPES: Mutex<()> = Mutex::new(());
+        PIPES.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn tell(op: char, leader: u32) {
+        if let Some(Some(to)) = WATCHER.get() {
+            let line = format!("{op} {leader}\n");
+            let _ = to.lock().unwrap_or_else(|e| e.into_inner()).write_all(line.as_bytes());
+        }
+    }
+
+    /// Takes `leader` off the watcher's list. Only before it is waited for, as `signal`.
+    pub fn forget(leader: u32) {
+        #[cfg(target_os = "macos")]
+        tell('-', leader);
+        #[cfg(not(target_os = "macos"))]
+        let _ = leader;
+    }
+
+    /// Starts `cmd` as the leader of a group. Linux kills it when the thread that started it ends, so one that
     /// lasts as long as the program starts them all. `cmd` is dropped by the time this returns.
     pub fn spawn(mut cmd: Command) -> std::io::Result<Child> {
         static STARTER: OnceLock<Mutex<mpsc::Sender<Order>>> = OnceLock::new();
@@ -219,16 +270,29 @@ mod group {
             let (tx, rx) = mpsc::channel::<Order>();
             std::thread::spawn(move || {
                 for (mut cmd, answer) in rx {
+                    #[cfg(target_os = "macos")]
+                    WATCHER.get_or_init(watcher);
+                    #[cfg(target_os = "macos")]
+                    let held = hold_pipes();
                     let child = cmd.spawn();
+                    #[cfg(target_os = "macos")]
+                    drop(held);
                     drop(cmd);
+                    // listed before anyone can wait for it
+                    #[cfg(target_os = "macos")]
+                    if let Ok(c) = &child {
+                        tell('+', c.id());
+                    }
                     let _ = answer.send(child);
                 }
             });
             Mutex::new(tx)
         });
+        #[cfg(target_os = "linux")]
         let parent = std::process::id();
         cmd.process_group(0);
         // SAFETY: only system calls that are allowed between fork and exec.
+        #[cfg(target_os = "linux")]
         unsafe {
             cmd.pre_exec(move || {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
@@ -514,6 +578,7 @@ impl Control {
                 return Ok(None);
             }
             group::signal(child.id(), libc::SIGKILL);
+            group::forget(child.id());
         }
         let r = child.try_wait();
         #[cfg(not(windows))]
@@ -530,6 +595,7 @@ impl Control {
         #[cfg(not(windows))]
         if g.pids.contains(&child.id()) {
             group::signal(child.id(), libc::SIGKILL);
+            group::forget(child.id());
         }
         let _ = child.kill();
         let _ = child.wait();
@@ -616,6 +682,8 @@ pub(super) fn make_pipe() -> std::io::Result<(Stdio, Stdio)> {
 
 #[cfg(not(windows))]
 pub(super) fn make_pipe() -> std::io::Result<(Stdio, Stdio)> {
+    #[cfg(target_os = "macos")]
+    let _held = group::hold_pipes();
     let (r, w) = std::io::pipe()?;
     Ok((Stdio::from(r), Stdio::from(w)))
 }
@@ -1267,10 +1335,39 @@ mod tests {
     }
 
     /// How many processes have `word` in their command line.
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn running(word: &str) -> usize {
         let lines = std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| std::fs::read(e.path().join("cmdline")).ok());
         lines.filter(|l| l.split(|b| *b == 0).any(|a| a == word.as_bytes())).count()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn running(word: &str) -> usize {
+        let ps = Command::new("ps").args(["-axww", "-o", "command="]).output().unwrap();
+        String::from_utf8_lossy(&ps.stdout).lines().filter(|l| l.split_whitespace().any(|a| a == word)).count()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_watcher_kills_only_the_groups_still_listed() {
+        use std::os::unix::process::CommandExt;
+        let sleeper = || Command::new("sleep").arg("30").process_group(0).spawn().unwrap();
+        let (mut forgotten, mut listed) = (sleeper(), sleeper());
+        let mut sh = Command::new("/bin/sh").args(["-c", group::WATCH]).stdin(Stdio::piped()).process_group(0).spawn().unwrap();
+        let lines = format!("+ {0}\n+ {1}\n- {0}\n", forgotten.id(), listed.id());
+        // closed when written
+        sh.stdin.take().unwrap().write_all(lines.as_bytes()).unwrap();
+        sh.wait().unwrap();
+        let began = Instant::now();
+        while listed.try_wait().unwrap().is_none() && began.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (dead, alive) = (listed.try_wait().unwrap(), forgotten.try_wait().unwrap());
+        for c in [&mut forgotten, &mut listed] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        assert!(dead.is_some() && alive.is_none(), "{dead:?} {alive:?}");
     }
 
     #[cfg(not(windows))]
@@ -1297,7 +1394,9 @@ mod tests {
     #[test]
     fn a_script_s_daemon_does_not_hold_its_answer() {
         let mut cmd = tools::command(Path::new("sh"));
-        cmd.args(["-c", "echo said; setsid sleep 6 & sleep 0.2"]);
+        // macOS has no setsid program
+        let daemon = if cfg!(target_os = "macos") { "perl -e 'use POSIX; POSIX::setsid(); exec @ARGV' sleep 6" } else { "setsid sleep 6" };
+        cmd.args(["-c", &format!("echo said; {daemon} & sleep 0.2")]);
         let began = Instant::now();
         let c = capture_scoped(&Control::new(), cmd).unwrap();
         assert_eq!((c.stdout.as_str(), c.code), ("said\n", 0));

@@ -367,7 +367,7 @@ pub fn overlay(mut tools: Tools) -> Tools {
         }
     }
     if !cfg!(windows) {
-        tools.or_system(&std::env::var_os("PATH").unwrap_or_default());
+        tools.or_system(&tools::tool_path());
     }
     tools
 }
@@ -656,6 +656,10 @@ impl Op<'_> {
             let (repo, count) = tool.source();
             let url = format!("https://api.github.com/repos/{repo}/releases?per_page={count}");
             return Ok(github(tool, self.steps.cpu(), &self.read(&url)?, now())?);
+        }
+        // nothing of MKVToolNix's is installed on macOS
+        if cfg!(target_os = "macos") {
+            return Ok((None, None));
         }
         if !cfg!(windows) {
             return Ok((self.latest_appimage()?, None));
@@ -1049,9 +1053,18 @@ impl Op<'_> {
             tar = tools::system_command("unzip");
             tar.args(["-q", "-j"]).arg(from).arg("*/x64/*");
         } else {
-            tar = tools::system_command("tar");
-            tar.arg("-xf").arg(from).args(tool.tar());
-            if !cfg!(windows) {
+            // on macOS the system's: a GNU tar earlier in the PATH opens no zip
+            tar = match cfg!(target_os = "macos") {
+                true => tools::command(Path::new("/usr/bin/tar")),
+                false => tools::system_command("tar"),
+            };
+            tar.arg("-xf").arg(from);
+            // macOS's tar takes no options after the names
+            if cfg!(target_os = "macos") {
+                tar.arg("--no-same-owner");
+            }
+            tar.args(tool.tar());
+            if !cfg!(windows) && !cfg!(target_os = "macos") {
                 // root would give the files to whoever packed them
                 tar.arg("--no-same-owner");
             }
@@ -1406,7 +1419,8 @@ pub fn update_with(
     control: &Control,
     progress: &mut dyn FnMut(String, f32),
 ) -> Result<Report, Error> {
-    need(&["curl", "tar", "xz"])?;
+    // macOS has no xz, and its tar reads it by itself
+    need(if cfg!(target_os = "macos") { &["curl", "tar"] } else { &["curl", "tar", "xz"] })?;
     let op = op(steps, tools, control);
     let Some(_lock) = busy(&op.root)? else { return Ok(Report { busy: true, tools: Vec::new() }) };
     // an older Synmux, which may be running too, locks only the one in updates

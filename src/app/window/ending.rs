@@ -10,6 +10,8 @@ pub(super) enum Then {
     #[default]
     Nothing,
     Sleep,
+    // macOS offers no such choice
+    #[cfg_attr(all(target_os = "macos", not(any(feature = "drive", test))), allow(dead_code))]
     ShutDown,
 }
 

@@ -55,7 +55,20 @@ fn own<'a>(dir: &Path, new: &'a str, old: &'a str, names: &[&str]) -> &'a str {
 
 /// Whether the program is in a folder of the system: nothing is kept beside it, not even by root, who could write there.
 pub(crate) fn installed(exe_dir: &Path) -> bool {
-    cfg!(not(windows)) && ["/usr", "/opt", "/nix"].iter().any(|d| exe_dir.starts_with(d))
+    // on macOS also a bundle, which is signed as a whole
+    let bundled = || exe_dir.starts_with("/Applications") || exe_dir.components().any(|c| c.as_os_str().as_encoded_bytes().ends_with(b".app"));
+    cfg!(not(windows)) && ["/usr", "/opt", "/nix"].iter().any(|d| exe_dir.starts_with(d)) || cfg!(target_os = "macos") && bundled()
+}
+
+/// The PATH in which the system's tools are looked for. A program started from the Finder has only the system's, so
+/// macOS has Homebrew's folders at its end.
+pub(crate) fn tool_path() -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if !cfg!(target_os = "macos") {
+        return path;
+    }
+    let brew = ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from);
+    std::env::join_paths(std::env::split_paths(&path).chain(brew)).unwrap_or(path)
 }
 
 /// Where the tools of a program that cannot have them beside it go: installed, run from a mounted or unpacked AppImage,
@@ -70,13 +83,16 @@ fn own_place(exe_dir: &Path, temp: &Path, data: Option<PathBuf>) -> Option<PathB
     if !installed(exe_dir) && !crate::batch::settings::in_temp(exe_dir, temp) && writable() {
         return None;
     }
-    Some(data?.join("synmux").join("tools"))
+    Some(data?.join(if cfg!(target_os = "macos") { "Synmux" } else { "synmux" }).join("tools"))
 }
 
 #[cfg(not(windows))]
 fn data_dir() -> Option<PathBuf> {
     // a relative one is to be ignored
     let var = |k: &str| std::env::var_os(k).map(PathBuf::from).filter(|p| p.is_absolute());
+    if cfg!(target_os = "macos") {
+        return Some(var("HOME")?.join("Library/Application Support"));
+    }
     var("XDG_DATA_HOME").or_else(|| Some(var("HOME")?.join(".local/share")))
 }
 
@@ -103,7 +119,11 @@ impl Tools {
             opusenc: one("opus", "Audio/opus", "opusenc"),
             dovi_tool: exe(dir, "dovi_tool", "dovi_tool"),
             hdr10plus_tool: exe(dir, "hdr10plus_tool", "hdr10plus_tool"),
-            avisynth: dir.join("avisynth").join(if cfg!(windows) { "AviSynth.dll" } else { "libavisynth.so" }),
+            avisynth: dir.join("avisynth").join(match () {
+                _ if cfg!(windows) => "AviSynth.dll",
+                _ if cfg!(target_os = "macos") => "libavisynth.dylib",
+                _ => "libavisynth.so",
+            }),
             bestsource: dir.join("bestsource").join("BestSource.dll"),
             root: dir.to_path_buf(),
             held: Vec::new(),
@@ -249,9 +269,10 @@ pub fn apple_dir(exe: &Path) -> PathBuf {
 
 /// Puts `dir` before the folders where `c` looks for its libraries off Windows; false when its path has a ':'.
 pub(crate) fn library_path(c: &mut Command, dir: &Path) -> bool {
-    let set = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+    let name = if cfg!(target_os = "macos") { "DYLD_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" };
+    let set = std::env::var_os(name).unwrap_or_default();
     let set = std::env::split_paths(&set).filter(|p| !p.as_os_str().is_empty());
-    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(set)).map(|all| c.env("LD_LIBRARY_PATH", all)).is_ok()
+    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(set)).map(|all| c.env(name, all)).is_ok()
 }
 
 /// qaac, a Windows program, in Wine; it finds Apple's DLLs through WINEPATH.
@@ -293,6 +314,10 @@ pub fn command(exe: &Path) -> Command {
             library_path(&mut c, &lib);
             // without it names with accents are not found on a system that has set no language
             c.env("LC_ALL", "C.UTF-8");
+        }
+        // on macOS the system's own too: a program started from the Finder has no language set
+        if cfg!(target_os = "macos") {
+            c.env("LC_ALL", "en_US.UTF-8");
         }
     }
     #[cfg(windows)]
@@ -345,7 +370,7 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         let place = |exe: &Path| own_place(exe, &temp, Some(data.clone()));
-        let own = Some(data.join("synmux/tools"));
+        let own = Some(data.join(if cfg!(target_os = "macos") { "Synmux/tools" } else { "synmux/tools" }));
         assert_eq!(place(&exe), None);
         assert_eq!(place(Path::new("/usr/bin")), own);
         assert_eq!(place(Path::new("/opt/synmux")), own);

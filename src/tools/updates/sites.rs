@@ -69,7 +69,18 @@ fn digits(s: &str) -> bool {
 }
 
 /// The version part of an asset's name, if it is the one wanted; "" where the tag tells the version.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn asset(tool: Tool, _: Cpu, name: &str) -> Option<&str> {
+    let start = match tool {
+        Tool::DoviTool => "dovi_tool-",
+        Tool::Hdr10plusTool => "hdr10plus_tool-",
+        _ => return None,
+    };
+    name.strip_prefix(start)?.strip_suffix("-universal-macOS.zip").filter(|v| number(v).is_some()).map(|_| "")
+}
+
+/// The version part of an asset's name, if it is the one wanted; "" where the tag tells the version.
+#[cfg(target_os = "linux")]
 fn asset(tool: Tool, _: Cpu, name: &str) -> Option<&str> {
     let between = |start: &str, end: &str| name.strip_prefix(start)?.strip_suffix(end);
     let dotted = |v: &&str| number(v).is_some();
@@ -303,6 +314,23 @@ mod tests {
         assert_eq!(zsync_sha1("SHA-1: b0450734\n\n"), None);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_macos_builds() {
+        let one = |tool, name| asset(tool, Cpu::Avx2, name);
+        assert_eq!(one(Tool::DoviTool, "dovi_tool-2.3.5-universal-macOS.zip"), Some(""));
+        assert_eq!(one(Tool::Hdr10plusTool, "hdr10plus_tool-1.7.2-universal-macOS.zip"), Some(""));
+        for (tool, name) in [
+            (Tool::DoviTool, "hdr10plus_tool-1.7.2-universal-macOS.zip"),
+            (Tool::DoviTool, "dovi_tool-2.3.5-x86_64-unknown-linux-musl.tar.gz"),
+            (Tool::Ffmpeg, "ffmpeg-N-130956-g65a7c554fe-linux64-gpl.tar.xz"),
+            (Tool::X264, "x264-0.165.3223+44-linux-x64.tar.xz"),
+        ] {
+            assert_eq!(one(tool, name), None, "{name}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_linux_builds() {
         let one = |tool, name| asset(tool, Cpu::Avx2, name);

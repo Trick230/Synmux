@@ -41,12 +41,17 @@ pub fn move_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
         let cstr = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(std::io::Error::other);
         let (f, t) = (cstr(from)?, cstr(to)?);
         // SAFETY: both are NUL-terminated and live through the call.
+        #[cfg(not(target_os = "macos"))]
         let rc = unsafe { libc::renameat2(libc::AT_FDCWD, f.as_ptr(), libc::AT_FDCWD, t.as_ptr(), libc::RENAME_NOREPLACE) };
+        // SAFETY: the same.
+        #[cfg(target_os = "macos")]
+        let rc = unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), libc::RENAME_EXCL) };
         if rc == 0 {
             return Ok(());
         }
         let e = std::io::Error::last_os_error();
         // only an unsupported flag or filesystem falls back; a hard link fails when the target exists
+        #[cfg(not(target_os = "macos"))]
         match e.raw_os_error() {
             Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EXDEV) | Some(libc::ENOTSUP) => {
                 std::fs::hard_link(from, to)?;
@@ -54,7 +59,31 @@ pub fn move_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
             }
             _ => Err(e),
         }
+        // not EXDEV: between two volumes every way fails
+        #[cfg(target_os = "macos")]
+        match e.raw_os_error() {
+            Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS) => match std::fs::hard_link(from, to) {
+                Ok(()) => std::fs::remove_file(from),
+                // exFAT and SMB have no hard links
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS | libc::EPERM)) => move_over_own(from, to),
+                Err(e) => Err(e),
+            },
+            _ => Err(e),
+        }
     }
+}
+
+/// Takes `to` with an empty file of our own, which alone the rename then replaces. A crash right between the two
+/// leaves that empty file.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn move_over_own(from: &Path, to: &Path) -> std::io::Result<()> {
+    drop(std::fs::OpenOptions::new().write(true).create_new(true).open(to)?);
+    std::fs::rename(from, to).inspect_err(|_| {
+        // a network share may report an error after the move was made: then `to` is the file itself
+        if from.exists() && std::fs::metadata(to).is_ok_and(|m| m.len() == 0) {
+            let _ = std::fs::remove_file(to);
+        }
+    })
 }
 
 /// Moves `from` to `desired`, or to "name (2).ext" ... when that is taken. Returns where it went.
@@ -436,6 +465,23 @@ impl<'a> Runner<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_move_over_an_own_empty_file_never_takes_another() {
+        let dir = make_tmp(&std::env::temp_dir()).unwrap();
+        let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
+        std::fs::write(&a, "old").unwrap();
+        move_over_own(&a, &b).unwrap();
+        assert!(!a.exists());
+        assert_eq!(std::fs::read(&b).unwrap(), b"old");
+        std::fs::write(&a, "new").unwrap();
+        assert_eq!(move_over_own(&a, &b).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!((std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap()), (b"new".to_vec(), b"old".to_vec()));
+        assert!(move_over_own(&dir.join("missing"), &c).is_err());
+        assert!(!c.exists());
+        remove_tmp(&dir);
+    }
 
     #[test]
     fn the_model_is_tried_on_what_an_early_resize_gives_it() {

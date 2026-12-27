@@ -1,7 +1,7 @@
 // The options as a `key=value` text file: settings.txt beside the exe. Where it cannot be there (a
 // folder that cannot be written, an exe run from the temp folder): %APPDATA%\Synmux, else
-// $XDG_CONFIG_HOME/synmux or ~/.config/synmux, whose files are copied beside the exe the first time
-// that can be done; $SYNMUX_SETTINGS names the file itself.
+// $XDG_CONFIG_HOME/synmux or ~/.config/synmux (macOS: ~/Library/Application Support/Synmux), whose
+// files are copied beside the exe the first time that can be done; $SYNMUX_SETTINGS names the file itself.
 // Unknown keys and invalid values fall back to the defaults; presets are saved by name.
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -128,6 +128,9 @@ fn var(k: &str) -> Option<PathBuf> {
 /// The settings file where it cannot be beside the exe.
 fn usual_place(appdata: Option<&Path>) -> Option<PathBuf> {
     appdata.map(|d| d.join("Synmux").join("settings.txt")).or_else(|| {
+        if cfg!(target_os = "macos") {
+            return Some(var("HOME")?.join("Library/Application Support/Synmux/settings.txt"));
+        }
         let dir = var("XDG_CONFIG_HOME").or_else(|| var("HOME").or_else(|| var("USERPROFILE")).map(|h| h.join(".config")))?;
         Some(dir.join("synmux").join("settings.txt"))
     })

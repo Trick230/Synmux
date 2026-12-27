@@ -263,6 +263,10 @@ impl Tool {
 
     /// Whether Synmux installs and updates it here. On Linux BestSource comes with the filter engine.
     pub fn managed(self) -> bool {
+        if cfg!(target_os = "macos") {
+            // the others have no build for it yet: they are the system's
+            return self.is_hdr();
+        }
         cfg!(windows) || self != Tool::Bestsource
     }
 
@@ -298,6 +302,9 @@ impl Tool {
     pub(super) fn tar(self) -> &'static [&'static str] {
         match self {
             _ if cfg!(windows) => self.spec().tar,
+            Tool::DoviTool if cfg!(target_os = "macos") => &["dovi_tool"],
+            Tool::Hdr10plusTool if cfg!(target_os = "macos") => &["hdr10plus_tool"],
+            _ if cfg!(target_os = "macos") => &[],
             Tool::Ffmpeg => &["--strip-components", "2", "--wildcards", "*/bin/ffmpeg"],
             Tool::X264 => &["x264"],
             Tool::X265 => &["x265"],
