@@ -84,7 +84,7 @@ pub enum Tool {
 pub(super) struct Spec {
     name: &'static str,
     pub(super) dir: &'static str,
-    /// on GitHub; "" for MKVToolNix and opusenc, which have their own sites
+    /// on GitHub; "" for MKVToolNix, which has its own site, and opusenc (see `built`)
     pub(super) repo: &'static str,
     pub(super) per_page: u32,
     /// what tar takes out of the archive
@@ -266,9 +266,10 @@ impl Tool {
         cfg!(windows) || self != Tool::Bestsource
     }
 
-    /// The name of its Linux builds in synmux-tools: its project has none, or only for the newest systems.
+    /// The name of its builds in synmux-tools: its project has none, or only for the newest systems.
     pub(super) fn built(self) -> Option<&'static str> {
         match self {
+            Tool::Opus if cfg!(windows) => Some("winopusenc"),
             _ if cfg!(windows) => None,
             Tool::X264 => Some("x264"),
             Tool::X265 => Some("x265"),

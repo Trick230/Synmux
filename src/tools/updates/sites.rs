@@ -2,7 +2,6 @@
 use super::*;
 
 const ASSET_MAX: u64 = 1_000_000_000;
-const OPUS_MAX: u64 = 30_000_000;
 
 // ---------- versions and dates ----------
 
@@ -54,8 +53,7 @@ pub(super) fn old_enough(time: Option<u64>, now: u64) -> bool {
 pub(super) struct Candidate {
     pub(super) version: String,
     pub(super) number: Vec<u64>,
-    /// The archive's published hash. opusenc has none: "unverified <URL> <date>", which only tells one download from
-    /// another and is never compared with the file. MKVToolNix's Linux build: "sha1 <hash>", the only one published.
+    /// The archive's published hash. MKVToolNix's Linux build: "sha1 <hash>", the only one published.
     pub(super) sha256: String,
     pub(super) url: String,
     pub(super) max: u64,
@@ -129,7 +127,8 @@ fn asset(tool: Tool, cpu: Cpu, name: &str) -> Option<&str> {
             (number(v).is_some() && digits(day)).then_some(v)
         }
         Tool::Bestsource => between("BestSource-R", "-win64-msvc.zip").filter(|v| digits(v)),
-        Tool::Mkvtoolnix | Tool::Opus => None,
+        Tool::Opus => between("winopusenc-", "-windows-x64.zip").filter(dotted),
+        Tool::Mkvtoolnix => None,
     }
 }
 
@@ -248,90 +247,16 @@ pub(super) fn libopus(name: &str) -> Option<String> {
     (release.len() == 3 && release.iter().all(|p| digits(p))).then(|| format!("{}+{commits}", release.join(".")))
 }
 
-/// The x64 zips of RareWares' page; of those old enough, the one with the greatest libopus.
-pub(super) fn rarewares(html: &str, now: u64) -> Result<Option<Candidate>, String> {
-    let none = || "No usable release found on rarewares.org".to_string();
-    let files = format!("{RAREWARES}files/opus/");
-    let mut found = Vec::new();
-    for item in html.split("<div class=\"item\">").skip(1) {
-        for href in item.split("href=\"").skip(1).filter_map(|r| Some(r.split_once('"')?.0)) {
-            let name = href.strip_prefix(&files).and_then(|n| n.strip_prefix("opus-tools-")?.strip_suffix(")-x64.zip"));
-            let Some((tools, lib)) = name.and_then(|n| n.split_once("(using libopus ")) else { continue };
-            if !plain(tools) || !plain(lib) {
-                continue;
-            }
-            let day = item.split_once("<span class=\"itemDate\">").and_then(|(_, r)| Some(r.split_once("</span>")?.0));
-            let day = day.filter(|d| d.len() == 10).ok_or_else(none)?;
-            // the page gives no time: counted from the end of that day
-            let published = date(&format!("{day}T00:00:00Z")).ok_or_else(none)? + DAY;
-            let version = libopus(lib).ok_or_else(none)?;
-            let url = format!("{files}opus-tools-{tools}(using%20libopus%20{lib})-x64.zip");
-            let sha256 = format!("unverified {url} {day}");
-            let number = number(&version).ok_or_else(none)?;
-            found.push((published, Candidate { version, number, sha256, url, max: OPUS_MAX }));
-        }
-    }
-    if found.is_empty() {
-        return Err(none());
-    }
-    let old = found.into_iter().filter(|(published, _)| old_enough(Some(*published), now));
-    Ok(old.map(|(_, c)| c).max_by(|a, b| a.number.cmp(&b.number)))
-}
-
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
-    const X64: &str = "https://www.rarewares.org/files/opus/opus-tools-0.2-52-g5f894e9(using libopus 1.6.1-11-g788cc89)-x64.zip";
-
-    fn item(date: &str, links: &[&str]) -> String {
-        let links: String = links.iter().map(|l| format!("<li><a href=\"{l}\">Download</a></li>\n")).collect();
-        format!(
-            "<div class=\"item\">\n   <a name=\"opus-tools\"></a><h3><a href=\"#opus-tools\">opus-tools-0.2-52-g5f894e9</a></h3>\n   \
-             <span class=\"itemDate\">{date}</span>\n{links}</div>\n"
-        )
-    }
-
     #[test]
-    fn rarewares_page_gives_the_x64_zip() {
-        let now = unix(2026, 12, 23, 0, 0, 0).unwrap();
-        let page = item("2026-03-30", &[&X64.replace("-x64", "-win32"), X64]);
-        let c = rarewares(&page, now).unwrap().unwrap();
-        let url = X64.replace(' ', "%20");
-        assert_eq!((c.version.as_str(), &c.number), ("1.6.1+11", &vec![1, 6, 1, 11]));
-        assert_eq!((c.sha256, c.url), (format!("unverified {url} 2026-03-30"), url));
-        // the greatest that is old enough, whatever the order
-        let other = |lib: &str| X64.replace("1.6.1-11-g788cc89", lib);
-        let two = item("2026-03-30", &[X64]) + &item("2026-04-30", &[&other("1.7")]);
-        assert_eq!(rarewares(&two, now).unwrap().unwrap().version, "1.7.0+0");
-        let two = item("2026-12-20", &[&other("1.7")]) + &item("2026-03-30", &[X64]);
-        assert_eq!(rarewares(&two, now).unwrap().unwrap().version, "1.6.1+11");
-        // three days from the end of its day
-        let page = item("2026-03-30", &[X64]);
-        let end = unix(2026, 3, 31, 0, 0, 0).unwrap();
-        assert!(rarewares(&page, end + 3 * DAY - 1).unwrap().is_none());
-        assert!(rarewares(&page, end + 3 * DAY).unwrap().is_some());
-    }
-
-    #[test]
-    fn a_changed_rarewares_page_is_an_error() {
-        let now = unix(2026, 12, 23, 0, 0, 0).unwrap();
-        let bad = [
-            String::new(),
-            item("2026-03-30", &[]),
-            item("2026-03-30", &[&X64.replace("-x64", "-win32")]),
-            item("", &[X64]),
-            item("30-03-2026", &[X64]),
-            item("2026-03-30", &[&X64.replace("www.rarewares.org", "example.com")]),
-            item("2026-03-30", &[&X64.replace("https:", "http:")]),
-            item("2026-03-30", &[&X64.replace("g5f894e9", "g5f894e9;x")]),
-            item("2026-03-30", &[&X64.replace("g5f894e9", "../x")]),
-            item("2026-03-30", &[&X64.replace("1.6.1-11-g788cc89", "1.6.1-rc1")]),
-            // the date of another item is not this one's
-            item("2026-03-30", &[]) + &format!("<div class=\"item\"><a href=\"{X64}\">x</a></div>"),
-        ];
-        for page in bad {
-            assert!(rarewares(&page, now).is_err(), "{page}");
+    fn opusenc_comes_from_synmux_tools() {
+        let one = |name| asset(Tool::Opus, Cpu::Avx2, name);
+        assert_eq!(one("winopusenc-1.6.1-windows-x64.zip"), Some("1.6.1"));
+        for name in ["opusenc-1.6.1-linux-x64.tar.xz", "winopusenc-1.6.1-source.tar.xz", "winopusenc--windows-x64.zip"] {
+            assert_eq!(one(name), None, "{name}");
         }
     }
 

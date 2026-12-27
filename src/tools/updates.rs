@@ -1,5 +1,5 @@
 // Updates of the command-line tools, in each tool's folder: each version is a new folder, used only after its
-// sha256 matched (opusenc has none published) and it passed its self-test. The files put in the tools folder by
+// sha256 matched and it passed its self-test. The files put in the tools folder by
 // hand are never touched. On Linux only some of them are installed (`Tool::managed`); the rest are the system's.
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -33,7 +33,7 @@ pub use apple::apple_files;
 pub use list::{cpu, Cpu, Tool};
 use list::{DECODERS, ENCODERS, FILTERS};
 use sites::{
-    from_id, github, libopus, mkv_appimages, mkv_date, mkv_sha, mkv_versions, number, old_enough, rarewares, version_in, zsync_sha1,
+    from_id, github, libopus, mkv_appimages, mkv_date, mkv_sha, mkv_versions, number, old_enough, version_in, zsync_sha1,
     Candidate,
 };
 
@@ -45,7 +45,6 @@ const MKV_MAX: u64 = 100_000_000;
 const VCRT_MAX: u64 = 8_000_000;
 const MKV_URL: &str = "https://mkvtoolnix.download/windows/releases/";
 const MKV_LINUX_URL: &str = "https://mkvtoolnix.download/appimage/";
-const RAREWARES: &str = "https://www.rarewares.org/";
 const DOWNLOAD_TIME: Duration = Duration::from_secs(30 * 60);
 const UNPACK_TIME: Duration = Duration::from_secs(10 * 60);
 /// Off Windows it may have to set up Wine first.
@@ -173,8 +172,6 @@ struct State {
     asked: u64,
     latest: String,
     latest_sha256: String,
-    /// When `latest_sha256` last changed.
-    seen: u64,
     /// x265 only: the processor of the last answered check.
     cpu: String,
 }
@@ -195,14 +192,13 @@ impl State {
             asked: n("asked"),
             latest: s("latest"),
             latest_sha256: s("latest_sha256"),
-            seen: n("seen"),
             cpu: s("cpu"),
         }
     }
 
     fn text(&self) -> String {
         format!(
-            "current={}\nchecked={}\nretry_after={}\nskip={}\ncurrent_sha256={}\noriginal_stamp={}\noriginal_version={}\nasked={}\nlatest={}\nlatest_sha256={}\nseen={}\ncpu={}\n",
+            "current={}\nchecked={}\nretry_after={}\nskip={}\ncurrent_sha256={}\noriginal_stamp={}\noriginal_version={}\nasked={}\nlatest={}\nlatest_sha256={}\ncpu={}\n",
             self.current,
             self.checked,
             self.retry_after,
@@ -213,7 +209,6 @@ impl State {
             self.asked,
             self.latest,
             self.latest_sha256,
-            self.seen,
             self.cpu
         )
     }
@@ -643,10 +638,6 @@ impl Op<'_> {
     fn fetch(&self, url: &str, work: &Path, to: &Path, max: u64, timeout: Duration) -> Result<(), Error> {
         let mut c = curl(work, to, timeout);
         c.args(["--globoff", "--max-filesize", &max.to_string()]);
-        // opusenc has no hash: nothing but that host is accepted
-        if url.starts_with(RAREWARES) {
-            c.args(["--max-redirs", "0"]);
-        }
         c.arg(url);
         self.ok(c, work, "Download", timeout).map(drop).map_err(|e| e.download(url))
     }
@@ -661,9 +652,6 @@ impl Op<'_> {
     }
 
     fn latest(&self, tool: Tool) -> Result<Option<Candidate>, Error> {
-        if tool == Tool::Opus && cfg!(windows) {
-            return Ok(rarewares(&self.read(&format!("{RAREWARES}opus.php"))?, now())?);
-        }
         if tool != Tool::Mkvtoolnix {
             let (repo, count) = tool.source();
             let url = format!("https://api.github.com/repos/{repo}/releases?per_page={count}");
@@ -864,11 +852,7 @@ impl Op<'_> {
         if tool == Tool::X265 && cfg!(windows) {
             s.cpu = cpu.name().into();
         }
-        let before = std::mem::take(&mut s.latest_sha256);
         (s.latest, s.latest_sha256) = found.as_ref().map(|c| (c.version.clone(), c.sha256.clone())).unwrap_or_default();
-        if s.latest_sha256 != before || s.seen > now() {
-            s.seen = now();
-        }
         // one that cannot run is replaced by any version, a slower one by its own version too
         let newer = found.filter(|c| match misfit {
             Some(Misfit::CannotRun) => true,
@@ -880,11 +864,6 @@ impl Op<'_> {
             self.save(&dir, &s)?;
             return Ok(if skipped { Outcome::Skipped } else { Outcome::UpToDate });
         };
-        // opusenc has no published hash on Windows: the daily check also waits since it first saw the download
-        if check && cfg!(windows) && tool == Tool::Opus && now().abs_diff(s.seen) < AGE {
-            self.save(&dir, &s)?;
-            return Ok(Outcome::UpToDate);
-        }
         // after a cancel: still due, but what was found is known
         let cancelled = State { checked, cpu: asked_on, ..s.clone() };
         match self.install(tool, &dir, &mut s, &used, &c, cannot_run, check, stage) {
@@ -1029,12 +1008,7 @@ impl Op<'_> {
             s.retry_after = now() + 7 * DAY;
             cannot("read the download", e)
         })?;
-        // opusenc has no published hash on Windows: only that it is a zip
-        if tool == Tool::Opus && cfg!(windows) {
-            if !data.starts_with(b"PK\x03\x04") {
-                return Err(Why::Pc("opusenc: the download is not a zip file".into()));
-            }
-        } else if let Some(sha1) = c.sha256.strip_prefix("sha1 ") {
+        if let Some(sha1) = c.sha256.strip_prefix("sha1 ") {
             let mut sum = tools::system_command("sha1sum");
             sum.arg("archive");
             if self.ok(sum, &tmp, "sha1sum", MIN)?.stdout.split_whitespace().next() != Some(sha1) {

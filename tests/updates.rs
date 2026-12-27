@@ -28,7 +28,7 @@ const TOOLS: [(Tool, &str, &str, &[&str]); 14] = [
     (Tool::Vceencc, "rigaya/VCEEnc", "vceencc", &["VCEEncC64.exe"]),
     (Tool::Qsvencc, "rigaya/QSVEnc", "qsvencc", &["QSVEncC64.exe"]),
     (Tool::Qaac, "nu774/qaac", "qaac", &["qaac64.exe"]),
-    (Tool::Opus, "", "opus", &["opusenc.exe"]),
+    (Tool::Opus, "Trick230/synmux-tools", "opus", &["opusenc.exe"]),
     (Tool::DoviTool, "quietvoid/dovi_tool", "dovi_tool", &["dovi_tool.exe"]),
     (Tool::Hdr10plusTool, "quietvoid/hdr10plus_tool", "hdr10plus_tool", &["hdr10plus_tool.exe"]),
     (Tool::Avisynth, "AviSynth/AviSynthPlus", "avisynth", &["AviSynth.dll"]),
@@ -47,7 +47,7 @@ fn original(tool: Tool) -> &'static str {
 }
 
 fn newer(tool: Tool) -> &'static str {
-    ["101", "104.0", "0.165.101", "4.3+2", "2.3.2", "9.44", "9.26", "8.41", "3.08", "1.6.1+11", "2.3.6", "1.7.3", "3.7.6", "23"][tool as usize]
+    ["101", "104.0", "0.165.101", "4.3+2", "2.3.2", "9.44", "9.26", "8.41", "3.08", "1.6.1+0", "2.3.6", "1.7.3", "3.7.6", "23"][tool as usize]
 }
 
 const VCRT: &[u8] = b"fake vcrt";
@@ -57,18 +57,9 @@ const DLLS: [&str; 8] = [
     "vcruntime140.dll", "vcruntime140_1.dll", "vcruntime140_threads.dll",
 ];
 
-/// An opusenc version "1.6.1+11" as its file name and --version write it.
-fn libopus(version: &str) -> String {
-    format!("{}-gabc", version.replacen('+', "-", 1))
-}
-
-/// RareWares' page with these releases.
-fn page(list: &[Release]) -> String {
-    let item = |r: &Release| {
-        let url = r.url(Tool::Opus).replace("%20", " ");
-        format!("<div class=\"item\">\n<span class=\"itemDate\">{}</span>\n<a href=\"{url}\">x64</a>\n</div>\n", &iso(r.age)[..10])
-    };
-    list.iter().map(item).collect()
+/// An opusenc version "1.6.1+0" as its file name and --version write it.
+fn libopus(version: &str) -> &str {
+    version.strip_suffix("+0").unwrap_or(version)
 }
 
 fn unix_now() -> u64 {
@@ -127,6 +118,7 @@ impl Release {
             Tool::Ffmpeg => format!("autobuild-{v}"),
             Tool::SvtAv1 | Tool::Qaac | Tool::Avisynth => format!("v{v}"),
             Tool::Bestsource => format!("R{v}"),
+            Tool::Opus => format!("winopusenc-{}", libopus(v)),
             _ => v.clone(),
         })
     }
@@ -142,7 +134,7 @@ impl Release {
             Tool::Vceencc => format!("VCEEncC_{v}_x64.7z"),
             Tool::Qsvencc => format!("QSVEncC_{v}_x64.7z"),
             Tool::Qaac => format!("qaac_{v}.zip"),
-            Tool::Opus => format!("opus-tools-0.2-52-gabc(using libopus {})-x64.zip", libopus(v)),
+            Tool::Opus => format!("winopusenc-{}-windows-x64.zip", libopus(v)),
             Tool::Mkvtoolnix => format!("mkvtoolnix-64-bit-{v}.7z"),
             Tool::Avisynth => format!("AviSynthPlus_{v}_20261025-filesonly.7z"),
             Tool::DoviTool => format!("dovi_tool-{v}-x86_64-pc-windows-msvc.zip"),
@@ -153,18 +145,13 @@ impl Release {
 
     fn url(&self, tool: Tool) -> String {
         self.url.clone().unwrap_or_else(|| {
-            if tool == Tool::Opus {
-                return format!("https://www.rarewares.org/files/opus/{}", self.name(tool).replace(' ', "%20"));
-            }
             let repo = TOOLS[tool as usize].1;
             format!("https://github.com/{repo}/releases/download/{}/{}", self.tag(tool), self.name(tool).replace('+', "%2B"))
         })
     }
 
     fn archive(&self, tool: Tool) -> Vec<u8> {
-        // only opusenc's is looked into: it must be a zip
-        let zip = if tool == Tool::Opus { "PK\u{3}\u{4}" } else { "" };
-        format!("{zip}{}|{}", tool as usize, self.version).into_bytes()
+        format!("{}|{}", tool as usize, self.version).into_bytes()
     }
 
     fn json(&self, tool: Tool) -> serde_json::Value {
@@ -298,8 +285,6 @@ impl Fake {
         let found = TOOLS.iter().find_map(|&(tool, repo, ..)| {
             let listed = if tool == Tool::Mkvtoolnix {
                 url.starts_with("https://mkvtoolnix.download/") && !url.ends_with(".7z")
-            } else if tool == Tool::Opus {
-                url == "https://www.rarewares.org/opus.php"
             } else {
                 url.starts_with(&format!("https://api.github.com/repos/{repo}/releases?"))
             };
@@ -312,9 +297,7 @@ impl Fake {
                 return done(6, "");
             }
             let list = &releases[tool as usize];
-            let text = if tool == Tool::Opus {
-                page(list)
-            } else if tool != Tool::Mkvtoolnix {
+            let text = if tool != Tool::Mkvtoolnix {
                 serde_json::Value::from(list.iter().map(|r| r.json(tool)).collect::<Vec<_>>()).to_string()
             } else if url.ends_with("sha256sums.txt") {
                 list.iter().map(|r| format!("{}  {}\n", sha256_hex(&r.archive(tool)), r.name(tool))).collect()
@@ -397,9 +380,6 @@ impl Steps for Fake {
         let cwd = cmd.get_current_dir().unwrap().to_path_buf();
         if name == "curl" {
             assert!(args[0] == "-q" && has("--globoff") && has("--max-filesize"));
-            let url = args.last().unwrap();
-            assert_eq!(has("--max-redirs"), url.starts_with("https://www.rarewares.org/"), "{url}");
-            assert!(!has("--max-redirs") || after("--max-redirs") == "0");
             return self.curl(args.last().unwrap(), Path::new(&after("-o")), ctl);
         }
         if name == "tar" {
@@ -471,7 +451,7 @@ impl Steps for Fake {
             "qaac64" if has("-h") => Some(format!("qaac {content}")),
             "dovi_tool" if has("--version") => Some(format!("dovi_tool {content}")),
             "hdr10plus_tool" if has("--version") => Some(format!("hdr10plus_tool {content}")),
-            "opusenc" if has("--version") => Some(format!("opusenc opus-tools 0.2-52-gabc (using libopus {})", libopus(&content))),
+            "opusenc" if has("--version") => Some(format!("opusenc opus-tools 0.2 (using libopus {})", libopus(&content))),
             _ => None,
         };
         if let Some(line) = version {
@@ -804,13 +784,8 @@ fn everything_updates_and_is_then_up_to_date() {
     let f = Fake::new();
     assert!(check_due(&t.tools));
     let r = t.up(&f, Kind::Check).unwrap();
-    // the check leaves a new opusenc alone for a while
-    let outcome = |t: Tool| match t {
-        Tool::Opus => (t, Outcome::UpToDate),
-        _ => (t, if owned(t) { updated(t, newer(t)) } else { Outcome::NotInstalled }),
-    };
+    let outcome = |t: Tool| (t, if owned(t) { updated(t, newer(t)) } else { Outcome::NotInstalled });
     assert_eq!(r, Report { busy: false, tools: TOOLS.iter().map(|x| outcome(x.0)).collect() });
-    assert_eq!(t.one(&f, Tool::Opus), updated(Tool::Opus, newer(Tool::Opus)));
     for &(tool, ..) in TOOLS.iter().filter(|x| owned(x.0)) {
         assert_eq!(t.used(tool), newer(tool));
         let item = t.item(&f, tool);
@@ -945,7 +920,7 @@ fn the_daily_check_downloads_nothing_it_cannot_test() {
     let f = Fake::new();
     f.gpu.set(false);
     assert!(failed(t.check(&f, Tool::Nvencc)).contains("NVIDIA"));
-    assert_eq!(f.count("download"), 6);
+    assert_eq!(f.count("download"), 7);
     assert!(t.state(Tool::Nvencc, "skip").is_empty() && !check_due(&t.tools));
     f.gpu.set(true);
     f.bad.borrow_mut().push(original(Tool::X264).into());
@@ -953,7 +928,7 @@ fn the_daily_check_downloads_nothing_it_cannot_test() {
     let t2 = Folder::new("gpu2");
     failed(t2.check(&f, Tool::X264));
     assert!(t2.folders(Tool::X264).is_empty() && t2.state(Tool::X264, "skip").is_empty());
-    assert_eq!(f.count("download"), 6 + 6);
+    assert_eq!(f.count("download"), 7 + 7);
 }
 
 #[test]
@@ -1148,7 +1123,6 @@ fn a_version_with_its_own_apple_files_is_migrated_at_start_and_kept_while_it_hol
     t.remove(tool);
     t.no_apple_files();
     t.up(&f, Kind::Check).unwrap();
-    t.one(&f, Tool::Opus);
     t.one(&f, tool);
     // as an older Synmux left it
     let shared = t.tool_dir(tool).join("QTfiles64");
@@ -1232,7 +1206,7 @@ fn a_fix_released_soon_after_arrives_after_the_gap() {
     f.set(tool, vec![release("0.165.102")]);
     t.tomorrow(tool);
     assert_eq!(t.check(&f, tool), Outcome::UpToDate);
-    assert_eq!(f.count("download"), 1 + 6);
+    assert_eq!(f.count("download"), 1 + 7);
     t.installed_ago(tool, 6);
     t.tomorrow(tool);
     assert_eq!(t.check(&f, tool), Outcome::UpToDate);
@@ -1250,7 +1224,7 @@ fn offline_waits_a_day_and_one_tool_does_not_stop_the_rest() {
     f.offline.borrow_mut().push(Tool::X264);
     let r = t.up(&f, Kind::Check).unwrap();
     assert!(matches!(&r.tools[2].1, Outcome::Failed(why) if why.contains("HTTPS_PROXY")), "{r:?}");
-    assert_eq!(r.tools.iter().filter(|x| matches!(x.1, Outcome::Updated { .. })).count(), 6);
+    assert_eq!(r.tools.iter().filter(|x| matches!(x.1, Outcome::Updated { .. })).count(), 7);
     assert!(!check_due(&t.tools) && t.state(Tool::X264, "retry_after") == "0");
     t.tomorrow(Tool::X264);
     assert!(check_due(&t.tools));
@@ -2379,23 +2353,6 @@ fn opusenc_is_installed_when_missing() {
 }
 
 #[test]
-fn a_blocked_opusenc_is_skipped_until_its_date_changes() {
-    let t = Folder::new("opus-blocked");
-    let f = Fake::new();
-    let tool = Tool::Opus;
-    f.missing_exe.set(true);
-    failed(t.one(&f, tool));
-    assert!(t.folders(tool).is_empty() && t.state(tool, "skip").starts_with("unverified https://www.rarewares.org/"));
-    assert_eq!(t.used(tool), original(tool));
-    assert_eq!(t.up(&f, Kind::All).unwrap().tools[tool as usize].1, Outcome::Skipped);
-    // the same URL with a new date is another download
-    f.missing_exe.set(false);
-    f.set(tool, vec![Release { age: 9, ..release(newer(tool)) }]);
-    assert_eq!(t.up(&f, Kind::All).unwrap().tools[tool as usize].1, updated(tool, newer(tool)));
-    t.untouched();
-}
-
-#[test]
 fn an_opusenc_download_that_cannot_be_read_waits() {
     let t = Folder::new("opus-unreadable");
     let f = Fake::new();
@@ -2408,55 +2365,20 @@ fn an_opusenc_download_that_cannot_be_read_waits() {
 }
 
 #[test]
-fn an_opusenc_download_that_is_not_a_zip_is_tried_again() {
-    let t = Folder::new("opus-html");
+fn an_opusenc_of_another_site_that_is_newer_stays() {
+    let t = Folder::new("opus-rarewares");
     let f = Fake::new();
     let tool = Tool::Opus;
-    f.tampered.set(true);
-    assert!(failed(t.one(&f, tool)).contains("not a zip file"));
-    assert!(t.folders(tool).is_empty() && t.state(tool, "skip").is_empty() && f.count("tar") == 0);
-    assert_eq!((t.state(tool, "retry_after"), t.used(tool)), ("0".into(), original(tool).into()));
-    f.tampered.set(false);
-    assert_eq!(t.one(&f, tool), updated(tool, newer(tool)));
-    t.untouched();
-}
-
-#[test]
-fn a_changed_opusenc_page_is_shown() {
-    let t = Folder::new("opus-page");
-    let f = Fake::new();
-    let tool = Tool::Opus;
-    for list in [vec![], vec![release("1.6.1-rc1")]] {
-        f.set(tool, list);
-        assert!(failed(t.one(&f, tool)).contains("No usable release found on rarewares.org"));
-    }
-    assert_eq!(f.count("download"), 0);
-    t.untouched();
-}
-
-#[test]
-fn the_check_waits_after_it_first_sees_an_opusenc_and_a_click_does_not() {
-    let t = Folder::new("opus-seen");
-    let f = Fake::new();
-    let tool = Tool::Opus;
-    for _ in 0..2 {
-        assert_eq!(t.check(&f, tool), Outcome::UpToDate);
-        assert!(t.folders(tool).is_empty());
-        assert_eq!(t.item(&f, tool).status, Status::Newer(newer(tool).into()));
-        t.tomorrow(tool);
-    }
-    t.set_state(tool, "seen", &(unix_now() - 4 * DAY).to_string());
-    assert_eq!(t.check(&f, tool), updated(tool, newer(tool)));
+    f.set(tool, vec![release("1.6.0+0")]);
+    assert_eq!(t.one(&f, tool), updated(tool, "1.6.0+0"));
+    // as RareWares numbered it, and with no hash to compare
+    f.set(tool, vec![release("1.4.0+0")]);
+    t.set_state(tool, "current_sha256", "unverified https://www.rarewares.org/files/opus/x.zip 2026-03-30");
+    t.set_state(tool, "seen", "1");
+    assert_eq!(t.one(&f, tool), Outcome::UpToDate);
+    assert_eq!(t.used(tool), "1.6.0+0");
     f.set(tool, vec![release("1.7.0+0")]);
     assert_eq!(t.one(&f, tool), updated(tool, "1.7.0+0"));
-    // the same for an update of an installed one, once its 7 days are over
-    t.installed_ago(tool, 8);
-    t.tomorrow(tool);
-    f.set(tool, vec![release("1.8.0+0")]);
-    assert_eq!(t.check(&f, tool), Outcome::UpToDate);
-    t.set_state(tool, "seen", &(unix_now() - 4 * DAY).to_string());
-    t.tomorrow(tool);
-    assert_eq!(t.check(&f, tool), updated(tool, "1.8.0+0"));
     t.untouched();
 }
 
@@ -2570,7 +2492,7 @@ fn copy(from: &Path, to: &Path) {
 }
 
 #[test]
-#[ignore = "downloads about 520 MB from GitHub, mkvtoolnix.download and rarewares.org"]
+#[ignore = "downloads about 520 MB from GitHub and mkvtoolnix.download"]
 fn real_update() {
     let real = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime").join("tools");
     assert!(real.is_dir(), "runtime/tools not found");

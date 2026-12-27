@@ -1058,12 +1058,11 @@ Sources: FFmpeg from [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Bui
 from Patman86's builds, SVT-AV1 from 5fish, NVEncC, VCEEncC and QSVEncC from rigaya, qaac from nu774,
 dovi_tool and hdr10plus_tool from quietvoid,
 and AviSynth+ and BestSource from their projects, all on GitHub.
-MKVToolNix comes from [mkvtoolnix.download](https://mkvtoolnix.download), and opusenc from
-[RareWares](https://www.rarewares.org/opus.php) (the x64 build). Its version is that of its libopus,
-so a new build of opus-tools alone is not an update.
+MKVToolNix comes from [mkvtoolnix.download](https://mkvtoolnix.download). opusenc comes from
+[synmux-tools](https://github.com/Trick230/synmux-tools), built and tested there from the official code of each
+libopus release, for Windows and Linux. Its version is that of its libopus.
 
-On Linux, x264, x265, SVT-AV1, opusenc and AviSynth+ come from [synmux-tools](https://github.com/Trick230/synmux-tools): the
-same projects' releases (opusenc: libopus's own), built and tested there because they publish nothing for Linux, or only
+On Linux, x264, x265, SVT-AV1 and AviSynth+ come from synmux-tools too: the same projects' releases, built and tested there because they publish nothing for Linux, or only
 for the newest systems. One x265 serves every processor. MKVToolNix is the project's own AppImage, unpacked: it needs
 no FUSE. BestSource comes with the filter engine. qaac is the Windows program, run in Wine: its **Install** needs `wine` and `unzip`
 from the package manager, and gives it a Wine folder of its own (`tools/qaac/wine`, about 700 MB). A tool the
@@ -1102,10 +1101,6 @@ FFmpeg, MKVToolNix, x264, x265 and opusenc beside the system's.
 - SVT-AV1, AviSynth+, dovi_tool and hdr10plus_tool need Microsoft's Visual C++ files, so they bring them in their own folder: the
   same ones the filter engine uses, signed by Microsoft. An older install gets them on a PC without the
   Visual C++ runtime. If they cannot be fetched and Windows has that runtime, the tool is installed without them.
-- **On Windows opusenc has no published hash**, so its download is not verified against one. What is checked
-  instead: it comes over HTTPS from www.rarewares.org with no redirect, is at most 30 MB, is a zip
-  without links, reports the libopus version of the page and passes the self-test. The 3 days and your
-  antivirus are the other protections.
 - The archive is unpacked into a new folder inside the tool's folder, and must pass a self-test with the
   app's own arguments. Then it is used. qaac without Apple's files skips the conversion test.
 - If the self-test fails, the version in use stays. The automatic check waits 7 days and does not
@@ -1142,8 +1137,8 @@ FFmpeg, MKVToolNix, x264, x265 and opusenc beside the system's.
 
 **Network**
 
-Downloads go to GitHub (its API and its release downloads), to mkvtoolnix.download and to
-www.rarewares.org (and to PyPI for the Visual C++ files), through the system's `curl.exe`. Behind a proxy set `HTTPS_PROXY`. No video or file name is sent.
+Downloads go to GitHub (its API and its release downloads) and to mkvtoolnix.download
+(and to PyPI for the Visual C++ files), through the system's `curl.exe`. Behind a proxy set `HTTPS_PROXY`. No video or file name is sent.
 
 To be fully offline, clear **Update automatically** and do not click **Update** or **Install**.
 
