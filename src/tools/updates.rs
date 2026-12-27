@@ -42,7 +42,9 @@ const MKV_URL: &str = "https://mkvtoolnix.download/windows/releases/";
 const RAREWARES: &str = "https://www.rarewares.org/";
 const DOWNLOAD_TIME: Duration = Duration::from_secs(30 * 60);
 const UNPACK_TIME: Duration = Duration::from_secs(10 * 60);
-const CHECK_TIME: Duration = Duration::from_secs(10);
+/// Off Windows it may have to set up Wine first.
+const CHECK_TIME: Duration = Duration::from_secs(if cfg!(windows) { 10 } else { 60 });
+const WINE_TIME: Duration = Duration::from_secs(5 * 60);
 const NO_GPU: &str = "NVEncC cannot be tested without an NVIDIA GPU";
 const NO_DEMUXER: &str = "The FFmpeg in use cannot open AviSynth scripts: update it first";
 const NO_AVISYNTH: &str = "AviSynth+ is needed to test BestSource: install it first";
@@ -777,6 +779,10 @@ impl Op<'_> {
         if used == Use::Nothing && (tool.is_dll() || tool.is_rigaya() || tool.is_hdr()) && !matches!(kind, Kind::One(_)) {
             return Ok(Outcome::NotInstalled);
         }
+        // it needs Wine, and about 700 MB for it
+        if used == Use::Nothing && !cfg!(windows) && tool == Tool::Qaac && kind == Kind::All {
+            return Ok(Outcome::NotInstalled);
+        }
         // Linux systems come without NVEncC: "Update all" does not ask for it where there is no driver
         if used == Use::Nothing && !cfg!(windows) && tool == Tool::Nvencc && kind == Kind::All && !self.steps.nvenc() {
             return Ok(Outcome::NotInstalled);
@@ -915,6 +921,12 @@ impl Op<'_> {
         if tool.is_rigaya() && exists {
             self.has_card(tool, &in_use.ffmpeg)?;
         }
+        if tool == Tool::Qaac {
+            need(&["wine", "unzip"]).map_err(|e| Why::Pc(e.to_string()))?;
+            if !cfg!(windows) && dir.to_string_lossy().contains(';') {
+                return Err(Why::Pc("qaac needs Synmux's tools in a folder without ';'".into()));
+            }
+        }
         if tool.is_dll() && !self.has_avisynth_demuxer(&in_use.ffmpeg)? {
             return Err(Why::Pc(NO_DEMUXER.into()));
         }
@@ -987,11 +999,19 @@ impl Op<'_> {
             true => None,
             false => deb_data(&archive, &tmp).map_err(|e| cannot("unpack the download", e))?,
         };
-        let mut tar = tools::system_command("tar");
-        tar.arg("-xf").arg(Path::new("..").join("tmp").join(inner.unwrap_or("archive"))).args(tool.tar());
-        if !cfg!(windows) {
-            // root would give the files to whoever packed them
-            tar.arg("--no-same-owner");
+        let from = Path::new("..").join("tmp").join(inner.unwrap_or("archive"));
+        let mut tar;
+        if !cfg!(windows) && tool == Tool::Qaac {
+            // a zip, which tar only opens on Windows
+            tar = tools::system_command("unzip");
+            tar.args(["-q", "-j"]).arg(from).arg("*/x64/*");
+        } else {
+            tar = tools::system_command("tar");
+            tar.arg("-xf").arg(from).args(tool.tar());
+            if !cfg!(windows) {
+                // root would give the files to whoever packed them
+                tar.arg("--no-same-owner");
+            }
         }
         let done = self.run(tar, &bin, "Unpacking", UNPACK_TIME)?;
         if done.code != Some(0) {
@@ -1032,6 +1052,9 @@ impl Op<'_> {
                 return Err(Why::Bad(why));
             }
             self.has_gpu(&new_tools.nvencc)?;
+        }
+        if !cfg!(windows) && tool == Tool::Qaac {
+            self.set_up_wine(dir, &new_tools.qaac, &tmp)?;
         }
         if !tool.is_dll() {
             let started = Instant::now();
@@ -1114,6 +1137,25 @@ impl Op<'_> {
         *s = next;
         new.1 = true;
         Ok(())
+    }
+
+    /// The first start of `qaac` makes its Wine folder. One that was cut short would pass for whole: it is made again.
+    fn set_up_wine(&self, dir: &Path, qaac: &Path, work: &Path) -> Result<(), Why> {
+        let wine = dir.join("wine");
+        let ready = wine.join("synmux-ready");
+        if ready.is_file() {
+            return Ok(());
+        }
+        if real_dir(&wine) {
+            std::fs::remove_dir_all(&wine).map_err(|e| cannot("remove an unfinished Wine folder", e))?;
+        }
+        let mut c = tools::command(qaac);
+        c.arg(Tool::Qaac.spec().probe);
+        let done = self.run(c, work, "Wine", WINE_TIME)?;
+        if version_in(&format!("{}\n{}", done.stdout, done.stderr), Tool::Qaac.prefix()).is_none() {
+            return Err(Why::Pc(format!("qaac does not start in Wine: {}", tail(&done.stderr))));
+        }
+        std::fs::write(ready, "").map_err(|e| cannot("set up Wine", e).into())
     }
 
     fn item(&self, tool: Tool) -> Item {

@@ -1,6 +1,7 @@
 // A .vpy or .avs as a source. source.py reads a .vpy in the filter engine and hands ffmpeg its pictures. ffmpeg opens an
 // .avs itself when AviSynth.dll is beside it, so a private folder gets a hard link to both and a wrapper around the
-// user's script. A script is a program: only reading a file the user named runs it.
+// user's script; on Linux only the wrapper, as ffmpeg is told where the library is. A script is a program: only reading
+// a file the user named runs it.
 use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -52,6 +53,10 @@ struct Folder {
     run: PathBuf,
     ffmpeg: PathBuf,
     wrapper: PathBuf,
+    /// Off Windows, the library its ffmpeg loads.
+    library: Option<PathBuf>,
+    /// The filter engine whose BestSource is used there: its folder stays while this lives.
+    _engine: Option<Engine>,
     marker: Option<File>,
     _held: Vec<Arc<File>>,
 }
@@ -160,8 +165,21 @@ fn new_folder(root: &Path) -> std::io::Result<(PathBuf, File)> {
     }
 }
 
-/// `p` as AviSynth's LoadPlugin can open it: it knows no letters outside ASCII, which a short name does not have.
+/// Tells an ffmpeg off Windows where `avisynth` is: it loads the library by its name alone.
+pub(crate) fn find_avisynth(ffmpeg: &mut Command, avisynth: &Path) -> Result<(), String> {
+    let set = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+    let dirs = avisynth.parent().map(Path::to_path_buf).into_iter().chain(std::env::split_paths(&set).filter(|p| !p.as_os_str().is_empty()));
+    let dirs = std::env::join_paths(dirs).map_err(|_| "AviSynth scripts need Synmux's tools in a folder without ':'")?;
+    ffmpeg.env("LD_LIBRARY_PATH", dirs);
+    Ok(())
+}
+
+/// `p` as AviSynth's LoadPlugin can open it: on Windows it knows no letters outside ASCII, which a short name does not
+/// have.
 pub(crate) fn plain(p: &Path) -> Option<String> {
+    if !cfg!(windows) {
+        return p.to_str().map(str::to_string);
+    }
     let ascii = |p: &Path| p.to_str().filter(|s| s.is_ascii()).map(str::to_string);
     #[cfg(windows)]
     if ascii(p).is_none() {
@@ -180,9 +198,6 @@ pub(crate) fn plain(p: &Path) -> Option<String> {
 
 impl Folder {
     fn new(tools: &Tools, script: &Path, run: Option<&Path>) -> Result<Folder, String> {
-        if !cfg!(windows) {
-            return Err("AviSynth scripts can only be opened on Windows".into());
-        }
         if !tools.avisynth.is_file() {
             return Err(NO_AVISYNTH.into());
         }
@@ -192,8 +207,10 @@ impl Folder {
         if shared(&tools.ffmpeg) {
             return Err(SHARED.into());
         }
-        let plugin = match tools.bestsource.is_file() {
-            true => Some(plain(&tools.bestsource).ok_or("AviSynth scripts need Synmux's tools in a folder without accents")?),
+        let engine = if cfg!(windows) { None } else { Engine::find(tools) };
+        let bestsource = engine.as_ref().map_or_else(|| tools.bestsource.clone(), Engine::bestsource);
+        let plugin = match bestsource.is_file() {
+            true => Some(plain(&bestsource).ok_or("AviSynth scripts need Synmux's tools in a folder without accents")?),
             false => None,
         };
         let root = tools.dir().join("scripts");
@@ -202,19 +219,30 @@ impl Folder {
         // from here on a failure removes the folder
         let f = Folder {
             run: run.map_or_else(|| dir.clone(), Path::to_path_buf),
-            ffmpeg: dir.join("ffmpeg.exe"),
+            ffmpeg: if cfg!(windows) { dir.join("ffmpeg.exe") } else { tools.ffmpeg.clone() },
+            library: (!cfg!(windows)).then(|| tools.avisynth.clone()),
+            _engine: engine,
             wrapper: dir.join("source.avs"),
             dir,
             marker: Some(marker),
             _held: tools.held.clone(),
         };
-        // without an AviSynth.dll of ours, System32's would load
-        let vcrt = runtime_beside(&tools.avisynth, engine::vcrt_in(&engine::system_dir()));
-        let vcrt = vcrt.iter().zip(engine::VCRT_DLLS).map(|(from, name)| (from, f.dir.join(name)));
-        for (from, to) in [(&tools.ffmpeg, f.ffmpeg.clone()), (&tools.avisynth, f.dir.join("AviSynth.dll"))].into_iter().chain(vcrt) {
-            if std::fs::hard_link(from, &to).is_err() {
-                std::fs::copy(from, &to).map_err(prepare)?;
+        if let Some(library) = &f.library {
+            // said now, not when it runs
+            find_avisynth(&mut Command::new(&f.ffmpeg), library)?;
+        } else {
+            // without an AviSynth.dll of ours, System32's would load
+            let vcrt = runtime_beside(&tools.avisynth, engine::vcrt_in(&engine::system_dir()));
+            let vcrt = vcrt.iter().zip(engine::VCRT_DLLS).map(|(from, name)| (from, f.dir.join(name)));
+            for (from, to) in [(&tools.ffmpeg, f.ffmpeg.clone()), (&tools.avisynth, f.dir.join("AviSynth.dll"))].into_iter().chain(vcrt) {
+                if std::fs::hard_link(from, &to).is_err() {
+                    std::fs::copy(from, &to).map_err(prepare)?;
+                }
             }
+        }
+        // no Windows path has one, and AviSynth cannot escape it
+        if [script, &f.run, &f.wrapper].iter().any(|p| p.to_string_lossy().contains('"')) || plugin.as_ref().is_some_and(|p| p.contains('"')) {
+            return Err("AviSynth scripts cannot be opened from a path with \" in it".into());
         }
         let mut s = plugin.map_or_else(String::new, |p| format!("LoadPlugin(\"{p}\")\n"));
         s += &format!("Import(\"{}\", utf8=true)\n", text(script)?);
@@ -277,6 +305,9 @@ impl Host {
     pub(crate) fn command(&self, args: &[OsString]) -> Command {
         let By::AviSynth(f) = &self.by else { unreachable!("a .vpy is fed") };
         let mut c = tools::command(&f.ffmpeg);
+        if let Some(library) = &f.library {
+            let _ = find_avisynth(&mut c, library); // it was possible in `new`
+        }
         // or a script that fails part way only ends the pictures early
         c.arg("-xerror").args(swapped(args, &self.script, &["-f".into(), "avisynth".into(), "-i".into(), f.wrapper.clone().into()]));
         c

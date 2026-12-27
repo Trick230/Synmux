@@ -173,7 +173,7 @@ fn a_build_for_a_newer_linux_says_so_and_is_not_tried_again_by_itself() {
     let of = |t: Tool| &r.iter().find(|x| x.0 == t).unwrap().1;
     assert_eq!(*of(Tool::SvtAv1), Outcome::Skipped);
     assert_eq!(*of(Tool::DoviTool), Outcome::NotInstalled);
-    assert!(r.iter().all(|x| x.0.managed()) && r.len() == 10, "{r:?}");
+    assert!(r.iter().all(|x| x.0.managed()) && r.len() == 12, "{r:?}");
 }
 
 #[test]
@@ -188,7 +188,7 @@ fn the_systems_own_tools_are_listed_and_not_updated() {
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::set_var("PATH", std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap());
     let items = list_with(&Site(Vec::new()), &tools, &Control::new());
-    assert!(!items.iter().any(|i| matches!(i.tool, Tool::Qaac | Tool::Avisynth | Tool::Bestsource)));
+    assert!(!items.iter().any(|i| i.tool == Tool::Bestsource));
     let x264 = items.iter().find(|i| i.tool == Tool::X264).unwrap();
     assert!(x264.present && x264.system && x264.version == "0.165.3222", "{x264:?}");
     let e = update_with(&Site(Vec::new()), &tools, Kind::One(Tool::Mkvtoolnix), &Control::new(), &mut |_, _| {});
@@ -213,6 +213,8 @@ fn the_real_archives_install() {
         (Tool::Qsvencc, "rigaya/QSVEnc"),
         (Tool::DoviTool, "quietvoid/dovi_tool"),
         (Tool::Hdr10plusTool, "quietvoid/hdr10plus_tool"),
+        (Tool::Qaac, "nu774/qaac"),
+        (Tool::Avisynth, "Trick230/synmux-tools"),
     ];
     let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
     for (tool, repo) in repos {
@@ -221,6 +223,7 @@ fn the_real_archives_install() {
             Tool::X265 => "x265-",
             Tool::SvtAv1 => "svtav1-",
             Tool::Opus => "opusenc-",
+            Tool::Avisynth => "avisynth-",
             _ => "",
         };
         let tags = std::fs::read_dir(root.join(repo)).into_iter().flatten().map(|e| e.unwrap().path());
@@ -232,4 +235,24 @@ fn the_real_archives_install() {
     for i in list_with(&Site(Vec::new()), &tools, &Control::new()) {
         eprintln!("{i:?}");
     }
+}
+
+/// With the real Wine and archive, as above: what a stopped set-up left is made again, and what is whole stays.
+#[test]
+#[ignore]
+fn an_unfinished_wine_folder_is_made_again() {
+    let root = PathBuf::from(std::env::var_os("SYNMUX_TEST_ARCHIVES").expect("SYNMUX_TEST_ARCHIVES"));
+    let Some((dir, tools)) = folder("wine") else { return };
+    let data = std::fs::read(root.join("nu774/qaac/v3.09/qaac_3.09.zip")).unwrap();
+    let site = Site(vec![Release { repo: "nu774/qaac", tag: "v3.09".into(), file: "qaac_3.09.zip".into(), data }]);
+    let wine = dir.0.join("qaac/wine");
+    std::fs::create_dir_all(wine.join("drive_c")).unwrap();
+    std::fs::write(wine.join(".update-timestamp"), "1\n").unwrap();
+    let outside = dir.0.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("kept"), "").unwrap();
+    std::os::unix::fs::symlink(&outside, wine.join("z:")).unwrap();
+    let r = update(&site, &tools, Kind::One(Tool::Qaac));
+    assert_eq!(r, [(Tool::Qaac, Outcome::Updated { version: "3.09".into() })]);
+    assert!(wine.join("synmux-ready").is_file() && !wine.join("z:").exists() && outside.join("kept").is_file());
 }

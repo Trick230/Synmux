@@ -2539,8 +2539,8 @@ fn attachments_that_cannot_be_read_are_reported() {
 /// A context for a test that runs the filter engine; None (after saying so) without one.
 fn filter_ctx(name: &str) -> Option<Ctx> {
     let c = ctx(name, &["x264"])?;
-    if Engine::find(&c.t).is_none() {
-        eprintln!("SKIP {name}: the filter engine is not installed");
+    if Engine::find(&c.t).is_none() || !c.t.avisynth.is_file() {
+        eprintln!("SKIP {name}: the filter engine or AviSynth+ is not installed");
         return None;
     }
     Some(c)
@@ -3565,12 +3565,12 @@ struct Scripts {
     c: Ctx,
 }
 
-/// AviSynth is only used on Windows: elsewhere `.vpy` alone.
+/// Elsewhere nothing is put beside anything, and BestSource is the engine's.
 #[cfg(not(windows))]
 fn script_ctx(name: &str) -> Option<Scripts> {
     let c = ctx(name, &["x264"])?;
-    if Engine::find(&c.t).is_none() {
-        eprintln!("SKIP {name}: the filter engine is not installed");
+    if Engine::find(&c.t).is_none() || !c.t.avisynth.is_file() {
+        eprintln!("SKIP {name}: the filter engine or AviSynth+ is not installed");
         return None;
     }
     Some(Scripts { c })
@@ -3686,9 +3686,7 @@ fn a_script_gives_the_pictures_of_the_clip_it_reads() {
     let direct = converted_pictures(c, &src, "direct");
     assert_eq!(direct.len(), 48);
     assert_eq!(converted_pictures(c, &vpy, "vpy"), direct);
-    if cfg!(windows) {
-        assert_eq!(converted_pictures(c, &avs, "avs"), direct);
-    }
+    assert_eq!(converted_pictures(c, &avs, "avs"), direct);
     no_host(c);
 }
 
@@ -3708,11 +3706,9 @@ fn a_script_works_in_its_own_folder_and_leaves_nothing_there() {
     let before = listing(&dir);
     let direct = converted_pictures(c, &src, "direct");
     assert_eq!(converted_pictures(c, &vpy, "vpy"), direct);
-    if cfg!(windows) {
-        assert_eq!(converted_pictures(c, &avs, "avs"), direct);
-    }
+    assert_eq!(converted_pictures(c, &avs, "avs"), direct);
     let cropped = Filters { crop: Crop::Auto, ..Default::default() };
-    for p in [&vpy, &avs].into_iter().take(if cfg!(windows) { 2 } else { 1 }) {
+    for p in [&vpy, &avs] {
         let (file, _) = done(run(c, &job(c, p), &filter_opts(&c.dir.join("crop"), cropped.clone()), &[]));
         assert_eq!(video_of(c, &file).height, 140, "{}", p.display());
     }
@@ -3731,11 +3727,7 @@ fn a_failing_script_says_its_own_message() {
     assert!(e.contains("boom here") && e.contains("bad.vpy") && e.contains("line 3"), "{e}");
     let avs = put(&c.dir, "bad.avs", "c = BlankClip(length=5)\nAssert(false, \"boom there\")\n");
     let e = probe::probe(&c.t, &avs).unwrap_err();
-    if cfg!(windows) {
-        assert!(e.contains("boom there") && e.contains("bad.avs") && e.contains("line 2"), "{e}");
-    } else {
-        assert!(e.contains("only be opened on Windows"), "{e}");
-    }
+    assert!(e.contains("boom there") && e.contains("bad.avs") && e.contains("line 2"), "{e}");
     // the same when it fails only once the job starts
     filter_clip(c, SCRIPT_CLIP, &[]);
     let later = put(&c.dir, "later.vpy", &format!("import os\nif os.path.exists(\"fail\"):\n    raise ValueError(\"boom later\")\n{VPY}"));
@@ -3811,7 +3803,6 @@ fn a_changed_script_and_a_copy_of_its_video_are_refused() {
 }
 
 /// Seconds of the first and the last audio sample louder than 0.3.
-#[cfg(windows)]
 fn loud(c: &Ctx, p: &Path) -> (f64, f64) {
     let o = Command::new(&c.t.ffmpeg)
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
@@ -3824,7 +3815,6 @@ fn loud(c: &Ctx, p: &Path) -> (f64, f64) {
     (at[0] as f64 / 48000.0, at[at.len() - 1] as f64 / 48000.0)
 }
 
-#[cfg(windows)]
 #[test]
 fn the_sound_of_an_avs_script_stays_in_step() {
     let Some(s) = script_ctx("script_sound") else { return };
@@ -3897,10 +3887,8 @@ fn a_script_that_fails_late_fails_the_job() {
     let e = failed(run(c, &job(c, &vpy), &lossless(&c.dir.join("out")), &[]));
     assert!(e.contains("boom late"), "{e}");
     let avs = put(&c.dir, "late.avs", "function boom(clip c, float n) {\nAssert(n < 40 || n == 47, \"boom late\")\nreturn c\n}\nBlankClip(length=48, width=320, height=180, pixel_type=\"YV12\", fps=24, audio_rate=0)\nAnimate(0, 47, \"boom\", 0.0, 47.0)\n");
-    if cfg!(windows) {
-        let e = failed(run(c, &job(c, &avs), &lossless(&c.dir.join("out")), &[]));
-        assert!(e.contains("boom late"), "{e}");
-    }
+    let e = failed(run(c, &job(c, &avs), &lossless(&c.dir.join("out")), &[]));
+    assert!(e.contains("boom late"), "{e}");
     // a plugin that ends the process, with the codes of a good end
     for code in [0, 1] {
         let text = late.replace("raise ValueError(\"boom late\")", &format!("import os; os._exit({code})"));
@@ -3932,7 +3920,7 @@ fn a_script_of_any_format_is_read_with_its_colours() {
         let (file, _) = done(run(c, &job(c, &vpy), &lossless(&c.dir.join("out")), &[]));
         assert_eq!(luma(c, &file), 235, "{last}");
     }
-    for (i, f) in ["YV12", "Y8", "Y10", "Y32"].iter().enumerate().filter(|_| cfg!(windows)) {
+    for (i, f) in ["YV12", "Y8", "Y10", "Y32"].iter().enumerate() {
         let text = format!("BlankClip(length=12, width=320, height=180, pixel_type=\"YV12\", color_yuv=$EB8080, fps=24, audio_rate=0)\n{}", match *f {
             "YV12" => "",
             "Y8" => "ConvertToY()\n",
@@ -3964,7 +3952,7 @@ fn the_preview_of_a_script_shows_the_wanted_picture() {
     let Some(s) = script_ctx("script_preview") else { return };
     let c = &s.c;
     let src = filter_clip(c, SCRIPT_CLIP, &[]);
-    for p in [put(&c.dir, "one.vpy", VPY), put(&c.dir, "two.avs", AVS)].into_iter().take(if cfg!(windows) { 2 } else { 1 }) {
+    for p in [put(&c.dir, "one.vpy", VPY), put(&c.dir, "two.avs", AVS)] {
         job(c, &p);
         for frame in [0, 5, 23, 47] {
             let shown = |p: &Path| previewed(c, &request(c, p, Filters::default(), frame), &Control::new()).unwrap();

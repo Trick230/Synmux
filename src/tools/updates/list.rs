@@ -261,9 +261,10 @@ impl Tool {
         Tool::Bestsource,
     ];
 
-    /// Whether Synmux installs and updates it here. On Linux MKVToolNix comes from the system.
+    /// Whether Synmux installs and updates it here. On Linux MKVToolNix comes from the system, and BestSource from the
+    /// filter engine.
     pub fn managed(self) -> bool {
-        cfg!(windows) || !matches!(self, Tool::Mkvtoolnix | Tool::Qaac | Tool::Avisynth | Tool::Bestsource)
+        cfg!(windows) || !matches!(self, Tool::Mkvtoolnix | Tool::Bestsource)
     }
 
     /// The name of its Linux builds in synmux-tools: its project has none, or only for the newest systems.
@@ -274,6 +275,7 @@ impl Tool {
             Tool::X265 => Some("x265"),
             Tool::SvtAv1 => Some("svtav1"),
             Tool::Opus => Some("opusenc"),
+            Tool::Avisynth => Some("avisynth"),
             _ => None,
         }
     }
@@ -287,9 +289,9 @@ impl Tool {
         }
     }
 
-    /// The tools this system can use: the rest are Windows programs.
+    /// The tools listed on this system.
     pub(super) fn here() -> impl Iterator<Item = Tool> {
-        Tool::ALL.into_iter().filter(|t| cfg!(windows) || !matches!(t, Tool::Qaac | Tool::Avisynth | Tool::Bestsource))
+        Tool::ALL.into_iter().filter(|t| cfg!(windows) || *t != Tool::Bestsource)
     }
 
     /// What tar takes out of the archive.
@@ -301,6 +303,7 @@ impl Tool {
             Tool::X265 => &["x265"],
             Tool::SvtAv1 => &["SvtAv1EncApp"],
             Tool::Opus => &["opusenc"],
+            Tool::Avisynth => &["libavisynth.so"],
             Tool::Nvencc => &["--strip-components", "3", "./usr/bin/nvencc"],
             Tool::Vceencc => &["--strip-components", "3", "./usr/bin/vceencc"],
             Tool::Qsvencc => &["--strip-components", "3", "./usr/bin/qsvencc"],

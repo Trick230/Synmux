@@ -78,6 +78,8 @@ qaac encodes with Apple's libraries. Synmux does not include or download them, s
 3. From its folder (usually `C:\Program Files\iTunes`; if they are not there, search the PC for `CoreAudioToolbox.dll` and use its folder), copy `ASL.dll`, `CoreAudioToolbox.dll`, `CoreFoundation.dll`, `icudt62.dll`, `libdispatch.dll`, `libicuin.dll`, `libicuuc.dll` and `objc.dll`.
 4. Click **Open folder** on qaac in Settings and paste them there (`tools/qaac/QTfiles64`).
 
+On Linux, qaac runs in Wine: install `wine` and `unzip` with the package manager before step 1, and copy the files of step 3 from a Windows PC.
+
 ## Usage
 
 Open `synmux.exe` (`build/app/synmux.exe` after a build), add sources, choose the options, and start the batch. Cancel stops every child process.
@@ -146,7 +148,7 @@ The settings are kept in `settings.txt` beside `synmux.exe`, and the named profi
 
 ## Limitations
 
-- On Linux (x64), conversions have been tested, but not with a graphics card. AI models, AviSynth scripts and AAC (qaac) are Windows only; the other filters ran on the processor there. MKVToolNix comes from the system's package manager; Settings installs the rest.
+- On Linux (x64), conversions have been tested, but not with a graphics card. AI models are Windows only; the other filters ran on the processor there. AAC runs the Windows qaac in Wine, which has not been tested with Apple's files. MKVToolNix comes from the system's package manager; Settings installs the rest.
 - Every source is decoded to 4:2:0 before the filters, so 4:2:2 colour is reduced first; in interlaced video whose height is not divisible by 4 this can blur colour between fields.
 - A video that uses the engine is encoded in one piece, never in chunks.
 - Copied video is trimmed only at key pictures, and a few files cannot be trimmed without re-encoding: see [Trim](docs/GUIDE.md#trim).

@@ -22,7 +22,8 @@ pub struct Tools {
     /// for Dolby Vision and HDR10+; they may not exist
     pub dovi_tool: PathBuf,
     pub hdr10plus_tool: PathBuf,
-    /// AviSynth.dll and BestSource.dll, for script sources; they may not exist
+    /// the AviSynth+ and BestSource libraries, for script sources; they may not exist. On Linux BestSource is the filter
+    /// engine's
     pub avisynth: PathBuf,
     pub bestsource: PathBuf,
     /// what `at` was given
@@ -64,11 +65,15 @@ impl Tools {
             nvencc: one("nvencc", "Video/NVEncC", "NVEncC64"),
             vceencc: one("vceencc", "Video/VCEEncC", "VCEEncC64"),
             qsvencc: one("qsvencc", "Video/QSVEncC", "QSVEncC64"),
-            qaac: one("qaac", "Audio/qaac", "qaac64"),
+            // the Windows program everywhere: on Linux it runs in Wine
+            qaac: match cfg!(windows) {
+                true => one("qaac", "Audio/qaac", "qaac64"),
+                false => dir.join("qaac").join("qaac64.exe"),
+            },
             opusenc: one("opus", "Audio/opus", "opusenc"),
             dovi_tool: exe(dir, "dovi_tool", "dovi_tool"),
             hdr10plus_tool: exe(dir, "hdr10plus_tool", "hdr10plus_tool"),
-            avisynth: dir.join("avisynth").join("AviSynth.dll"),
+            avisynth: dir.join("avisynth").join(if cfg!(windows) { "AviSynth.dll" } else { "libavisynth.so" }),
             bestsource: dir.join("bestsource").join("BestSource.dll"),
             root: dir.to_path_buf(),
             held: Vec::new(),
@@ -106,7 +111,7 @@ impl Tools {
 
     /// Names (file names) of the tools that are not there.
     pub fn missing(&self) -> Vec<String> {
-        // on Linux there is no qaac, few have NVEncC and none the 5fish SVT-AV1: those that are asked
+        // on Linux qaac is optional, few have NVEncC and none the 5fish SVT-AV1: those that are asked
         // for say so themselves
         let windows = [&self.svtav1, &self.nvencc, &self.qaac].into_iter().filter(|_| cfg!(windows));
         [&self.ffmpeg, &self.mkvmerge, &self.mkvextract, &self.x264, &self.x265]
@@ -205,11 +210,41 @@ pub fn apple_dir(exe: &Path) -> PathBuf {
     }
 }
 
+/// qaac, a Windows program, in Wine; it finds Apple's DLLs through WINEPATH.
+#[cfg(not(windows))]
+fn in_wine(exe: &Path) -> Command {
+    let exe = std::path::absolute(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let apple = apple_dir(&exe);
+    let mut path = std::ffi::OsString::from("Z:");
+    path.push(&apple);
+    let mut c = Command::new("wine");
+    c.arg(&exe)
+        .env("WINEPATH", path)
+        // one of its own: the user's Wine is not touched
+        .env("WINEPREFIX", apple.with_file_name("wine"))
+        .env("WINEDEBUG", "-all")
+        // no offers to download Mono and Gecko, no entries in the menus
+        .env("WINEDLLOVERRIDES", "mscoree,mshtml,winemenubuilder.exe=")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        // win32 would make a folder that cannot run qaac64
+        .env_remove("WINEARCH")
+        // Wine 9 does not start with it set
+        .env_remove("TMPDIR");
+    c
+}
+
 /// A command that opens no console window.
 pub fn command(exe: &Path) -> Command {
-    #[allow(unused_mut)]
+    #[cfg(not(windows))]
+    let mut c = match exe.file_name().is_some_and(|n| n == "qaac64.exe") {
+        true => in_wine(exe),
+        false => Command::new(exe),
+    };
+    #[cfg(windows)]
     let mut c = Command::new(exe);
     // qaac looks for Apple's DLLs in the PATH
+    #[cfg(windows)]
     if exe.file_stem().is_some_and(|n| n.eq_ignore_ascii_case("qaac64")) {
         let path = std::env::var_os("PATH").unwrap_or_default();
         if let Ok(path) = std::env::join_paths(std::iter::once(apple_dir(exe)).chain(std::env::split_paths(&path))) {

@@ -85,6 +85,8 @@ fn asset(tool: Tool, _: Cpu, name: &str) -> Option<&str> {
         Tool::Qsvencc => between("qsvencc_", "_amd64.deb").filter(dotted).map(|_| ""),
         Tool::DoviTool => between("dovi_tool-", "-x86_64-unknown-linux-musl.tar.gz").filter(dotted).map(|_| ""),
         Tool::Hdr10plusTool => between("hdr10plus_tool-", "-x86_64-unknown-linux-musl.tar.gz").filter(dotted).map(|_| ""),
+        // the Windows program, for Wine
+        Tool::Qaac => between("qaac_", ".zip").filter(dotted).map(|_| ""),
         _ => between(tool.built()?, "-linux-x64.tar.xz")?.strip_prefix('-').filter(dotted),
     }
 }
@@ -348,6 +350,8 @@ mod tests {
         assert_eq!(one(Tool::X265, "x265-4.3+22+73-linux-x64.tar.xz"), Some("4.3+22+73"));
         assert_eq!(one(Tool::SvtAv1, "svtav1-4.3.261231-linux-x64.tar.xz"), Some("4.3.261231"));
         assert_eq!(one(Tool::Opus, "opusenc-1.6.1-linux-x64.tar.xz"), Some("1.6.1"));
+        assert_eq!(one(Tool::Avisynth, "avisynth-3.7.6-linux-x64.tar.xz"), Some("3.7.6"));
+        assert_eq!(one(Tool::Qaac, "qaac_3.09.zip"), Some(""));
         for (tool, name) in [
             (Tool::X264, "x265-4.3+22+73-linux-x64.tar.xz"),
             (Tool::X265, "x265-4.3+22+73-source.tar.xz"),

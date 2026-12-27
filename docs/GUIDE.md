@@ -61,9 +61,9 @@ out, with a note; add them as files or drop them on the list.
 
 | | `.vpy` | `.avs` |
 | --- | --- | --- |
-| Needs | The filter engine (**Install** in Settings) | Windows, AviSynth+ (**Install** in Settings) and an FFmpeg that is one file, without DLLs beside it |
+| Needs | The filter engine (**Install** in Settings) | AviSynth+ (**Install** in Settings) and, on Windows, an FFmpeg that is one file, without DLLs beside it |
 | Gives | Video, from output 0 | Video and audio |
-| Opens videos with | `vs.core.bs.VideoSource("ep1.mkv", cachemode=0)` | `BSVideoSource("ep1.mkv", cachemode=0)`, with BestSource (**Install** in Settings) |
+| Opens videos with | `vs.core.bs.VideoSource("ep1.mkv", cachemode=0)` | `BSVideoSource("ep1.mkv", cachemode=0)`, with BestSource (**Install** in Settings; on Linux it comes with the filter engine) |
 
 - The script's folder is the current folder, so names beside it need no path. `cachemode=0` leaves no
   index file beside the video.
@@ -73,7 +73,7 @@ out, with a note; add them as files or drop them on the list.
 - Edited it? Remove it and add it again: a script that changed since it was added is refused.
 - An error part way fails the job and shows the script's message. AviSynth+ draws the errors of its
   runtime filters (`ConditionalFilter`, `ScriptClip`) on the picture instead, so those are not noticed.
-- `.avs` scripts need short Windows names when the tools folder has accents in its path, and BestSource
+- On Windows, `.avs` scripts need short names when the tools folder has accents in its path, and BestSource
   is not installed without them. The app says so when they are missing.
 
 ## Tracks
@@ -1062,9 +1062,11 @@ MKVToolNix comes from [mkvtoolnix.download](https://mkvtoolnix.download), and op
 [RareWares](https://www.rarewares.org/opus.php) (the x64 build). Its version is that of its libopus,
 so a new build of opus-tools alone is not an update.
 
-On Linux, x264, x265, SVT-AV1 and opusenc come from [synmux-tools](https://github.com/Trick230/synmux-tools): the
+On Linux, x264, x265, SVT-AV1, opusenc and AviSynth+ come from [synmux-tools](https://github.com/Trick230/synmux-tools): the
 same projects' releases (opusenc: libopus's own), built and tested there because they publish nothing for Linux, or only
-for the newest systems. One x265 serves every processor. MKVToolNix comes from the system's package manager. A tool the
+for the newest systems. One x265 serves every processor. MKVToolNix comes from the system's package manager, and
+BestSource with the filter engine. qaac is the Windows program, run in Wine: its **Install** needs `wine` and `unzip`
+from the package manager, and gives it a Wine folder of its own (`tools/qaac/wine`, about 700 MB). A tool the
 system has, except SVT-AV1, is used until **Install Synmux's** is clicked, or **Update all**, which adds Synmux's own
 FFmpeg, x264, x265 and opusenc beside the system's.
 
@@ -1132,7 +1134,7 @@ FFmpeg, x264, x265 and opusenc beside the system's.
   says what is needed. Only their own **Install** adds them. After that they are updated like the rest.
 - AviSynth+ and BestSource are optional: only their own **Install** adds them, AviSynth+ first. After that
   they are updated like the rest.
-- dovi_tool and hdr10plus_tool are optional in the same way: only their own **Install** adds them.
+- dovi_tool and hdr10plus_tool are optional in the same way: only their own **Install** adds them. So is qaac on Linux.
 - An `opusenc.exe` you put in the `opus` folder by hand is used like any other file of your own.
 - Install and updates need 3 GB free on the drive of the tools folder.
 

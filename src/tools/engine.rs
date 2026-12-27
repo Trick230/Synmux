@@ -525,6 +525,11 @@ impl Engine {
         Engine::open(&root, &state.current)
     }
 
+    /// Its BestSource off Windows, which AviSynth+ can load too.
+    pub(crate) fn bestsource(&self) -> PathBuf {
+        self.vspipe.with_file_name("plugins").join("libbestsource.so")
+    }
+
     fn open(root: &Path, id: &str) -> Option<Engine> {
         if !is_id(id) {
             return None;

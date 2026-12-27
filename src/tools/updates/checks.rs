@@ -10,6 +10,9 @@ impl Op<'_> {
     fn ffmpeg(&self, tools: &Tools, work: &Path, args: &[&str]) -> Result<(), Error> {
         let mut c = tools::command(&tools.ffmpeg);
         c.args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin"]).args(args);
+        if !cfg!(windows) && args.contains(&"avisynth") {
+            script::find_avisynth(&mut c, &tools.avisynth).map_err(Error::Failed)?;
+        }
         self.ok(c, work, "ffmpeg", TEST_TIME).map(drop)
     }
 
@@ -59,7 +62,11 @@ impl Op<'_> {
     }
 
     /// Puts ffmpeg and AviSynth.dll side by side in `work`, which is what opens an .avs; `tools` with that ffmpeg.
+    /// Elsewhere `ffmpeg` says where the library is.
     fn beside(&self, tools: &Tools, work: &Path) -> Result<Tools, Error> {
+        if !cfg!(windows) {
+            return Ok(tools.clone());
+        }
         let dlls = script::runtime_beside(&tools.avisynth, self.steps.has_vcrt());
         let dlls = dlls.iter().zip(VCRT_DLLS);
         for (from, name) in [(&tools.ffmpeg, "ffmpeg.exe"), (&tools.avisynth, "AviSynth.dll")].into_iter().chain(dlls) {

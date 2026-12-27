@@ -1144,6 +1144,7 @@ impl<'a> Runner<'a> {
                     return Err(Fail::msg(format!("{} not found", exe.file_name().unwrap_or_default().to_string_lossy())));
                 }
                 if codec == AudioCodec::Aac {
+                    updates::need(&["wine"]).map_err(|e| Fail::msg(e.to_string()))?;
                     // a cancel is seen by the check after it
                     let needs = updates::needs_files(&engine::Real, exe, &self.tmp, self.ctl).unwrap_or(false);
                     self.check()?;
