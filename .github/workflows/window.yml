@@ -1,0 +1,61 @@
+# Temporary: why the window stays black on older Mesa.
+name: Window
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/window.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  window:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:12", "ubuntu:22.04", "debian:13"]
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { name: packages, run-id: 52165484603, github-token: "${{ github.token }}" }
+      - run: |
+          mkdir out
+          cat > go.sh <<'S'
+          export DEBIAN_FRONTEND=noninteractive
+          cd /w
+          apt-get update -qq >/dev/null
+          apt-get install -y --no-install-recommends ./*.deb xvfb x11-utils xdotool imagemagick mesa-vulkan-drivers vulkan-tools procps strace fonts-dejavu-core libegl1 libgl1-mesa-dri libgles2 >/tmp/i 2>&1 || tail /tmp/i
+          dpkg -l | grep -E 'mesa-vulkan|libvulkan1|xvfb' | awk '{print $2,$3}'
+          export XDG_RUNTIME_DIR=/tmp/run; mkdir -p -m700 $XDG_RUNTIME_DIR
+          n=0
+          try() { # name, seconds, after, command...
+            local name=$1 secs=$2 after=$3; shift 3
+            n=$((n + 1)); local d=:$((20 + n))
+            Xvfb $d -screen 0 1280x900x24 -ac ${XARGS:-} >/dev/null 2>&1 &
+            local x=$!; sleep 1
+            DISPLAY=$d timeout $((secs + 6)) "$@" >/tmp/$name.log 2>&1 &
+            sleep $secs; [ -z "$after" ] || DISPLAY=$d bash -c "$after"; sleep 1
+            DISPLAY=$d import -window root out/$name.png
+            echo "$name: mean $(convert out/$name.png -format '%[fx:mean]' info:) :: $(grep -v '^$' /tmp/$name.log | head -4 | tr '\n' '|' | cut -c1-300)"
+            pkill -x synmux; pkill vkcube; kill $x; sleep 0.5
+          }
+          vulkaninfo --summary 2>/dev/null | grep -E 'driverInfo|deviceName|apiVersion'
+          try vkcube 4 '' vkcube --c 60000
+          try plain 5 '' synmux
+          try later 14 '' synmux
+          try resize 5 'w=$(xdotool search --name Synmux | tail -1); xdotool windowsize $w 1000 700' synmux
+          try mouse 5 'xdotool mousemove 400 300; sleep 1; xdotool mousemove 420 320' synmux
+          try immediate 5 '' env MESA_VK_WSI_PRESENT_MODE=immediate synmux
+          try mailbox 5 '' env MESA_VK_WSI_PRESENT_MODE=mailbox synmux
+          try gl 6 '' env VK_ICD_FILENAMES=/none VK_DRIVER_FILES=/none synmux
+          XARGS='-extension MIT-SHM' try noshm 5 '' synmux
+          XARGS='-extension Present' try nopresent 5 '' synmux
+          try loader 5 '' env VK_LOADER_DEBUG=error,warn synmux
+          try threads 5 '' env LP_NUM_THREADS=0 synmux
+          S
+          docker run --rm -v "$PWD:/w" ${{ matrix.image }} bash /w/go.sh
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: window-${{ strategy.job-index }}
+          path: out
