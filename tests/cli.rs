@@ -579,7 +579,7 @@ impl Ctx {
     /// The video's times as the MKV has them, in seconds; ffmpeg would mend ones out of order.
     fn stamps(&self, name: &str) -> Vec<f64> {
         let list = self.path("stamps.txt");
-        let o = Command::new(&self.t.mkvextract).arg(self.path(name)).arg("timestamps_v2").arg(format!("0:{}", list.display())).output().unwrap();
+        let o = synmux::tools::command(&self.t.mkvextract).arg(self.path(name)).arg("timestamps_v2").arg(format!("0:{}", list.display())).output().unwrap();
         assert!(o.status.success());
         let mut t: Vec<f64> = std::fs::read_to_string(&list).unwrap().lines().filter_map(|l| l.parse::<f64>().ok()).map(|ms| ms / 1000.0).collect();
         t.sort_by(f64::total_cmp);
@@ -616,7 +616,7 @@ fn a_join_keeps_every_picture_and_moves_subtitles_and_chapters() {
     for (at, word) in [("00:00:00,1", "Alpha"), ("00:00:02,1", "Bravo"), ("00:00:04,1", "Alpha")] {
         assert!(srt.lines().zip(srt.lines().skip(1)).any(|(time, text)| time.starts_with(at) && text == word), "{at} {word}: {srt}");
     }
-    let o = Command::new(&c.t.mkvextract).arg(c.path("out/joined.mkv")).args(["chapters", "-"]).output().unwrap();
+    let o = synmux::tools::command(&c.t.mkvextract).arg(c.path("out/joined.mkv")).args(["chapters", "-"]).output().unwrap();
     let xml = String::from_utf8_lossy(&o.stdout).into_owned();
     assert_eq!(xml.matches("<ChapterAtom>").count(), 3, "{xml}");
     for at in ["00:00:00.0", "00:00:02.0", "00:00:04.0"] {
@@ -762,7 +762,7 @@ fn a_join_where_reordering_sound_or_tags_differ() {
     std::fs::remove_dir_all(c.path("out")).unwrap();
     // a header that says more pictures than there are
     c.make("whole.mkv", "testsrc2", "2", X264_AAC);
-    let o = Command::new(&c.t.mkvmerge).args(["-q", "-o"]).arg(c.path("tagged.mkv")).arg(c.path("whole.mkv")).output().unwrap();
+    let o = synmux::tools::command(&c.t.mkvmerge).args(["-q", "-o"]).arg(c.path("tagged.mkv")).arg(c.path("whole.mkv")).output().unwrap();
     assert!(o.status.success());
     c.ffmpeg(&["-i", &c.text("tagged.mkv"), "-t", "1.5", "-map", "0", "-c", "copy", &c.text("stale.mkv")]);
     let (code, err) = c.join_is_safe(&["stale.mkv", "whole.mkv"]);

@@ -32,6 +32,9 @@ pub struct Tools {
     pub(crate) held: Vec<Arc<File>>,
 }
 
+/// The folder beside mkvmerge with the libraries of MKVToolNix's own Linux build.
+pub(crate) const MKV_LIB: &str = "lib";
+
 /// English, as MKVToolNix names it: on Windows by the language alone, elsewhere by the locale.
 pub const ENGLISH: &str = if cfg!(windows) { "en" } else { "en_US" };
 
@@ -210,6 +213,13 @@ pub fn apple_dir(exe: &Path) -> PathBuf {
     }
 }
 
+/// Puts `dir` before the folders where `c` looks for its libraries off Windows; false when its path has a ':'.
+pub(crate) fn library_path(c: &mut Command, dir: &Path) -> bool {
+    let set = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+    let set = std::env::split_paths(&set).filter(|p| !p.as_os_str().is_empty());
+    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(set)).map(|all| c.env("LD_LIBRARY_PATH", all)).is_ok()
+}
+
 /// qaac, a Windows program, in Wine; it finds Apple's DLLs through WINEPATH.
 #[cfg(not(windows))]
 fn in_wine(exe: &Path) -> Command {
@@ -241,6 +251,16 @@ pub fn command(exe: &Path) -> Command {
         true => in_wine(exe),
         false => Command::new(exe),
     };
+    // MKVToolNix's own build brings its libraries, and nothing in it says where they are
+    #[cfg(not(windows))]
+    if exe.file_name().is_some_and(|n| n == "mkvmerge" || n == "mkvextract") {
+        let lib = std::path::absolute(exe).unwrap_or_else(|_| exe.to_path_buf()).with_file_name(MKV_LIB);
+        if lib.is_dir() {
+            library_path(&mut c, &lib);
+            // without it names with accents are not found on a system that has set no language
+            c.env("LC_ALL", "C.UTF-8");
+        }
+    }
     #[cfg(windows)]
     let mut c = Command::new(exe);
     // qaac looks for Apple's DLLs in the PATH

@@ -977,7 +977,6 @@ impl MainWindow {
                     #[cfg(windows)]
                     let found = |codecs: [VideoCodec; 3]| codecs.iter().any(|c| self.hardware.contains(c));
                     let why = match tool {
-                        _ if !tool.managed() => Some("Install it with the system's package manager"),
                         Tool::SvtAv1 if cpu() != Cpu::Avx2 => Some("Needs a processor with AVX2"),
                         // they cannot be tested, nor used, without their brand of graphics
                         // off Windows ffmpeg's encoders do not tell
@@ -995,11 +994,11 @@ impl MainWindow {
                         None => row.child(cell(210., String::new())).child(button("update", "Install", update)),
                     };
                 }
-                // the system's own, or put there by hand: Synmux can only put its own beside it, where it has one
-                if item.system || !tool.managed() {
+                // Synmux can only put its own beside it
+                if item.system {
                     let version = if item.version.is_empty() { "Unknown version".to_string() } else { item.version.clone() };
-                    let row = row.child(cell(110., version)).child(cell(210., if item.system { "The system's" } else { "" }.into()).text_color(c.dim));
-                    return row.when(tool.managed() && item.card, |d| d.child(button("update", "Install Synmux's", update)));
+                    let row = row.child(cell(110., version)).child(cell(210., "The system's".into()).text_color(c.dim));
+                    return row.when(item.card, |d| d.child(button("update", "Install Synmux's", update)));
                 }
                 let version = if item.version.is_empty() { "Unknown version".to_string() } else { item.version.clone() };
                 let color = match item.status {
@@ -1032,7 +1031,7 @@ impl MainWindow {
     /// One line for all that is installed, and whether an update is among it.
     fn versions(&self) -> Option<(String, bool)> {
         let items = self.tool_items.as_deref()?;
-        let tools = items.iter().filter(|i| i.present && !i.system && i.tool.managed()).map(|i| (&i.status, i.asked));
+        let tools = items.iter().filter(|i| i.present && !i.system).map(|i| (&i.status, i.asked));
         summary(tools.chain(self.filters.installed.as_ref().map(|e| (&e.status, e.asked))), engine::now())
     }
 

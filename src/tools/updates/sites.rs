@@ -55,7 +55,7 @@ pub(super) struct Candidate {
     pub(super) version: String,
     pub(super) number: Vec<u64>,
     /// The archive's published hash. opusenc has none: "unverified <URL> <date>", which only tells one download from
-    /// another and is never compared with the file.
+    /// another and is never compared with the file. MKVToolNix's Linux build: "sha1 <hash>", the only one published.
     pub(super) sha256: String,
     pub(super) url: String,
     pub(super) max: u64,
@@ -198,6 +198,25 @@ pub(super) fn mkv_versions(html: &str) -> Vec<(Vec<u64>, String)> {
     out
 }
 
+/// The versions MKVToolNix's listing has Linux builds of, the greatest first.
+pub(super) fn mkv_appimages(html: &str) -> Vec<(Vec<u64>, String)> {
+    let version = |rest: &str| {
+        let v = rest.split('"').next()?.strip_prefix("MKVToolNix_GUI-")?.strip_suffix("-x86_64.AppImage")?;
+        Some((number(v)?, v.to_string()))
+    };
+    let mut out: Vec<(Vec<u64>, String)> = html.split("href=\"./").skip(1).filter_map(version).collect();
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.dedup();
+    out
+}
+
+/// The SHA-1 a .zsync gives for its file, in the lines before its blocks.
+pub(super) fn zsync_sha1(text: &str) -> Option<String> {
+    let head = text.split_once("\n\n")?.0;
+    let sha = head.lines().find_map(|l| l.strip_prefix("SHA-1: "))?.trim();
+    (sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then(|| sha.to_ascii_lowercase())
+}
+
 /// The date a folder's listing gives for `file`.
 pub(super) fn mkv_date(html: &str, file: &str) -> Option<u64> {
     let row = html.split_once(&format!("href=\"./{file}\""))?.1;
@@ -332,6 +351,24 @@ mod tests {
 #[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mkvtoolnix_builds_for_linux() {
+        let row = |f: &str, day: &str| format!("<tr><td><a href=\"./{f}\">x</a></td><td><time datetime=\"{day}T10:00:00Z\"></time></td></tr>\n");
+        let page = row("MKVToolNix_GUI-9.9-x86_64.AppImage", "2020-01-01")
+            + &row("MKVToolNix_GUI-99.0-x86_64.AppImage", "2026-05-24")
+            + &row("MKVToolNix_GUI-99.0-x86_64.AppImage.zsync", "2026-05-25")
+            + &row("MKVToolNix_GUI-100.0-i686.AppImage", "2026-05-26")
+            + &row("MKVToolNix_GUI-continuous-x86_64.AppImage", "2026-05-27");
+        let versions: Vec<String> = mkv_appimages(&page).into_iter().map(|v| v.1).collect();
+        assert_eq!(versions, ["99.0", "9.9"]);
+        assert_eq!(mkv_date(&page, "MKVToolNix_GUI-99.0-x86_64.AppImage"), unix(2026, 5, 24, 10, 0, 0));
+        let sha = "b0450734ca800c8c8fa7082fd2589760163710f6";
+        assert_eq!(zsync_sha1(&format!("zsync: 0.6.2\nLength: 1\nSHA-1: {sha}\n\n\u{fffd}x")).as_deref(), Some(sha));
+        // not from the blocks, nor cut
+        assert_eq!(zsync_sha1(&format!("zsync: 0.6.2\n\nSHA-1: {sha}\n\n")), None);
+        assert_eq!(zsync_sha1("SHA-1: b0450734\n\n"), None);
+    }
 
     #[test]
     fn the_linux_builds() {

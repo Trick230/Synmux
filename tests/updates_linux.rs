@@ -173,7 +173,7 @@ fn a_build_for_a_newer_linux_says_so_and_is_not_tried_again_by_itself() {
     let of = |t: Tool| &r.iter().find(|x| x.0 == t).unwrap().1;
     assert_eq!(*of(Tool::SvtAv1), Outcome::Skipped);
     assert_eq!(*of(Tool::DoviTool), Outcome::NotInstalled);
-    assert!(r.iter().all(|x| x.0.managed()) && r.len() == 12, "{r:?}");
+    assert!(r.iter().all(|x| x.0.managed()) && r.len() == 13, "{r:?}");
 }
 
 #[test]
@@ -191,8 +191,8 @@ fn the_systems_own_tools_are_listed_and_not_updated() {
     assert!(!items.iter().any(|i| i.tool == Tool::Bestsource));
     let x264 = items.iter().find(|i| i.tool == Tool::X264).unwrap();
     assert!(x264.present && x264.system && x264.version == "0.165.3222", "{x264:?}");
-    let e = update_with(&Site(Vec::new()), &tools, Kind::One(Tool::Mkvtoolnix), &Control::new(), &mut |_, _| {});
-    assert!(matches!(&e, Err(Error::Failed(m)) if m == "MKVToolNix comes from the system"), "{e:?}");
+    let e = update_with(&Site(Vec::new()), &tools, Kind::One(Tool::Bestsource), &Control::new(), &mut |_, _| {});
+    assert!(matches!(&e, Err(Error::Failed(m)) if m == "BestSource comes with the filter engine"), "{e:?}");
 }
 
 /// The archives of the real releases, in the folder $SYNMUX_TEST_ARCHIVES as <owner>/<repo>/<tag>/<file>. Those of
@@ -235,6 +235,16 @@ fn the_real_archives_install() {
     for i in list_with(&Site(Vec::new()), &tools, &Control::new()) {
         eprintln!("{i:?}");
     }
+}
+
+/// From mkvtoolnix.download itself.
+#[test]
+#[ignore]
+fn mkvtoolnix_installs_from_its_site() {
+    let Some((_dir, tools)) = folder("mkv") else { return };
+    let r = update_with(&Real, &tools, Kind::One(Tool::Mkvtoolnix), &Control::new(), &mut |_, _| {}).unwrap().tools;
+    assert!(matches!(&r[0].1, Outcome::Updated { .. }), "{r:?}");
+    eprintln!("{r:?} {}", overlay(tools).mkvmerge.display());
 }
 
 /// With the real Wine and archive, as above: what a stopped set-up left is made again, and what is whole stays.

@@ -167,11 +167,10 @@ fn new_folder(root: &Path) -> std::io::Result<(PathBuf, File)> {
 
 /// Tells an ffmpeg off Windows where `avisynth` is: it loads the library by its name alone.
 pub(crate) fn find_avisynth(ffmpeg: &mut Command, avisynth: &Path) -> Result<(), String> {
-    let set = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
-    let dirs = avisynth.parent().map(Path::to_path_buf).into_iter().chain(std::env::split_paths(&set).filter(|p| !p.as_os_str().is_empty()));
-    let dirs = std::env::join_paths(dirs).map_err(|_| "AviSynth scripts need Synmux's tools in a folder without ':'")?;
-    ffmpeg.env("LD_LIBRARY_PATH", dirs);
-    Ok(())
+    match tools::library_path(ffmpeg, avisynth.parent().unwrap_or(avisynth)) {
+        true => Ok(()),
+        false => Err("AviSynth scripts need Synmux's tools in a folder without ':'".into()),
+    }
 }
 
 /// `p` as AviSynth's LoadPlugin can open it: on Windows it knows no letters outside ASCII, which a short name does not

@@ -1064,11 +1064,11 @@ so a new build of opus-tools alone is not an update.
 
 On Linux, x264, x265, SVT-AV1, opusenc and AviSynth+ come from [synmux-tools](https://github.com/Trick230/synmux-tools): the
 same projects' releases (opusenc: libopus's own), built and tested there because they publish nothing for Linux, or only
-for the newest systems. One x265 serves every processor. MKVToolNix comes from the system's package manager, and
-BestSource with the filter engine. qaac is the Windows program, run in Wine: its **Install** needs `wine` and `unzip`
+for the newest systems. One x265 serves every processor. MKVToolNix is the project's own AppImage, unpacked: it needs
+no FUSE. BestSource comes with the filter engine. qaac is the Windows program, run in Wine: its **Install** needs `wine` and `unzip`
 from the package manager, and gives it a Wine folder of its own (`tools/qaac/wine`, about 700 MB). A tool the
 system has, except SVT-AV1, is used until **Install Synmux's** is clicked, or **Update all**, which adds Synmux's own
-FFmpeg, x264, x265 and opusenc beside the system's.
+FFmpeg, MKVToolNix, x264, x265 and opusenc beside the system's.
 
 **Processor**
 
@@ -1098,6 +1098,7 @@ FFmpeg, x264, x265 and opusenc beside the system's.
 **Installing**
 
 - Each download's SHA-256 is checked against the published one. MKVToolNix's signature is checked too.
+  Its Linux build has neither: it is checked against the SHA-1 its site publishes.
 - SVT-AV1, AviSynth+, dovi_tool and hdr10plus_tool need Microsoft's Visual C++ files, so they bring them in their own folder: the
   same ones the filter engine uses, signed by Microsoft. An older install gets them on a PC without the
   Visual C++ runtime. If they cannot be fetched and Windows has that runtime, the tool is installed without them.

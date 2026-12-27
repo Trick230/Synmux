@@ -30,7 +30,10 @@ mod sites;
 use checks::graphics;
 pub use list::{cpu, Cpu, Tool};
 use list::{DECODERS, ENCODERS, FILTERS};
-use sites::{from_id, github, libopus, mkv_date, mkv_sha, mkv_versions, number, old_enough, rarewares, version_in, Candidate};
+use sites::{
+    from_id, github, libopus, mkv_appimages, mkv_date, mkv_sha, mkv_versions, number, old_enough, rarewares, version_in, zsync_sha1,
+    Candidate,
+};
 
 const MARKER: &str = "synmux-tool.txt";
 const ORIGINAL: &str = "original";
@@ -39,6 +42,7 @@ const LIST_MAX: u64 = 20_000_000;
 const MKV_MAX: u64 = 100_000_000;
 const VCRT_MAX: u64 = 8_000_000;
 const MKV_URL: &str = "https://mkvtoolnix.download/windows/releases/";
+const MKV_LINUX_URL: &str = "https://mkvtoolnix.download/appimage/";
 const RAREWARES: &str = "https://www.rarewares.org/";
 const DOWNLOAD_TIME: Duration = Duration::from_secs(30 * 60);
 const UNPACK_TIME: Duration = Duration::from_secs(10 * 60);
@@ -663,6 +667,9 @@ impl Op<'_> {
             let url = format!("https://api.github.com/repos/{repo}/releases?per_page={count}");
             return Ok(github(tool, self.steps.cpu(), &self.read(&url)?, now())?);
         }
+        if !cfg!(windows) {
+            return self.latest_appimage();
+        }
         let versions = mkv_versions(&self.read(MKV_URL)?);
         if versions.is_empty() {
             return Err(Error::Failed("No usable release found on mkvtoolnix.download".into()));
@@ -678,6 +685,44 @@ impl Op<'_> {
             return Ok(Some(Candidate { url: format!("{folder}{file}"), version, number, sha256, max: MKV_MAX }));
         }
         Ok(None)
+    }
+
+    /// MKVToolNix's own Linux build.
+    fn latest_appimage(&self) -> Result<Option<Candidate>, Error> {
+        let page = self.read(MKV_LINUX_URL)?;
+        let versions = mkv_appimages(&page);
+        if versions.is_empty() {
+            return Err(Error::Failed("No usable release found on mkvtoolnix.download".into()));
+        }
+        let file = |version: &str| format!("MKVToolNix_GUI-{version}-x86_64.AppImage");
+        let Some((number, version)) = versions.into_iter().find(|(_, v)| old_enough(mkv_date(&page, &file(v)), now())) else {
+            return Ok(None);
+        };
+        let url = format!("{MKV_LINUX_URL}{}", file(&version));
+        let sha1 = zsync_sha1(&self.read(&format!("{url}.zsync"))?)
+            .ok_or_else(|| Error::Failed(format!("MKVToolNix lists no hash for {}", file(&version))))?;
+        Ok(Some(Candidate { url, version, number, sha256: format!("sha1 {sha1}"), max: MKV_MAX }))
+    }
+
+    /// Takes mkvmerge, mkvextract and their libraries out of `archive`, an AppImage: it unpacks itself.
+    fn unpack_appimage(&self, archive: &Path, tmp: &Path, bin: &Path) -> Result<(), Why> {
+        #[cfg(unix)]
+        std::fs::set_permissions(archive, std::os::unix::fs::PermissionsExt::from_mode(0o755)).map_err(|e| cannot("unpack the download", e))?;
+        for part in ["usr/bin/mkvmerge", "usr/bin/mkvextract", "usr/lib/*"] {
+            let mut c = tools::command(archive);
+            c.args(["--appimage-extract", part]);
+            let done = self.run(c, tmp, "Unpacking", UNPACK_TIME)?;
+            if done.code != Some(0) {
+                return Err(Why::Pc(format!("unpacking: {}", tail(&done.stderr))));
+            }
+        }
+        let from = tmp.join("squashfs-root").join("usr");
+        for (part, to) in [("bin/mkvmerge", "mkvmerge"), ("bin/mkvextract", "mkvextract"), ("lib", tools::MKV_LIB)] {
+            if std::fs::rename(from.join(part), bin.join(to)).is_err() {
+                return Err(Why::Bad(format!("the archive holds no {part}")));
+            }
+        }
+        Ok(())
     }
 
     // ---------- one tool ----------
@@ -923,8 +968,11 @@ impl Op<'_> {
         }
         if tool == Tool::Qaac {
             need(&["wine", "unzip"]).map_err(|e| Why::Pc(e.to_string()))?;
-            if !cfg!(windows) && dir.to_string_lossy().contains(';') {
-                return Err(Why::Pc("qaac needs Synmux's tools in a folder without ';'".into()));
+        }
+        // Wine and the system's loader separate folders with them
+        for (needs, mark) in [(Tool::Qaac, ';'), (Tool::Mkvtoolnix, ':')] {
+            if !cfg!(windows) && tool == needs && dir.to_string_lossy().contains(mark) {
+                return Err(Why::Pc(format!("{} needs Synmux's tools in a folder without '{mark}'", tool.name())));
             }
         }
         if tool.is_dll() && !self.has_avisynth_demuxer(&in_use.ffmpeg)? {
@@ -984,6 +1032,12 @@ impl Op<'_> {
             if !data.starts_with(b"PK\x03\x04") {
                 return Err(Why::Pc("opusenc: the download is not a zip file".into()));
             }
+        } else if let Some(sha1) = c.sha256.strip_prefix("sha1 ") {
+            let mut sum = tools::system_command("sha1sum");
+            sum.arg("archive");
+            if self.ok(sum, &tmp, "sha1sum", MIN)?.stdout.split_whitespace().next() != Some(sha1) {
+                return Err(Why::Pc(format!("{}: the download does not match its sha1", tool.name())));
+            }
         } else if sha256_hex(&data) != c.sha256 {
             return Err(Why::Pc(format!("{}: the download does not match its sha256", tool.name())));
         }
@@ -999,6 +1053,10 @@ impl Op<'_> {
             true => None,
             false => deb_data(&archive, &tmp).map_err(|e| cannot("unpack the download", e))?,
         };
+        let appimage = !cfg!(windows) && tool == Tool::Mkvtoolnix;
+        if appimage {
+            self.unpack_appimage(&archive, &tmp, &bin)?;
+        }
         let from = Path::new("..").join("tmp").join(inner.unwrap_or("archive"));
         let mut tar;
         if !cfg!(windows) && tool == Tool::Qaac {
@@ -1013,8 +1071,8 @@ impl Op<'_> {
                 tar.arg("--no-same-owner");
             }
         }
-        let done = self.run(tar, &bin, "Unpacking", UNPACK_TIME)?;
-        if done.code != Some(0) {
+        let done = if appimage { None } else { Some(self.run(tar, &bin, "Unpacking", UNPACK_TIME)?) };
+        if let Some(done) = done.filter(|d| d.code != Some(0)) {
             let why = format!("unpacking: {}", tail(&done.stderr));
             // a full disk, or a tar that cannot read xz: the PC's fault
             let mut tar = tools::system_command("tar");
@@ -1044,7 +1102,7 @@ impl Op<'_> {
         }
 
         stage("Testing", 0.75);
-        if tool == Tool::Mkvtoolnix && !tool.files(&new_tools).iter().all(|p| self.steps.signed(p)) {
+        if cfg!(windows) && tool == Tool::Mkvtoolnix && !tool.files(&new_tools).iter().all(|p| self.steps.signed(p)) {
             return Err(Why::Bad("its signature is not valid".into()));
         }
         if tool == Tool::Nvencc && !exists {
@@ -1112,7 +1170,8 @@ impl Op<'_> {
             std::thread::sleep(Duration::from_millis(100));
         }
         // on disk before the old version can go; syncing needs write access
-        for p in tool.files(&new_tools) {
+        let libraries = std::fs::read_dir(bin.join(tools::MKV_LIB)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file());
+        for p in tool.files(&new_tools).into_iter().chain(libraries) {
             std::fs::OpenOptions::new()
                 .write(true)
                 .open(p)
@@ -1375,7 +1434,7 @@ pub fn update_with(
         false => None,
     };
     let wanted = match kind {
-        Kind::One(tool) if !tool.managed() => return Err(Error::Failed(format!("{} comes from the system", tool.name()))),
+        Kind::One(tool) if !tool.managed() => return Err(Error::Failed(format!("{} comes with the filter engine", tool.name()))),
         Kind::One(tool) => vec![tool],
         _ => Tool::ALL.into_iter().filter(|t| t.managed()).collect(),
     };

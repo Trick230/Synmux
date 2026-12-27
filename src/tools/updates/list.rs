@@ -261,10 +261,9 @@ impl Tool {
         Tool::Bestsource,
     ];
 
-    /// Whether Synmux installs and updates it here. On Linux MKVToolNix comes from the system, and BestSource from the
-    /// filter engine.
+    /// Whether Synmux installs and updates it here. On Linux BestSource comes with the filter engine.
     pub fn managed(self) -> bool {
-        cfg!(windows) || !matches!(self, Tool::Mkvtoolnix | Tool::Bestsource)
+        cfg!(windows) || self != Tool::Bestsource
     }
 
     /// The name of its Linux builds in synmux-tools: its project has none, or only for the newest systems.
@@ -291,7 +290,7 @@ impl Tool {
 
     /// The tools listed on this system.
     pub(super) fn here() -> impl Iterator<Item = Tool> {
-        Tool::ALL.into_iter().filter(|t| cfg!(windows) || *t != Tool::Bestsource)
+        Tool::ALL.into_iter().filter(|t| t.managed())
     }
 
     /// What tar takes out of the archive.

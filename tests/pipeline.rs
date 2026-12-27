@@ -392,7 +392,7 @@ fn tags_case(name: &str, v: VideoCodec, need: &str, start: &str, has: &str) {
     let (out, note) = done(run(&c, &job(&c, &src), &opts(v, true, AudioCodec::Copy, Container::Mkv, &out_dir), &[]));
     assert_eq!(note, "", "unexpected note");
     let xml = c.dir.join("tags.xml");
-    assert!(Command::new(&c.t.mkvextract).arg(&out).arg("tags").arg(&xml).output().unwrap().status.success());
+    assert!(synmux::tools::command(&c.t.mkvextract).arg(&out).arg("tags").arg(&xml).output().unwrap().status.success());
     let xml = std::fs::read_to_string(xml).unwrap();
     assert_eq!(xml.matches("<Name>ENCODER_SETTINGS</Name>").count(), 1, "{xml}");
     let tag = xml.split("</Tag>").find(|t| t.contains("<Name>ENCODER_SETTINGS</Name>")).unwrap();
@@ -1128,7 +1128,7 @@ fn hdr_ctx(name: &str, need: &[&str]) -> Option<Ctx> {
 }
 
 fn tool(exe: &Path, dir: &Path, args: &[&str]) {
-    let o = Command::new(exe).args(args).current_dir(dir).output().unwrap();
+    let o = synmux::tools::command(exe).args(args).current_dir(dir).output().unwrap();
     assert!(o.status.success(), "{} failed: {}{}", exe.display(), String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
 
@@ -1794,7 +1794,7 @@ fn extraction_with_hostile_attachment_names() {
     let font = c.dir.join("f.bin");
     std::fs::write(&font, b"font-data").unwrap();
     let with = c.dir.join("ep2.mkv");
-    let o = Command::new(&t.mkvmerge)
+    let o = synmux::tools::command(&t.mkvmerge)
         .arg("-o")
         .arg(&with)
         .arg(&src)
@@ -6985,7 +6985,7 @@ fn ass_file(c: &Ctx, name: &str, font: &str, lines: &[(f64, f64, &str)]) -> Path
 
 fn muxed(c: &Ctx, name: &str, args: &[&dyn AsRef<OsStr>]) -> PathBuf {
     let out = c.dir.join(name);
-    let o = Command::new(&c.t.mkvmerge).arg("-o").arg(&out).args(args.iter().map(|a| a.as_ref())).output().unwrap();
+    let o = synmux::tools::command(&c.t.mkvmerge).arg("-o").arg(&out).args(args.iter().map(|a| a.as_ref())).output().unwrap();
     assert!(matches!(o.status.code(), Some(0 | 1)), "mkvmerge failed: {}", String::from_utf8_lossy(&o.stdout));
     out
 }
@@ -8194,7 +8194,7 @@ fn rate_opts(v: VideoCodec, a: AudioCodec, cont: Container, out: &Path, rate: Ra
 }
 
 fn default_duration(c: &Ctx, p: &Path) -> u64 {
-    let o = Command::new(&c.t.mkvmerge).arg("-J").arg(p).output().unwrap();
+    let o = synmux::tools::command(&c.t.mkvmerge).arg("-J").arg(p).output().unwrap();
     let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     j["tracks"][0]["properties"]["default_duration"].as_u64().unwrap()
 }
@@ -8963,7 +8963,7 @@ fn edits_attachments_are_added_with_name_and_type() {
     j.edits.attach = vec![notes.clone(), file(other.join("notes.txt"), "two"), file(other.join("z.ttf"), "new font"), file(c.dir.join("capa.jpg"), "jpg"), notes];
     let d = c.dir.join("out");
     let (out, note) = done(run(&c, &j, &opts(VideoCodec::Copy, false, AudioCodec::Copy, Container::Mkv, &d), &[]));
-    let said = Command::new(&c.t.mkvmerge).arg("-J").arg(&out).output().unwrap();
+    let said = synmux::tools::command(&c.t.mkvmerge).arg("-J").arg(&out).output().unwrap();
     let said: serde_json::Value = serde_json::from_slice(&said.stdout).unwrap();
     let mut got: Vec<(String, String)> = said["attachments"].as_array().unwrap().iter().map(|a| (a["file_name"].as_str().unwrap().into(), a["content_type"].as_str().unwrap().into())).collect();
     got.sort();
