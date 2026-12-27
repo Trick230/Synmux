@@ -1,0 +1,23 @@
+# Maintainer: Trick230 <Trick230@users.noreply.github.com>
+# packaging/linux/build.sh fills in the version and the checksum.
+pkgname=synmux-bin
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Convert and mux video with x264, x265, SVT-AV1 and the encoders of graphics cards'
+arch=('x86_64')
+url='https://github.com/Trick230/Synmux'
+license=('MIT')
+depends=('glibc' 'gcc-libs' 'libxkbcommon' 'libxkbcommon-x11' 'fontconfig' 'vulkan-icd-loader' 'curl' 'tar' 'gzip' 'xz' 'xdg-utils')
+optdepends=('xdg-desktop-portal: file dialogs' 'wine: AAC with qaac' 'unzip: AAC with qaac')
+provides=('synmux')
+conflicts=('synmux')
+options=('!strip' '!debug')
+source=("$url/releases/download/v$pkgver/Synmux-$pkgver-linux-x64.tar.gz")
+sha256sums=('@SHA256@')
+
+package() {
+    cd "Synmux-$pkgver-linux-x64"
+    install -Dm755 -t "$pkgdir/usr/bin" synmux synmux-cli
+    install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" licenses/*
+    cp -r --no-preserve=ownership share/. "$pkgdir/usr/share/"
+}

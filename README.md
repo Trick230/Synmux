@@ -57,7 +57,7 @@ $env:SYNMUX_TOOLCHAIN = 'C:\path\to\toolchain'
 ./build.ps1 package               # the same, plus the portable zip in build/package
 ```
 
-On Linux (x64, glibc 2.35 or newer, as in Ubuntu 22.04) there is no package yet, so it is built with Rust and a C compiler. The programs are `synmux` and `synmux-cli`, in `target/release`:
+On Linux (x64, glibc 2.35 or newer, as in Ubuntu 22.04) there is no release yet. It is built with Rust, a C compiler and the packages `libxkbcommon-dev` and `libxkbcommon-x11-dev`; the programs are `synmux` and `synmux-cli`, in `target/release`:
 
 ```sh
 cargo build --release --locked
@@ -65,7 +65,7 @@ cargo build --release --locked
 
 ### Tools layout
 
-Synmux looks for the tools in the first of these: `$SYNMUX_TOOLS`, a `tools` folder next to the exe, or `runtime/tools` in any parent folder of the exe. Tools installed from Settings go there too, beside your own files; the folder names are in the [guide](docs/GUIDE.md#tools-layout).
+Synmux looks for the tools in the first of these: `$SYNMUX_TOOLS`, a `tools` folder next to the exe, or `runtime/tools` in any parent folder of the exe. On Linux, a Synmux that is installed or in an AppImage uses `~/.local/share/synmux/tools` instead of the last. Tools installed from Settings go there too, beside your own files; the folder names are in the [guide](docs/GUIDE.md#tools-layout).
 
 An encoder that is missing only disables its own choice. ffprobe is not needed. AAC also needs [Apple's files](#apples-files-for-aac).
 
@@ -102,7 +102,7 @@ In Convert, the **Tracks** tab also takes a **Start** and an **End** time for th
 
 The **Filters** tab works with any video encoder but Copy: **Add filter** adds the ones you want. None is on by default, so interlaced video stays interlaced unless you add **Deinterlace**. Denoise, dehalo, anti-aliasing, AI model (up to two), resize and sharpen can be put in another order by dragging; the rest run in a fixed order. They run through the optional filter engine (rotate alone does not need it): **Install** sets up Python 3.14, VapourSynth and filter plugins in `<tools folder>/filters`, separate from the rest of the system (about 440 MB downloaded, 1 GB on disk; on Linux without an NVIDIA card, 200 MB and 600 MB). It needs FFmpeg. **Load script...** runs your own VapourSynth script (`.vpy`) in place of the filters from denoise on: a script is a program, so only use ones you trust. **Preview...** shows one picture before and after the filters. Details: [Video filters](docs/GUIDE.md#video-filters), [Preview](docs/GUIDE.md#preview) and [Filter engine](docs/GUIDE.md#filter-engine).
 
-The settings are kept in `settings.txt` beside the program, and the named profiles in `profiles.txt` beside it, so copying the folder takes them along (`%APPDATA%\Synmux`, or `~/.config/synmux` on Linux, if they cannot be put there in the first place). Everything else, with exact limits, file names and environment variables: **[docs/GUIDE.md](docs/GUIDE.md)**.
+The settings are kept in `settings.txt` beside the program, and the named profiles in `profiles.txt` beside it, so copying the folder takes them along (`%APPDATA%\Synmux`, or `~/.config/synmux` on Linux, if they cannot be put there in the first place or Synmux is installed). Everything else, with exact limits, file names and environment variables: **[docs/GUIDE.md](docs/GUIDE.md)**.
 
 ## How it works
 
@@ -139,6 +139,7 @@ The settings are kept in `settings.txt` beside the program, and the named profil
 | `src/convert/` | Conversion (library): the job runner, encoder arguments, chunked encoding, automatic quality, scenes |
 | `src/filters/` | Video filters (library): the plan and script arguments, crop detection, the VapourSynth script; the preview's one-picture request |
 | `src/tools/` | Tools (library): tool lookup; the filter engine's install, checks and self-test; tool updates |
+| `packaging/` | The Linux packages (`.deb`, `.rpm`, pacman, AppImage, `tar.gz`, AUR, Flatpak), their tests, and the list of licences |
 | `tests/pipeline.rs` | End-to-end tests with the real tools on generated clips |
 | `tests/cli.rs` | `synmux-cli` itself on small generated clips, with the real tools |
 | `tests/engine.rs`, `tests/updates.rs`, `tests/updates_linux.rs` | Filter engine and tool update tests with fake tools and no network; the real installs are ignored by default |

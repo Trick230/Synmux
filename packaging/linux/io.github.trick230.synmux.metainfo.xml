@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.trick230.synmux</id>
+  <name>Synmux</name>
+  <summary>Convert and mux video</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="io.github.trick230">
+    <name>Trick230</name>
+  </developer>
+  <description>
+    <p>
+      Synmux converts video with x264, x265, SVT-AV1 and the encoders of graphics cards, and puts the
+      result in an MKV with the audio, subtitles, chapters and attachments you choose. The encoders are
+      separate programs, which Synmux downloads from its settings when you ask for them.
+    </p>
+  </description>
+  <launchable type="desktop-id">synmux.desktop</launchable>
+  <url type="homepage">https://github.com/Trick230/Synmux</url>
+  <url type="bugtracker">https://github.com/Trick230/Synmux/issues</url>
+  <provides>
+    <binary>synmux</binary>
+    <binary>synmux-cli</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+</component>

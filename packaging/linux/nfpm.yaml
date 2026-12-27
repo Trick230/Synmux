@@ -1,0 +1,43 @@
+# The .deb, .rpm and pacman packages, made by build.sh from build/package/linux/root.
+name: synmux
+arch: amd64
+platform: linux
+version: ${SYNMUX_VERSION}
+release: 1
+section: video
+priority: optional
+maintainer: Trick230 <Trick230@users.noreply.github.com>
+vendor: Trick230
+homepage: https://github.com/Trick230/Synmux
+license: MIT
+description: |
+  Convert and mux video
+  Synmux converts video with x264, x265, SVT-AV1 and the encoders of graphics
+  cards. The encoders are separate programs, which it downloads when asked to.
+contents:
+  - src: build/package/linux/root/usr
+    dst: /usr
+    type: tree
+overrides:
+  deb:
+    depends: ["libc6 (>= 2.35)", libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libvulkan1, curl, tar, gzip, xz-utils, xdg-utils]
+    recommends: [mesa-vulkan-drivers, xdg-desktop-portal]
+    suggests: [wine, unzip]
+  rpm:
+    # by library, as Fedora and openSUSE name the packages differently
+    depends:
+      - "libc.so.6(GLIBC_2.35)(64bit)"
+      - "libgcc_s.so.1()(64bit)"
+      - "libxkbcommon.so.0()(64bit)"
+      - "libxkbcommon-x11.so.0()(64bit)"
+      - "libfontconfig.so.1()(64bit)"
+      - "libvulkan.so.1()(64bit)"
+      - curl
+      - tar
+      - gzip
+      - xz
+      - xdg-utils
+    recommends: [xdg-desktop-portal]
+    suggests: [wine, unzip]
+  archlinux:
+    depends: [glibc, gcc-libs, libxkbcommon, libxkbcommon-x11, fontconfig, vulkan-icd-loader, curl, tar, gzip, xz, xdg-utils]

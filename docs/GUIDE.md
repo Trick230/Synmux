@@ -1157,7 +1157,8 @@ When there is no `settings.txt` beside the exe, one is made there, and the files
 `%APPDATA%\Synmux` (else `$XDG_CONFIG_HOME/synmux` or `~/.config/synmux`) are copied with it; those
 stay as they were. That older place is used instead when the files cannot be copied beside the exe
 (a folder that cannot be written) and when the exe runs from the temporary folder, as from inside a
-zip. Once `settings.txt` is beside the exe, that place is used even if the folder cannot be written,
+zip or an AppImage. A Synmux installed on Linux (under `/usr`, `/opt` or `/nix`) uses it too, unless there is
+a `settings.txt` beside the program. Once `settings.txt` is beside the exe, that place is used even if the folder cannot be written,
 and changes are then not saved. A settings file that cannot be read is left as it is, with a
 message, and nothing is saved over it.
 
@@ -1193,7 +1194,9 @@ shows it is Synmux's own and no longer in use. Any other folder is left alone.
 ### Tools layout
 
 Synmux looks for the tools in the first of these: `$SYNMUX_TOOLS`, a `tools` folder next to the exe,
-or `runtime/tools` in any parent folder of the exe.
+or `runtime/tools` in any parent folder of the exe. On Linux, a Synmux that is installed (under `/usr`, `/opt`
+or `/nix`) or in an AppImage uses `$XDG_DATA_HOME/synmux/tools` or `~/.local/share/synmux/tools` instead of the
+last, and so does one in a folder that cannot be written when there is none of these.
 
 ```text
 tools/
@@ -1238,6 +1241,12 @@ On Linux, `cargo test` takes the same arguments; `--test updates_linux` has the 
 
 The pipeline tests generate their own clips with FFmpeg and need the tools in place. A test whose
 tool or GPU is missing is skipped.
+
+`packaging/linux/build.sh` makes the Linux packages in `build/package/linux/out`: `.deb`, `.rpm`, pacman, AppImage,
+`tar.gz` and the `PKGBUILD` for the AUR. The Flatpak in `packaging/flatpak` packs the same programs. The workflow
+`linux.yml` runs both and tests every package in clean containers; it publishes nothing. In the AppImage, `--cli` as
+the first argument runs `synmux-cli`. The Flatpak has no **When done** choices to sleep or shut down, and no AAC, as
+its sandbox has neither the system's services nor Wine.
 
 The `drive` cargo feature, off in normal builds, plays a script of input into the window for
 automated interface checks; `src/app/drive.rs` lists its steps.

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Synmux
+GenericName=Video converter
+Comment=Convert and mux video
+Exec=synmux
+Icon=synmux
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+Keywords=x264;x265;AV1;HEVC;MKV;encode;mux;
+StartupWMClass=synmux

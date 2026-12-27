@@ -1,0 +1,14 @@
+#!/bin/sh
+# The window, or synmux-cli with --cli as the first argument.
+here=${APPDIR:-$(dirname "$(readlink -f "$0")")}
+program=$here/usr/bin/synmux
+if [ "$1" = --cli ]; then
+    shift
+    program=$here/usr/bin/synmux-cli
+fi
+# The keyboard libraries of the image are only for systems without their own: the system's match its keymaps, and
+# the variable also reaches the programs Synmux starts.
+if ldd "$program" 2>/dev/null | grep -q 'not found'; then
+    export LD_LIBRARY_PATH="$here/usr/lib/synmux${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+exec "$program" "$@"

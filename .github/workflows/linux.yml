@@ -1,0 +1,141 @@
+# Builds the Linux packages and tests each one in clean containers. They are kept as artifacts; nothing is published.
+name: Linux packages
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["src/**", "packaging/**", "Cargo.*", "tests/updates_linux.rs", ".github/workflows/linux.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: linux-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: linux-${{ hashFiles('Cargo.lock') }}-
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1 shellcheck desktop-file-utils
+      - run: |
+          shellcheck packaging/linux/*.sh packaging/linux/AppRun
+          desktop-file-validate packaging/linux/synmux.desktop
+      - run: bash packaging/linux/build.sh
+      - run: readelf -d target/release/synmux target/release/synmux-cli | grep NEEDED
+      - name: Install the tools the conversions need
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools"
+          SYNMUX_TEST_TOOLS=$RUNNER_TEMP/tools cargo test --release --locked --test updates_linux -- --ignored --exact what_a_conversion_needs_installs
+          tar -cf build/package/linux/tools.tar -C "$RUNNER_TEMP/tools" .
+      - run: SYNMUX_TOOLS=$RUNNER_TEMP/tools cargo test --release --locked --lib
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: build/package/linux/out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tools
+          path: build/package/linux/tools.tar
+          retention-days: 1
+      - run: tar -cf root.tar -C build/package/linux root
+      - uses: actions/upload-artifact@v7
+        with:
+          name: root
+          path: root.tar
+          retention-days: 1
+
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "ubuntu:22.04", file: "*.deb" }
+          - { image: "ubuntu:24.04", file: "*.deb" }
+          - { image: "ubuntu:26.04", file: "*.deb" }
+          - { image: "debian:12", file: "*.deb" }
+          - { image: "debian:13", file: "*.deb" }
+          - { image: "fedora:43", file: "*.rpm" }
+          - { image: "fedora:44", file: "*.rpm" }
+          - { image: "opensuse/leap:16.0", file: "*.rpm" }
+          - { image: "opensuse/tumbleweed", file: "*.rpm" }
+          - { image: "archlinux", file: "*.pkg.tar.zst" }
+          - { image: "archlinux", file: "PKGBUILD" }
+          - { image: "debian:12", file: "*.AppImage" }
+          - { image: "fedora:44", file: "*.AppImage" }
+          - { image: "archlinux", file: "*.AppImage" }
+          - { image: "ubuntu:22.04", file: "*.tar.gz" }
+          - { image: "opensuse/leap:16.0", file: "*.tar.gz" }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: packages, path: packages }
+      - uses: actions/download-artifact@v8
+        with: { name: tools }
+      - run: mkdir pictures
+      - name: Make the package from the PKGBUILD
+        if: matrix.file == 'PKGBUILD'
+        run: |
+          docker run --rm -v "$PWD:/w" archlinux bash -c '
+            set -e
+            pacman -Syu --noconfirm --needed base-devel >/dev/null
+            useradd -m maker
+            cp /w/packages/PKGBUILD /w/packages/*.tar.gz /home/maker
+            chown -R maker /home/maker
+            cd /home/maker
+            runuser -u maker -- makepkg -d
+            runuser -u maker -- makepkg --printsrcinfo
+            mkdir /w/aur
+            cp synmux-bin-*.pkg.tar.zst /w/aur/'
+      - run: |
+          file=packages/${{ matrix.file }}
+          [ "${{ matrix.file }}" != PKGBUILD ] || file=aur/*.pkg.tar.zst
+          docker run --rm -v "$PWD:/w" -w /w ${{ matrix.image }} bash packaging/linux/test.sh $file tools.tar pictures
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: picture-${{ strategy.job-index }}
+          path: pictures
+          if-no-files-found: ignore
+
+  flatpak:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: root }
+      - uses: actions/download-artifact@v8
+        with: { name: tools }
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq flatpak flatpak-builder xvfb x11-utils appstream
+          appstreamcli validate --no-net packaging/linux/*.metainfo.xml
+          mkdir -p build/package/linux pictures
+          tar -xf root.tar -C build/package/linux
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          xvfb-run dbus-run-session flatpak-builder --user --install-deps-from=flathub --repo=repo --install build/flatpak packaging/flatpak/io.github.trick230.synmux.yml
+          flatpak build-bundle repo Synmux-x86_64.flatpak io.github.trick230.synmux --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo
+      - run: bash packaging/flatpak/test.sh tools.tar pictures
+      - uses: actions/upload-artifact@v7
+        with:
+          name: flatpak
+          path: Synmux-x86_64.flatpak
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: picture-flatpak
+          path: pictures
+          if-no-files-found: ignore

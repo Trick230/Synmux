@@ -1,0 +1,25 @@
+# Packs the programs that packaging/linux/build.sh built.
+id: io.github.trick230.synmux
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+command: synmux
+rename-desktop-file: synmux.desktop
+rename-icon: synmux
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  # the encoders of graphics cards
+  - --device=dri
+  # sources, results and watched folders are anywhere
+  - --filesystem=host
+modules:
+  - name: synmux
+    buildsystem: simple
+    build-commands:
+      - cp -r usr/bin usr/share /app/
+    sources:
+      - type: dir
+        path: ../../build/package/linux/root
