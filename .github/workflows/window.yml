@@ -38,6 +38,7 @@ jobs:
           patch('gpui_renderer_wgpu-0.3.0/src/wgpu_renderer.rs', [
               (r'if self\.transient_attachments \{', 'if self.transient_attachments && !' + on('NO_TRANSIENT') + ' {'),
               (r'wgpu::Color::TRANSPARENT', '(if ' + on('RED') + ' { wgpu::Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } } else { wgpu::Color::TRANSPARENT })'),
+              (r'store: wgpu::StoreOp::Discard', 'store: if ' + on('STORE') + ' { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard }'),
               (r'wgpu::CompareFunction::Greater\b', '(if ' + on('ALWAYS') + ' { wgpu::CompareFunction::Always } else { wgpu::CompareFunction::Greater })'),
           ])
           patch('wgpu-hal-31.0.1/src/vulkan/adapter.rs', [
@@ -47,9 +48,6 @@ jobs:
           open('src/main.rs', 'w').write(m.replace('fn main() {', 'fn main() {\n    env_logger::init();', 1))
           P
           cd ~/.cargo/registry/src/*/gpui_renderer_wgpu-0.3.0/src
-          grep -nE 'depth_|Color::|CompareFunction|load:|store:|begin_render_pass|set_viewport|set_scissor|multisample|sample_count' wgpu_renderer.rs | head -90
-          ls . shaders 2>/dev/null
-          grep -nE '@vertex' -A22 *.wgsl | head -120
           cd -
           cargo add env_logger@0.11
           cargo clean --release -p gpui_renderer_wgpu -p wgpu-hal
@@ -68,6 +66,7 @@ jobs:
           try notransient env NO_TRANSIENT=1 target/release/synmux
           try always env ALWAYS=1 target/release/synmux
           try norob2 env NO_ROB2=1 target/release/synmux
+          try store env NO_TRANSIENT=1 STORE=1 target/release/synmux
           try all env NO_ROB2=1 NO_TRANSIENT=1 ALWAYS=1 RED=1 target/release/synmux
           sudo apt-get install -yqq libegl1 libgl1-mesa-dri >/dev/null
           VK_DRIVER_FILES=/none try gl env VK_ICD_FILENAMES=/none target/release/synmux
