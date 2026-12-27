@@ -11,6 +11,17 @@ concurrency:
   group: linux-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  scripts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq shellcheck desktop-file-utils
+      - run: shellcheck packaging/linux/*.sh packaging/linux/AppRun packaging/flatpak/test.sh
+      - run: desktop-file-validate packaging/linux/synmux.desktop
+
   build:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
@@ -25,10 +36,7 @@ jobs:
           restore-keys: linux-${{ hashFiles('Cargo.lock') }}-
       - run: |
           sudo apt-get update -q
-          sudo apt-get install -yq libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1 shellcheck desktop-file-utils
-      - run: |
-          shellcheck packaging/linux/*.sh packaging/linux/AppRun
-          desktop-file-validate packaging/linux/synmux.desktop
+          sudo apt-get install -yq libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1
       - run: bash packaging/linux/build.sh
       - run: readelf -d target/release/synmux target/release/synmux-cli | grep NEEDED
       - name: Install the tools the conversions need
@@ -36,7 +44,6 @@ jobs:
           mkdir -p "$RUNNER_TEMP/tools"
           SYNMUX_TEST_TOOLS=$RUNNER_TEMP/tools cargo test --release --locked --test updates_linux -- --ignored --exact what_a_conversion_needs_installs
           tar -cf build/package/linux/tools.tar -C "$RUNNER_TEMP/tools" .
-      - run: SYNMUX_TOOLS=$RUNNER_TEMP/tools cargo test --release --locked --lib
       - uses: actions/upload-artifact@v7
         with:
           name: packages
@@ -52,9 +59,12 @@ jobs:
           name: root
           path: root.tar
           retention-days: 1
+      - run: SYNMUX_TOOLS=$RUNNER_TEMP/tools cargo test --release --locked --lib
 
   test:
     needs: build
+    # the packages are there even when one of the last steps failed
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -111,6 +121,8 @@ jobs:
 
   flatpak:
     needs: build
+    # the packages are there even when one of the last steps failed
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

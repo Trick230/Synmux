@@ -10,7 +10,7 @@ echo "== $PRETTY_NAME: $(basename "$file")"
 quiet() { "$@" >/tmp/log 2>&1 || { tail -40 /tmp/log; return 1; }; }
 
 # the portable ones say what they need; the AppImage has keyboard libraries of its own for systems without them
-portable= folder=
+portable='' folder=''
 case $file in *.AppImage) portable=1 ;; *.tar.gz) portable=1 folder=1 ;; esac
 case $ID in
     ubuntu | debian)
