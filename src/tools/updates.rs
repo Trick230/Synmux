@@ -1233,7 +1233,7 @@ impl Op<'_> {
         };
         // only looked for elsewhere when Synmux has none
         let system = match used {
-            Use::Nothing if !cfg!(windows) => Some(tool.files(&overlay(self.originals.clone()))).filter(|f| f.iter().all(|p| p.is_file())),
+            Use::Nothing if !cfg!(windows) && !tool.is_dll() => Some(tool.files(&overlay(self.originals.clone()))).filter(|f| f.iter().all(|p| p.is_file())),
             _ => None,
         };
         let version = match &system {
