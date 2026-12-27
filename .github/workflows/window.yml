@@ -26,24 +26,33 @@ jobs:
       - name: Patch
         run: |
           python3 - <<'P'
-          import glob, re, os
-          d = glob.glob(os.path.expanduser('~/.cargo/registry/src/*/gpui_renderer_wgpu-0.3.0/src'))[0]
-          p = d + '/wgpu_renderer.rs'
-          lines = open(p).read().split('\n')
-          for i, l in enumerate(lines):
-              if re.search(r'transient|TRANSIENT|Suboptimal|Occluded|Timeout|Outdated', l): print(i + 1, l)
-              lines[i] = re.sub(r'\breturn false;', '{ eprintln!("DIAG return false at %d"); return false; }' % (i + 1), l)
-          s = '\n'.join(lines)
-          s, n = re.subn(r'(fn supports_transient_attachments\([^)]*\) -> bool \{)', r'\1 if std::env::var_os("NO_TRANSIENT").is_some() { return false; }', s)
-          print('transient patched', n)
-          open(p, 'w').write(s)
+          import glob, os, re
+          r = glob.glob(os.path.expanduser('~/.cargo/registry/src/*/'))[0]
+          on = lambda v: 'std::env::var_os("%s").is_some()' % v
+          def patch(path, pairs):
+              s = open(r + path).read()
+              for a, b in pairs:
+                  s, n = re.subn(a, lambda m: b, s)
+                  print(path.split('/')[0], a, n)
+              open(r + path, 'w').write(s)
+          patch('gpui_renderer_wgpu-0.3.0/src/wgpu_renderer.rs', [
+              (r'if self\.transient_attachments \{', 'if self.transient_attachments && !' + on('NO_TRANSIENT') + ' {'),
+              (r'wgpu::Color::TRANSPARENT', '(if ' + on('RED') + ' { wgpu::Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } } else { wgpu::Color::TRANSPARENT })'),
+              (r'wgpu::CompareFunction::Greater\b', '(if ' + on('ALWAYS') + ' { wgpu::CompareFunction::Always } else { wgpu::CompareFunction::Greater })'),
+          ])
+          patch('wgpu-hal-31.0.1/src/vulkan/adapter.rs', [
+              (r'if is_intel_igpu_outdated_for_robustness2\(&capabilities\) \{', 'if ' + on('NO_ROB2') + ' || is_intel_igpu_outdated_for_robustness2(&capabilities) {'),
+          ])
           m = open('src/main.rs').read()
           open('src/main.rs', 'w').write(m.replace('fn main() {', 'fn main() {\n    env_logger::init();', 1))
           P
-          i=$(grep -n 'get_current_texture' ~/.cargo/registry/src/*/gpui_renderer_wgpu-0.3.0/src/wgpu_renderer.rs | head -1 | cut -d: -f1)
-          sed -n "$((i - 5)),$((i + 60))p" ~/.cargo/registry/src/*/gpui_renderer_wgpu-0.3.0/src/wgpu_renderer.rs
+          cd ~/.cargo/registry/src/*/gpui_renderer_wgpu-0.3.0/src
+          grep -nE 'depth_|Color::|CompareFunction|load:|store:|begin_render_pass|set_viewport|set_scissor|multisample|sample_count' wgpu_renderer.rs | head -90
+          ls . shaders 2>/dev/null
+          grep -nE '@vertex' -A22 *.wgsl | head -120
+          cd -
           cargo add env_logger@0.11
-          cargo clean --release -p gpui_renderer_wgpu
+          cargo clean --release -p gpui_renderer_wgpu -p wgpu-hal
       - run: cargo build --release --bin synmux 2>&1 | tail -5
       - run: |
           mkdir out
@@ -53,7 +62,12 @@ jobs:
             echo "#### $name: mean $(convert out/$name.png -format '%[fx:mean]' info:), $(wc -l </tmp/$name.log) lines"
             cut -c1-400 /tmp/$name.log | grep -v '^$' | awk '!seen[$0]++' | head -${LINES_MAX:-25}
           }
-          LINES_MAX=60 try plain target/release/synmux
+          export LINES_MAX=1
+          try plain target/release/synmux
+          try red env RED=1 target/release/synmux
           try notransient env NO_TRANSIENT=1 target/release/synmux
-          LINES_MAX=60 try validation env VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation target/release/synmux
-          try gl env VK_ICD_FILENAMES=/none target/release/synmux
+          try always env ALWAYS=1 target/release/synmux
+          try norob2 env NO_ROB2=1 target/release/synmux
+          try all env NO_ROB2=1 NO_TRANSIENT=1 ALWAYS=1 RED=1 target/release/synmux
+          sudo apt-get install -yqq libegl1 libgl1-mesa-dri >/dev/null
+          VK_DRIVER_FILES=/none try gl env VK_ICD_FILENAMES=/none target/release/synmux
