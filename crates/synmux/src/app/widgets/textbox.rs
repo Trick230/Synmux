@@ -62,16 +62,19 @@ pub fn bind_keys(cx: &mut App) {
         k!("right", Right),
         k!("shift-left", SelectLeft),
         k!("shift-right", SelectRight),
-        k!("ctrl-left", WordLeft),
-        k!("ctrl-right", WordRight),
-        k!("ctrl-shift-left", SelectWordLeft),
-        k!("ctrl-shift-right", SelectWordRight),
         k!("home", Home),
         k!("end", End),
         k!("shift-home", SelectHome),
         k!("shift-end", SelectEnd),
         k!("backspace", Backspace),
         k!("delete", Delete),
+    ]);
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        k!("ctrl-left", WordLeft),
+        k!("ctrl-right", WordRight),
+        k!("ctrl-shift-left", SelectWordLeft),
+        k!("ctrl-shift-right", SelectWordRight),
         k!("ctrl-backspace", DeleteWordBack),
         k!("ctrl-delete", DeleteWordForward),
         k!("ctrl-a", SelectAll),
@@ -82,6 +85,40 @@ pub fn bind_keys(cx: &mut App) {
         k!("ctrl-y", Redo),
         k!("ctrl-shift-z", Redo),
     ]);
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        k!("alt-left", WordLeft),
+        k!("alt-right", WordRight),
+        k!("alt-shift-left", SelectWordLeft),
+        k!("alt-shift-right", SelectWordRight),
+        k!("cmd-left", Home),
+        k!("cmd-right", End),
+        k!("cmd-shift-left", SelectHome),
+        k!("cmd-shift-right", SelectEnd),
+        k!("alt-backspace", DeleteWordBack),
+        k!("alt-delete", DeleteWordForward),
+        k!("cmd-a", SelectAll),
+        k!("cmd-c", Copy),
+        k!("cmd-x", Cut),
+        k!("cmd-v", Paste),
+        k!("cmd-z", Undo),
+        k!("cmd-shift-z", Redo),
+    ]);
+}
+
+/// The Mac's Edit menu: the native file panels have their copy and paste through it.
+#[cfg(target_os = "macos")]
+pub fn edit_menu() -> gpui::Menu {
+    use gpui::{Menu, MenuItem, OsAction};
+    Menu::new("Edit").items([
+        MenuItem::os_action("Undo", Undo, OsAction::Undo),
+        MenuItem::os_action("Redo", Redo, OsAction::Redo),
+        MenuItem::separator(),
+        MenuItem::os_action("Cut", Cut, OsAction::Cut),
+        MenuItem::os_action("Copy", Copy, OsAction::Copy),
+        MenuItem::os_action("Paste", Paste, OsAction::Paste),
+        MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+    ])
 }
 
 /// What a text box tells its owner.

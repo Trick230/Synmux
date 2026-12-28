@@ -2362,6 +2362,8 @@ pub fn run(hidden: bool) {
     application().run(move |cx: &mut App| {
         cx.bind_keys([KeyBinding::new("tab", Tab, None), KeyBinding::new("shift-tab", TabPrev, None)]);
         widgets::bind_keys(cx);
+        #[cfg(target_os = "macos")]
+        crate::app::mac::install(cx);
         // quitting saves and stops the run, as at logoff
         #[cfg(not(windows))]
         cx.spawn(async move |cx| {
@@ -2428,9 +2430,16 @@ pub fn run(hidden: bool) {
                         quit_view.read(cx).filters.cancel();
                         quit_view.read(cx).cancel_reads();
                         preview::end_kept(&quit_view.read(cx).kept, &preview_slot);
-                        shutdown(&quit_slot, Duration::from_secs(3));
-                        shutdown(&engine_slot, Duration::from_secs(3));
-                        shutdown(&preview_slot, Duration::from_secs(3));
+                        // on macOS the process ends after this: the longer waits after run() are not reached
+                        let wait = Duration::from_secs(if cfg!(target_os = "macos") { 10 } else { 3 });
+                        shutdown(&quit_slot, wait);
+                        shutdown(&engine_slot, wait);
+                        shutdown(&preview_slot, wait);
+                    } else if cfg!(target_os = "macos") {
+                        // terminate: ends the process here and run() never returns: its waits are made now
+                        shutdown(&quit_slot, Duration::from_secs(10));
+                        shutdown(&engine_slot, Duration::from_secs(10));
+                        shutdown(&preview_slot, Duration::from_secs(10));
                     }
                     async {}
                 })
@@ -2466,6 +2475,10 @@ pub fn run(hidden: bool) {
         cx.spawn(async move |cx| {
             if let Err(e) = open.await {
                 eprintln!("cannot open the window: {e:#}");
+                // on macOS quit() ends the process with 0, before run() can return
+                if cfg!(target_os = "macos") {
+                    std::process::exit(1);
+                }
                 FAILED.store(true, Ordering::Relaxed);
                 cx.update(|cx| cx.quit());
             }

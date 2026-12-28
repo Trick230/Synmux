@@ -6,7 +6,7 @@
 //   text:STRING (typed through the focused text box's input handler; no ";")  dblclick:X,Y
 //   hold:X,Y (button down)  held:X,Y (a move with it down)  release:X,Y
 //   drag:X1,Y1,X2,Y2 (button down, moves, up, with a frame between)  resize:W,H
-//   close (WM_CLOSE to the window, as the title bar's X does; Windows only)
+//   close (as the title bar's close button: WM_CLOSE on Windows, performClose: on macOS; nothing on Linux)
 //   pick:PATH (the answer of the next script, model, watch-folder, join, attachment, chapters or iTunes dialog, which
 //   is not opened; the join and attachment dialogs take several files, separated by |)
 //   to:main / to:preview (the window the later steps go to; the main one at first)
@@ -123,6 +123,8 @@ fn play(name: &str, arg: &str, n: &[f32], window: &mut Window, cx: &mut App) {
         "resize" => window.resize(size(px(n[0]), px(n[1]))),
         #[cfg(windows)]
         "close" => crate::app::winapi::post_close(window),
+        #[cfg(target_os = "macos")]
+        "close" => crate::app::mac::close_a_window(),
         _ => eprintln!("drive: unknown step {name}"),
     }
 }

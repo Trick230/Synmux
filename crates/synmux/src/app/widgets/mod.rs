@@ -17,6 +17,8 @@ pub use scroll::ScrollView;
 pub use section::Section;
 pub use stepper::Stepper;
 pub use tabs::Tabs;
+#[cfg(target_os = "macos")]
+pub use textbox::edit_menu;
 pub use textbox::{bind_keys, TextBox, TextBoxEvent};
 
 use gpui::{App, Global};

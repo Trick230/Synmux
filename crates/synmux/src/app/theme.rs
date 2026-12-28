@@ -85,7 +85,12 @@ fn animations_on() -> bool {
     on != 0
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn animations_on() -> bool {
+    !crate::app::mac::reduce_motion()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn animations_on() -> bool {
     true
 }

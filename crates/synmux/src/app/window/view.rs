@@ -2376,6 +2376,8 @@ impl Render for MainWindow {
                             }
                         }
                         "delete" => t.remove_selected(cx),
+                        // the Mac's Delete key
+                        "backspace" if cfg!(target_os = "macos") => t.remove_selected(cx),
                         _ => return,
                     }
                     cx.stop_propagation();
