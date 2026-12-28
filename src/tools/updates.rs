@@ -1776,6 +1776,21 @@ mod tests {
         assert!(mounted(Path::new("/dev")));
     }
 
+    /// The real one, which signs in to GitHub's API with GH_TOKEN: a CI's address is out of anonymous requests.
+    #[cfg(target_os = "macos")]
+    struct SignedIn;
+
+    #[cfg(target_os = "macos")]
+    impl Steps for SignedIn {
+        fn run(&self, mut cmd: Command, what: &str, limit: Duration, ctl: &Control) -> Result<Done, Error> {
+            let api = cmd.get_args().any(|a| a.to_string_lossy().starts_with("https://api.github.com/"));
+            if let Some(token) = std::env::var("GH_TOKEN").ok().filter(|t| api && !t.is_empty()) {
+                cmd.arg("-H").arg(format!("Authorization: Bearer {token}"));
+            }
+            Real.run(cmd, what, limit, ctl)
+        }
+    }
+
     /// The real sites and programs, with the ffmpeg of the PATH for the self-tests.
     #[cfg(target_os = "macos")]
     #[test]
@@ -1785,7 +1800,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let tools = Tools::at(&dir);
         for tool in [Tool::Mkvtoolnix, Tool::SvtAv1, Tool::DoviTool, Tool::Hdr10plusTool] {
-            let report = update(&tools, Kind::One(tool), &Control::new(), &mut |_, _| {}).unwrap();
+            let report = update_with(&SignedIn, &tools, Kind::One(tool), &Control::new(), &mut |_, _| {}).unwrap();
             assert!(matches!(report.tools[..], [(_, Outcome::Updated { .. })]), "{report:?}");
             let item = list(&tools, &Control::new()).into_iter().find(|i| i.tool == tool).unwrap();
             assert!(item.present && !item.system && !item.version.is_empty(), "{item:?}");

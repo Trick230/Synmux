@@ -31,4 +31,6 @@ jobs:
       - run: cargo test --release --locked --lib
       # the real MKVToolNix, SVT-AV1, dovi_tool and hdr10plus_tool, tested with Homebrew's ffmpeg
       - run: cargo test --release --locked --lib installs_from_the_network -- --ignored --nocapture
+        env:
+          GH_TOKEN: ${{ github.token }}
       - run: target/release/synmux-cli --help
