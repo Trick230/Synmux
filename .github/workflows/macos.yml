@@ -56,15 +56,4 @@ jobs:
           done
           ls -R "$SYNMUX_TOOLS" | head -60
           cargo test --release --locked --no-fail-fast --test cli --test pipeline -- --nocapture
-      - uses: actions/upload-artifact@v7
-        if: ${{ failure() && inputs.runs }}
-        with:
-          name: failed-tests
-          path: |
-            build/test/trim_copy_bitmaps-*
-            build/test/trim_copy_refresh_b-*
-            build/test/trim_copy_untimed-*
-            build/test/trim_copy_alike-*
-          retention-days: 3
-          if-no-files-found: ignore
       - run: target/release/synmux-cli --help
