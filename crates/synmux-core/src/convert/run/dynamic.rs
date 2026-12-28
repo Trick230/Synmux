@@ -32,7 +32,7 @@ fn av1(c: VideoCodec) -> bool {
 }
 
 pub(super) fn hevc(c: VideoCodec) -> bool {
-    matches!(c, VideoCodec::X265 | VideoCodec::NvencHevc | VideoCodec::AmfHevc | VideoCodec::QsvHevc)
+    matches!(c, VideoCodec::X265 | VideoCodec::NvencHevc | VideoCodec::AmfHevc | VideoCodec::QsvHevc | VideoCodec::VtHevc)
 }
 
 /// The user's extra arguments change the size, the crop or the colours, or give this data themselves.

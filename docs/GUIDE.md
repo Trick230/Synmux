@@ -448,6 +448,11 @@ the quality number.
 The AMD and Intel encoders, with FFmpeg, VCEEncC or QSVEncC, have not been run on real hardware
 yet: only their arguments, the missing card and the rest of the job are tested.
 
+On a Mac there are Apple's H.264 and HEVC encoders (VideoToolbox), through FFmpeg; there is no AV1.
+Each is listed when it works. They have two presets, speed and quality, and the quality number is
+turned into Apple's own (`-q:v`); a bitrate of your own replaces it. They have not been measured on
+real hardware yet.
+
 ## Auto quality
 
 It starts off. When on, short samples are encoded and compared with the source by VMAF; the highest

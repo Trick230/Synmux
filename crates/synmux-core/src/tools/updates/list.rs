@@ -61,9 +61,9 @@ pub(super) const FILTERS: &[&str] = &[
 pub(super) const ENCODERS: &[&str] = &[
     "ffv1", "rawvideo", "pcm_f32le", "srt", "mov_text", "h264_amf", "hevc_amf", "av1_amf", "h264_qsv", "hevc_qsv", "av1_qsv",
 ];
-// no card's encoders here: the two programs' are asked for instead
+// no card's encoders here: the two programs' and Apple's are asked for instead
 #[cfg(target_os = "macos")]
-pub(super) const ENCODERS: &[&str] = &["ffv1", "rawvideo", "pcm_f32le", "srt", "mov_text", "libx264", "libx265"];
+pub(super) const ENCODERS: &[&str] = &["ffv1", "rawvideo", "pcm_f32le", "srt", "mov_text", "libx264", "libx265", "h264_videotoolbox", "hevc_videotoolbox"];
 pub(super) const DECODERS: &[&str] = &["h264", "hevc", "av1", "ffv1"];
 
 /// In the order they are updated: the others are tested with the ffmpeg then in use.

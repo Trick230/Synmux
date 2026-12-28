@@ -139,6 +139,8 @@ pub enum VideoCodec {
     QsvH264,
     QsvHevc,
     QsvAv1,
+    VtH264,
+    VtHevc,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,9 +220,10 @@ const NVENC_PRESETS: &[&str] = &["P1", "P2", "P3", "P4", "P5", "P6", "P7"];
 const AMF_PRESETS: &[&str] = &["speed", "balanced", "quality"];
 const AMF_AV1_PRESETS: &[&str] = &["speed", "balanced", "quality", "high_quality"];
 const QSV_PRESETS: &[&str] = &["veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"];
+const VT_PRESETS: &[&str] = &["speed", "quality"];
 
 impl VideoCodec {
-    pub const ALL: [VideoCodec; 13] = [
+    pub const ALL: [VideoCodec; 15] = [
         VideoCodec::Copy,
         VideoCodec::X264,
         VideoCodec::X265,
@@ -234,6 +237,8 @@ impl VideoCodec {
         VideoCodec::QsvH264,
         VideoCodec::QsvHevc,
         VideoCodec::QsvAv1,
+        VideoCodec::VtH264,
+        VideoCodec::VtHevc,
     ];
 
     /// Encoded by NVEncC.
@@ -241,15 +246,20 @@ impl VideoCodec {
         matches!(self, VideoCodec::NvencAv1 | VideoCodec::NvencHevc | VideoCodec::NvencH264)
     }
 
-    /// Encoded by ffmpeg on the hardware: AMD AMF or Intel QSV.
+    /// Encoded on Apple's chip (VideoToolbox).
+    pub fn apple(self) -> bool {
+        matches!(self, VideoCodec::VtH264 | VideoCodec::VtHevc)
+    }
+
+    /// Encoded by ffmpeg on the hardware: AMD AMF, Intel QSV or Apple VideoToolbox.
     pub fn ffmpeg_hw(self) -> bool {
         matches!(
             self,
             VideoCodec::AmfAv1 | VideoCodec::AmfHevc | VideoCodec::AmfH264 | VideoCodec::QsvAv1 | VideoCodec::QsvHevc | VideoCodec::QsvH264
-        )
+        ) || self.apple()
     }
 
-    /// ffmpeg's name for the AMD and Intel encoders.
+    /// ffmpeg's name for the AMD, Intel and Apple encoders.
     pub fn ffmpeg_name(self) -> Option<&'static str> {
         Some(match self {
             VideoCodec::AmfAv1 => "av1_amf",
@@ -258,6 +268,8 @@ impl VideoCodec {
             VideoCodec::QsvAv1 => "av1_qsv",
             VideoCodec::QsvHevc => "hevc_qsv",
             VideoCodec::QsvH264 => "h264_qsv",
+            VideoCodec::VtH264 => "h264_videotoolbox",
+            VideoCodec::VtHevc => "hevc_videotoolbox",
             _ => return None,
         })
     }
@@ -273,7 +285,7 @@ impl VideoCodec {
 
     /// The H.264 hardware encoders take 8 bits only.
     pub fn ten_bit_ok(self) -> bool {
-        !matches!(self, VideoCodec::NvencH264 | VideoCodec::AmfH264 | VideoCodec::QsvH264)
+        !matches!(self, VideoCodec::NvencH264 | VideoCodec::AmfH264 | VideoCodec::QsvH264 | VideoCodec::VtH264)
     }
 
     pub fn label(self) -> &'static str {
@@ -291,6 +303,8 @@ impl VideoCodec {
             VideoCodec::QsvAv1 => "AV1 (Intel)",
             VideoCodec::QsvHevc => "HEVC (Intel)",
             VideoCodec::QsvH264 => "H.264 (Intel)",
+            VideoCodec::VtH264 => "H.264 (Apple)",
+            VideoCodec::VtHevc => "HEVC (Apple)",
         }
     }
 
@@ -303,6 +317,7 @@ impl VideoCodec {
             VideoCodec::AmfHevc | VideoCodec::AmfH264 => AMF_PRESETS,
             VideoCodec::AmfAv1 => AMF_AV1_PRESETS,
             VideoCodec::QsvAv1 | VideoCodec::QsvHevc | VideoCodec::QsvH264 => QSV_PRESETS,
+            VideoCodec::VtH264 | VideoCodec::VtHevc => VT_PRESETS,
         }
     }
 
@@ -347,7 +362,9 @@ impl VideoCodec {
             | VideoCodec::AmfH264
             | VideoCodec::QsvAv1
             | VideoCodec::QsvHevc
-            | VideoCodec::QsvH264 => (22, self.presets().len() - 1, self.ten_bit_ok()),
+            | VideoCodec::QsvH264
+            | VideoCodec::VtH264
+            | VideoCodec::VtHevc => (22, self.presets().len() - 1, self.ten_bit_ok()),
         };
         VideoOptions { quality, preset, ten_bit, extra: String::new() }
     }
@@ -878,7 +895,7 @@ pub struct Options {
     pub mode: Mode,
     pub video: VideoCodec,
     /// One set per encoder, in VideoCodec::ALL order, so switching encoders keeps each one's choices.
-    pub video_options: [VideoOptions; 13],
+    pub video_options: [VideoOptions; 15],
     pub content: Content,
     pub filters: Filters,
     /// The quality is found by measuring samples; the encoder's own number is used when that is not possible.
@@ -1214,7 +1231,8 @@ mod tests {
                 assert_eq!(d.quality, if c.nvenc() { 24 } else { 22 }, "{c:?}");
             }
         }
-        assert_eq!(VideoCodec::ALL.iter().filter(|c| !c.ten_bit_ok()).count(), 3);
+        assert_eq!(VideoCodec::ALL.iter().filter(|c| !c.ten_bit_ok()).count(), 4);
+        assert_eq!(VideoCodec::VtHevc.presets(), ["speed", "quality"]);
         assert_eq!(VideoCodec::AmfAv1.presets().last(), Some(&"high_quality"));
         assert_eq!(VideoCodec::AmfHevc.presets().last(), Some(&"quality"));
     }

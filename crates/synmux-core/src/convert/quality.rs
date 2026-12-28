@@ -134,6 +134,7 @@ pub fn scale_name(codec: VideoCodec) -> &'static str {
     match codec {
         c if c.nvenc() => "QVBR",
         VideoCodec::AmfAv1 | VideoCodec::AmfHevc | VideoCodec::AmfH264 => "QP",
+        c if c.apple() => "quality",
         c if c.ffmpeg_hw() => "ICQ",
         _ => "CRF",
     }
@@ -214,10 +215,10 @@ mod tests {
     #[test]
     fn the_hardware_encoders_scales_and_own_rates() {
         use VideoCodec as V;
-        for (codec, name) in [(V::NvencHevc, "QVBR"), (V::NvencH264, "QVBR"), (V::AmfHevc, "QP"), (V::QsvAv1, "ICQ"), (V::X265, "CRF")] {
+        for (codec, name) in [(V::NvencHevc, "QVBR"), (V::NvencH264, "QVBR"), (V::AmfHevc, "QP"), (V::QsvAv1, "ICQ"), (V::VtHevc, "quality"), (V::X265, "CRF")] {
             assert_eq!(scale_name(codec), name);
         }
-        for codec in [V::AmfAv1, V::AmfHevc, V::AmfH264, V::QsvAv1, V::QsvHevc, V::QsvH264] {
+        for codec in [V::AmfAv1, V::AmfHevc, V::AmfH264, V::QsvAv1, V::QsvHevc, V::QsvH264, V::VtH264, V::VtHevc] {
             for s in ["-rc cbr", "-qp_i 20", "-qp_p 20", "-qp_b 20", "-qvbr_quality_level 20", "-global_quality 20", "-q 20", "-q:v 20", "-qscale:v 20", "-b 2M", "-b:v 2M", "-maxrate 3M", "-look_ahead 1", "-rc:v vbr_peak", "-qp_i:v 20", "-b:v:0 5M"] {
                 assert!(own_rate(codec, s), "{s}");
             }

@@ -47,7 +47,7 @@ pub use files::{make_ready, model_stamp, move_noreplace, place, read_script, Not
 pub use pth::pytorch_ready;
 use pth::{converted as torch, models_dir};
 use files::{check_model, make_tmp, mark_tmp, remove_tmp, script_gone, OWN_SCRIPT, PROBE_LIMIT, SCRIPT};
-use process::{capture_within, lock, make_pipe, reader, run_task, run_task_limited, run_task_with, Flavor, Proc, Prog, BAD_CPU, NO_AMF, NO_QSV, R, UPDATE_CPU};
+use process::{capture_within, lock, make_pipe, reader, run_task, run_task_limited, run_task_with, Flavor, Proc, Prog, BAD_CPU, NO_AMF, NO_APPLE, NO_QSV, R, UPDATE_CPU};
 #[cfg(windows)]
 use process::winjob;
 pub use join::join;
@@ -1103,10 +1103,14 @@ impl<'a> Runner<'a> {
         let outside = self.check_edits(mp4, &kept)?;
         let tl = self.tools.clone();
         if enc_video {
+            if o.video.apple() && !cfg!(target_os = "macos") {
+                return Err(Fail::msg(NO_APPLE));
+            }
             let exe = match o.video {
                 VideoCodec::X264 => &tl.x264,
                 VideoCodec::X265 => &tl.x265,
                 VideoCodec::SvtAv1 => &tl.svtav1,
+                c if c.apple() => &tl.ffmpeg,
                 c if c.ffmpeg_hw() => {
                     let rigaya = rigaya_exe(&tl, c);
                     match program_choice(&vo.extra, rigaya.exists()) {
@@ -1398,7 +1402,7 @@ impl<'a> Runner<'a> {
                     let out = &self.toned(out);
                     // the most a graphics card's encoder takes
                     let limit = match o.video {
-                        VideoCodec::NvencH264 | VideoCodec::AmfH264 | VideoCodec::QsvH264 => 4096,
+                        VideoCodec::NvencH264 | VideoCodec::AmfH264 | VideoCodec::QsvH264 | VideoCodec::VtH264 => 4096,
                         c if c.hardware() => 8192,
                         _ => u32::MAX,
                     };
@@ -1424,7 +1428,7 @@ impl<'a> Runner<'a> {
                     let mut vo = vo.clone();
                     // one program for this track's samples and its encode
                     self.program = Program::Ffmpeg;
-                    if o.video.ffmpeg_hw() {
+                    if o.video.ffmpeg_hw() && !o.video.apple() {
                         let rigaya = rigaya_exe(&tl, o.video);
                         let used = match program_choice(&vo.extra, rigaya.exists()) {
                             Choice::Rigaya => true,

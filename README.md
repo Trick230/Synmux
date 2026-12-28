@@ -24,7 +24,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 
 - **One file or a batch.** Set the options once and apply them to all, save them as a named profile, give a source its own, or [watch a folder](docs/GUIDE.md#watch-folder) and convert the videos that appear in it.
 - **Convert, extract or join.** Encode and mux into one file, write each kept track to its own file, or put matching parts into one MKV [without re-encoding](docs/GUIDE.md#joining-files).
-- **Hardware encoding.** H.264, HEVC and AV1 on NVIDIA, AMD and Intel graphics, listed only when your PC has them. The AMD and Intel ones are not tested on real hardware yet.
+- **Hardware encoding.** H.264, HEVC and AV1 on NVIDIA, AMD and Intel graphics, and H.264 and HEVC on Apple silicon, listed only when your computer has them. The AMD, Intel and Apple ones are not tested on real hardware yet.
 - **HDR kept.** HDR10 metadata goes to x265, SVT-AV1 and the HEVC and AV1 hardware encoders. HDR10+ and Dolby Vision of an HEVC source are kept in 10-bit HEVC or AV1, or dropped with a note saying why. Or turn HDR into SDR.
 - **Video filters.** Deinterlace, crop, denoise, AI models (Windows only), resize, deband and more, all off by default, or a VapourSynth script of your own. Subtitles can be [burned in](docs/GUIDE.md#burned-in-subtitles).
 - **Trim and frame rate.** Keep only [a part of the video](docs/GUIDE.md#trim), convert to a fixed rate, or change the speed with sound, subtitles and chapters following it.
@@ -88,7 +88,7 @@ Scripts and scheduled tasks can run the same conversions with `synmux-cli`: [Com
 | Option | Default | Description |
 | --- | --- | --- |
 | Mode | Convert | Convert encodes and muxes (Copy and Copy only remuxes); Extract writes each kept track to its own file |
-| Video | Copy | Copy, H.264 (x264), HEVC (x265), AV1 (SVT-AV1); and, when found, H.264, HEVC and AV1 on NVIDIA, AMD or Intel graphics |
+| Video | Copy | Copy, H.264 (x264), HEVC (x265), AV1 (SVT-AV1); and, when found, H.264, HEVC and AV1 on NVIDIA, AMD or Intel graphics, or H.264 and HEVC on Apple silicon |
 | Quality | per encoder | Lower is better; used when Auto quality is off or not possible |
 | Content | Anime | Anime, Film or Grain: the encoder's fine tuning and the range Auto quality searches |
 | Auto quality | off | Encodes short samples and picks the number by VMAF. NVENC also gets an average bitrate cap (3900 kb/s at 1080p) |

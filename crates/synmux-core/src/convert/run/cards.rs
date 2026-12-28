@@ -9,14 +9,26 @@ pub fn encoder_works(tools: &Tools, name: &str, ctl: &Control) -> bool {
 pub(crate) fn encoder_trial(ffmpeg: &Path, name: &str) -> Command {
     let mut c = tools::command(ffmpeg);
     c.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=1280x720:r=24", "-frames:v", "3"]);
-    c.args(["-vf", "format=nv12", "-c:v", name, "-f", "null", "-"]);
+    // Apple's are tried as a job runs them: a virtual Mac may refuse the constant quality or the profile
+    match name {
+        "h264_videotoolbox" => c.args(["-vf", "format=nv12", "-c:v", name, "-q:v", "58", "-profile:v", "high"]),
+        "hevc_videotoolbox" => c.args(["-vf", "format=p010le", "-c:v", name, "-q:v", "58", "-profile:v", "main10"]),
+        _ => c.args(["-vf", "format=nv12", "-c:v", name]),
+    };
+    c.args(["-f", "null", "-"]);
     c
 }
 
 /// The hardware encoders this computer has. It runs programs: not for the UI thread.
 pub fn hardware_encoders(tools: &Tools, ctl: &Control) -> Vec<VideoCodec> {
     let nvidia = nvenc_encoders(tools, engine::nvidia_driver(), ctl);
-    let works = |c: &VideoCodec| c.ffmpeg_name().map_or_else(|| nvidia.contains(c), |n| encoder_works(tools, n, ctl) || rigaya_encodes(tools, *c, ctl));
+    let works = |c: &VideoCodec| {
+        // Apple's: only on a Mac, and no program of rigaya's has them
+        if c.apple() {
+            return cfg!(target_os = "macos") && c.ffmpeg_name().is_some_and(|n| encoder_works(tools, n, ctl));
+        }
+        c.ffmpeg_name().map_or_else(|| nvidia.contains(c), |n| encoder_works(tools, n, ctl) || rigaya_encodes(tools, *c, ctl))
+    };
     VideoCodec::ALL.into_iter().filter(works).collect()
 }
 

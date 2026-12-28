@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 use synmux_core::media::model::*;
 use synmux_core::media::probe;
 use synmux_core::convert::run::{encoder_works, hardware_encoders, nvenc_encoders, Control};
@@ -153,23 +155,31 @@ fn amf_and_qsv_paths_with_a_software_encoder_in_their_place() {
             let out_dir = c.dir.join(format!("{}-{i}", cont == Container::Mp4));
             let mut o = opts(v, v.ten_bit_ok(), AudioCodec::Copy, cont, &out_dir);
             o.vo_mut().extra = extra.into();
-            let (out, _) = done(run(&c, &j, &o, &[]));
-            let m = probe::probe(&c.t, &out).unwrap();
-            assert_eq!(m.tracks[0].codec, codec, "{name}");
-            assert_eq!(frames_of(&c, &out), frames_of(&c, &src), "{name}");
-            let text = ff_text(&c.t, &out);
-            assert_eq!(text.contains("10le"), v.ten_bit_ok(), "{name}: {text}");
-            let vi = m.tracks[0].video.as_ref().unwrap();
-            assert_eq!((vi.color.primaries, vi.color.transfer, vi.color.matrix), (Some(9), Some(16), Some(9)), "{name}");
-            let got = vi.color.mastering.clone().unwrap_or_else(|| panic!("{name}: mastering data lost"));
-            for (a, b) in [(got.r, m0.r), (got.g, m0.g), (got.b, m0.b), (got.white, m0.white)] {
-                assert!((a.0 - b.0).abs() < 0.001 && (a.1 - b.1).abs() < 0.001, "{name}: {got:?} vs {m0:?}");
-            }
-            assert!((got.max - m0.max).abs() < 1.0 && (got.min - m0.min).abs() < 0.001, "{name}: {got:?}");
-            assert_eq!(vi.color.cll, Some((1000, 400)), "{name}");
-            no_temp(&out_dir);
+            converted(&c, &j, &src, &o, codec, Some(&m0), &name);
         }
     }
+}
+
+/// Converts and checks the codec, the pictures and the depth, and of an HDR source (`m0`) the colours and its data.
+fn converted(c: &Ctx, j: &Job, src: &Path, o: &Options, codec: &str, m0: Option<&Mastering>, name: &str) -> (PathBuf, String) {
+    let (out, note) = done(run(c, j, o, &[]));
+    let m = probe::probe(&c.t, &out).unwrap();
+    assert_eq!(m.tracks[0].codec, codec, "{name}");
+    assert_eq!(frames_of(c, &out), frames_of(c, src), "{name}");
+    let text = ff_text(&c.t, &out);
+    assert_eq!(text.contains("10le"), o.vo().ten_bit, "{name}: {text}");
+    if let Some(m0) = m0 {
+        let vi = m.tracks[0].video.as_ref().unwrap();
+        assert_eq!((vi.color.primaries, vi.color.transfer, vi.color.matrix), (Some(9), Some(16), Some(9)), "{name}");
+        let got = vi.color.mastering.clone().unwrap_or_else(|| panic!("{name}: mastering data lost"));
+        for (a, b) in [(got.r, m0.r), (got.g, m0.g), (got.b, m0.b), (got.white, m0.white)] {
+            assert!((a.0 - b.0).abs() < 0.001 && (a.1 - b.1).abs() < 0.001, "{name}: {got:?} vs {m0:?}");
+        }
+        assert!((got.max - m0.max).abs() < 1.0 && (got.min - m0.min).abs() < 0.001, "{name}: {got:?}");
+        assert_eq!(vi.color.cll, Some((1000, 400)), "{name}");
+    }
+    no_temp(Path::new(&o.out_dir));
+    (out, note)
 }
 
 /// Stands in for VCEEncC: logs each call and does what `mode.txt` says; to work, it has ffmpeg encode with x264.
@@ -309,6 +319,95 @@ fn amf_and_qsv_without_their_hardware_fail_with_a_plain_sentence() {
                 assert!(!out_dir.join("src.mkv").exists(), "{v:?}");
                 no_temp(&out_dir);
             }
+        }
+    }
+}
+
+const APPLE: [VideoCodec; 2] = [VideoCodec::VtH264, VideoCodec::VtHevc];
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "a Mac has Apple's chip")]
+fn apple_without_a_mac_fails_with_a_plain_sentence() {
+    let Some(c) = ctx("apple_missing", &[]) else { return };
+    let src = make(&c, "src.mkv", &Spec::default());
+    let j = job(&c, &src);
+    for (i, v) in APPLE.into_iter().enumerate() {
+        for auto in [false, true] {
+            let out_dir = c.dir.join(format!("{auto}-{i}"));
+            let mut o = opts(v, v.ten_bit_ok(), AudioCodec::Copy, Container::Mkv, &out_dir);
+            o.auto_quality = auto;
+            assert_eq!(failed(run(&c, &j, &o, &[])), "No Apple chip that can encode this was found", "{v:?} auto={auto}");
+            if out_dir.exists() {
+                assert!(!out_dir.join("src.mkv").exists(), "{v:?}");
+                no_temp(&out_dir);
+            }
+        }
+    }
+}
+
+/// The real encoders: an HDR source with the speed preset, then Auto quality with the other one (it skips HDR).
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs Apple's chip")]
+fn apple_encoders_on_this_mac() {
+    let Some(c) = ctx("apple", &[]) else { return };
+    let ffmpeg = |args: &[&str]| {
+        let r = synmux_core::tools::command(&c.t.ffmpeg).args(["-hide_banner", "-nostdin"]).args(args).output().unwrap();
+        String::from_utf8_lossy(&r.stdout).into_owned() + &String::from_utf8_lossy(&r.stderr)
+    };
+    let vmaf = !ffmpeg(&["-h", "filter=libvmaf"]).contains("Unknown filter");
+    let found = hardware_encoders(&c.t, &Control::new());
+    for (v, codec, plain, profile) in [(VideoCodec::VtH264, "h264", "x264", "(High)"), (VideoCodec::VtHevc, "hevc", "x265", "(Main 10)")] {
+        if !found.contains(&v) {
+            eprintln!("SKIP {v:?}: not on this machine");
+            continue;
+        }
+        let ten_bit = v.ten_bit_ok();
+        for auto in [false, true] {
+            let name = format!("{v:?} auto={auto}");
+            let vcodec = if ten_bit && !auto { "hdr265" } else { plain };
+            let src = make(&c, &format!("{codec}-{auto}.mkv"), &Spec { vcodec, ten_bit, frames: 264, size: (1280, 720), ..Default::default() });
+            let j = job(&c, &src);
+            let m0 = (vcodec == "hdr265").then(|| j.media.tracks[0].video.as_ref().unwrap().color.mastering.clone().expect("source mastering data"));
+            let mut o = opts(v, ten_bit, AudioCodec::Copy, Container::Mkv, &c.dir.join(format!("out-{codec}-{auto}")));
+            o.auto_quality = auto;
+            o.vo_mut().preset = auto as usize;
+            let (out, note) = converted(&c, &j, &src, &o, codec, m0.as_ref(), &name);
+            if auto && vmaf {
+                assert!(note.contains("Auto quality: quality "), "{name}: {note}");
+            } else if auto {
+                eprintln!("SKIP {name}: this ffmpeg has no libvmaf");
+            }
+            let text = ff_text(&c.t, &out);
+            assert!(text.contains(profile), "{name}: {text}");
+            let shown = ffmpeg(&["-i", &out.to_string_lossy(), "-map", "0:v:0", "-vf", "showinfo", "-f", "null", "-"]);
+            let pictures: Vec<&str> = shown.lines().filter(|l| l.contains("iskey:")).collect();
+            let keys = pictures.iter().filter(|l| l.contains("iskey:1")).count();
+            // ffmpeg's own default would put one every 12 pictures
+            assert!(keys > 0 && keys * 24 < pictures.len(), "{name}: {keys} key pictures of {}", pictures.len());
+            // whether to use them is the chip's choice
+            eprintln!("{name}: {} B-frames of {}", pictures.iter().filter(|l| l.contains("type:B")).count(), pictures.len());
+        }
+    }
+}
+
+/// The same as for AMD and Intel: the whole path, with a software encoder doing the work.
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "only a Mac takes Apple's encoders")]
+fn apple_paths_with_a_software_encoder_in_their_place() {
+    let Some(c) = ctx("apple_stand_in", &[]) else { return };
+    let src = make(&c, "src.mkv", &Spec { vcodec: "hdr265", ten_bit: true, ..Default::default() });
+    let j = job(&c, &src);
+    let m0 = j.media.tracks[0].video.as_ref().unwrap().color.mastering.clone().expect("source mastering data");
+    for cont in [Container::Mkv, Container::Mp4] {
+        for (i, v) in APPLE.into_iter().enumerate() {
+            let (extra, codec) = match v {
+                VideoCodec::VtHevc => ("-c:v libx265 -preset ultrafast -x265-params log-level=none", "hevc"),
+                _ => ("-c:v libx264 -preset ultrafast", "h264"),
+            };
+            let out_dir = c.dir.join(format!("{}-{i}", cont == Container::Mp4));
+            let mut o = opts(v, v.ten_bit_ok(), AudioCodec::Copy, cont, &out_dir);
+            o.vo_mut().extra = extra.into();
+            converted(&c, &j, &src, &o, codec, Some(&m0), &format!("{v:?} {cont:?}"));
         }
     }
 }

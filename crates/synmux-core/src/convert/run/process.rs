@@ -723,6 +723,7 @@ const TAIL: usize = 40;
 const NO_SOUND: &str = "No sound could be read from an audio track; leave that track out";
 pub(super) const NO_AMF: &str = "No AMD graphics card or driver that can encode was found";
 pub(super) const NO_QSV: &str = "No Intel graphics chip or driver that can encode was found";
+pub(super) const NO_APPLE: &str = "No Apple chip that can encode this was found";
 pub(super) const BAD_CPU: &str = "does not run on this processor. Delete its folder in tools and install it again.";
 /// The same for an x265 that Settings offers to replace.
 pub(super) const UPDATE_CPU: &str = "does not run on this processor. Update it in Settings.";
@@ -956,8 +957,8 @@ impl Proc {
         format!("{}: {}", self.name, line)
     }
 
-    /// The plain sentence when an AMF or QSV encoder found no device to run on, or the processor cannot run the
-    /// program at all.
+    /// The plain sentence when an AMF, QSV or VideoToolbox encoder found no device to run on, or the processor cannot
+    /// run the program at all.
     pub(super) fn no_device(&self) -> Option<String> {
         if let Some(m) = bad_cpu(&self.name, self.code()) {
             return Some(if self.offers_update { format!("x265 {UPDATE_CPU}") } else { m });
@@ -967,6 +968,8 @@ impl Proc {
         lock(&self.tail).iter().find_map(|l| {
             if AMF.iter().any(|k| l.contains(k)) {
                 Some(NO_AMF)
+            } else if l.contains("Cannot create compression session") {
+                Some(NO_APPLE)
             } else {
                 QSV.iter().any(|k| l.contains(k)).then_some(NO_QSV)
             }

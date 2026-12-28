@@ -43,6 +43,18 @@ jobs:
           SYNMUX_TEST_TOOLS: ${{ runner.temp }}/tools
       # the filter engine with fakes; the real one is last
       - run: cargo test --release --locked --test engine
+      # what the runner's chip can do (only told), then the app's tests of Apple's encoders
+      - name: Apple's encoders
+        env:
+          SYNMUX_TOOLS: ${{ runner.temp }}/apple-tools
+        run: |
+          for codec in h264_videotoolbox hevc_videotoolbox; do
+            ffmpeg -hide_banner -f lavfi -i testsrc2=s=1280x720:r=24 -frames:v 48 -vf format=nv12 -c:v $codec -q:v 58 -f null - || true
+          done
+          mkdir -p "$SYNMUX_TOOLS/ffmpeg"
+          ln -s "$(brew --prefix)/bin/ffmpeg" "$SYNMUX_TOOLS/ffmpeg/ffmpeg"
+          ln -s "$RUNNER_TEMP/tools/mkvtoolnix" "$SYNMUX_TOOLS/mkvtoolnix"
+          cargo test --release --locked --test pipeline apple_ -- --nocapture
       - name: Whole conversions
         if: ${{ inputs.runs }}
         env:

@@ -13,7 +13,7 @@ use crate::media::model::{
     Volume, follow_model, AAC_LEVELS, BITRATES, CROP_MAX, FLAC_BITS, FLAC_LEVELS, FRAME_RATES, HEIGHTS,
 };
 
-const CODECS: [(VideoCodec, &str); 13] = [
+const CODECS: [(VideoCodec, &str); 15] = [
     (VideoCodec::Copy, "copy"),
     (VideoCodec::X264, "x264"),
     (VideoCodec::X265, "x265"),
@@ -27,6 +27,8 @@ const CODECS: [(VideoCodec, &str); 13] = [
     (VideoCodec::QsvAv1, "qsvav1"),
     (VideoCodec::QsvHevc, "qsvhevc"),
     (VideoCodec::QsvH264, "qsvh264"),
+    (VideoCodec::VtH264, "vth264"),
+    (VideoCodec::VtHevc, "vthevc"),
 ];
 
 const CONTENTS: [(Content, &str); 3] = [(Content::Anime, "anime"), (Content::Film, "film"), (Content::Grain, "grain")];
@@ -992,11 +994,12 @@ mod tests {
             o.vo_mut().extra = "-g 48".into();
             assert_eq!(parse(&render(&o)), o, "{c:?}");
         }
-        for (c, key) in [(VideoCodec::NvencH264, "nvench264"), (VideoCodec::AmfH264, "amfh264"), (VideoCodec::QsvH264, "qsvh264")] {
+        for (c, key) in [(VideoCodec::NvencH264, "nvench264"), (VideoCodec::AmfH264, "amfh264"), (VideoCodec::QsvH264, "qsvh264"), (VideoCodec::VtH264, "vth264")] {
             let p = parse(&format!("video={key}\n{key}.ten_bit=1\n{key}.quality=52"));
             assert_eq!((p.video, p.vo().ten_bit, p.vo().quality), (c, false, c.defaults().quality));
         }
         assert!(parse("video=qsvhevc\nqsvhevc.ten_bit=1").vo().ten_bit);
+        assert!(parse("video=vthevc\nvthevc.ten_bit=1").vo().ten_bit);
     }
 
     #[test]
