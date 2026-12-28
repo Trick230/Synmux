@@ -1438,6 +1438,9 @@ impl<'a> Runner<'a> {
                         if used {
                             self.program = Program::Rigaya;
                             exe = rigaya.clone();
+                        } else if cfg!(target_os = "macos") {
+                            // ffmpeg has neither there
+                            return Err(Fail::msg(if rigaya == &tl.vceencc { NO_AMF } else { NO_QSV }));
                         }
                     }
                     let scan = if scan {

@@ -36,6 +36,9 @@ fn ctx(name: &str) -> Option<Ctx> {
     let dir = std::env::temp_dir().join(format!("synmux-cli-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    // macOS' temporary folder is behind a link, and the program names the real one
+    #[cfg(not(windows))]
+    let dir = dir.canonicalize().unwrap();
     let c = Ctx { t, dir, _g: g };
     c.write("settings.txt", COPY);
     Some(c)
