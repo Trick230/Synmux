@@ -12,7 +12,7 @@ function Get-Notices($cargo, $toolchain, $triple) {
     $tree = & $cargo tree --offline --locked --target $triple -e normal,no-proc-macro --prefix none -f '{p}'
     if ($LASTEXITCODE) { throw 'cargo tree failed' }
     $linked = [Collections.Generic.HashSet[string]]::new()
-    foreach ($line in $tree) { $name, $version = $line -split ' '; [void]$linked.Add("$name $($version.TrimStart('v'))") }
+    foreach ($line in $tree) { if (-not $line) { continue }; $name, $version = $line -split ' '; [void]$linked.Add("$name $($version.TrimStart('v'))") }
 
     $list = [Collections.Generic.List[string]]::new()
     $texts = [ordered]@{}   # text -> who uses it

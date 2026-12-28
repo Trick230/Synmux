@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["src/**", "packaging/**", "Cargo.*", "tests/updates_linux.rs", ".github/workflows/linux.yml"]
+    paths: ["crates/*/src/**", "crates/*/Cargo.toml", "packaging/**", "Cargo.*", "crates/synmux-core/tests/updates_linux.rs", ".github/workflows/linux.yml"]
 permissions:
   contents: read
 concurrency:

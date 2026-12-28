@@ -1,0 +1,31 @@
+[package]
+name = "synmux-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Probing, argument building and running the command-line encoders for Synmux; no GUI code"
+
+[dependencies]
+serde_json.workspace = true
+# Apple's files for qaac, out of the iTunes installer
+cab = "0.6"
+msi = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Pipes",
+    "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_Security_Cryptography",
+    "Win32_System_Diagnostics_Debug", "Win32_Security_WinTrust",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+sha2 = "0.11"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+sha2 = "0.11"
+
+[features]
+# turned on by the window's feature of the same name: SYNMUX_CPU stands in for the processor
+drive = []

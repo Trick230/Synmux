@@ -8,7 +8,7 @@ on:
         default: ""
   push:
     branches: [main]
-    paths: ["src/**", "tests/**", "Cargo.*", "packaging/macos/**", ".github/workflows/macos.yml"]
+    paths: ["crates/**", "Cargo.*", "packaging/macos/**", ".github/workflows/macos.yml"]
 permissions:
   contents: read
 concurrency:

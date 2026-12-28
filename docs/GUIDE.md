@@ -670,7 +670,7 @@ deinterlace it by itself. Add Deinterlace before you resize interlaced video or 
 
 The filters run in this order: deinterlace, deblock, crop, rotate, denoise, dehalo, anti-aliasing, AI model,
 AI model 2, resize, sharpen, deband, grain. Deinterlace, deblock, crop and rotate always run first, deband and grain
-after. FFmpeg decodes the source, the VapourSynth script (`src/filters/filter.py`) filters the pictures at 16
+after. FFmpeg decodes the source, the VapourSynth script (`crates/synmux-core/src/filters/filter.py`) filters the pictures at 16
 bits, and the encoder gets the result. [HDR to SDR](#hdr-to-sdr) runs after them, before the burned-in subtitles are drawn.
 
 With two or more of denoise, dehalo, anti-aliasing, AI model, AI model 2, resize and sharpen in use, each of their
@@ -1249,4 +1249,4 @@ the first argument runs `synmux-cli`. The Flatpak has no **When done** choices t
 its sandbox has neither the system's services nor Wine.
 
 The `drive` cargo feature, off in normal builds, plays a script of input into the window for
-automated interface checks; `src/app/drive.rs` lists its steps.
+automated interface checks; `crates/synmux/src/app/drive.rs` lists its steps.

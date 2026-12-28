@@ -1,4 +1,4 @@
-# ./build.ps1 [build|test|check] [cargo args...]
+# ./build.ps1 [build|test|check] [cargo args...]; one crate: --package NAME (pwsh takes -p for its own)
 # ./build.ps1 package    builds, then makes the portable zip in build/package
 # Builds with the Rust/MinGW/xwin toolchain of LosslessSync (read-only there); cargo's home and target stay in this repo.
 param([string]$Task = 'build', [Parameter(ValueFromRemainingArguments)][string[]]$CargoArgs)
@@ -69,7 +69,7 @@ function New-Package {
     foreach ($old in $dir, $zip, "$zip.sha256") { if (Test-Path $old) { Remove-Item -Recurse -Force $old } }
     New-Item -ItemType Directory -Force "$dir/tools", "$dir/licenses" | Out-Null
     Copy-Item "$root/build/app/synmux.exe", "$root/build/app/synmux-cli.exe" $dir
-    Copy-Item "$root/docs/portable.txt" "$dir/README.txt"
+    Copy-Item "$root/packaging/windows/README.txt" "$dir/README.txt"
     Copy-Item "$root/LICENSE" "$dir/licenses/Synmux.txt"
     $notices = Get-Notices "$rustBin/cargo.exe" "$rustBin/.." $triple
     [IO.File]::WriteAllText("$dir/licenses/third-party.txt", $notices.Text)
