@@ -285,6 +285,7 @@ fn a_pytorch_conversion_can_be_cancelled_and_shared() {
     assert_eq!((p.kept(".onnx").len(), p.kept(".check").len(), p.kept(".tmp").len()), (1, 1, 0));
 }
 
+#[cfg(windows)]
 #[test]
 fn a_pytorch_model_needs_the_tool() {
     let Some(c) = ai_ctx("pth_missing") else { return };

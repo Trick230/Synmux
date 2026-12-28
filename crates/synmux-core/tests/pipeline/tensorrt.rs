@@ -120,6 +120,7 @@ fn ai_tensorrt_half_precision_keeps_what_matters() {
 }
 
 /// What a prepared model is known by.
+#[cfg(windows)]
 #[test]
 fn ai_tensorrt_key_follows_the_model_the_pieces_and_the_precision() {
     let Some(c) = ai_ctx("ai_trt_key") else { return };

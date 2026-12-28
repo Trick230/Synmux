@@ -27,6 +27,9 @@ fn name(path: &Path) -> String {
 }
 
 fn not_installed(path: &Path) -> String {
+    if !cfg!(windows) {
+        return "PyTorch models can only be used on Windows for now".into();
+    }
     format!("Install PyTorch models in Settings to use {}", name(path))
 }
 

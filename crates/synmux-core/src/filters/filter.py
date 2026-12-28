@@ -22,6 +22,7 @@ modelled = False  # an AI model is in the graph: it takes few pictures at a time
 enlarged = False  # an AI model made the picture bigger
 trt = {}  # (ONNX path, row): the prepared model that TensorRT runs in its place, and the CUDA device
 windows = False  # pictures come in windows (keep), whose numbers may come back with other pictures
+on_processor = False  # AI models run on the processor, to compare with Core ML
 
 
 class BadInput(Exception):
@@ -167,9 +168,82 @@ def card(whole=False):
     return best if whole else best[1]
 
 
+def sweep(folder=None):
+    """Removes what ONNX Runtime left for Core ML: it deletes those files only when its session ends, which this script does not wait
+    for. Those of a run that was killed go at the next start."""
+    try:
+        import re
+        import shutil
+        if folder is None:
+            import ctypes
+            import tempfile
+            try:  # _CS_DARWIN_USER_TEMP_DIR: the folder Foundation gives, whatever TMPDIR says
+                ask = ctypes.CDLL(None).confstr
+                ask.restype, ask.argtypes = ctypes.c_size_t, [ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t]
+                text = ctypes.create_string_buffer(1024)
+                folder = os.fsdecode(text.value) if 0 < ask(65537, text, len(text)) <= len(text) else None
+            except Exception:
+                pass
+            folder = folder or tempfile.gettempdir()
+        names = os.listdir(folder)
+    except Exception:
+        return
+    for name in names:
+        try:
+            made = re.match(r"onnxruntime-[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}-([0-9]+)-[0-9A-Fa-f]+(?![0-9A-Fa-f])", name)
+            if not made:
+                continue
+            pid = int(made.group(1))
+            if pid != os.getpid():
+                try:
+                    os.kill(pid, 0)  # only asks; macOS alone calls this
+                    continue
+                except ProcessLookupError:
+                    pass
+            path = os.path.join(folder, name)
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                os.unlink(path)
+        except Exception:
+            pass
+
+
+def pressure():
+    """A function that says whether macOS is shorter of memory than it is now; None when it cannot be read."""
+    import ctypes
+    try:
+        ask = ctypes.CDLL(None).sysctlbyname
+    except Exception:
+        return None
+    ask.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+
+    def level():  # 1 normal, 2 warning, 4 critical
+        value, size = ctypes.c_int(0), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
+        if ask(b"kern.memorystatus_vm_pressure_level", ctypes.byref(value), ctypes.byref(size), None, 0):
+            return None
+        return value.value
+
+    for _ in range(30):  # the piece tried before may just have ended
+        if level() in (1, None):
+            break
+        time.sleep(0.1)
+    first = level()
+    if first is None:
+        return None
+
+    def full():
+        now = level()
+        return now is not None and now > first
+
+    return full
+
+
 def memory_full():
     """A function that says whether over 90 % of card()'s memory budget is used; None when DXGI cannot tell, and for a
-    card with under 1 GB of its own."""
+    card with under 1 GB of its own. A Mac's memory is all shared: there, what pressure() says."""
+    if sys.platform == "darwin":
+        return pressure()
     import ctypes
 
     class Memory(ctypes.Structure):  # DXGI_QUERY_VIDEO_MEMORY_INFO
@@ -252,6 +326,15 @@ def around(rgb, count, luma=None):
     return [within(by) if by else rgb for by in clips]
 
 
+def provider():
+    """core.ort.Model's arguments for where it runs."""
+    if on_processor:
+        return {"provider": "CPU"}
+    if sys.platform == "darwin":  # ML program: the Core ML format with far more operations
+        return {"provider": "COREML", "ml_program": 1}
+    return {"provider": "DML", "device_id": card()}
+
+
 def enlarge(rgb, path, half, tile, row="model", luma=None):
     """The model's output for an RGBS clip, and the size the clip was padded to (mirrored) before it. `luma`: where a
     model that reads several pictures sees the changes of scene."""
@@ -259,7 +342,7 @@ def enlarge(rgb, path, half, tile, row="model", luma=None):
     global modelled
     modelled = True
     if not hasattr(core, "ort"):
-        raise RuntimeError("Update the filter engine in Settings" if sys.platform == "win32" else "AI models can only be used on Windows for now")
+        raise RuntimeError("Update the filter engine in Settings" if sys.platform in ("win32", "darwin") else "AI models can only be used on Windows and macOS for now")
     if not os.path.isfile(path):
         raise RuntimeError("The model file is missing")
     w, h, sides, overlap = layout(path, rgb.width, rgb.height, tile)
@@ -273,8 +356,8 @@ def enlarge(rgb, path, half, tile, row="model", luma=None):
         libraries(engine)
         return core.trt.Model(clips, engine, num_streams=1, device_id=device, **tiles), w, h
     if apart:
-        return core.ort.Model(clips, stacked(path, count, *sides), provider="DML", fp16=half, device_id=card(), path_is_serialization=1, **tiles), w, h
-    return core.ort.Model(clips, path, provider="DML", fp16=half, device_id=card(), **tiles), w, h
+        return core.ort.Model(clips, stacked(path, count, *sides), fp16=half, path_is_serialization=1, **provider(), **tiles), w, h
+    return core.ort.Model(clips, path, fp16=half, **provider(), **tiles), w, h
 
 
 def libraries(engine):
@@ -517,7 +600,7 @@ def check_model(path, want=None):
     """Tries the model on one picture: how many times it enlarges, whether half precision will do, its tile and how many
     pictures it reads for each one.
     `want`: the .check file of a converted model, see compare()."""
-    global step
+    global step, on_processor
     step = "AI model"
     import numpy
     import vapoursynth as vs
@@ -552,6 +635,15 @@ def check_model(path, want=None):
         compare(want, path, factor, tile)
     if not numpy.isfinite(full).all():
         raise RuntimeError(NOT_IMAGE)
+    if sys.platform == "darwin":  # Core ML may draw a model wrong without an error
+        on_processor = True
+        try:
+            plain = run(False, tile)[1]
+        finally:
+            on_processor = False
+        # written so that NaN fails
+        if not numpy.abs(full - plain).max() <= 0.02:
+            raise RuntimeError(WRONG)
     count = pictures(path)[0]
     if count > 1:
         check_middle(path, count, factor, tile)
@@ -587,6 +679,8 @@ def fit(path, size, run, held=None):
         with lock:
             if full and not done.is_set() and full():
                 print(f"\nFilters: {step}: {NO_MEMORY}", file=ERR, flush=True)
+                if sys.platform == "darwin":
+                    sweep()
                 os._exit(4)
 
     def watch():
@@ -1199,6 +1293,8 @@ def main():
 
 # A script must not reach the pictures: they get private handles, its fd 0 is NUL, its fd 1 and sys.stdout are stderr.
 if __name__ == "__main__":  # multiprocessing in a script imports this file again
+    if sys.platform == "darwin":
+        sweep()
     IN, OUT = os.fdopen(os.dup(0), "rb"), os.fdopen(os.dup(1), "wb")
     ERR = os.fdopen(os.dup(2), "w", encoding=sys.stderr.encoding, errors=sys.stderr.errors)
     nul = os.open(os.devnull, os.O_RDONLY)
@@ -1231,4 +1327,6 @@ if __name__ == "__main__":  # multiprocessing in a script imports this file agai
     if failure:
         print(failure, file=ERR)
     ERR.flush()
+    if sys.platform == "darwin":
+        sweep()
     os._exit(code)  # frames may still be on their way; nothing is left to save

@@ -1708,8 +1708,8 @@ impl MainWindow {
             ("Denoise", engine && rows_free),
             ("Dehalo", engine && rows_free),
             ("Anti-aliasing", engine && rows_free),
-            ("AI model", cfg!(windows) && engine && rows_free),
-            ("AI model 2", cfg!(windows) && engine && rows_free && f.model.is_some()),
+            ("AI model", cfg!(any(windows, target_os = "macos")) && engine && rows_free),
+            ("AI model 2", cfg!(any(windows, target_os = "macos")) && engine && rows_free && f.model.is_some()),
             ("Resize", engine && rows_free),
             ("Sharpen", engine && rows_free),
             ("Deband", engine && rows_free),
@@ -1889,7 +1889,11 @@ impl MainWindow {
             } else if path.as_ref().is_some_and(|p| self.filters.model_gone.contains(p)) {
                 (format!("The model is gone: {name}"), true)
             } else if path.as_ref().is_some_and(|p| self.filters.model_no_pytorch.contains(p)) {
-                (format!("Install PyTorch models in Settings to use {name}"), true)
+                if cfg!(windows) {
+                    (format!("Install PyTorch models in Settings to use {name}"), true)
+                } else {
+                    ("PyTorch models can only be used on Windows for now".to_string(), true)
+                }
             } else {
                 (name, false)
             };

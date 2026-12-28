@@ -766,7 +766,7 @@ note says so. The video is encoded again, so with **Copy** it has no effect.
 
 **Add filter**, **AI model** asks for an `.onnx`, `.pth`, `.pt` or `.safetensors` file and adds its row once one
 is picked; **Choose...** picks another. No model comes with Synmux, and no other format is taken. The last
-three need [PyTorch models](#pytorch-models).
+three need [PyTorch models](#pytorch-models), which are Windows only.
 
 With one model in use, **Add filter** also offers **AI model 2**, which runs after it. Two models can restore
 a picture at its size and then enlarge it, or enlarge it twice. Put **Resize** between them to shrink the
@@ -777,11 +777,14 @@ enough. Removing the first leaves the second as the only model, in its own place
 **Only use models you trust.** The model runs in a separate process, which does not protect you from a
 malicious file.
 
-- Windows only for now.
+- Windows, and macOS on Apple silicon.
 - Needs the [filter engine](#filter-engine) with its ONNX plugin (an engine installed before it: **Update**
-  it in Settings) and a DirectX 12 graphics card. There is no processor fallback. Of several cards, the one
-  with the most memory of its own is used.
-- Tested only on an NVIDIA RTX 4060, not on AMD or Intel.
+  it in Settings).
+- On Windows it needs a DirectX 12 graphics card. There is no processor fallback. Of several cards, the one
+  with the most memory of its own is used. Tested only on an NVIDIA RTX 4060, not on AMD or Intel.
+- On macOS it runs through Core ML, on the Neural Engine, the graphics or the processor as macOS chooses. What
+  Core ML lacks runs on the processor, slowly. Every model is compared with the processor before it is used, and
+  refused if the two pictures differ. Not tested on a real Mac's hardware.
 - The model takes 3 colour channels and gives 3, and enlarges by a whole factor (1 keeps the size). A model
   made for one fixed square size runs in overlapping tiles. The file is at most 1 GB and keeps all its
   data in itself.
@@ -811,7 +814,7 @@ malicious file.
 
 **PyTorch models** in Settings, optional, installs PyTorch (for the processor), spandrel, ONNX and what they need
 from PyPI into `<tools folder>/pytorch`: 170 MB downloaded, about 500 MB on disk. It needs the filter engine, and
-is Windows only, like the AI models.
+is Windows only.
 
 - A `.pth`, `.pt` or `.safetensors` model is converted to ONNX once, when first used (**Start**, the preview or
   **Save as script...**), on the processor. The file is at most 1 GB. The conversion uses at most half of the
@@ -889,7 +892,7 @@ clip.set_output()
 
 **Limits**
 
-- `ai_model` works on Windows only.
+- `ai_model` works on Windows and macOS only.
 - Every source is decoded to 4:2:0 before the filters, so the colour of 4:2:2 sources is reduced
   first. In interlaced video whose height is not divisible by 4 this can blur colour between the fields.
 
@@ -907,6 +910,7 @@ clip.set_output()
 | The model is gone: NAME | The chosen model is not there any more. Choose another or remove it |
 | Update the filter engine in Settings | The engine was installed without the ONNX plugin |
 | Install PyTorch models in Settings to use NAME | A `.pth`, `.pt` or `.safetensors` model needs [PyTorch models](#pytorch-models) |
+| PyTorch models can only be used on Windows for now | On macOS, choose an `.onnx` model |
 | NAME carries code or is damaged and was not opened | The file is not only weights, or cannot be read |
 | NAME is a TorchScript file, which is not supported | Use a file with the weights only |
 | NAME is not a model Synmux knows. If its author has an .onnx file of it, choose that one | Not a picture model that spandrel recognises. Those that read several pictures are among them |
@@ -918,7 +922,7 @@ clip.set_output()
 | There is not enough free disk space to convert NAME | It needs three times the file's size and 200 MB more |
 | Filters: AI model: The model does not give the middle one of the pictures it reads | It would move the video in time: the model is refused |
 | AI model: reads N pictures for each one | The model also looks at the pictures around the one it gives |
-| Filters: AI model: The graphics card draws this model wrong | The card's picture is not PyTorch's: the converted model is not used |
+| Filters: AI model: The graphics card draws this model wrong | The card's picture is not PyTorch's: the converted model is not used. On macOS, Core ML's picture is not the processor's: the model is not used |
 | Filters: AI model: The graphics card cannot run this model | DirectML cannot load or run the converted model |
 | Filters: AI model: The converted model is damaged. Delete the models folder beside the tools folder | A kept file is not whole |
 | The graphics card failed in the filters. The processor was used. | The filters failed on the card and were run again on the processor. The job goes on, only slower |
@@ -965,7 +969,7 @@ QTGMC. A script of your own is started again for each picture. This is not real-
 ## Filter engine
 
 **Filter engine** in Settings (the gear) installs an isolated Python 3.14 with
-VapourSynth, filter plugins and, on Windows, the ONNX plugin for AI models into `<tools folder>/filters`. Nothing is installed in or changed on
+VapourSynth, filter plugins and, on Windows and macOS, the ONNX plugin for AI models into `<tools folder>/filters`. Nothing is installed in or changed on
 the system. Only the video filters that need VapourSynth use it; see [Video filters](#video-filters).
 
 **Requirements**

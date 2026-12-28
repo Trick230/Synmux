@@ -101,5 +101,15 @@ jobs:
           name: pictures-close
           path: build/package/macos/close
           if-no-files-found: ignore
-      # last: a bad new wheel on PyPI must not hide the results above
-      - run: cargo test --release --locked --test engine real_install -- --ignored --nocapture
+      # last: a bad new wheel on PyPI must not hide the results above. The engine goes into the folder of Apple's encoders'
+      # tools, and the AI models' tests run it there. A test that skips fails the step, but for those with nothing to run on here
+      # (real footage, TensorRT).
+      - name: Filter engine and AI models
+        env:
+          SYNMUX_TOOLS: ${{ runner.temp }}/apple-tools
+          SYNMUX_TEST_ENGINE: ${{ runner.temp }}/apple-tools
+        run: |
+          set -o pipefail
+          cargo test --release --locked --test engine real_install -- --ignored --nocapture
+          cargo test --release --locked --test pipeline ai_ -- --nocapture 2>&1 | tee "$RUNNER_TEMP/ai.log"
+          if grep SKIP "$RUNNER_TEMP/ai.log" | grep -vE "SKIP (ai_real|ai_trt)"; then exit 1; fi

@@ -66,14 +66,16 @@ fn ai_check_says_what_a_model_is() {
         ("nan.onnx", overflowing_model(), "1 0 0"),
         ("grey.onnx", enlarging(2, 2, 1), image),
         ("wide.onnx", enlarging(1, 2, 3), image),
-        ("in/up.onnx", outside_model("..\\secret.bin"), outside),
+        ("in/up.onnx", outside_model(if cfg!(windows) { "..\\secret.bin" } else { "../secret.bin" }), outside),
         ("in/absolute.onnx", outside_model(&c.dir.join("secret.bin").to_string_lossy()), outside),
         ("damaged.onnx", enlarging(2, 2, 3)[..40].to_vec(), "Filters: AI model: The model file cannot be read"),
         ("empty.onnx", Vec::new(), "Filters: AI model: The model file cannot be read"),
     ];
     for (name, data, expected) in cases {
         let said = checked_model(&c, &src, &model_file(&c, name, &data));
-        assert_eq!(said, expected, "{name}");
+        // Core ML may compute in full precision
+        let full = cfg!(target_os = "macos") && name == "nan.onnx" && said == "1 1 0";
+        assert!(said == expected || full, "{name}: {said}");
     }
     assert_eq!(checked_model(&c, &src, &c.dir.join("none.onnx")), "Filters: AI model: The model file is missing");
 }
@@ -218,7 +220,7 @@ fn ai_model_that_reads_several_pictures_gives_the_middle_one() {
 fn ai_fit_tries_a_picture_and_tiles_match_the_whole() {
     let Some(c) = ai_ctx("ai_fit") else { return };
     // the memory query answers in the engine's Python: a try would otherwise only count errors
-    let code = "import importlib.util as u, sys\ns = u.spec_from_file_location('f', sys.argv[1]); f = u.module_from_spec(s); s.loader.exec_module(f)\ntry: own = f.card(True)[0]\nexcept RuntimeError: own = 0\nprint('small' if own < 1 << 30 else f.memory_full() is not None)";
+    let code = "import importlib.util as u, sys\ns = u.spec_from_file_location('f', sys.argv[1]); f = u.module_from_spec(s); s.loader.exec_module(f)\ntry: own = 1 << 30 if sys.platform == 'darwin' else f.card(True)[0]\nexcept RuntimeError: own = 0\nprint('small' if own < 1 << 30 else f.memory_full() is not None)";
     let e = Engine::find(&c.t).unwrap();
     let o = synmux_core::tools::engine::engine_command(&e.dir, &e.python).args(["-B", "-c", code]).arg(root().join("crates").join("synmux-core").join("src").join("filters").join("filter.py")).output().unwrap();
     match String::from_utf8_lossy(&o.stdout).trim() {
@@ -232,7 +234,9 @@ fn ai_fit_tries_a_picture_and_tiles_match_the_whole() {
     let check = format!("check={}", model.display());
     for tile in [0, 1024, 768, 512, 256] {
         let (code, out, err) = filter_py(&c, &src, &[check.clone(), "fit=1280x704".into(), format!("model_run=2:1:{tile}")]);
-        assert_eq!((code, out.len()), (0, 0), "{tile}: {err}");
+        // on macOS a larger piece may not fit in the runner's memory
+        let full = cfg!(target_os = "macos") && tile != 256 && code == 4;
+        assert!((code == 0 || full) && out.is_empty(), "{tile}: {code} {err}");
     }
     let none = format!("check={}", c.dir.join("none.onnx").display());
     let (code, _, err) = filter_py(&c, &src, &[none, "fit=1280x704".into(), "model_run=2:1:0".into()]);
@@ -366,6 +370,8 @@ fn ai_model_converts_an_anamorphic_video() {
     let model = model_file(&c, "model.onnx", &enlarging(2, 2, 3));
     let d = c.dir.join("out");
     let mut f = Filters { model: Some(model.clone()), ..Default::default() };
+    let temp = || -> std::collections::BTreeSet<_> { std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().map(|e| e.file_name()).collect() };
+    let before = temp();
     for (height, size, dar) in [(0, (640, 480), Some((16, 9))), (360, (640, 360), None)] {
         f.height = height;
         let (out, _) = done(run(&c, &job(&c, &src), &filter_opts(&d, f.clone()), &[]));
@@ -376,6 +382,14 @@ fn ai_model_converts_an_anamorphic_video() {
             None => assert!(v.dar.is_none_or(|(n, d)| n * 9 == d * 16), "{:?}", v.dar),
         }
         assert_eq!(frames_of(&c, &out), 24);
+    }
+    if cfg!(target_os = "macos") {
+        // filter.py removed ONNX Runtime's files
+        let new: Vec<_> = temp().difference(&before).cloned().collect();
+        eprintln!("ai_convert: new in the temp folder: {new:?}");
+        let left: Vec<_> = new.iter().filter(|n| n.to_string_lossy().starts_with("onnxruntime-")).collect();
+        assert!(left.is_empty(), "{left:?}");
+        eprintln!("ai_convert: the check says {}", checked_model(&c, &src, &model));
     }
     // another file under the same name is checked again
     std::fs::write(&model, [enlarging(4, 4, 3), pb(6, "x4")].concat()).unwrap();

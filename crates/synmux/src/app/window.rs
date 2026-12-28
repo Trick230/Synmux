@@ -1289,7 +1289,7 @@ impl MainWindow {
                 }
                 Dialog::Model(_) => dialog
                     .set_title("Choose an AI model. Only use models you trust.")
-                    .add_filter("AI model", &["onnx", "pth", "pt", "safetensors"])
+                    .add_filter("AI model", if cfg!(windows) { &["onnx", "pth", "pt", "safetensors"][..] } else { &["onnx"][..] })
                     .pick_file()
                     .await
                     .map(|f| vec![f]),
