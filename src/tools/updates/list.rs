@@ -346,8 +346,6 @@ impl Tool {
     pub(super) fn prefix(self) -> &'static str {
         match self {
             Tool::Vceencc if !cfg!(windows) => "VCEEncC (x64) ",
-            // a release, not a build between two
-            Tool::Ffmpeg if cfg!(target_os = "macos") => "ffmpeg version n",
             _ => self.spec().prefix,
         }
     }
@@ -383,7 +381,7 @@ impl Tool {
     /// A version as it is shown.
     pub(super) fn label(self, version: &str) -> String {
         match self {
-            Tool::Ffmpeg if !version.is_empty() && !cfg!(target_os = "macos") => format!("N-{version}"),
+            Tool::Ffmpeg if !version.is_empty() => format!("N-{version}"),
             _ => version.to_string(),
         }
     }
