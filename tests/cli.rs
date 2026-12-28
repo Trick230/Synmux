@@ -327,10 +327,10 @@ fn a_signal_stops_and_no_encoder_outlives_it() {
     let Some(c) = ctx("signal") else { return };
     c.write("settings.txt", "video=x265\naudio=copy\nx265.preset=9\nauto_quality=0\n");
     c.clip("in/1.mkv", "1280x720", "20");
-    // synmux-cli's encoders work in the temporary folder of the job
+    // no other test runs an encoder now; one dead that nobody waited for is not at work
     let encoders = || {
-        let at_work = |p: PathBuf| std::fs::read_link(p.join("cwd")).is_ok_and(|d| d.starts_with(&c.dir)) && std::fs::read_to_string(p.join("comm")).is_ok_and(|n| n.trim() == "x265");
-        std::fs::read_dir("/proc").unwrap().flatten().filter(|e| at_work(e.path())).count()
+        let o = Command::new("ps").args(["-axo", "stat=,comm="]).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.starts_with('Z') && l.trim_end().rsplit([' ', '/']).next() == Some("x265")).count()
     };
     for (signal, code) in [("-INT", Some(130)), ("-TERM", Some(130)), ("-KILL", None)] {
         let mut cli = c.command(&["in", "-o", "out"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();

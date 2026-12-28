@@ -1791,12 +1791,14 @@ mod tests {
         }
     }
 
-    /// The real sites and programs, with the ffmpeg of the PATH for the self-tests.
+    /// The real sites and programs, with the ffmpeg of the PATH for the self-tests. What is installed stays in
+    /// SYNMUX_TEST_TOOLS, if that is set.
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "downloads from the network"]
     fn installs_from_the_network() {
-        let dir = std::env::temp_dir().join(format!("synmux-mac-install-{}", std::process::id()));
+        let kept = std::env::var_os("SYNMUX_TEST_TOOLS").map(PathBuf::from);
+        let dir = kept.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("synmux-mac-install-{}", std::process::id())));
         std::fs::create_dir_all(&dir).unwrap();
         let tools = Tools::at(&dir);
         for tool in [Tool::Mkvtoolnix, Tool::SvtAv1, Tool::DoviTool, Tool::Hdr10plusTool] {
@@ -1805,7 +1807,9 @@ mod tests {
             let item = list(&tools, &Control::new()).into_iter().find(|i| i.tool == tool).unwrap();
             assert!(item.present && !item.system && !item.version.is_empty(), "{item:?}");
         }
-        std::fs::remove_dir_all(&dir).unwrap();
+        if kept.is_none() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]

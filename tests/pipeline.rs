@@ -2628,15 +2628,16 @@ fn processes_naming(what: &str) -> String {
 /// The pythons, ffmpegs and x264s with `what` in their command line, named as on Windows.
 #[cfg(not(windows))]
 fn ids_naming(what: &str) -> Vec<(u32, String)> {
-    let all = std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok());
-    all.filter_map(|id| {
-        let line = std::fs::read(format!("/proc/{id}/cmdline")).ok()?;
-        let line = String::from_utf8_lossy(&line).into_owned();
-        let exe = line.split('\0').next()?.rsplit('/').next()?.to_string();
-        let ours = ["python", "ffmpeg", "x264"].contains(&exe.as_str()) && line.contains(what);
-        ours.then(|| (id, format!("{exe}.exe")))
-    })
-    .collect()
+    let o = Command::new("ps").args(["-axww", "-o", "pid=,command="]).output().unwrap();
+    let all = String::from_utf8_lossy(&o.stdout).into_owned();
+    all.lines()
+        .filter_map(|l| {
+            let (id, line) = l.trim_start().split_once(' ')?;
+            let exe = line.trim_start().split(' ').next()?.rsplit('/').next()?;
+            let ours = ["python", "ffmpeg", "x264"].contains(&exe) && line.contains(what);
+            ours.then(|| Some((id.parse().ok()?, format!("{exe}.exe"))))?
+        })
+        .collect()
 }
 
 #[cfg(windows)]
@@ -3661,7 +3662,10 @@ fn no_host(c: &Ctx) {
 fn running_of(filter: &str) -> usize {
     match filter.strip_prefix("PID eq ") {
         // a dead one that nobody waited for is not running
-        Some(id) => usize::from(std::fs::read_to_string(format!("/proc/{id}/stat")).is_ok_and(|s| !s.contains(") Z "))),
+        Some(id) => {
+            let o = Command::new("ps").args(["-o", "stat=", "-p", id]).output().unwrap();
+            usize::from(!o.stdout.trim_ascii().is_empty() && !o.stdout.trim_ascii().starts_with(b"Z"))
+        }
         None => ids_naming("").iter().filter(|(_, name)| filter.ends_with(name.as_str())).count(),
     }
 }

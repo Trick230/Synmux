@@ -2,6 +2,10 @@
 name: macOS
 on:
   workflow_dispatch:
+    inputs:
+      runs:
+        description: "Runs of synmux-tools' Mac workflow, oldest first: whole conversions are tested with what they built"
+        default: ""
   push:
     branches: [main]
     paths: ["src/**", "tests/**", "Cargo.*", "packaging/macos/**", ".github/workflows/macos.yml"]
@@ -13,7 +17,7 @@ concurrency:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v7
       - uses: actions/cache@v6
@@ -33,4 +37,23 @@ jobs:
       - run: cargo test --release --locked --lib installs_from_the_network -- --ignored --nocapture
         env:
           GH_TOKEN: ${{ github.token }}
+          SYNMUX_TEST_TOOLS: ${{ runner.temp }}/tools
+      - name: Whole conversions
+        if: ${{ inputs.runs }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNS: ${{ inputs.runs }}
+          SYNMUX_TOOLS: ${{ runner.temp }}/tools
+        run: |
+          for run in $RUNS; do gh run download "$run" -R Trick230/synmux-tools -n mac -D "$RUNNER_TEMP/built/$run"; done
+          for run in $RUNS; do
+            for f in "$RUNNER_TEMP/built/$run"/mac-*-macos-arm64.tar.xz; do
+              tool=$(basename "$f" | cut -d- -f2)
+              to=$SYNMUX_TOOLS/$(echo "$tool" | sed 's/opusenc/opus/')
+              mkdir -p "$to"
+              tar -xf "$f" -C "$to"
+            done
+          done
+          ls -R "$SYNMUX_TOOLS" | head -60
+          cargo test --release --locked --no-fail-fast --test cli --test pipeline -- --nocapture
       - run: target/release/synmux-cli --help
