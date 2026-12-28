@@ -6326,14 +6326,14 @@ fn decodes(c: &Ctx, p: &Path) {
 
 /// Trims with copied pictures and sound and holds the result against the untrimmed copy: the sound within 5 ms of
 /// the pictures, nothing asked for left out, and `real_range` says what the job did. `wide`: key pictures without a
-/// time can be passed over (H.264 in MPG), which the note has to say.
-fn against_untrimmed(c: &Ctx, src: &Path, asked: (f64, f64), wide: bool) {
+/// time can be passed over (H.264 in MPG), which the note may say.
+fn against_untrimmed(c: &Ctx, src: &Path, asked: (f64, f64), wide: bool) -> String {
     let name = format!("{} {}..{}", src.file_name().unwrap().to_string_lossy(), asked.0, asked.1);
     let d = c.dir.join(&name);
     let o = |to: &str| copy_opts(AudioCodec::Copy, Container::Mkv, &d.join(to));
     let (whole, _) = done(run(c, &job(c, src), &o("whole"), &[]));
     let (part, note) = done(run(c, &trimmed(c, src, asked.0, asked.1), &o("part"), &[]));
-    assert!(note.is_empty() != wide && (!wide || note.split("; ").all(|n| n.ends_with("the nearest key picture found"))), "{name}: {note}");
+    assert!(note.is_empty() || (wide && note.split("; ").all(|n| n.ends_with("the nearest key picture found"))), "{name}: {note}");
     decodes(c, &part);
     let (first, n) = copied_pictures(c, &whole, &part);
     // the middle one of all pictures: ffmpeg guesses the time of a first one that has leading pictures after it
@@ -6348,10 +6348,12 @@ fn against_untrimmed(c: &Ctx, src: &Path, asked: (f64, f64), wide: bool) {
     assert!(lag.abs() < 0.005, "{name}: sound off by {lag} s against the untrimmed copy");
     let end = asked.1.min(all.last().unwrap().0);
     assert!(at <= asked.0 + 0.15 && at + frame(n as u32) >= end - 0.2, "{name}: {n} pictures from {at}");
-    // and not much more than a group of pictures (48) around what was asked
-    assert!(!note.is_empty() || at >= asked.0 - 2.2 && at + frame(n as u32) <= end + 2.3, "{name}: {n} pictures from {at}");
+    // and not much more than a group of pictures (48) around what was asked; one passed over in the last 0.5 s is not noted
+    let early = if wide { 2.7 } else { 2.2 };
+    assert!(!note.is_empty() || at >= asked.0 - early && at + frame(n as u32) <= end + 2.3, "{name}: {n} pictures from {at}");
     assert!((range.0 - at).abs() < 0.05, "{name}: from {at}, not {range:?}");
     assert!(asked.1 > 12.0 || (range.1 - at - frame(n as u32)).abs() < 0.2, "{name}: {n} pictures from {at}, not {range:?}");
+    note
 }
 
 #[test]
@@ -6362,9 +6364,9 @@ fn trim_copy_key_pictures_without_a_time() {
     let open = ["-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-x264-params", "open-gop=1", "-c:a", "mp2"];
     for (name, video) in [("m2.mpg", &mpeg2[..]), ("m2.vob", &mpeg2[..]), ("m2.avi", &mpeg2[..]), ("h.avi", &closed[..]), ("open.mpg", &open[..]), ("open.avi", &open[..])] {
         let src = trim_source(&c, name, 12, 5.5, 0.0, video);
-        for asked in [(5.0, 9.0), (0.0, 3.0), (5.0, 1e9), (6.3, 10.1)] {
-            against_untrimmed(&c, &src, asked, name == "open.mpg");
-        }
+        let notes = [(5.0, 9.0), (0.0, 3.0), (5.0, 1e9), (6.3, 10.1)].map(|asked| against_untrimmed(&c, &src, asked, name == "open.mpg"));
+        // which key pictures of it have a time is the muxer's choice, but not all have
+        assert!(name != "open.mpg" || notes.iter().any(|n| !n.is_empty()), "{name}: {notes:?}");
     }
 }
 
@@ -6683,7 +6685,15 @@ fn trim_copy_h264_intra_refresh_with_b_pictures() {
     let avi = clip(&c, "src.avi", &REFRESHING);
     // AVI has no times to compare with: its untrimmed copy has those the cuts must keep
     let (whole, _) = done(run(&c, &job(&c, &avi), &copy_opts(AudioCodec::Copy, Container::Mkv, &c.dir.join("whole")), &[]));
-    for (src, of) in [(&made, &made), (&mp4, &mp4), (&merged, &merged), (&avi, &whole)] {
+    // two videos joined: from 2 s on the pictures use other parameter sets, repeated at each key picture
+    let mut second = REFRESHING;
+    second[13] = "intra-refresh=1:sps-id=3";
+    clip(&c, "1.mkv", &[&REFRESHING[..], &["-t", "2"]].concat());
+    clip(&c, "2.mkv", &[&second[..], &["-t", "10", "-bsf:v", "dump_extra=freq=k"]].concat());
+    let (list, joined) = (c.dir.join("list.txt"), c.dir.join("joined.mkv"));
+    std::fs::write(&list, "file 1.mkv\nfile 2.mkv\n").unwrap();
+    ff(&c.t, &[&"-f", &"concat", &"-i", &list, &"-c", &"copy", &joined]);
+    for (src, of) in [(&made, &made), (&mp4, &mp4), (&merged, &merged), (&avi, &whole), (&joined, &joined)] {
         let from = timed_pictures(&c, of, AS_IS);
         for asked in [1.3, 5.5] {
             let name = src.file_name().unwrap().to_string_lossy().into_owned();
@@ -6698,7 +6708,7 @@ fn trim_copy_h264_intra_refresh_with_b_pictures() {
             let at = offsets[offsets.len() / 2];
             let missing = from.iter().filter(|p| p.0 >= asked && p.0 < 8.95).filter(|p| !got.iter().any(|g| g.1 == p.1 && (g.0 + at - p.0).abs() < 0.005)).count();
             eprintln!("refresh b {name} {asked}: range {range:?}, first picture {first}, {missing} missing, note '{note}'");
-            if first > asked + 0.001 || missing > 0 || (range.0 - at).abs() > 0.03 || (range.1 - at - got.last().unwrap().0).abs() > 0.2 || (range.0 > 0.1) != note.contains("refreshes itself") {
+            if first > asked + 0.001 || missing > 0 || (range.0 - at).abs() > 0.03 || (range.1 - at - got.last().unwrap().0).abs() > 0.2 || (range.0 > 0.1) != note.contains("refreshes itself") || range.0 < asked - 3.0 {
                 wrong.push(format!("{name} from {asked}: {range:?}, first {first}, {missing} missing, '{note}'"));
             }
         }

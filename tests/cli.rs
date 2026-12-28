@@ -729,7 +729,9 @@ fn a_join_past_a_long_subtitle_and_of_mp4_parts() {
 fn a_join_of_ts_and_xvid_parts_with_long_gops() {
     let Some(c) = ctx("join-long-gop") else { return };
     let x264 = ["-c:v", "libx264", "-preset", "veryfast", "-g", "125", "-c:a", "aac"];
-    let xvid = ["-c:v", "libxvid", "-bf", "2", "-g", "250", "-c:a", "libmp3lame"];
+    // macOS' FFmpeg has neither Xvid nor LAME
+    let (video, sound) = if cfg!(target_os = "macos") { ("mpeg4", "ac3") } else { ("libxvid", "libmp3lame") };
+    let xvid = ["-c:v", video, "-bf", "2", "-g", "250", "-c:a", sound];
     for (ext, codec) in [("ts", &x264[..]), ("avi", &xvid[..])] {
         let parts = [format!("1.{ext}"), format!("2.{ext}")];
         c.make(&parts[0], "testsrc2", "24", codec);

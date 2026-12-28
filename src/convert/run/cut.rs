@@ -79,10 +79,10 @@ impl Runner<'_> {
             p
         };
         let mut packets = Vec::new();
-        let mut partial = false;
+        let mut start = None;
         for back in [10.0, 40.0, 160.0, f64::INFINITY] {
             let from = (exact && asked > back).then(|| asked - back);
-            partial = from.is_some();
+            start = from;
             packets = timed(self.listed(&src, index, from, &["-to", &to], bsf)?);
             if from.is_none() || packets.iter().any(|p| p.key && p.time <= asked + 0.001) {
                 if !packets.iter().any(|p| p.time > asked) || !packets.iter().any(|p| p.key) {
@@ -127,26 +127,29 @@ impl Runner<'_> {
                 return Err(Fail::msg(REFRESH));
             }
             if count > 0 {
-                // the refresh counts the pictures others refer to, in decoding order; one more, as mkvmerge may mark the wrong ones
-                let clean = |p: &[trim::Packet], key: &trim::Packet| {
-                    let at = p.iter().position(|x| x.dts == key.dts)?;
-                    p[at + 1..].iter().filter(|x| !x.disposable).nth(count as usize).map(|x| x.time)
+                // the refresh counts the pictures others refer to, in decoding order, and one more to be safe; the video
+                // itself says which they are, as not every program marks them in the container, or rightly
+                let clean = |refs: &[trim::Packet], key: &trim::Packet| {
+                    let at = refs.iter().position(|x| x.dts == key.dts)?;
+                    refs.get(at + 1 + count as usize).map(|x| x.time)
                 };
-                let search = |p: &[trim::Packet]| p.iter().rev().find(|k| k.key && clean(p, k).is_some_and(|c| c <= asked + 0.001)).cloned();
-                let mut found = search(&packets);
+                let search = |refs: &[trim::Packet]| refs.iter().rev().find(|k| k.key && clean(refs, k).is_some_and(|c| c <= asked + 0.001)).cloned();
+                let mut refs = timed(self.listed(&src, index, start, &["-to", &to], Some(trim::REFERENCES))?);
+                refs.retain(|p| !p.discard);
+                let mut found = search(&refs);
                 if found.is_none() {
-                    if partial {
-                        packets = timed(self.listed(&src, index, None, &["-to", &to], bsf)?);
-                        packets.retain(|p| !p.discard);
-                        found = search(&packets);
+                    if start.is_some() {
+                        refs = timed(self.listed(&src, index, None, &["-to", &to], Some(trim::REFERENCES))?);
+                        refs.retain(|p| !p.discard);
+                        found = search(&refs);
                     }
-                    found = found.or_else(|| packets.iter().find(|p| p.key).cloned());
+                    found = found.or_else(|| refs.iter().find(|p| p.key).cloned());
                 }
-                key = found;
+                key = found.or(Some(k.clone()));
                 // the one taken may be whole, as a file's first picture is
                 if let Some(f) = key.as_ref() {
                     if f.dts == k.dts || self.recovery(&src, index, f.time + apart)? > 0 {
-                        let broken = clean(&packets, f).map_or(count as f64 * one, |c| c - f.time);
+                        let broken = clean(&refs, f).map_or(count as f64 * one, |c| c - f.time);
                         self.notes.push(format!("Track {number}: the first {broken:.1} s may be broken up, the video refreshes itself gradually"));
                     }
                 }

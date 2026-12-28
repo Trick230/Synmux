@@ -130,8 +130,6 @@ pub struct Packet {
     /// No presentation time; `time` is the decoding one (MPEG-4 with B pictures in AVI), see `shown`.
     pub untimed: bool,
     pub dts: f64,
-    /// Nothing refers to it (H.264, where the container says so).
-    pub disposable: bool,
 }
 
 pub fn parse_packets(text: impl BufRead) -> Vec<Packet> {
@@ -148,7 +146,7 @@ pub fn parse_packets(text: impl BufRead) -> Vec<Packet> {
             if let Some(time) = time {
                 let number = |k: usize| f.get(k).and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
                 let dts = f.get(1).and_then(|d| d.parse::<i64>().ok()).filter(|&d| d != i64::MIN).unwrap_or(time);
-                out.push(Packet { time: time as f64 * tb, duration: number(3) as f64 * tb, key: flags & 1 != 0, size: number(4), crc: f.get(5).unwrap_or(&"").to_string(), discard: flags & 4 != 0, untimed, dts: dts as f64 * tb, disposable: flags & 0x10 != 0 });
+                out.push(Packet { time: time as f64 * tb, duration: number(3) as f64 * tb, key: flags & 1 != 0, size: number(4), crc: f.get(5).unwrap_or(&"").to_string(), discard: flags & 4 != 0, untimed, dts: dts as f64 * tb });
             }
         }
     }
@@ -188,6 +186,10 @@ pub fn bare(codec: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// As `bare` for H.264, but only the pictures that others refer to, whatever the container says of them. The parameter
+/// sets go last: they may change along the video, and telling the pictures apart takes the right ones.
+pub const REFERENCES: &str = "h264_mp4toannexb,filter_units=remove_types=6|9|12,filter_units=discard=nonref,filter_units=remove_types=7|8";
 
 /// Whether the packets start early enough to judge the time `asked`: a key picture at or before it.
 pub fn reaches(packets: &[(f64, bool)], asked: f64) -> bool {
