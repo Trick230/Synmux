@@ -1,4 +1,4 @@
-# Builds Synmux on Apple silicon and runs the unit tests. Nothing is published.
+# Builds Synmux on Apple silicon, runs the unit tests, makes the .dmg and tests it. Nothing is published.
 name: macOS
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ on:
         default: ""
   push:
     branches: [main]
-    paths: ["crates/**", "Cargo.*", "packaging/macos/**", ".github/workflows/macos.yml"]
+    paths: ["crates/**", "Cargo.*", "packaging/macos/**", "packaging/notices.ps1", "packaging/linux/synmux.svg", "LICENSE", ".github/workflows/macos.yml"]
 permissions:
   contents: read
 concurrency:
@@ -18,6 +18,8 @@ jobs:
   build:
     runs-on: macos-15
     timeout-minutes: 150
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/cache@v6
@@ -31,7 +33,8 @@ jobs:
       - run: cargo build --release --locked
       - run: cargo test --release --locked --no-run
       # one unit test reads a real file with them
-      - run: brew install ffmpeg mkvtoolnix
+      # x264 for the package's tests, librsvg for its icon
+      - run: brew install ffmpeg mkvtoolnix x264 librsvg
       - run: cargo test --release --locked --lib
       # the real MKVToolNix, SVT-AV1, dovi_tool and hdr10plus_tool, tested with Homebrew's ffmpeg
       - run: cargo test --release --locked --lib installs_from_the_network -- --ignored --nocapture
@@ -57,3 +60,24 @@ jobs:
           ls -R "$SYNMUX_TOOLS" | head -60
           cargo test --release --locked --no-fail-fast --test cli --test pipeline -- --nocapture
       - run: target/release/synmux-cli --help
+      - run: bash packaging/macos/build.sh
+      - run: bash packaging/macos/test.sh build/package/macos/out/*.dmg build/package/macos/pictures
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dmg
+          path: build/package/macos/out
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: pictures
+          path: build/package/macos/pictures
+          if-no-files-found: ignore
+      # after the package: the drive build overwrites target/release/synmux
+      - run: cargo build --release --locked -p synmux --features drive
+      - run: bash packaging/macos/test-close.sh target/release/synmux build/package/macos/close
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: pictures-close
+          path: build/package/macos/close
+          if-no-files-found: ignore

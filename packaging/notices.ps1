@@ -1,5 +1,6 @@
-# Dot-sourced by build.ps1. packaging/linux/build.sh runs it with the folder to write the two files in.
-param($to)
+# Dot-sourced by build.ps1. The build.sh of Linux and of macOS run it with the folder to write the two files in.
+# Not $triple: dot-sourcing would overwrite that of build.ps1.
+param($to, $forTriple = 'x86_64-unknown-linux-gnu')
 
 # The licences of every crate and of the Rust library linked into the programs; the same text is written once.
 function Get-Notices($cargo, $toolchain, $triple) {
@@ -46,7 +47,7 @@ function Get-Notices($cargo, $toolchain, $triple) {
 
 if ($to) {
     $ErrorActionPreference = 'Stop'
-    $notices = Get-Notices cargo (rustc --print sysroot) x86_64-unknown-linux-gnu
+    $notices = Get-Notices cargo (rustc --print sysroot) $forTriple
     $to = (Resolve-Path $to).Path
     [IO.File]::WriteAllText("$to/third-party.txt", $notices.Text)
     Copy-Item $notices.Library "$to/rust-library.html"

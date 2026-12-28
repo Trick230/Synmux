@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>io.github.trick230.synmux</string>
+    <key>CFBundleName</key>
+    <string>Synmux</string>
+    <key>CFBundleDisplayName</key>
+    <string>Synmux</string>
+    <key>CFBundleExecutable</key>
+    <string>synmux</string>
+    <key>CFBundleIconFile</key>
+    <string>synmux</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>@VERSION@</string>
+    <key>CFBundleVersion</key>
+    <string>@VERSION@</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.video</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <!-- a hidden window must not slow a run -->
+    <key>LSAppNapIsDisabled</key>
+    <true/>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>Synmux reads the videos you add from the Desktop and writes the results there.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>Synmux reads the videos you add from Documents and writes the results there.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>Synmux reads the videos you add from Downloads and writes the results there.</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>Synmux reads the videos you add from removable disks and writes the results there.</string>
+    <key>NSNetworkVolumesUsageDescription</key>
+    <string>Synmux reads the videos you add from network folders and writes the results there.</string>
+</dict>
+</plist>
