@@ -40,7 +40,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 | A/V onset of a test beep, Opus and AAC, MKV and MP4, audio starting 0.5 s late | within 0.1 ms of the source (measured at 36a5baa) |
 | Tests passing (Windows) | lib 312, bins 84, cli 16, engine 26, updates 81, tensorrt 9, pytorch 6, pipeline 318 (10 more are ignored by default: they need an NVIDIA GPU, a long run or large downloads) |
 
-Method: the NVENC job is the ignored `nvenc_throughput_over_the_pipe` test in `crates/synmux-core/tests/pipeline.rs`, two interleaved runs; the onset cases are the `late_audio_*` tests, using generated clips with a 1 kHz beep.
+Method: the NVENC job is the ignored `nvenc_throughput_over_the_pipe` test in `crates/synmux-core/tests/pipeline/`, two interleaved runs; the onset cases are the `late_audio_*` tests, using generated clips with a 1 kHz beep.
 
 Content profiles, filter strengths, automatic quality and chunked encoding have not yet been validated on real video; no speed, size or quality gain is claimed for them.
 
@@ -140,7 +140,7 @@ The settings are kept in `settings.txt` beside the program, and the named profil
 | `crates/synmux-core/src/filters/` | Video filters (library): the plan and script arguments, crop detection, the VapourSynth script; the preview's one-picture request |
 | `crates/synmux-core/src/tools/` | Tools (library): tool lookup; the filter engine's install, checks and self-test; tool updates |
 | `packaging/` | The Linux packages (`.deb`, `.rpm`, pacman, AppImage, `tar.gz`, AUR, Flatpak), their tests, the Windows zip's README, and the list of licences |
-| `crates/synmux-core/tests/pipeline.rs` | End-to-end tests with the real tools on generated clips |
+| `crates/synmux-core/tests/pipeline/` | End-to-end tests with the real tools on generated clips |
 | `crates/synmux-cli/tests/cli.rs` | `synmux-cli` itself on small generated clips, with the real tools |
 | `crates/synmux-core/tests/engine.rs`, `updates.rs`, `updates_linux.rs` | Filter engine and tool update tests with fake tools and no network; the real installs are ignored by default |
 | `crates/synmux-core/tests/pytorch.rs`, `tensorrt.rs` | The two optional installs for AI models, with fake tools |

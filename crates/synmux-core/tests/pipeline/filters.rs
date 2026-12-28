@@ -1,0 +1,200 @@
+use std::path::Path;
+use std::process::Command;
+use std::sync::Mutex;
+
+use synmux_core::media::model::*;
+use synmux_core::convert::run::{run_job, Control};
+
+use crate::support::*;
+
+#[test]
+fn automatic_crop_ignores_a_black_scene() {
+    let Some(c) = filter_ctx("filter_crop") else { return };
+    // letterboxed, black during the first two seconds
+    let graph = "testsrc2=size=320x132:rate=24:duration=8,pad=320:180:0:24:black,drawbox=color=black:t=fill:enable='lt(t,2)'";
+    let src = filter_clip(&c, graph, &[]);
+    let d = c.dir.join("out");
+    let f = Filters { crop: Crop::Auto, ..Default::default() };
+    let (out, note) = done(run(&c, &job(&c, &src), &filter_opts(&d, f), &[]));
+    assert!(note.contains("Cropped to 320x132"), "{note}");
+    let v = video_of(&c, &out);
+    assert_eq!((v.width, v.height), (320, 132));
+    assert_eq!(frames_of(&c, &out), 192);
+    no_temp(&d);
+}
+
+#[test]
+fn crop_and_resize_set_the_output_size() {
+    let Some(c) = filter_ctx("filter_resize") else { return };
+    let src = filter_clip(&c, "testsrc2=size=960x720:rate=24:duration=1", &[]);
+    let d = c.dir.join("out");
+    let f = Filters { crop: Crop::Custom, crop_px: [0, 90, 0, 90], height: 540, ..Default::default() };
+    let (out, _) = done(run(&c, &job(&c, &src), &filter_opts(&d, f), &[]));
+    let v = video_of(&c, &out);
+    assert_eq!((v.width, v.height), (720, 406));
+    assert_eq!(frames_of(&c, &out), 24);
+}
+
+#[test]
+fn inverse_telecine_gives_film_frames() {
+    let Some(c) = filter_ctx("filter_ivtc") else { return };
+    let graph = "testsrc2=size=320x240:rate=24000/1001,telecine=pattern=23";
+    let src = filter_clip(&c, graph, &["-frames:v", "60", "-flags", "+ilme+ildct", "-x264-params", "tff=1"]);
+    let d = c.dir.join("out");
+    let f = Filters { deint: Deint::Ivtc, ..Default::default() };
+    let (out, _) = done(run(&c, &job(&c, &src), &filter_opts(&d, f), &[]));
+    assert_eq!(video_of(&c, &out).fps, Some((24000, 1001)));
+    assert_eq!(frames_of(&c, &out), 48);
+}
+
+#[test]
+fn a_failing_filter_says_why() {
+    let Some(c) = filter_ctx("filter_fails") else { return };
+    // NLMeans cannot search a picture this small
+    let src = filter_clip(&c, "testsrc2=size=8x8:rate=24:duration=1", &[]);
+    let d = c.dir.join("out");
+    let f = Filters { denoise: Denoise::Nlmeans, denoise_strength: 20, ..Default::default() };
+    let e = failed(rerun(&c, &job(&c, &src), &filter_opts(&d, f)));
+    assert!(e.starts_with("Filters: denoise: ") && e.contains("NLMeans"), "{e}");
+    no_temp(&d);
+}
+
+#[test]
+fn cancel_during_filtering_leaves_nothing() {
+    let Some(c) = filter_ctx("filter_cancel") else { return };
+    let src = filter_clip(&c, "testsrc2=size=640x360:rate=24:duration=60", &[]);
+    let d = c.dir.join("out");
+    let j = job(&c, &src);
+    let o = filter_opts(&d, Filters { denoise: Denoise::Nlmeans, denoise_strength: 20, ..Default::default() });
+    let ctl = Control::new();
+    let (c2, t) = (ctl.clone(), c.t.clone());
+    let seen = std::sync::Arc::new(Mutex::new(0.0f32));
+    let seen2 = seen.clone();
+    let h = std::thread::spawn(move || run_job(&t, &j, &o, &[], &c2, &mut |_, p, _| *seen2.lock().unwrap() = p));
+    let start = std::time::Instant::now();
+    while *seen.lock().unwrap() <= 0.0 && !h.is_finished() {
+        assert!(start.elapsed().as_secs() < 60, "no progress");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // the script's path lies in the job's temp folder
+    let dir = c.dir.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(processes_naming(&dir).contains("python.exe"), "the script is not running");
+    ctl.cancel();
+    let st = h.join().unwrap();
+    assert!(matches!(st, State::Cancelled), "{st:?}");
+    assert_eq!(processes_naming(&dir), "");
+    no_temp(&d);
+}
+
+#[test]
+fn auto_quality_reads_filtered_samples() {
+    let Some(c) = filter_ctx("filter_quality") else { return };
+    let src = make(&c, "src.mkv", &Spec { frames: 360, subs: false, chapters: false, ..Default::default() });
+    let d = c.dir.join("out");
+    let mut o = filter_opts(&d, Filters { crop: Crop::Custom, crop_px: [0, 10, 0, 10], ..Default::default() });
+    o.auto_quality = true;
+    let (out, note) = done(run(&c, &job(&c, &src), &o, &[]));
+    assert!(note.contains("Auto quality: CRF "), "{note}");
+    assert_eq!(video_of(&c, &out).height, 160);
+    assert_eq!(frames_of(&c, &out), 360);
+    no_temp(&d);
+}
+
+#[test]
+fn a_failing_encoder_is_not_blamed_on_the_filters() {
+    let Some(c) = filter_ctx("filter_encoder_fails") else { return };
+    let src = filter_clip(&c, "testsrc2=size=320x180:rate=24:duration=2", &[]);
+    let d = c.dir.join("out");
+    let mut o = filter_opts(&d, Filters { grain: true, grain_strength: 5, ..Default::default() });
+    o.vo_mut().extra = "--no-such-option".into();
+    let e = failed(run(&c, &job(&c, &src), &o, &[]));
+    assert!(e.starts_with("x264") && e.contains("no-such-option"), "{e}");
+    no_temp(&d);
+}
+
+#[test]
+fn a_turned_clip_is_resized_as_it_is_seen() {
+    let Some(c) = filter_ctx("filter_turned") else { return };
+    let flat = filter_clip(&c, "testsrc2=size=960x720:rate=24:duration=1", &[]);
+    let src = c.dir.join("turned.mp4");
+    ff(&c.t, &[&"-display_rotation", &"90", &"-i", &flat, &"-c", &"copy", &src]);
+    let j = job(&c, &src);
+    let seen = j.media.tracks[0].video.as_ref().unwrap();
+    assert_eq!((seen.width, seen.height), (720, 960), "{}", ff_text(&c.t, &src));
+    let d = c.dir.join("out");
+    let (out, _) = done(run(&c, &j, &filter_opts(&d, Filters { height: 540, ..Default::default() }), &[]));
+    let v = video_of(&c, &out);
+    assert_eq!((v.width, v.height), (406, 540));
+    assert_eq!(frames_of(&c, &out), 24);
+}
+
+/// A white box in the top left corner of a black picture.
+const CORNER_CLIP: &str = "color=c=black:size=320x180:rate=24:duration=1,drawbox=w=64:h=48:color=white:t=fill";
+
+/// Which corners of the first picture are lit: top left, top right, bottom left, bottom right.
+fn lit(c: &Ctx, p: &Path, (w, h): (usize, usize)) -> [bool; 4] {
+    let o = Command::new(&c.t.ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(p)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"])
+        .output()
+        .unwrap();
+    assert_eq!(o.stdout.len(), w * h, "{}", String::from_utf8_lossy(&o.stderr));
+    [(10, 10), (w - 11, 10), (10, h - 11), (w - 11, h - 11)].map(|(x, y)| o.stdout[y * w + x] > 128)
+}
+
+/// Converts and checks the output's size and lit corners.
+fn turned_to(c: &Ctx, src: &Path, out: &str, f: Filters, size: (usize, usize), corners: [bool; 4]) {
+    let d = c.dir.join(out);
+    let (made, _) = done(run(c, &job(c, src), &filter_opts(&d, f), &[]));
+    let v = video_of(c, &made);
+    assert_eq!((v.width as usize, v.height as usize), size, "{out}");
+    assert_eq!(lit(c, &made, size), corners, "{out}");
+    assert_eq!(frames_of(c, &made), 24);
+}
+
+#[test]
+fn rotate_alone_turns_without_the_engine() {
+    let Some(c) = ctx("rotate_plain", &["x264"]) else { return };
+    let src = filter_clip(&c, CORNER_CLIP, &[]);
+    let turn = |rotate| Filters { rotate, ..Default::default() };
+    turned_to(&c, &src, "right", turn(Rotate::Right), (180, 320), [false, true, false, false]);
+    turned_to(&c, &src, "left", turn(Rotate::Left), (180, 320), [false, false, true, false]);
+    turned_to(&c, &src, "half", turn(Rotate::Half), (320, 180), [false, false, false, true]);
+}
+
+#[test]
+fn the_engine_turns_as_ffmpeg_does() {
+    let Some(c) = filter_ctx("filter_rotate") else { return };
+    let src = filter_clip(&c, CORNER_CLIP, &[]);
+    let turn = |rotate| Filters { rotate, grain: true, grain_strength: 5, ..Default::default() };
+    turned_to(&c, &src, "right", turn(Rotate::Right), (180, 320), [false, true, false, false]);
+    turned_to(&c, &src, "left", turn(Rotate::Left), (180, 320), [false, false, true, false]);
+    turned_to(&c, &src, "half", turn(Rotate::Half), (320, 180), [false, false, false, true]);
+    turned_to(&c, &src, "fliph", turn(Rotate::FlipH), (320, 180), [false, true, false, false]);
+    turned_to(&c, &src, "flipv", turn(Rotate::FlipV), (320, 180), [false, false, true, false]);
+    // the crop comes first: the box loses its left half, and is turned with what is left
+    let f = Filters { rotate: Rotate::Right, crop: Crop::Custom, crop_px: [32, 0, 0, 0], ..Default::default() };
+    turned_to(&c, &src, "cropped", f, (180, 288), [false, true, false, false]);
+}
+
+#[test]
+fn a_turn_goes_on_top_of_the_rotation_flag() {
+    let Some(c) = ctx("rotate_flag", &["x264"]) else { return };
+    let flat = filter_clip(&c, CORNER_CLIP, &[]);
+    let src = c.dir.join("turned.mp4");
+    ff(&c.t, &[&"-display_rotation", &"90", &"-i", &flat, &"-c", &"copy", &src]);
+    // shown a quarter anticlockwise; turning it right gives the flat picture back
+    turned_to(&c, &src, "upright", Filters::default(), (180, 320), [false, false, true, false]);
+    turned_to(&c, &src, "back", Filters { rotate: Rotate::Right, ..Default::default() }, (320, 180), [true, false, false, false]);
+}
+
+#[test]
+fn a_preview_turns_both_pictures() {
+    let Some(c) = ctx("preview_rotate", &[]) else { return };
+    let src = filter_clip(&c, PREVIEW_CLIP, &[]);
+    let s = shown(&c, &request(&c, &src, Filters { rotate: Rotate::Right, ..Default::default() }, 30));
+    let before = s.before.unwrap();
+    assert_eq!((before.width, before.height, s.after.width, s.after.height), (180, 320, 180, 320));
+    assert!(before.bgra == s.after.bgra, "before and after differ");
+}
