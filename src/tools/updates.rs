@@ -45,6 +45,13 @@ const MKV_MAX: u64 = 100_000_000;
 const VCRT_MAX: u64 = 8_000_000;
 const MKV_URL: &str = "https://mkvtoolnix.download/windows/releases/";
 const MKV_LINUX_URL: &str = "https://mkvtoolnix.download/appimage/";
+const MKV_MAC_URL: &str = "https://mkvtoolnix.download/macos/releases/";
+/// What MKVToolNix's programs load from the folder `libs` beside them on macOS.
+const MAC_QT: &str = "libQt6Core.6.dylib";
+#[cfg(any(target_os = "macos", all(test, unix)))]
+const MOUNT_TIME: Duration = Duration::from_secs(2 * 60);
+#[cfg(any(target_os = "macos", all(test, unix)))]
+const DETACH_TIME: Duration = Duration::from_secs(10);
 const DOWNLOAD_TIME: Duration = Duration::from_secs(30 * 60);
 const UNPACK_TIME: Duration = Duration::from_secs(10 * 60);
 /// Off Windows it may have to set up Wine first.
@@ -233,6 +240,7 @@ fn has(dir: &Path, tool: Tool, id: &str) -> bool {
         && folder.join(PASSED).is_file()
         && real_dir(&folder.join("bin"))
         && tool.files(&tools).iter().all(|p| p.is_file())
+        && (!cfg!(target_os = "macos") || tool != Tool::Mkvtoolnix || folder.join("bin").join("libs").join(MAC_QT).is_file())
 }
 
 fn passed(dir: &Path, id: &str, key: &str) -> String {
@@ -582,7 +590,7 @@ impl Op<'_> {
         Ok(self.probe_code(tool, exe)?.0)
     }
 
-    /// What a program needs and this Linux does not have, by what the loader says.
+    /// What a program needs and this system does not have, by what the loader says.
     fn lacks(&self, tool: Tool, exe: &Path) -> Result<Option<String>, Error> {
         if cfg!(windows) {
             return Ok(None);
@@ -592,7 +600,10 @@ impl Op<'_> {
         let said = self.run(c, &self.tmp()?, tool.name(), MIN)?.stderr;
         let named = |before: &str, end: char| Some(said.split_once(before)?.1.split_once(end)?.0.to_string());
         let glibc = named("version `GLIBC_", '\'').map(|v| format!("it needs a newer Linux than this one (glibc {v})"));
-        Ok(glibc.or_else(|| named("error while loading shared libraries: ", ':').map(|l| format!("it needs {l}, which this system does not have"))))
+        let needs = |l: String| format!("it needs {l}, which this system does not have");
+        // the last is what macOS's loader says
+        let library = || named("error while loading shared libraries: ", ':').or_else(|| named("Library not loaded: ", '\n'));
+        Ok(glibc.or_else(|| library().map(needs)))
     }
 
     /// The version of the system's own, whose numbers are not those of the builds installed here.
@@ -657,20 +668,21 @@ impl Op<'_> {
             let url = format!("https://api.github.com/repos/{repo}/releases?per_page={count}");
             return Ok(github(tool, self.steps.cpu(), &self.read(&url)?, now())?);
         }
-        // nothing of MKVToolNix's is installed on macOS
-        if cfg!(target_os = "macos") {
-            return Ok((None, None));
-        }
-        if !cfg!(windows) {
+        let mac = cfg!(target_os = "macos");
+        if !cfg!(windows) && !mac {
             return Ok((self.latest_appimage()?, None));
         }
-        let versions = mkv_versions(&self.read(MKV_URL)?);
+        let releases = if mac { MKV_MAC_URL } else { MKV_URL };
+        let versions = mkv_versions(&self.read(releases)?);
         if versions.is_empty() {
             return Err(Error::Failed("No usable release found on mkvtoolnix.download".into()));
         }
         for (number, version) in versions.into_iter().take(3) {
-            let folder = format!("{MKV_URL}{version}/");
-            let file = format!("mkvtoolnix-64-bit-{version}.7z");
+            let folder = format!("{releases}{version}/");
+            let file = match mac {
+                true => format!("MKVToolNix-{version}-1-arm64.dmg"),
+                false => format!("mkvtoolnix-64-bit-{version}.7z"),
+            };
             if !old_enough(mkv_date(&self.read(&folder)?, &file), now()) {
                 continue;
             }
@@ -717,6 +729,55 @@ impl Op<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Takes mkvmerge, mkvextract and Qt out of `archive`, a disk image, mounted on a folder of its own: nothing in it
+    /// is run. `mounted` says whether the image is there.
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    fn unpack_dmg(&self, archive: &Path, tmp: &Path, bin: &Path, mounted: fn(&Path) -> bool) -> Result<(), Why> {
+        use std::os::unix::fs::PermissionsExt;
+        // not in the tools folder: what cleans that never meets a mount
+        let at = mount_point().map_err(|e| cannot("create a folder for the disk image", e))?;
+        // there before the attach: one that failed or was stopped may have mounted
+        let disk = Disk { steps: self.steps, at, work: tmp.to_path_buf(), mounted };
+        let mut c = hdiutil();
+        c.args(["attach", "-readonly", "-nobrowse", "-noautoopen", "-noautofsck", "-mountpoint"]).arg(&disk.at).arg(archive);
+        // a Control of its own, as for the detach: a cancelled one starts nothing
+        let done = self.steps.run(Self::prepare(c, tmp), "hdiutil", MOUNT_TIME, &Control::new())?;
+        if done.code != Some(0) {
+            return Err(Why::Pc(format!("unpacking: {}", tail(&done.stderr))));
+        }
+        if !(disk.mounted)(&disk.at) {
+            return Err(Why::Pc("the disk image was not mounted".into()));
+        }
+        self.check_cancel()?;
+        let mut from = disk.at.clone();
+        for part in ["MKVToolNix.app", "Contents", "MacOS"] {
+            from.push(part);
+            wanted(&from, std::fs::Metadata::is_dir)?;
+        }
+        let libs = from.join("libs");
+        wanted(&libs, std::fs::Metadata::is_dir)?;
+        std::fs::create_dir(bin.join("libs")).map_err(|e| cannot("create the tool folder", e))?;
+        // the modes are ours, not the image's
+        let copy = |from: &Path, to: PathBuf, mode: u32| -> Result<(), Why> {
+            copy_bounded(from, &to, MKV_MAX)?;
+            std::fs::set_permissions(&to, PermissionsExt::from_mode(mode)).map_err(|e| cannot("unpack the download", e))?;
+            Ok(())
+        };
+        for name in ["mkvmerge", "mkvextract"] {
+            copy(&from.join(name), bin.join(name), 0o755)?;
+        }
+        let mut qt = libs.join(MAC_QT);
+        // in the image it may be a link to the library beside it
+        if std::fs::symlink_metadata(&qt).is_ok_and(|m| m.file_type().is_symlink()) {
+            let target = std::fs::read_link(&qt).map_err(|e| cannot("read the disk image", e))?;
+            if !plain_name(&target) {
+                return Err(Why::Bad(format!("the disk image holds no usable {MAC_QT}")));
+            }
+            qt = libs.join(target);
+        }
+        copy(&qt, bin.join("libs").join(MAC_QT), 0o644)
     }
 
     // ---------- one tool ----------
@@ -1042,10 +1103,16 @@ impl Op<'_> {
             true => None,
             false => deb_data(&archive, &tmp).map_err(|e| cannot("unpack the download", e))?,
         };
-        let appimage = !cfg!(windows) && tool == Tool::Mkvtoolnix;
+        let appimage = !cfg!(windows) && !cfg!(target_os = "macos") && tool == Tool::Mkvtoolnix;
         if appimage {
             self.unpack_appimage(&archive, &tmp, &bin)?;
         }
+        #[cfg(target_os = "macos")]
+        if tool == Tool::Mkvtoolnix {
+            self.unpack_dmg(&archive, &tmp, &bin, mounted)?;
+        }
+        // tar opens neither
+        let unpacked = appimage || cfg!(target_os = "macos") && tool == Tool::Mkvtoolnix;
         let from = Path::new("..").join("tmp").join(inner.unwrap_or("archive"));
         let mut tar;
         if !cfg!(windows) && tool == Tool::Qaac {
@@ -1069,7 +1136,7 @@ impl Op<'_> {
                 tar.arg("--no-same-owner");
             }
         }
-        let done = if appimage { None } else { Some(self.run(tar, &bin, "Unpacking", UNPACK_TIME)?) };
+        let done = if unpacked { None } else { Some(self.run(tar, &bin, "Unpacking", UNPACK_TIME)?) };
         if let Some(done) = done.filter(|d| d.code != Some(0)) {
             let why = format!("unpacking: {}", tail(&done.stderr));
             // a full disk, or a tar that cannot read xz: the PC's fault
@@ -1127,7 +1194,7 @@ impl Op<'_> {
             }
         }
         // asked of a new one only: the one in use may be the user's own
-        if cfg!(windows) && tool == Tool::Ffmpeg && !self.has_avisynth_demuxer(&new_tools.ffmpeg)? {
+        if (cfg!(windows) || cfg!(target_os = "macos")) && tool == Tool::Ffmpeg && !self.has_avisynth_demuxer(&new_tools.ffmpeg)? {
             return Err(Why::Bad("it cannot open AviSynth scripts".into()));
         }
         let tested = match bare && needs_files(self.steps, &new_tools.qaac, &tmp, self.ctl)? {
@@ -1168,7 +1235,8 @@ impl Op<'_> {
             std::thread::sleep(Duration::from_millis(100));
         }
         // on disk before the old version can go; syncing needs write access
-        let libraries = std::fs::read_dir(bin.join(tools::MKV_LIB)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file());
+        let beside = if cfg!(target_os = "macos") { "libs" } else { tools::MKV_LIB };
+        let libraries = std::fs::read_dir(bin.join(beside)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file());
         for p in tool.files(&new_tools).into_iter().chain(libraries) {
             std::fs::OpenOptions::new()
                 .write(true)
@@ -1251,6 +1319,92 @@ impl Op<'_> {
             card: !(tool.is_rigaya() || tool == Tool::Nvencc) || graphics(tool),
         }
     }
+}
+
+/// A disk image's mount folder, detached and removed when this is dropped.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+struct Disk<'a> {
+    steps: &'a dyn Steps,
+    at: PathBuf,
+    work: PathBuf,
+    mounted: fn(&Path) -> bool,
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+impl Drop for Disk<'_> {
+    fn drop(&mut self) {
+        for force in [false, true] {
+            // never asked of a folder that holds no mount
+            if !(self.mounted)(&self.at) {
+                break;
+            }
+            let mut c = hdiutil();
+            c.arg("detach").args(force.then_some("-force")).arg(&self.at);
+            // one that fails is not the install's failure
+            let _ = self.steps.run(Op::prepare(c, &self.work), "hdiutil", DETACH_TIME, &Control::new());
+        }
+        // never recursive: the image may still be there
+        let _ = std::fs::remove_dir(&self.at);
+    }
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn hdiutil() -> Command {
+    tools::command(Path::new("/usr/bin/hdiutil"))
+}
+
+/// A new empty folder for this user only.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn mount_point() -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut n = 0;
+    loop {
+        let at = std::env::temp_dir().join(format!("synmux-mkv-{}-{n}", std::process::id()));
+        match std::fs::DirBuilder::new().mode(0o700).create(&at) {
+            Ok(()) => return Ok(at),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => n += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Whether a file system is mounted on `dir`: it is then on another device than its parent.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn mounted(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let parent = dir.parent().and_then(|p| std::fs::metadata(p).ok());
+    real_dir(dir) && std::fs::symlink_metadata(dir).is_ok_and(|m| parent.is_some_and(|p| m.dev() != p.dev()))
+}
+
+/// A link's target that is a file name alone: it cannot lead out of the link's folder.
+#[cfg(any(target_os = "macos", test))]
+fn plain_name(target: &Path) -> bool {
+    target.file_name() == Some(target.as_os_str())
+}
+
+/// That `path` of a disk image, links not followed, is what `is` asks for.
+#[cfg(any(target_os = "macos", test))]
+fn wanted(path: &Path, is: fn(&std::fs::Metadata) -> bool) -> Result<(), Why> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if is(&m) => Ok(()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(cannot("read the disk image", e).into()),
+        _ => Err(Why::Bad(format!("the disk image holds no usable {}", path.file_name().unwrap_or_default().to_string_lossy()))),
+    }
+}
+
+/// Copies the regular file `from` of a disk image to the new file `to`: 1 to `max` bytes.
+#[cfg(any(target_os = "macos", test))]
+fn copy_bounded(from: &Path, to: &Path, max: u64) -> Result<(), Why> {
+    use std::io::Read;
+    wanted(from, std::fs::Metadata::is_file)?;
+    let pc = |e| Why::from(cannot("copy from the disk image", e));
+    let source = std::fs::File::open(from).map_err(pc)?;
+    let mut target = std::fs::OpenOptions::new().write(true).create_new(true).open(to).map_err(pc)?;
+    let n = std::io::copy(&mut source.take(max + 1), &mut target).map_err(pc)?;
+    if n == 0 || n > max {
+        return Err(Why::Bad(format!("{} of the disk image has a wrong size", from.file_name().unwrap_or_default().to_string_lossy())));
+    }
+    Ok(())
 }
 
 /// Takes the files out of a Debian package, which is an `ar` archive, to `dir`: their archive's name there. None: it is
@@ -1495,9 +1649,149 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod dmg_copy_tests {
+    use super::*;
+
+    #[test]
+    fn a_link_in_a_disk_image_names_a_file_beside_it() {
+        assert!(plain_name(Path::new("libQt6Core.6.10.1.dylib")));
+        for target in ["", ".", "..", "./a", "a/", "a/b", "../a", "/a"] {
+            assert!(!plain_name(Path::new(target)), "{target}");
+        }
+    }
+
+    #[test]
+    fn a_copy_from_a_disk_image_is_bounded() {
+        let dir = std::env::temp_dir().join(format!("synmux-bounded-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        std::fs::write(dir.join("four"), "1234").unwrap();
+        std::fs::write(dir.join("empty"), "").unwrap();
+        let copy = |from: &str, to: &str, max| copy_bounded(&dir.join(from), &dir.join(to), max);
+        assert!(copy("four", "a", 4).is_ok());
+        assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"1234");
+        for (from, to) in [("four", "b"), ("empty", "c"), ("folder", "d"), ("absent", "e")] {
+            assert!(matches!(copy(from, to, 3), Err(Why::Bad(_))), "{from}");
+        }
+        // what is there already is not written over
+        assert!(matches!(copy("four", "a", 4), Err(Why::Pc(_))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 #[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    /// hdiutil, whose attach leaves the programs of `holds` in the mount folder; a cancel arrives during it.
+    /// Only the detach that forces works if it is `stuck`.
+    struct Hdiutil {
+        holds: &'static [&'static str],
+        code: i32,
+        stuck: bool,
+        cancel: Option<Control>,
+        calls: RefCell<Vec<String>>,
+        at: RefCell<PathBuf>,
+    }
+
+    impl Steps for Hdiutil {
+        fn run(&self, cmd: Command, _: &str, _: Duration, _: &Control) -> Result<Done, Error> {
+            let args: Vec<_> = cmd.get_args().collect();
+            let force = args.iter().any(|a| *a == "-force");
+            self.calls.borrow_mut().push(if force { "force".into() } else { args[0].to_string_lossy().into_owned() });
+            if args[0] == "attach" {
+                let at = PathBuf::from(args[args.len() - 2]);
+                let programs = at.join("MKVToolNix.app/Contents/MacOS");
+                if !self.holds.is_empty() {
+                    std::fs::create_dir_all(programs.join("libs")).unwrap();
+                }
+                for name in self.holds {
+                    std::fs::write(programs.join(name), "x").unwrap();
+                }
+                // as in the real image
+                if self.holds.contains(&REAL_QT) {
+                    std::os::unix::fs::symlink("libQt6Core.6.11.dylib", programs.join("libs").join(MAC_QT)).unwrap();
+                }
+                *self.at.borrow_mut() = at;
+                if let Some(c) = &self.cancel {
+                    c.cancel();
+                }
+            } else if force || !self.stuck {
+                std::fs::remove_dir_all(self.at.borrow().join("MKVToolNix.app")).unwrap();
+            }
+            Ok(Done { code: Some(self.code), ..Done::default() })
+        }
+    }
+
+    /// Unpacks an image that `holds` these: the result, hdiutil's commands, and whether the mount folder is gone.
+    fn dmg(holds: &'static [&'static str], code: i32, stuck: bool, cancel: bool, mounted: fn(&Path) -> bool) -> (Result<(), Why>, Vec<String>, bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("synmux-dmg-{}", std::process::id()));
+        let (tmp, bin) = (dir.join("tmp"), dir.join("bin"));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let ctl = Control::new();
+        let steps = Hdiutil { holds, code, stuck, cancel: cancel.then(|| ctl.clone()), calls: Default::default(), at: Default::default() };
+        let result = op(&steps, &Tools::at(&dir), &ctl).unpack_dmg(&dir.join("archive"), &tmp, &bin, mounted);
+        let at = steps.at.borrow().clone();
+        if result.is_ok() {
+            for (name, mode) in [("mkvmerge", 0o755), ("mkvextract", 0o755), ("libs/libQt6Core.6.dylib", 0o644)] {
+                let m = std::fs::symlink_metadata(bin.join(name)).unwrap();
+                assert!(m.is_file() && m.permissions().mode() & 0o777 == mode, "{name}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        (result, steps.calls.into_inner(), !at.exists())
+    }
+
+    fn there(at: &Path) -> bool {
+        at.join("MKVToolNix.app").exists()
+    }
+
+    const REAL_QT: &str = "libs/libQt6Core.6.11.dylib";
+    const ALL: &[&str] = &["mkvmerge", "mkvextract", REAL_QT];
+
+    // one test: they would take each other's mount folder
+    #[test]
+    fn a_disk_image_is_detached_however_it_ends() {
+        let (result, calls, gone) = dmg(ALL, 0, false, false, there);
+        assert!(result.is_ok() && gone);
+        assert_eq!(calls, ["attach", "detach"]);
+        let (result, calls, gone) = dmg(ALL, 0, true, false, there);
+        assert!(result.is_ok() && gone);
+        assert_eq!(calls, ["attach", "detach", "force"]);
+        let (result, calls, gone) = dmg(ALL, 0, false, true, there);
+        assert!(matches!(result, Err(Why::Cancelled)) && gone);
+        assert_eq!(calls, ["attach", "detach"]);
+        let (result, calls, gone) = dmg(&["mkvmerge", REAL_QT], 0, false, false, there);
+        assert!(matches!(result, Err(Why::Bad(_))) && gone);
+        assert_eq!(calls, ["attach", "detach"]);
+        // what is no mount is not detached, whatever attach said
+        for code in [0, 1] {
+            let (result, calls, gone) = dmg(&[], code, false, false, mounted);
+            assert!(matches!(result, Err(Why::Pc(_))) && gone);
+            assert_eq!(calls, ["attach"]);
+        }
+        assert!(mounted(Path::new("/dev")));
+    }
+
+    /// The real sites and programs, with the ffmpeg of the PATH for the self-tests.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "downloads from the network"]
+    fn installs_from_the_network() {
+        let dir = std::env::temp_dir().join(format!("synmux-mac-install-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tools = Tools::at(&dir);
+        for tool in [Tool::Mkvtoolnix, Tool::SvtAv1, Tool::DoviTool, Tool::Hdr10plusTool] {
+            let report = update(&tools, Kind::One(tool), &Control::new(), &mut |_, _| {}).unwrap();
+            assert!(matches!(report.tools[..], [(_, Outcome::Updated { .. })]), "{report:?}");
+            let item = list(&tools, &Control::new()).into_iter().find(|i| i.tool == tool).unwrap();
+            assert!(item.present && !item.system && !item.version.is_empty(), "{item:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_files_of_a_debian_package() {

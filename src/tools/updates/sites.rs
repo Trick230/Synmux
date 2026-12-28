@@ -74,7 +74,11 @@ fn asset(tool: Tool, _: Cpu, name: &str) -> Option<&str> {
     let start = match tool {
         Tool::DoviTool => "dovi_tool-",
         Tool::Hdr10plusTool => "hdr10plus_tool-",
-        _ => return None,
+        Tool::SvtAv1 => return (name == "macOS_arm64_armv8.5-a+simd+crypto+apple-m3.tar.xz").then_some(""),
+        _ => {
+            let version = name.strip_prefix(tool.built()?)?.strip_prefix('-')?.strip_suffix("-macos-arm64.tar.xz");
+            return version.filter(|v| number(v).is_some());
+        }
     };
     name.strip_prefix(start)?.strip_suffix("-universal-macOS.zip").filter(|v| number(v).is_some()).map(|_| "")
 }
@@ -320,7 +324,22 @@ mod tests {
         let one = |tool, name| asset(tool, Cpu::Avx2, name);
         assert_eq!(one(Tool::DoviTool, "dovi_tool-2.3.5-universal-macOS.zip"), Some(""));
         assert_eq!(one(Tool::Hdr10plusTool, "hdr10plus_tool-1.7.2-universal-macOS.zip"), Some(""));
+        assert_eq!(one(Tool::SvtAv1, "macOS_arm64_armv8.5-a+simd+crypto+apple-m3.tar.xz"), Some(""));
+        for (tool, name, version) in [
+            (Tool::Ffmpeg, "mac-ffmpeg-9.1-macos-arm64.tar.xz", "9.1"),
+            (Tool::X264, "mac-x264-0.165.3223+44-macos-arm64.tar.xz", "0.165.3223+44"),
+            (Tool::X265, "mac-x265-4.3+22+73-macos-arm64.tar.xz", "4.3+22+73"),
+            (Tool::Opus, "mac-opusenc-1.6.1-macos-arm64.tar.xz", "1.6.1"),
+            (Tool::Avisynth, "mac-avisynth-3.7.6-macos-arm64.tar.xz", "3.7.6"),
+        ] {
+            assert_eq!(one(tool, name), Some(version), "{name}");
+        }
         for (tool, name) in [
+            (Tool::X264, "x264-0.165.3223+44-macos-arm64.tar.xz"),
+            (Tool::X265, "mac-x264-0.165.3223+44-macos-arm64.tar.xz"),
+            (Tool::Ffmpeg, "mac-ffmpeg-n9.1-macos-arm64.tar.xz"),
+            (Tool::SvtAv1, "macOS_arm64_armv8.5-a+simd+crypto.tar.xz"),
+            (Tool::Mkvtoolnix, "MKVToolNix-99.0-1-arm64.dmg"),
             (Tool::DoviTool, "hdr10plus_tool-1.7.2-universal-macOS.zip"),
             (Tool::DoviTool, "dovi_tool-2.3.5-x86_64-unknown-linux-musl.tar.gz"),
             (Tool::Ffmpeg, "ffmpeg-N-130956-g65a7c554fe-linux64-gpl.tar.xz"),
@@ -328,6 +347,20 @@ mod tests {
         ] {
             assert_eq!(one(tool, name), None, "{name}");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_versions_and_dates() {
+        let said = "ffmpeg version n9.1 Copyright (c) 2000-2026";
+        assert_eq!(version_in(said, Tool::Ffmpeg.prefix()).as_deref(), Some("9.1"));
+        assert_eq!(Tool::Ffmpeg.label("9.1"), "9.1");
+        let file = "MKVToolNix-99.0-1-arm64.dmg";
+        let page = format!("<a href=\"./99.0/\">99.0/</a><tr><td><a href=\"./{file}\">x</a></td><td><time datetime=\"2026-05-24T10:00:00Z\"></time></td></tr>");
+        assert_eq!(mkv_versions(&page), [(vec![99, 0], "99.0".to_string())]);
+        assert_eq!(mkv_date(&page, file), unix(2026, 5, 24, 10, 0, 0));
+        let sha = "a".repeat(64);
+        assert_eq!(mkv_sha(&format!("{sha}  {file}\n"), file), Some(sha));
     }
 
     #[cfg(target_os = "linux")]

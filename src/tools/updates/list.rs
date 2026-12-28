@@ -57,9 +57,13 @@ pub(super) const FILTERS: &[&str] = &[
     "bwdif", "crop", "scale", "setpts", "scdet", "metadata", "cropdetect", "aresample", "aformat", "select", "zscale",
     "format", "settb", "setparams", "split", "libvmaf", "showinfo", "testsrc2", "anullsrc", "tonemap",
 ];
+#[cfg(not(target_os = "macos"))]
 pub(super) const ENCODERS: &[&str] = &[
     "ffv1", "rawvideo", "pcm_f32le", "srt", "mov_text", "h264_amf", "hevc_amf", "av1_amf", "h264_qsv", "hevc_qsv", "av1_qsv",
 ];
+// no card's encoders here: the two programs' are asked for instead
+#[cfg(target_os = "macos")]
+pub(super) const ENCODERS: &[&str] = &["ffv1", "rawvideo", "pcm_f32le", "srt", "mov_text", "libx264", "libx265"];
 pub(super) const DECODERS: &[&str] = &["h264", "hevc", "av1", "ffv1"];
 
 /// In the order they are updated: the others are tested with the ffmpeg then in use.
@@ -264,8 +268,8 @@ impl Tool {
     /// Whether Synmux installs and updates it here. On Linux BestSource comes with the filter engine.
     pub fn managed(self) -> bool {
         if cfg!(target_os = "macos") {
-            // the others have no build for it yet: they are the system's
-            return self.is_hdr();
+            // no use on a Mac; BestSource comes with the filter engine
+            return !matches!(self, Tool::Nvencc | Tool::Vceencc | Tool::Qsvencc | Tool::Qaac | Tool::Bestsource);
         }
         cfg!(windows) || self != Tool::Bestsource
     }
@@ -275,6 +279,15 @@ impl Tool {
         match self {
             Tool::Opus if cfg!(windows) => Some("winopusenc"),
             _ if cfg!(windows) => None,
+            // SVT-AV1's project has a build for it
+            _ if cfg!(target_os = "macos") => match self {
+                Tool::Ffmpeg => Some("mac-ffmpeg"),
+                Tool::X264 => Some("mac-x264"),
+                Tool::X265 => Some("mac-x265"),
+                Tool::Opus => Some("mac-opusenc"),
+                Tool::Avisynth => Some("mac-avisynth"),
+                _ => None,
+            },
             Tool::X264 => Some("x264"),
             Tool::X265 => Some("x265"),
             Tool::SvtAv1 => Some("svtav1"),
@@ -302,9 +315,18 @@ impl Tool {
     pub(super) fn tar(self) -> &'static [&'static str] {
         match self {
             _ if cfg!(windows) => self.spec().tar,
-            Tool::DoviTool if cfg!(target_os = "macos") => &["dovi_tool"],
-            Tool::Hdr10plusTool if cfg!(target_os = "macos") => &["hdr10plus_tool"],
-            _ if cfg!(target_os = "macos") => &[],
+            _ if cfg!(target_os = "macos") => match self {
+                Tool::Ffmpeg => &["ffmpeg"],
+                Tool::X264 => &["x264"],
+                Tool::X265 => &["x265"],
+                Tool::SvtAv1 => &["SvtAv1EncApp"],
+                Tool::Opus => &["opusenc"],
+                Tool::Avisynth => &["libavisynth.dylib"],
+                Tool::DoviTool => &["dovi_tool"],
+                Tool::Hdr10plusTool => &["hdr10plus_tool"],
+                // MKVToolNix is a disk image
+                _ => &[],
+            },
             Tool::Ffmpeg => &["--strip-components", "2", "--wildcards", "*/bin/ffmpeg"],
             Tool::X264 => &["x264"],
             Tool::X265 => &["x265"],
@@ -324,6 +346,8 @@ impl Tool {
     pub(super) fn prefix(self) -> &'static str {
         match self {
             Tool::Vceencc if !cfg!(windows) => "VCEEncC (x64) ",
+            // a release, not a build between two
+            Tool::Ffmpeg if cfg!(target_os = "macos") => "ffmpeg version n",
             _ => self.spec().prefix,
         }
     }
@@ -359,7 +383,7 @@ impl Tool {
     /// A version as it is shown.
     pub(super) fn label(self, version: &str) -> String {
         match self {
-            Tool::Ffmpeg if !version.is_empty() => format!("N-{version}"),
+            Tool::Ffmpeg if !version.is_empty() && !cfg!(target_os = "macos") => format!("N-{version}"),
             _ => version.to_string(),
         }
     }

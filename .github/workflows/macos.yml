@@ -29,4 +29,6 @@ jobs:
       # one unit test reads a real file with them
       - run: brew install ffmpeg mkvtoolnix
       - run: cargo test --release --locked --lib
+      # the real MKVToolNix, SVT-AV1, dovi_tool and hdr10plus_tool, tested with Homebrew's ffmpeg
+      - run: cargo test --release --locked --lib installs_from_the_network -- --ignored --nocapture
       - run: target/release/synmux-cli --help
