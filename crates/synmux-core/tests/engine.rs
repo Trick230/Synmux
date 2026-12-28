@@ -1,6 +1,6 @@
 // The filter engine with fake curl, tar, pip, python, vspipe and ffmpeg: no network. The ignored test at the
 // end does the real install into a new folder under build/test.
-#![cfg(any(windows, target_os = "linux"))]
+#![cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -159,7 +159,8 @@ impl Steps for Fake {
                     self.log("api-files");
                     assert!(url.contains(&format!("/202612{n}/")), "{url}");
                     let sha = if self.listed.get() { sha256_hex(ZIP) } else { "-".into() };
-                    std::fs::write(to, format!("{sha}  cpython-3.14.{n}+202612{n}-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz\n")).unwrap();
+                    let system = if cfg!(target_os = "macos") { "aarch64-apple-darwin" } else { "x86_64-unknown-linux-gnu" };
+                    std::fs::write(to, format!("{sha}  cpython-3.14.{n}+202612{n}-{system}-install_only_stripped.tar.gz\n")).unwrap();
                 } else if url.contains("release_file") {
                     self.log("api-files");
                     let sha = if self.listed.get() { sha256_hex(ZIP) } else { String::new() };
@@ -893,10 +894,14 @@ fn size(dir: &Path) -> u64 {
 fn real_install() {
     let real = Tools::find();
     assert!(real.ffmpeg.is_file(), "ffmpeg not found");
-    let dir = new_folder("eng-real");
+    // a tools folder to install into and leave there, for the tests that run the engine
+    let kept = std::env::var_os("SYNMUX_TEST_ENGINE").map(PathBuf::from);
+    let dir = kept.clone().unwrap_or_else(|| new_folder("eng-real"));
     let mut t = Tools::at(&dir);
-    std::fs::create_dir_all(t.ffmpeg.parent().unwrap()).unwrap();
-    std::fs::copy(&real.ffmpeg, &t.ffmpeg).unwrap();
+    if !t.ffmpeg.is_file() {
+        std::fs::create_dir_all(t.ffmpeg.parent().unwrap()).unwrap();
+        std::fs::copy(&real.ffmpeg, &t.ffmpeg).unwrap();
+    }
     t = t.absolute();
 
     for round in ["install", "second"] {
@@ -918,5 +923,7 @@ fn real_install() {
         println!("--- {f}\n{}", std::fs::read_to_string(e.dir.join(f)).unwrap());
     }
     drop(e);
-    std::fs::remove_dir_all(&dir).unwrap();
+    if kept.is_none() {
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

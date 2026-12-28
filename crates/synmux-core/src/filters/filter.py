@@ -848,11 +848,12 @@ def graph(src, opt):
 def chain(opt):
     """The rows after the crop, as (step, Python text) pieces that change `clip`."""
     pieces = []
+    processor = "GCC" if sys.platform == "darwin" else "CPU"  # DFTTest's name for the processor
     if opt("denoise"):
         way, amount = opt("denoise"), int(opt("denoise_strength")) / 10
         if way == "dfttest":
             text = f"""from vsdenoise import DFTTest
-clip = DFTTest(backend=DFTTest.Backend.cuFFT if gpu and "dfttest" not in cpu else DFTTest.Backend.CPU).denoise(clip, {amount})"""
+clip = DFTTest(backend=DFTTest.Backend.cuFFT if gpu and "dfttest" not in cpu else DFTTest.Backend.{processor}).denoise(clip, {amount})"""
         elif way == "nlmeans":
             text = f"""from vsdenoise import nl_means
 clip = clip.resize.Point(format=vs.YUV420PS)
@@ -860,7 +861,7 @@ clip = nl_means(clip, {amount}, tr=1, backend=nl_means.Backend.CUDA if gpu else 
 clip = clip.resize.Point(format=vs.YUV420P16)"""
         elif way == "degrain":
             text = f"""from vsdenoise import DFTTest, mc_degrain
-prefilter = DFTTest(backend=DFTTest.Backend.cuFFT if gpu else DFTTest.Backend.CPU).denoise(clip, 40)
+prefilter = DFTTest(backend=DFTTest.Backend.cuFFT if gpu else DFTTest.Backend.{processor}).denoise(clip, 40)
 clip = mc_degrain(clip, prefilter=prefilter, tr=2, thsad={int(opt("denoise_strength"))}, thscd=(1200, 80))"""
         else:
             # Vulkan takes no subsampled YUV: plane by plane, and back from the card for what follows

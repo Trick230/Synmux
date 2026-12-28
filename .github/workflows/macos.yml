@@ -41,6 +41,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SYNMUX_TEST_TOOLS: ${{ runner.temp }}/tools
+      # the filter engine with fakes; the real one is last
+      - run: cargo test --release --locked --test engine
       - name: Whole conversions
         if: ${{ inputs.runs }}
         env:
@@ -58,7 +60,13 @@ jobs:
             done
           done
           ls -R "$SYNMUX_TOOLS" | head -60
-          cargo test --release --locked --no-fail-fast --test cli --test pipeline -- --nocapture
+          # the engine the pipeline's filter tests run
+          SYNMUX_TEST_ENGINE="$SYNMUX_TOOLS" cargo test --release --locked --test engine real_install -- --ignored --nocapture
+          set -o pipefail
+          code=0
+          cargo test --release --locked --no-fail-fast --test cli --test pipeline -- --nocapture 2>&1 | tee "$RUNNER_TEMP/tests.log" || code=$?
+          echo "SKIP lines: $(grep -c SKIP "$RUNNER_TEMP/tests.log" || true)"
+          exit $code
       - run: target/release/synmux-cli --help
       - run: bash packaging/macos/build.sh
       - run: bash packaging/macos/test.sh build/package/macos/out/*.dmg build/package/macos/pictures
@@ -81,3 +89,5 @@ jobs:
           name: pictures-close
           path: build/package/macos/close
           if-no-files-found: ignore
+      # last: a bad new wheel on PyPI must not hide the results above
+      - run: cargo test --release --locked --test engine real_install -- --ignored --nocapture

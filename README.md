@@ -115,7 +115,7 @@ The settings are kept in `settings.txt` beside the program, and the named profil
 ## Security and data
 
 - The conversions make no network connection: every encoder runs locally.
-- Tool updates contact GitHub and mkvtoolnix.download; the filter engine contacts python.org (on Linux GitHub) and PyPI, and on Windows the optional TensorRT install also pypi.nvidia.com; the optional PyTorch models install uses PyPI only. A tool or engine you do not have is installed only by a click; what is installed is updated automatically unless **Update automatically** in Settings is cleared (on by default). Behind a proxy, set `HTTPS_PROXY`. No video or file name is sent.
+- Tool updates contact GitHub and mkvtoolnix.download; the filter engine contacts python.org (on Linux and macOS GitHub) and PyPI, and on Windows the optional TensorRT install also pypi.nvidia.com; the optional PyTorch models install uses PyPI only. A tool or engine you do not have is installed only by a click; what is installed is updated automatically unless **Update automatically** in Settings is cleared (on by default). Behind a proxy, set `HTTPS_PROXY`. No video or file name is sent.
 - Tools are never bundled: the app downloads them, checks each download against its published SHA-256 (MKVToolNix's signature too, and on Linux its SHA-1), and runs only the files it finds in the lookup order above. Filter engine packages are downloaded the same way.
 - `build/` (build output) and `runtime/` (your tools) are git-ignored and are never committed.
 

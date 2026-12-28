@@ -36,6 +36,8 @@ const LANGS: [&str; 9] = ["und", "eng", "por", "pt-BR", "jpn", "spa", "fre", "ge
 const ITUNES: &str = "https://www.apple.com/itunes/download/win64";
 const NO_ENGINE_YET: &str = if cfg!(windows) {
     "VapourSynth is not installed (440 MB download, 1 GB on disk)"
+} else if cfg!(target_os = "macos") {
+    "VapourSynth is not installed"
 } else {
     "VapourSynth is not installed (about 200 MB download and 600 MB on disk; twice that with an NVIDIA card)"
 };

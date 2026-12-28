@@ -49,13 +49,17 @@ const REQUIREMENTS: &[&str] = &[
 
 /// REQUIREMENTS without what this system cannot use. fmtconv has no Linux wheel (vsjetpack asks it only for BM3D on RGB);
 /// the AI models' plugin runs on DirectX in Windows, and has only the processor on Linux; CUDA is 270 MB of downloads.
-fn requirements(windows: bool, nvidia: bool) -> Vec<&'static str> {
+/// macOS has neither CUDA nor a build of DFTTest's usual processor backend for Apple silicon.
+fn requirements(os: &str, nvidia: bool) -> Vec<&'static str> {
+    let (windows, macos) = (os == "windows", os == "macos");
+    let nvidia = nvidia && !macos;
     let kept = REQUIREMENTS.iter().filter(|r| windows || !["vapoursynth-fmtconv", "vapoursynth-mlrt-ort"].contains(r));
     if windows || nvidia {
         return kept.copied().collect();
     }
     let kept = kept.filter(|r| **r != "vapoursynth-vszipcu");
-    kept.map(|r| if *r == "dfttest2[cpu,cufft]" { "dfttest2[cpu]" } else { r }).collect()
+    let dfttest = if macos { "dfttest2[gcc]" } else { "dfttest2[cpu]" };
+    kept.map(|r| if *r == "dfttest2[cpu,cufft]" { dfttest } else { r }).collect()
 }
 
 const PY_MINOR: u32 = 14;
@@ -81,12 +85,16 @@ pub(crate) const VCRT_DLLS: [&str; 8] = [
 /// A process's exit code when a DLL it needs is not found (0xC0000135).
 const NO_DLL: i32 = 0xC000_0135_u32 as i32;
 const NEEDS_VCRT: &str = "The Microsoft Visual C++ x64 runtime is needed: install it and try again";
-/// What the marker says of the Visual C++ files: Linux has none.
+/// What the marker says of the Visual C++ files: only Windows has them.
 const VCRT: &str = if cfg!(windows) { VCRT_SHA256 } else { "" };
-/// python-build-standalone: Python for Linux that runs from any folder. It is what uv installs.
+/// python-build-standalone: Python for Linux and macOS that runs from any folder. It is what uv installs.
 const NEWEST_BUILD: &str = "https://raw.githubusercontent.com/astral-sh/python-build-standalone/latest-release/latest-release.json";
 const BUILDS: &str = "https://github.com/astral-sh/python-build-standalone/releases/download";
-const BUILD_END: &str = "-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz";
+const BUILD_END: &str = if cfg!(target_os = "macos") {
+    "-aarch64-apple-darwin-install_only_stripped.tar.gz"
+} else {
+    "-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
+};
 const PYPI: &str = "https://pypi.org/simple";
 const API: &str = "https://www.python.org/api/v2/downloads";
 /// Raise it when the self-test changes: a lock that failed the old one is tried again.
@@ -114,6 +122,8 @@ VSPIPE = __name__ == "__vapoursynth__"
 CPU = "akarin awarp bm3d bs bwdif deblock descale dfttest2_cpu dmetrics edgemasks fmtc hysteresis mvu noise resize2 sangnom std vivtc vszip znedi3 zsmooth".split()
 if sys.platform != "win32":
     CPU.remove("fmtc")
+if sys.platform == "darwin":
+    CPU[CPU.index("dfttest2_cpu")] = "dfttest2_gcc"
 GPU = "placebo nnedi3vk eedi3vk2 dfttest2_cuda vszipcu bm3dvk2".split()
 MODULES = "vsdenoise vsdeband vsdehalo vsaa vsdeinterlace vsscale vsmasktools vsexprtools vsrgtools vskernels vssource".split()
 step = "start"
@@ -709,7 +719,7 @@ pub fn runs_here() -> bool {
     #[cfg(target_arch = "x86_64")]
     return is_x86_feature_detected!("sse4.2") && is_x86_feature_detected!("popcnt");
     #[cfg(not(target_arch = "x86_64"))]
-    false
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
 }
 
 /// Whether an engine is installed and its daily check is due, or old versions are left to remove.
@@ -852,7 +862,7 @@ fn python_releases(json: &str) -> Result<Vec<(u32, u64)>, String> {
 struct Python {
     version: String,
     sha256: String,
-    /// The release of the Linux build; "" on Windows. A new build of the same version is no update: they come often,
+    /// The release of the python-build-standalone build; "" on Windows. A new build of the same version is no update: they come often,
     /// and each would install the whole engine again.
     build: String,
 }
@@ -1158,7 +1168,7 @@ impl Op<'_> {
 
     fn newest_python(&self, current: Option<&Python>) -> Result<Python, Error> {
         if !cfg!(windows) {
-            // python.org has no Python for Linux that runs from any folder
+            // python.org has no Python for Linux or macOS that runs from any folder
             let build = newest_build(&self.read(NEWEST_BUILD, "build.json")?);
             let found = match build {
                 Some(b) => python_build(&self.read(&format!("{BUILDS}/{b}/SHA256SUMS"), "SHA256SUMS")?, &b),
@@ -1228,6 +1238,9 @@ impl Op<'_> {
         c.args(["--require-hashes", "--no-deps", "--no-compile", "-r", "lock.txt"]);
         self.ok(c, "Installing packages", INSTALL_TIME)?;
         delete_pdb(&dir.join("py"));
+        if cfg!(target_os = "macos") {
+            name_dylib(&vspipe_exe(&dir).with_file_name("plugins")).map_err(failed)?;
+        }
         self.add_vcrt(&dir)?;
 
         self.stage("Testing the engine", 0.85)?;
@@ -1486,6 +1499,12 @@ fn delete_pdb(dir: &Path) {
     }
 }
 
+/// VapourSynth on macOS loads only .dylib plugins, and DFTTest's wheel has a .so. Nothing to do once a wheel is right.
+fn name_dylib(plugins: &Path) -> std::io::Result<()> {
+    let so = plugins.join("libdfttest2_gcc.so");
+    if so.is_file() { std::fs::rename(&so, so.with_extension("dylib")) } else { Ok(()) }
+}
+
 const NOT_AVAILABLE: &str = "The filter engine is not available on this system";
 
 /// Installs or updates the engine. `progress` gets the stage and a fraction 0..1. A cancelled `control`
@@ -1508,7 +1527,7 @@ pub fn update_with(
     tools::updates::need(&["curl", "tar", "gzip"])?;
     let root = root(tools);
     let Some(_lock) = busy(&root)? else { return Ok(Outcome::Busy) };
-    let wanted = requirements(cfg!(windows), steps.nvenc());
+    let wanted = requirements(std::env::consts::OS, steps.nvenc());
     let mut op = Op { steps, tools: tools.absolute(), root, wanted, ctl: control, progress, dir: PathBuf::new(), tmp: PathBuf::new() };
     op.update(kind)
 }
@@ -1781,22 +1800,38 @@ mod tests {
             assert_eq!(newest_build(bad), None, "{bad}");
         }
         let (a, b) = ("a".repeat(64), "b".repeat(64));
-        let line = |sha: &str, v: &str, end: &str| format!("{sha}  cpython-{v}+20261215-x86_64-unknown-linux-gnu-{end}\n");
+        let system = if cfg!(target_os = "macos") { "aarch64-apple-darwin" } else { "x86_64-unknown-linux-gnu" };
+        let line = |sha: &str, v: &str, end: &str| format!("{sha}  cpython-{v}+20261215-{system}-{end}\n");
         let end = "install_only_stripped.tar.gz";
         let sums = [line(&a, "3.14.9", end), line(&b, "3.14.11", end), line(&a, "3.14.12", "install_only.tar.gz"), line("zz", "3.14.13", end), line(&a, "3.15.1", end)].concat();
         let p = python_build(&sums, "20261215").unwrap();
         assert_eq!((p.version.as_str(), &p.sha256), ("3.14.11", &b));
-        assert_eq!(p.url(), format!("{BUILDS}/20261215/cpython-3.14.11%2B20261215-x86_64-unknown-linux-gnu-{end}"));
+        assert_eq!(p.url(), format!("{BUILDS}/20261215/cpython-3.14.11%2B20261215-{system}-{end}"));
         assert_eq!(python_build(&sums, "20261216"), None);
     }
 
     #[test]
     fn linux_leaves_out_what_it_cannot_use() {
-        assert_eq!(requirements(true, false), REQUIREMENTS);
-        let nvidia = requirements(false, true);
+        assert_eq!(requirements("windows", false), REQUIREMENTS);
+        let nvidia = requirements("linux", true);
         assert!(nvidia.contains(&"dfttest2[cpu,cufft]") && nvidia.len() == REQUIREMENTS.len() - 2);
-        let other = requirements(false, false);
+        let other = requirements("linux", false);
         assert!(other.contains(&"dfttest2[cpu]") && !other.contains(&"vapoursynth-vszipcu") && other.len() == REQUIREMENTS.len() - 3);
+        let mac = requirements("macos", false);
+        assert_eq!(requirements("macos", true), mac);
+        let gone = ["vapoursynth-fmtconv", "vapoursynth-mlrt-ort", "vapoursynth-vszipcu", "dfttest2[cpu,cufft]"];
+        assert!(mac.contains(&"dfttest2[gcc]") && !mac.iter().any(|r| gone.contains(r)) && mac.len() == REQUIREMENTS.len() - 3);
+    }
+
+    #[test]
+    fn the_mac_dfttest_plugin_gets_the_name_vapoursynth_loads() {
+        let dir = std::env::temp_dir().join(format!("synmux-dylib-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        name_dylib(&dir).unwrap();
+        std::fs::write(dir.join("libdfttest2_gcc.so"), "x").unwrap();
+        name_dylib(&dir).unwrap();
+        assert!(dir.join("libdfttest2_gcc.dylib").is_file() && !dir.join("libdfttest2_gcc.so").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn report(change: impl Fn(&mut Vec<Value>)) -> Result<String, String> {

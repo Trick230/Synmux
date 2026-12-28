@@ -1025,7 +1025,7 @@ To stop the automatic check, clear **Update automatically** in Settings, or set
 
 **Network**
 
-The engine contacts python.org (on Linux GitHub) and PyPI only, with the system's `curl` and with pip. Behind a
+The engine contacts python.org (on Linux and macOS GitHub) and PyPI only, with the system's `curl` and with pip. Behind a
 proxy set `HTTPS_PROXY`. No video or file name is sent. The tools are updated from other sites:
 see [Tool updates](#tool-updates).
 
