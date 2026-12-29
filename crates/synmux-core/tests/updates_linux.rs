@@ -203,8 +203,40 @@ fn a_build_for_a_newer_linux_says_so_and_is_not_tried_again_by_itself() {
     let r = update(&site, &tools, Kind::Install);
     let of = |t: Tool| &r.iter().find(|x| x.0 == t).unwrap().1;
     assert_eq!(*of(Tool::SvtAv1), Outcome::Skipped);
-    assert_eq!(*of(Tool::DoviTool), Outcome::NotInstalled);
+    assert!(matches!(of(Tool::DoviTool), Outcome::Failed(_)), "{r:?}");
     assert!(r.iter().all(|x| x.0.managed()) && r.len() == 13, "{r:?}");
+}
+
+#[test]
+fn install_tools_asks_for_the_encoder_of_each_card_there_is_and_for_the_hdr_tools() {
+    struct Cards(Site, bool, bool);
+    impl Steps for Cards {
+        fn run(&self, cmd: Command, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
+            self.0.run(cmd, name, timeout, ctl)
+        }
+        fn cpu(&self) -> Cpu {
+            Cpu::Avx2
+        }
+        fn nvenc(&self) -> bool {
+            false
+        }
+        fn graphics(&self, tool: Tool) -> bool {
+            match tool {
+                Tool::Vceencc => self.1,
+                Tool::Qsvencc => self.2,
+                _ => false,
+            }
+        }
+    }
+    let Some((_dir, tools)) = folder("cards") else { return };
+    for (amd, intel) in [(true, false), (false, true), (true, true), (false, false)] {
+        // nothing is there to answer: what is asked of GitHub fails, and the rest still has its turn
+        let site = Cards(Site(Vec::new()), amd, intel);
+        let r = update_with(&site, &tools, Kind::Install, &Control::new(), &mut |_, _| {}).unwrap().tools;
+        let asked = |t: Tool| matches!(r.iter().find(|x| x.0 == t).unwrap().1, Outcome::Failed(_));
+        assert_eq!((asked(Tool::Vceencc), asked(Tool::Qsvencc)), (amd, intel), "{r:?}");
+        assert!(asked(Tool::DoviTool) && asked(Tool::Hdr10plusTool), "{r:?}");
+    }
 }
 
 #[test]
@@ -341,7 +373,7 @@ fn a_new_folder_gets_the_tools() {
     }
     eprintln!("{} bytes in {took:?}", size(&dir));
     let t = overlay(Tools::at(&dir));
-    let mut wanted = vec![&t.ffmpeg, &t.mkvmerge, &t.mkvextract, &t.x264, &t.x265, &t.opusenc];
+    let mut wanted = vec![&t.ffmpeg, &t.mkvmerge, &t.mkvextract, &t.x264, &t.x265, &t.opusenc, &t.dovi_tool, &t.hdr10plus_tool];
     if cpu() == Cpu::Avx2 {
         wanted.push(&t.svtav1);
     }
@@ -508,7 +540,7 @@ fn qaac_gets_a_wine_of_its_own() {
     std::fs::write(&state, lines.collect::<String>()).unwrap();
     let newer = Winery::new("3.12", whole.clone());
     let r = of(&newer, Kind::Check);
-    assert!(matches!(&r, Outcome::Failed(m) if m.contains("wine")), "{r:?}");
+    assert!(matches!(&r, Outcome::Failed(m) if m.contains("Wine")), "{r:?}");
     assert_eq!(newer.downloads.get(), 0);
     let site = Winery::new("3.11", whole.clone());
     assert!(item(&site).needs_wine);

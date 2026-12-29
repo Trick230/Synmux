@@ -1020,19 +1020,12 @@ impl MainWindow {
                 let row = row().flex_wrap().min_h(px(theme::HEIGHT)).child(cell(if cfg!(windows) { 90. } else { 110. }, item.name.to_string()));
                 if !item.present {
                     let row = row.child(cell(110., "Not installed".into()).text_color(c.dim));
-                    #[cfg(windows)]
-                    let found = |codecs: [VideoCodec; 3]| codecs.iter().any(|c| self.hardware.contains(c));
                     let why = match tool {
                         Tool::SvtAv1 if cpu() != Cpu::Avx2 => Some("Needs a processor with AVX2"),
                         // they cannot be tested, nor used, without their brand of graphics
-                        // off Windows ffmpeg's encoders do not tell
                         Tool::Nvencc if !item.card => Some("Needs an NVIDIA graphics card"),
                         Tool::Vceencc if !item.card => Some("Needs an AMD graphics card"),
                         Tool::Qsvencc if !item.card => Some("Needs Intel graphics"),
-                        #[cfg(windows)]
-                        Tool::Vceencc if !found([VideoCodec::AmfAv1, VideoCodec::AmfHevc, VideoCodec::AmfH264]) => Some("Needs an AMD graphics card"),
-                        #[cfg(windows)]
-                        Tool::Qsvencc if !found([VideoCodec::QsvAv1, VideoCodec::QsvHevc, VideoCodec::QsvH264]) => Some("Needs Intel graphics"),
                         _ => None,
                     };
                     return match why {

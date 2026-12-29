@@ -6,7 +6,7 @@ pub fn encoder_works(tools: &Tools, name: &str, ctl: &Control) -> bool {
     capture_scoped(ctl, encoder_trial(&tools.ffmpeg, name)).is_ok_and(|r| r.code == 0)
 }
 
-pub(crate) fn encoder_trial(ffmpeg: &Path, name: &str) -> Command {
+fn encoder_trial(ffmpeg: &Path, name: &str) -> Command {
     let mut c = tools::command(ffmpeg);
     c.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=1280x720:r=24", "-frames:v", "3"]);
     // Apple's are tried as a job runs them: a virtual Mac may refuse the constant quality or the profile
@@ -27,7 +27,10 @@ pub fn hardware_encoders(tools: &Tools, ctl: &Control) -> Vec<VideoCodec> {
         if c.apple() {
             return cfg!(target_os = "macos") && c.ffmpeg_name().is_some_and(|n| encoder_works(tools, n, ctl));
         }
-        c.ffmpeg_name().map_or_else(|| nvidia.contains(c), |n| encoder_works(tools, n, ctl) || rigaya_encodes(tools, *c, ctl))
+        if c.amd_or_intel() {
+            return rigaya_encodes(tools, *c, ctl);
+        }
+        nvidia.contains(c)
     };
     VideoCodec::ALL.into_iter().filter(works).collect()
 }
@@ -38,26 +41,6 @@ pub(super) fn rigaya_exe(tools: &Tools, codec: VideoCodec) -> &PathBuf {
         &tools.vceencc
     } else {
         &tools.qsvencc
-    }
-}
-
-/// What is to run an AMD or Intel encode.
-#[derive(Debug, PartialEq)]
-pub(super) enum Choice {
-    Ffmpeg,
-    Rigaya,
-    /// the rigaya program if it can encode this, else ffmpeg
-    Trial,
-    /// the extra arguments are for the rigaya program, which is not installed
-    Missing,
-}
-
-pub(super) fn program_choice(extra: &str, installed: bool) -> Choice {
-    match quality::extra_style(extra) {
-        quality::Style::Rigaya if installed => Choice::Rigaya,
-        quality::Style::Rigaya => Choice::Missing,
-        quality::Style::Neither if installed => Choice::Trial,
-        _ => Choice::Ffmpeg,
     }
 }
 
@@ -78,7 +61,7 @@ fn rigaya_encodes(tools: &Tools, codec: VideoCodec, ctl: &Control) -> bool {
 /// Whether a rigaya program encodes black pictures of this kind with the line a job would give it. Its files go to
 /// `dir` and are removed.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn rigaya_works(
+fn rigaya_works(
     tools: &Tools,
     exe: &Path,
     codec: VideoCodec,
@@ -98,7 +81,7 @@ pub(super) fn rigaya_works(
     let mut make = tools::command(&tools.ffmpeg);
     make.current_dir(dir).args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "lavfi", "-i", &black]);
     make.args(["-frames:v", "8", "-pix_fmt", pix, "-strict", "-1", "-f", "yuv4mpegpipe", clip]);
-    let mut args = encode::encoder_args(codec, Program::Rigaya, vo, content, color, fps, &[], &out);
+    let mut args = encode::encoder_args(codec, vo, content, color, fps, &[], &out);
     // the pictures come from the file: nothing is piped in
     if let Some(a) = args.iter_mut().find(|a| a.to_str() == Some("-")) {
         *a = clip.into();
@@ -151,16 +134,6 @@ fn lists_codec(listed: &str, codec: VideoCodec) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_program_of_an_amd_or_intel_encode() {
-        assert_eq!(program_choice("", true), Choice::Trial);
-        assert_eq!(program_choice("", false), Choice::Ffmpeg);
-        assert_eq!(program_choice("--pa", true), Choice::Rigaya);
-        assert_eq!(program_choice("--pa", false), Choice::Missing);
-        assert_eq!(program_choice("-g 48", true), Choice::Ffmpeg);
-        assert_eq!(program_choice("-g 48 --pa", true), Choice::Rigaya);
-    }
 
     #[test]
     fn the_formats_of_an_nvidia_card() {

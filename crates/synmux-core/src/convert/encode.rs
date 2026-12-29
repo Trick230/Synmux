@@ -653,19 +653,11 @@ fn profile_args(codec: VideoCodec, content: Content, fps: (u32, u32), tune: bool
     a
 }
 
-/// What runs an AMD or Intel encode: ffmpeg, or VCEEncC / QSVEncC. The other codecs have one program only.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Program {
-    Ffmpeg,
-    Rigaya,
-}
-
 /// The encoder's command line (without the program). The picture arrives on stdin as YUV4MPEG; the result goes
 /// to `out`, a name relative to the encoder's working folder. `share`: what limits it when several run at once,
 /// or NVENC's bitrate ceiling and average cap.
 pub fn encoder_args(
     codec: VideoCodec,
-    program: Program,
     vo: &VideoOptions,
     content: Content,
     color: &Color,
@@ -745,7 +737,7 @@ pub fn encoder_args(
             a.extend(extra.iter().map(|s| os(s)));
             push(&mut a, &["-o", out]);
         }
-        VideoCodec::AmfAv1 | VideoCodec::AmfHevc | VideoCodec::AmfH264 | VideoCodec::QsvAv1 | VideoCodec::QsvHevc | VideoCodec::QsvH264 if program == Program::Rigaya => {
+        VideoCodec::AmfAv1 | VideoCodec::AmfHevc | VideoCodec::AmfH264 | VideoCodec::QsvAv1 | VideoCodec::QsvHevc | VideoCodec::QsvH264 => {
             let name = match codec {
                 VideoCodec::AmfAv1 | VideoCodec::QsvAv1 => "av1",
                 VideoCodec::AmfHevc | VideoCodec::QsvHevc => "hevc",
@@ -787,14 +779,7 @@ pub fn encoder_args(
             a.extend(extra.iter().map(|s| os(s)));
             push(&mut a, &["-o", out]);
         }
-        VideoCodec::AmfAv1
-        | VideoCodec::AmfHevc
-        | VideoCodec::AmfH264
-        | VideoCodec::QsvAv1
-        | VideoCodec::QsvHevc
-        | VideoCodec::QsvH264
-        | VideoCodec::VtH264
-        | VideoCodec::VtHevc => {
+        VideoCodec::VtH264 | VideoCodec::VtHevc => {
             push(&mut a, &["-hide_banner", "-loglevel", "warning", "-nostdin", "-y", "-f", "yuv4mpegpipe", "-i", "-", "-map", "0:v"]);
             // HDR's static metadata is not in y4m: mkvmerge is told it
             let mut tags: Vec<String> = [
@@ -812,36 +797,19 @@ pub fn encoder_args(
             push(&mut a, &["-c:v", name]);
             // a constant quality would win over the user's own bitrate
             let bitrate = quality::uses_ffmpeg(&vo.extra, &["-b"]);
-            if codec.apple() {
-                // left alone it would put a key frame every 12 pictures and use no B-frames
-                let prio = if preset == "speed" { "1" } else { "0" };
-                push(&mut a, &["-prio_speed", prio, "-g", &max_keyint(fps), "-bf", "2"]);
-                // with our -q:v a -global_quality of the user's would be read on another scale
-                if !bitrate && !quality::uses_ffmpeg(&vo.extra, &["-global_quality"]) {
-                    // Apple's number goes from 1 to 100, higher is better
-                    push(&mut a, &["-q:v", &(102 - 2 * vo.quality).max(1).to_string()]);
-                }
-                // without one it is Baseline
-                if codec == VideoCodec::VtH264 {
-                    push(&mut a, &["-profile:v", "high"]);
-                }
-            } else if matches!(codec, VideoCodec::AmfAv1 | VideoCodec::AmfHevc | VideoCodec::AmfH264) {
-                // AV1's QP goes from 0 to 255
-                let qp = if codec == VideoCodec::AmfAv1 { (vo.quality * 4).to_string() } else { q.clone() };
-                push(&mut a, &["-usage", "transcoding", "-quality", preset]);
-                if !bitrate {
-                    push(&mut a, &["-rc", "cqp", "-qp_i", &qp, "-qp_p", &qp]);
-                    if codec != VideoCodec::AmfHevc {
-                        push(&mut a, &["-qp_b", &qp]);
-                    }
-                }
-            } else {
-                push(&mut a, &["-preset", preset]);
-                if !bitrate {
-                    push(&mut a, &["-global_quality", &q]);
-                }
+            // left alone it would put a key frame every 12 pictures and use no B-frames
+            let prio = if preset == "speed" { "1" } else { "0" };
+            push(&mut a, &["-prio_speed", prio, "-g", &max_keyint(fps), "-bf", "2"]);
+            // with our -q:v a -global_quality of the user's would be read on another scale
+            if !bitrate && !quality::uses_ffmpeg(&vo.extra, &["-global_quality"]) {
+                // Apple's number goes from 1 to 100, higher is better
+                push(&mut a, &["-q:v", &(102 - 2 * vo.quality).max(1).to_string()]);
             }
-            if ten_bit && matches!(codec, VideoCodec::AmfHevc | VideoCodec::QsvHevc | VideoCodec::VtHevc) {
+            // without one it is Baseline
+            if codec == VideoCodec::VtH264 {
+                push(&mut a, &["-profile:v", "high"]);
+            }
+            if ten_bit && codec == VideoCodec::VtHevc {
                 push(&mut a, &["-profile:v", "main10"]);
             }
             a.extend(tuned);
@@ -916,8 +884,8 @@ fn names_a_file(v: &str) -> bool {
 }
 
 /// The options that shape the picture, each with its value.
-fn settings(codec: VideoCodec, program: Program, args: &[OsString]) -> Vec<String> {
-    let ffmpeg = codec.ffmpeg_hw() && program == Program::Ffmpeg;
+fn settings(codec: VideoCodec, args: &[OsString]) -> Vec<String> {
+    let ffmpeg = codec.apple();
     // ffmpeg's output is the last argument
     let args = if ffmpeg { &args[..args.len().saturating_sub(1)] } else { args };
     let mut args = args.iter().map(|a| a.to_string_lossy()).peekable();
@@ -949,13 +917,13 @@ fn settings(codec: VideoCodec, program: Program, args: &[OsString]) -> Vec<Strin
 }
 
 /// `name=value / name=value` of the encoder's command line, without anything about files or how it was run.
-pub fn settings_text(codec: VideoCodec, program: Program, args: &[OsString]) -> String {
-    settings(codec, program, args).join(" / ")
+pub fn settings_text(codec: VideoCodec, args: &[OsString]) -> String {
+    settings(codec, args).join(" / ")
 }
 
 /// The same for a track encoded in pieces: what every piece was given.
-pub fn common_settings(codec: VideoCodec, program: Program, pieces: &[Vec<OsString>]) -> String {
-    let mut all = pieces.iter().map(|p| settings(codec, program, p));
+pub fn common_settings(codec: VideoCodec, pieces: &[Vec<OsString>]) -> String {
+    let mut all = pieces.iter().map(|p| settings(codec, p));
     let mut common = all.next().unwrap_or_default();
     for other in all {
         common.retain(|o| other.contains(o));
@@ -963,8 +931,17 @@ pub fn common_settings(codec: VideoCodec, program: Program, pieces: &[Vec<OsStri
     common.join(" / ")
 }
 
+/// The system in the text of an encoder that does not tell its own.
+const SYSTEM: &str = if cfg!(windows) {
+    "Windows"
+} else if cfg!(target_os = "macos") {
+    "macOS"
+} else {
+    "Linux"
+};
+
 /// The encoder's name and version, from what it says about itself (`banner`). What cannot be read is left out.
-pub fn encoder_text(codec: VideoCodec, program: Program, banner: &str, ten_bit: bool) -> String {
+pub fn encoder_text(codec: VideoCodec, banner: &str, ten_bit: bool) -> String {
     let depth = if ten_bit { "10bit" } else { "8bit" };
     let line = |start: &str| banner.lines().map(str::trim).find(|l| l.starts_with(start));
     if codec == VideoCodec::SvtAv1 {
@@ -976,13 +953,12 @@ pub fn encoder_text(codec: VideoCodec, program: Program, banner: &str, ten_bit: 
         // Svt[info]: SVT [build]  : Clang 22.1.8 / 261213
         let built = banner.lines().find_map(|l| l.split_once("SVT [build]")?.1.split_once(':')?.1.split('/').next().map(str::trim));
         let built = built.filter(|b| !b.is_empty()).map_or(String::new(), |b| format!("[{b}]"));
-        return format!("{}:[Windows]{built}[64 bit] {depth}", words[..=at].join(" "));
+        return format!("{}:[{SYSTEM}]{built}[64 bit] {depth}", words[..=at].join(" "));
     }
-    if codec.ffmpeg_hw() && program == Program::Ffmpeg {
+    if codec.apple() {
         let name = codec.ffmpeg_name().unwrap_or_default();
-        let (system, processor) = if codec.apple() { ("macOS", "arm64") } else { ("Windows", "64 bit") };
         return match line("ffmpeg version ").and_then(|l| l.split_whitespace().nth(2)) {
-            Some(v) => format!("{name}, FFmpeg {v}:[{system}][{processor}] {depth}"),
+            Some(v) => format!("{name}, FFmpeg {v}:[macOS][arm64] {depth}"),
             None => name.into(),
         };
     }
@@ -996,13 +972,16 @@ pub fn encoder_text(codec: VideoCodec, program: Program, banner: &str, ten_bit: 
     let words: Vec<&str> = l.split_whitespace().collect();
     let Some(at) = words.iter().position(|w| w.starts_with(|c: char| c.is_ascii_digit())) else { return name.into() };
     let revision = words.get(at + 1).filter(|w| w.starts_with("(r")).map_or(String::new(), |w| format!(" {w}"));
-    let built = l.rsplit_once('(').and_then(|(_, b)| b.strip_suffix("/Win)")).map_or(String::new(), |b| format!("[{b}]"));
+    // "(VC 1944/Win)", "(gcc 9.4.0/Linux)"
+    let made = l.rsplit_once('(').and_then(|(_, b)| b.strip_suffix(')')?.rsplit_once('/'));
+    let system = if made.is_some_and(|(_, s)| s == "Linux") { "Linux" } else { "Windows" };
+    let built = made.map_or(String::new(), |(b, _)| format!("[{b}]"));
     let bits = match words.get(1) {
         Some(&"(x64)") => "[64 bit]",
         Some(&"(x86)") => "[32 bit]",
         _ => "",
     };
-    format!("{name} {}{revision}:[Windows]{built}{bits} {depth}", words[at])
+    format!("{name} {}{revision}:[{system}]{built}{bits} {depth}", words[at])
 }
 
 /// mkvmerge's XML for the two tags of a track; MediaInfo shows them as "Writing library" and "Encoding settings".
@@ -1637,7 +1616,7 @@ mod tests {
     const FPS: (u32, u32) = (24000, 1001);
 
     fn line(codec: VC, vo: &VideoOptions, color: &Color, out: &str) -> String {
-        strs(&encoder_args(codec, Program::Ffmpeg, vo, Content::Anime, color, FPS, &[], out)).join(" ")
+        strs(&encoder_args(codec, vo, Content::Anime, color, FPS, &[], out)).join(" ")
     }
 
     #[test]
@@ -1698,47 +1677,6 @@ mod tests {
     }
 
     #[test]
-    fn amf_and_qsv_lines() {
-        let head = "-hide_banner -loglevel warning -nostdin -y -f yuv4mpegpipe -i - -map 0:v -vf";
-        let tags = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:field_mode=prog";
-        for (codec, out, want) in [
-            (
-                VC::AmfAv1,
-                "v.ivf",
-                format!("{tags},format=p010le -c:v av1_amf -usage transcoding -quality high_quality -rc cqp -qp_i 88 -qp_p 88 -qp_b 88"),
-            ),
-            (
-                VC::AmfHevc,
-                "v.265",
-                format!("{tags},format=p010le -c:v hevc_amf -usage transcoding -quality quality -rc cqp -qp_i 22 -qp_p 22 -profile:v main10"),
-            ),
-            (
-                VC::AmfH264,
-                "v.264",
-                format!("{tags},format=nv12 -c:v h264_amf -usage transcoding -quality quality -rc cqp -qp_i 22 -qp_p 22 -qp_b 22"),
-            ),
-            (VC::QsvAv1, "v.ivf", format!("{tags},format=p010le -c:v av1_qsv -preset veryslow -global_quality 22")),
-            (VC::QsvHevc, "v.265", format!("{tags},format=p010le -c:v hevc_qsv -preset veryslow -global_quality 22 -profile:v main10")),
-            (VC::QsvH264, "v.264", format!("{tags},format=nv12 -c:v h264_qsv -preset veryslow -global_quality 22")),
-        ] {
-            assert_eq!(video_ext(codec), &out[2..]);
-            let mut vo = codec.defaults();
-            vo.extra = "-g 48".into();
-            assert_eq!(line(codec, &vo, &hdr(), out), format!("{head} {want} -g 48 {out}"));
-        }
-        let mut vo = VC::QsvHevc.defaults();
-        vo.ten_bit = false;
-        let s = line(VC::QsvHevc, &vo, &Color::default(), "v.265");
-        assert!(s.starts_with(&format!("{head} setparams=field_mode=prog,format=nv12 -c:v hevc_qsv")) && !s.contains("main10"), "{s}");
-        for codec in [VC::AmfAv1, VC::AmfHevc, VC::AmfH264, VC::QsvAv1, VC::QsvHevc, VC::QsvH264] {
-            let mut vo = codec.defaults();
-            vo.extra = "-b:v 5M".into();
-            let s = line(codec, &vo, &Color::default(), "v");
-            assert!(s.contains("-b:v 5M") && !s.contains("-rc") && !s.contains("-qp_") && !s.contains("-global_quality"), "{s}");
-        }
-    }
-
-    #[test]
     fn apple_lines() {
         let head = "-hide_banner -loglevel warning -nostdin -y -f yuv4mpegpipe -i - -map 0:v -vf";
         let tags = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:field_mode=prog";
@@ -1771,7 +1709,7 @@ mod tests {
 
     #[test]
     fn vceencc_and_qsvencc_lines() {
-        let rigaya = |codec: VC, vo: &VideoOptions, color: &Color| strs(&encoder_args(codec, Program::Rigaya, vo, Content::Anime, color, FPS, &[], "v")).join(" ");
+        let rigaya = |codec: VC, vo: &VideoOptions, color: &Color| strs(&encoder_args(codec, vo, Content::Anime, color, FPS, &[], "v")).join(" ");
         let head = "--y4m -i - --interlace progressive --codec";
         let colour = "--colorprim bt2020 --transfer smpte2084 --colormatrix bt2020nc";
         let meta = " --master-display G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1) --max-cll 1000,400";
@@ -1785,6 +1723,11 @@ mod tests {
         ] {
             let want = format!("{head} {name} --output-depth {depth} --log-level warn {rate} {colour}{meta} -o v");
             assert_eq!(rigaya(codec, &codec.defaults(), &hdr()), want);
+            // one dash is the program's own short option, not a rate
+            let mut vo = codec.defaults();
+            vo.extra = "-b 3".into();
+            let s = rigaya(codec, &vo, &Color::default());
+            assert!(s.contains("-b 3") && (s.contains("--cqp ") || s.contains("--icq ")), "{s}");
             for extra in ["--vbr 5000", "--cbr=5000", "--la-icq 20"] {
                 let mut vo = codec.defaults();
                 vo.extra = extra.into();
@@ -1799,7 +1742,7 @@ mod tests {
         let vo = VC::NvencAv1.defaults();
         let mut share = crate::convert::scenes::max_bitrate_args(40_000);
         share.extend(crate::convert::scenes::cap_args(3900, 24));
-        let s = strs(&encoder_args(VC::NvencAv1, Program::Ffmpeg, &vo, Content::Anime, &hdr(), FPS, &share, "v.ivf")).join(" ");
+        let s = strs(&encoder_args(VC::NvencAv1, &vo, Content::Anime, &hdr(), FPS, &share, "v.ivf")).join(" ");
         let at = |p: &str| s.find(p).unwrap_or_else(|| panic!("{p} in {s}"));
         assert!(at("--qvbr 24") < at("--vbr 3900") && at("--vbr 3900") < at("--vbr-quality 24"), "{s}");
     }
@@ -1835,7 +1778,7 @@ mod tests {
             assert_eq!(strs(&profile_args(codec, content, FPS, false)).join(" "), want, "{codec:?} {content:?}");
             let mut vo = codec.defaults();
             vo.extra = "--mine 1".into();
-            let s = strs(&encoder_args(codec, Program::Ffmpeg, &vo, content, &hdr(), FPS, &["--share".into(), "8".into()], "out")).join(" ");
+            let s = strs(&encoder_args(codec, &vo, content, &hdr(), FPS, &["--share".into(), "8".into()], "out")).join(" ");
             let end = if codec == VC::SvtAv1 { "-b out" } else if codec == VC::X264 { "-o out -" } else { "-o out" };
             assert!(s.ends_with(&format!(" {want} --share 8 --mine 1 {end}")), "{s}");
         }
@@ -1853,7 +1796,7 @@ mod tests {
         ] {
             let mut vo = codec.defaults();
             vo.extra = extra.into();
-            let s = strs(&encoder_args(codec, Program::Ffmpeg, &vo, Content::Grain, &Color::default(), FPS, &[], "out")).join(" ");
+            let s = strs(&encoder_args(codec, &vo, Content::Grain, &Color::default(), FPS, &[], "out")).join(" ");
             assert!(s.contains("--rc-lookahead 60 --keyint 240 --min-keyint 24"), "{s}");
             for part in ["--aq-mode 3", "--aq-strength", "--qcomp", "--deblock", "--ipratio"] {
                 assert_eq!(s.contains(part), !own, "{extra}: {part} in {s}");
@@ -2025,26 +1968,24 @@ mod tests {
         assert!(mux_args("o.mkv", &inputs, &[(0, 0)], None).join(" ").contains("--tags 0:enctags0.xml --no-chapters --no-attachments =v.ivf"));
     }
 
-    fn settings_of(codec: VC, program: Program, extra: &str) -> String {
+    fn settings_of(codec: VC, extra: &str) -> String {
         let mut o = Options { video: codec, ..Default::default() };
         let vo = o.vo_mut();
         vo.extra = extra.into();
-        let args = encoder_args(codec, program, vo, Content::Film, &hdr(), FPS, &[], "v0.out");
-        settings_text(codec, program, &args)
+        let args = encoder_args(codec, vo, Content::Film, &hdr(), FPS, &[], "v0.out");
+        settings_text(codec, &args)
     }
 
     #[test]
     fn settings_for_each_encoder_name_no_file() {
-        for (codec, program, has) in [
-            (VC::SvtAv1, Program::Ffmpeg, "crf="),
-            (VC::NvencAv1, Program::Ffmpeg, "codec=av1 / qvbr="),
-            (VC::AmfHevc, Program::Ffmpeg, "c:v=hevc_amf / usage=transcoding"),
-            (VC::QsvAv1, Program::Ffmpeg, "c:v=av1_qsv / preset="),
-            (VC::VtHevc, Program::Ffmpeg, "c:v=hevc_videotoolbox / prio_speed=0"),
-            (VC::AmfAv1, Program::Rigaya, "codec=av1"),
-            (VC::QsvHevc, Program::Rigaya, "codec=hevc"),
+        for (codec, has) in [
+            (VC::SvtAv1, "crf="),
+            (VC::NvencAv1, "codec=av1 / qvbr="),
+            (VC::VtHevc, "c:v=hevc_videotoolbox / prio_speed=0"),
+            (VC::AmfAv1, "codec=av1"),
+            (VC::QsvHevc, "codec=hevc"),
         ] {
-            let s = settings_of(codec, program, "");
+            let s = settings_of(codec, "");
             assert!(s.contains(has), "{s}");
             for no in ["stdin", "v0.out", "yuv4mpegpipe", "y4m", "progress", "log", "banner", "nostdin", "map=", "i=", " - ", "\\"] {
                 assert!(!s.split(" / ").any(|o| o == no || o.starts_with(&format!("{no}="))) && !s.contains("v0.out"), "{no}: {s}");
@@ -2055,14 +1996,14 @@ mod tests {
     #[test]
     fn settings_keep_values_and_drop_paths() {
         let extra = r#"--film-grain 8 --sharpness=-2 --qp-scale -3 --fgs-table "C:\Users\me\g.tbl" --rpu=D:/x/r.bin --stats /tmp/s --qpfile frames.txt --flag --lp 4 --rate 24000/1001 --tune 0 --tune 1"#;
-        let s = settings_of(VC::SvtAv1, Program::Ffmpeg, extra);
+        let s = settings_of(VC::SvtAv1, extra);
         assert!(s.ends_with("film-grain=8 / sharpness=-2 / qp-scale=-3 / flag / rate=24000/1001 / tune=0 / tune=1"), "{s}");
         // -b is NVEncC's B-frames, SVT-AV1's output
-        assert!(settings_of(VC::NvencAv1, Program::Ffmpeg, "-b 4").ends_with("/ b=4"));
-        let s = settings_of(VC::AmfAv1, Program::Ffmpeg, "-b:v 5M -vf movie=/a/b -x y/z=C:/q");
+        assert!(settings_of(VC::NvencAv1, "-b 4").ends_with("/ b=4"));
+        let s = settings_of(VC::VtHevc, "-b:v 5M -vf movie=/a/b -x y/z=C:/q");
         assert!(s.ends_with("/ b:v=5M"), "{s}");
         let kept = "-b:v 2.5M -level 5.1 -profile high@5.1 -vf scale=-2:-2,setparams=range=tv";
-        let s = settings_of(VC::AmfAv1, Program::Ffmpeg, kept);
+        let s = settings_of(VC::VtHevc, kept);
         assert!(s.ends_with("/ b:v=2.5M / level=5.1 / profile=high@5.1 / vf=scale=-2:-2,setparams=range=tv"), "{s}");
         for leak in [
             r#"--vpp-subburn "filename=John Smith.srt,charcode=utf-8""#,
@@ -2073,7 +2014,7 @@ mod tests {
             r#"-metadata:s:v title="John Smith""#,
             r#"--video-metadata "artist=John Smith""#,
         ] {
-            let s = settings_of(VC::NvencAv1, Program::Ffmpeg, leak);
+            let s = settings_of(VC::NvencAv1, leak);
             assert!(!s.contains("John") && !s.contains("Smith"), "{leak}: {s}");
         }
     }
@@ -2082,25 +2023,26 @@ mod tests {
     fn settings_of_pieces_keep_what_is_the_same() {
         let piece = |a: &str| split_args(a).iter().map(|s| os(s)).collect::<Vec<_>>();
         let pieces = [piece("--crf 30 --zone 1 --preset 4 -b c0.ivf"), piece("--crf 30 --zone 2 --preset 4 -b c1.ivf")];
-        assert_eq!(common_settings(VC::SvtAv1, Program::Ffmpeg, &pieces), "crf=30 / preset=4");
+        assert_eq!(common_settings(VC::SvtAv1, &pieces), "crf=30 / preset=4");
     }
 
     #[test]
     fn encoder_name_and_version() {
-        let text = |c, p, b: &str| encoder_text(c, p, b, true);
+        let text = |c, b: &str| encoder_text(c, b, true);
         let nv = "NVEncC (x64) 9.44 (r4350) by rigaya, Dec 13 2026 05:07:48 (VC 1944/Win)\n  [NVENC API v13.1, CUDA 11.8]";
-        assert_eq!(text(VC::NvencHevc, Program::Ffmpeg, nv), "NVEncC 9.44 (r4350):[Windows][VC 1944][64 bit] 10bit");
+        assert_eq!(text(VC::NvencHevc, nv), "NVEncC 9.44 (r4350):[Windows][VC 1944][64 bit] 10bit");
         let vce = nv.replace("NVEncC", "VCEEncC");
-        assert_eq!(text(VC::AmfAv1, Program::Rigaya, &vce), "VCEEncC 9.44 (r4350):[Windows][VC 1944][64 bit] 10bit");
+        assert_eq!(text(VC::AmfAv1, &vce), "VCEEncC 9.44 (r4350):[Windows][VC 1944][64 bit] 10bit");
+        let linux = "VCEEncC (x64) 9.25 (r2812) by rigaya, Dec 13 2026 04:33:03 (gcc 9.4.0/Linux)";
+        assert_eq!(text(VC::AmfHevc, linux), "VCEEncC 9.25 (r2812):[Linux][gcc 9.4.0][64 bit] 10bit");
         let svt = "SVT-AV1 [5fish] v2.3.261212 (release)\n";
-        assert_eq!(text(VC::SvtAv1, Program::Ffmpeg, svt), "SVT-AV1 [5fish] v2.3.261212:[Windows][64 bit] 10bit");
+        assert_eq!(text(VC::SvtAv1, svt), format!("SVT-AV1 [5fish] v2.3.261212:[{SYSTEM}][64 bit] 10bit"));
         let built = format!("{svt}Svt[info]: SVT [build]  : Clang 22.1.8 / 261213");
-        assert_eq!(text(VC::SvtAv1, Program::Ffmpeg, &built), "SVT-AV1 [5fish] v2.3.261212:[Windows][Clang 22.1.8][64 bit] 10bit");
+        assert_eq!(text(VC::SvtAv1, &built), format!("SVT-AV1 [5fish] v2.3.261212:[{SYSTEM}][Clang 22.1.8][64 bit] 10bit"));
         let ff = "ffmpeg version N-1-gabc Copyright (c) 2000-2026 the FFmpeg developers";
-        assert_eq!(encoder_text(VC::QsvH264, Program::Ffmpeg, ff, false), "h264_qsv, FFmpeg N-1-gabc:[Windows][64 bit] 8bit");
-        assert_eq!(encoder_text(VC::VtHevc, Program::Ffmpeg, ff, true), "hevc_videotoolbox, FFmpeg N-1-gabc:[macOS][arm64] 10bit");
-        for (c, p, name) in [(VC::SvtAv1, Program::Ffmpeg, "SVT-AV1"), (VC::NvencAv1, Program::Ffmpeg, "NVEncC"), (VC::QsvAv1, Program::Rigaya, "QSVEncC"), (VC::AmfH264, Program::Ffmpeg, "h264_amf")] {
-            assert_eq!(text(c, p, "something else"), name);
+        assert_eq!(encoder_text(VC::VtHevc, ff, true), "hevc_videotoolbox, FFmpeg N-1-gabc:[macOS][arm64] 10bit");
+        for (c, name) in [(VC::SvtAv1, "SVT-AV1"), (VC::NvencAv1, "NVEncC"), (VC::QsvAv1, "QSVEncC"), (VC::AmfH264, "VCEEncC")] {
+            assert_eq!(text(c, "something else"), name);
         }
     }
 

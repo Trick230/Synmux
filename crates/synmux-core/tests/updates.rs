@@ -210,7 +210,7 @@ struct Fake {
     gpu: Cell<bool>,
     nvenc: Cell<bool>,
     cpu: Cell<Cpu>,
-    /// whether ffmpeg encodes with AMD and with Intel graphics
+    /// whether there is AMD and Intel graphics
     amd: Cell<bool>,
     intel: Cell<bool>,
     signed: Cell<bool>,
@@ -542,8 +542,6 @@ impl Steps for Fake {
                          yuv420p10le(tv, bt2020nc/bt2020/smpte2084, progressive), 320x240 [SAR 1:1 DAR 4:3], 24 fps, 24 tbr\n"
                     .into(),
             }),
-            "ffmpeg" if has("lavfi") && args.iter().any(|a| a.ends_with("_amf")) => done(i32::from(!self.amd.get()), ""),
-            "ffmpeg" if has("lavfi") && args.iter().any(|a| a.ends_with("_qsv")) => done(i32::from(!self.intel.get()), ""),
             "ffmpeg" => {
                 std::fs::write(cwd.join(args.last().unwrap()), "clip").unwrap();
                 done(0, "")
@@ -596,6 +594,14 @@ impl Steps for Fake {
 
     fn nvenc(&self) -> bool {
         self.nvenc.get()
+    }
+
+    fn graphics(&self, tool: Tool) -> bool {
+        match tool {
+            Tool::Vceencc => self.amd.get(),
+            Tool::Qsvencc => self.intel.get(),
+            _ => self.nvenc.get(),
+        }
     }
 
     fn cpu(&self) -> Cpu {
@@ -2095,6 +2101,16 @@ fn vceencc_and_qsvencc_wait_for_a_click_and_a_card() {
         assert_eq!(t.up(&f, Kind::All).unwrap().tools[tool as usize].1, Outcome::UpToDate);
     }
     t.untouched();
+}
+
+#[test]
+fn install_brings_the_program_of_the_card_there_is() {
+    let t = Folder::new("rigaya-install");
+    let f = Fake::new();
+    f.amd.set(true);
+    let r = t.up(&f, Kind::Install).unwrap();
+    assert_eq!(r.tools[Tool::Vceencc as usize].1, updated(Tool::Vceencc, "9.26"));
+    assert_eq!(r.tools[Tool::Qsvencc as usize].1, Outcome::NotInstalled);
 }
 
 #[test]

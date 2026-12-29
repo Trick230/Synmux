@@ -400,7 +400,7 @@ fn ai_real_models_keep_the_colours() {
 
 #[test]
 fn ai_model_converts_an_anamorphic_video() {
-    let Some(c) = ai_ctx("ai_convert") else { return };
+    let Some(mut c) = ai_ctx("ai_convert") else { return };
     // 320x240 shown at 16:9
     let src = filter_clip(&c, "testsrc2=size=320x240:rate=24:duration=1,setsar=4/3", &[]);
     let model = model_file(&c, "model.onnx", &enlarging(2, 2, 3));
@@ -441,6 +441,8 @@ fn ai_model_converts_an_anamorphic_video() {
     ff(&c.t, &[&"-f", &"lavfi", &"-i", &"testsrc2=size=1100x64:rate=24:duration=0.25", &"-c:v", &"libx264", &"-pix_fmt", &"yuv420p", &wide]);
     let mut o = filter_opts(&d, Filters { model: Some(model.clone()), ..Default::default() });
     o.video = VideoCodec::AmfH264;
+    // never run: the size is refused first
+    c.t.vceencc = c.t.ffmpeg.clone();
     let e = failed(run(&c, &job(&c, &wide), &o, &[]));
     assert_eq!(e, "The enlarged picture is too big for this encoder. Choose a smaller Resize after the AI model or another encoder.");
     // a model that wants to read another file

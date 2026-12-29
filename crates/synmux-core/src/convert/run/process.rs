@@ -921,8 +921,9 @@ fn telling<'a>(lines: impl DoubleEndedIterator<Item = &'a str> + Clone) -> Optio
         let s = l.to_lowercase();
         keys.iter().any(|k| s.contains(k))
     };
-    let mut told = lines.clone().rev().filter(|l| !has(l, CLOSING));
-    told.find(|l| has(l, KEY) || has(l, &["is not supported by"])).or_else(|| lines.rev().find(|l| has(l, KEY)))
+    // VCEEncC without AMD's own driver goes on with VA-API: not what went wrong
+    let mut told = lines.clone().rev().filter(|l| !has(l, CLOSING) && !has(l, &["falling back to va-api"]));
+    told.find(|l| has(l, KEY) || has(l, &["is not supported by"]) || has(l, &["does not support"]) && has(l, &["encoding"])).or_else(|| lines.rev().find(|l| has(l, KEY)))
 }
 
 /// The closing line of a failed VCEEncC or QSVEncC (ffmpeg has one like it: ask only for those two).
@@ -981,7 +982,7 @@ impl Proc {
         if let Some(m) = bad_cpu(&self.name, self.code()) {
             return Some(if self.offers_update { format!("x265 {UPDATE_CPU}") } else { m });
         }
-        const AMF: &[&str] = &["DLL amfrt64.dll failed to open", "hardware device context (AMF)", "Failed to load amfrt64.dll.", "Failed to initialize VCE factory"];
+        const AMF: &[&str] = &["Failed to load amfrt64.dll.", "Failed to initialize VCE factory"];
         const QSV: &[&str] = &["Error creating a MFX session", "Failed to init session", "failed to initialize session"];
         lock(&self.tail).iter().find_map(|l| {
             if AMF.iter().any(|k| l.contains(k)) {
@@ -1068,7 +1069,9 @@ impl Proc {
             None => true,
         };
         if self.status.is_none() {
-            let rigaya = self.name.starts_with("VCEEncC") || self.name.starts_with("QSVEncC");
+            // "VCEEncC64" on Windows, "vceencc" on Linux
+            let name = self.name.to_lowercase();
+            let rigaya = name.starts_with("vceencc") || name.starts_with("qsvencc");
             if rigaya && hung(&mut self.closing, lock(&self.tail).iter().any(|l| closing_error(l)), self.ctl.now()) {
                 self.ctl.kill_wait(&mut self.child);
             }
@@ -1316,6 +1319,9 @@ mod tests {
         assert_eq!(telling(["vce: failed to init", "Finished with error in VCEEncC."].into_iter()), Some("vce: failed to init"));
         assert_eq!(telling(["mfx: failed to init", "QSVEncC.exe finished with error!"].into_iter()), Some("mfx: failed to init"));
         assert_eq!(telling(["fine", "x265 [error]: bad", "done"].into_iter()), Some("x265 [error]: bad"));
+        let av1 = "GPU #0 (AMD Radeon Graphics) does not support AV1 encoding.";
+        let vaapi = ["Failed to load libamfrt64.so.1.", "AMF initialization failed; falling back to VA-API.", av1, "Finished with error in VCEEncC."];
+        assert_eq!(telling(vaapi.into_iter()), Some(av1));
         assert_eq!(telling(["fine"].into_iter()), None);
     }
 

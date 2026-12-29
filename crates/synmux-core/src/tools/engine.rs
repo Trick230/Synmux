@@ -361,6 +361,11 @@ pub trait Steps {
         crate::tools::updates::WINE_SHA256.into()
     }
 
+    /// Whether the PC has graphics of the brand `tool` is for.
+    fn graphics(&self, tool: crate::tools::updates::Tool) -> bool {
+        crate::tools::updates::graphics(tool)
+    }
+
     /// Whether Windows itself has the Visual C++ DLLs the tools need.
     fn has_vcrt(&self) -> bool {
         vcrt_in(&system_dir())

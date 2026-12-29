@@ -168,13 +168,13 @@ impl Tools {
 
     /// Names (file names) of the tools that are not there.
     pub fn missing(&self) -> Vec<String> {
-        // qaac is optional, and on Linux few have NVEncC and none the 5fish SVT-AV1: those that are asked
-        // for say so themselves
-        let windows = [&self.svtav1, &self.nvencc].into_iter().filter(|_| cfg!(windows));
+        // qaac is optional, a card's encoder program is of no use without the card, and on Linux none has the
+        // 5fish SVT-AV1: those that are asked for say so themselves
+        let windows = [&self.svtav1].into_iter().filter(|_| cfg!(windows));
         [&self.ffmpeg, &self.mkvmerge, &self.mkvextract, &self.x264, &self.x265]
             .into_iter()
             .chain(windows)
-            .chain([&self.opusenc])
+            .chain([&self.opusenc, &self.dovi_tool, &self.hdr10plus_tool])
             .filter(|p| !p.exists())
             .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
             .collect()
@@ -433,7 +433,7 @@ mod tests {
         t.or_system(&std::env::join_paths([Path::new("relative"), &dir.join("a"), &dir.join("b")]).unwrap());
         assert_eq!((&t.ffmpeg, &t.x264, &t.vceencc), (&own, &x264, &vce));
         assert_eq!(t.x265, dir.join("tools/x265/x265"));
-        assert_eq!(t.missing(), ["mkvmerge", "mkvextract", "x265", "opusenc"]);
+        assert_eq!(t.missing(), ["mkvmerge", "mkvextract", "x265", "opusenc", "dovi_tool", "hdr10plus_tool"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

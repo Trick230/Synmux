@@ -39,8 +39,9 @@ pub fn ctx(name: &str, need: &[&str]) -> Option<Ctx> {
     }
     let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let t = Tools::find();
-    // `missing` leaves these out on Linux
-    let quiet = [&t.svtav1, &t.nvencc, &t.qaac].into_iter().filter(|p| !cfg!(windows) && !p.exists());
+    // `missing` leaves NVEncC out, and the others on Linux
+    let linux = [&t.svtav1, &t.qaac].into_iter().filter(|_| !cfg!(windows));
+    let quiet = [&t.nvencc].into_iter().chain(linux).filter(|p| !p.exists());
     let quiet = quiet.filter_map(|p| Some(p.file_name()?.to_string_lossy().into_owned()));
     let miss: Vec<String> = t
         .missing()

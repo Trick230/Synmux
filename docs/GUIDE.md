@@ -440,20 +440,23 @@ Previews, comparisons and Auto quality samples never carry it.
 
 ### Hardware encoders
 
-NVENC runs through NVEncC. AMD (AMF) and Intel (Quick Sync) run through FFmpeg, or through VCEEncC
-and QSVEncC. With an AMD card or Intel graphics you can install VCEEncC or QSVEncC in Settings. The
-app uses it when it works, and FFmpeg otherwise. Extra arguments with two dashes go to it, also when
-some have one dash; if it is not installed, the file fails with "VCEEncC not found" (or "QSVEncC not
-found"). Extra arguments with only one dash (`-g 48`) go to FFmpeg, so they are also the way to force
-FFmpeg. The card and its driver decide which formats work: AV1 needs a recent card, for NVIDIA an RTX
-40 or newer. When it starts, the app asks NVEncC which formats each NVIDIA card has, tries each AMD
-and Intel encoder, and lists only what works. With an NVIDIA driver but no NVEncC yet, all three NVENC
-ones are listed. 10-bit is not checked: if HEVC is listed but fails on an older card, turn 10-bit off.
-If the chosen encoder is gone, the file fails and says so. A bitrate of your own (`-b:v 5M`) replaces
-the quality number.
+NVENC runs through NVEncC, AMD (AMF) through VCEEncC and Intel (Quick Sync) through QSVEncC; none of
+them through FFmpeg. **Install tools** installs the program of each card the PC has, and each also has
+its own **Install** in Settings. Extra arguments go to it as typed, also those with one dash (its short
+options). If it is not installed, the file fails with "VCEEncC not found: install it in Settings" (or
+"QSVEncC not found: install it in Settings"); if it cannot encode what was asked, the file fails with
+its reason. The card and its driver decide which formats work: AV1 needs a recent card, for NVIDIA an
+RTX 40 or newer. When it starts, the app asks NVEncC which formats each NVIDIA card has, has VCEEncC
+and QSVEncC encode a few pictures in each format, and lists only what works. So the AMD and Intel
+encoders are listed once their program is installed. 10-bit is not checked: if HEVC is listed but fails on an older card, turn 10-bit
+off. If the chosen encoder is gone, the file fails and says so. A bitrate of your own (`--vbr 5000`)
+replaces the quality number.
 
-The AMD and Intel encoders, with FFmpeg, VCEEncC or QSVEncC, have not been run on real hardware
-yet: only their arguments, the missing card and the rest of the job are tested.
+FFmpeg-style arguments saved for AMD or Intel by an older version must be replaced: `-b:v 5M` is now
+`--vbr 5000`.
+
+On real hardware, only H.264 and HEVC on one AMD card, on Linux, have been run so far. AV1 on AMD and
+all of Intel have not. A Mac has none of these encoders.
 
 On a Mac there are Apple's H.264 and HEVC encoders (VideoToolbox), through FFmpeg; there is no AV1.
 Each is listed when it works. They have two presets, speed and quality, and the quality number is
@@ -1189,9 +1192,12 @@ used whatever the free space.
 
 **Missing tools**
 
-- While FFmpeg or MKVToolNix is missing, or an encoder is and no file is in the list, the main page shows
-  **Install tools** in place of **Start**: it does what **Update all** does, and installs the missing tools
-  (except qaac, VCEEncC, QSVEncC, dovi_tool, hdr10plus_tool, AviSynth+ and BestSource).
+- While FFmpeg or MKVToolNix is missing, or an encoder, dovi_tool or hdr10plus_tool is and no file is in
+  the list, the main page shows **Install tools** in place of **Start**: it does what **Update all** does,
+  and installs the missing tools (except qaac, AviSynth+ and BestSource), with NVEncC, VCEEncC and
+  QSVEncC for the graphics the PC has. One of these three that fails its test (driver, too old a card) is
+  reported, and the others are still installed. They do not by themselves bring the button up. Without
+  dovi_tool or hdr10plus_tool a conversion still runs, without that data, and a note says so.
 - A missing tool shows **Install**. qaac also needs Apple's DLLs, which Synmux does not bring: its line
   says **Needs Apple's files**. **Get iTunes** downloads Apple's installer in the browser, **Choose installer...**
   takes the files out of it without installing it (it needs 1 GB of free space for a moment), and **Open folder**
@@ -1201,10 +1207,11 @@ used whatever the free space.
   the line shows its path, size and date.
 - On Linux, a qaac with no Wine to run in says **Needs Wine**, and its **Update** fetches it.
 - VCEEncC and QSVEncC show **Install** only with the graphics they are for; without them, their line
-  says what is needed. Only their own **Install** adds them. After that they are updated like the rest.
+  says what is needed. **Install tools** and their own **Install** add them. After that they are updated
+  like the rest.
 - AviSynth+ and BestSource are optional: only their own **Install** adds them, AviSynth+ first. After that
   they are updated like the rest.
-- dovi_tool and hdr10plus_tool are optional in the same way: only their own **Install** adds them. So is qaac.
+- qaac is optional in the same way: only its own **Install** adds it.
 - An `opusenc.exe` you put in the `opus` folder by hand is used like any other file of your own.
 - Install and updates need 1 GB free on the drive of the tools folder; setting up Wine on Linux needs 1.5 GB.
 
@@ -1276,13 +1283,13 @@ tools/
 ├── x264/x264.exe
 ├── x265/x265.exe
 ├── svtav1/SvtAv1EncApp.exe
-├── nvencc/NVEncC64.exe          optional, for NVIDIA graphics
-├── vceencc/VCEEncC64.exe        optional, for AMD graphics
-├── qsvencc/QSVEncC64.exe        optional, for Intel graphics
+├── nvencc/NVEncC64.exe          for NVIDIA graphics
+├── vceencc/VCEEncC64.exe        for AMD graphics
+├── qsvencc/QSVEncC64.exe        for Intel graphics
 ├── qaac/qaac64.exe, QTfiles64/  QTfiles64 holds Apple's files
 ├── opus/opusenc.exe
-├── dovi_tool/dovi_tool.exe      optional, to keep Dolby Vision
-├── hdr10plus_tool/hdr10plus_tool.exe  optional, to keep HDR10+
+├── dovi_tool/dovi_tool.exe      to keep Dolby Vision
+├── hdr10plus_tool/hdr10plus_tool.exe  to keep HDR10+
 ├── avisynth/AviSynth.dll        optional, for .avs scripts
 ├── bestsource/BestSource.dll    optional, so that .avs scripts can open videos
 ├── scripts/                 made by the app while it reads a .avs script

@@ -8,8 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::convert::encode::{self, Program};
-#[cfg(not(windows))]
+use crate::convert::encode;
 use crate::tools::engine;
 use crate::tools::engine::{
     busy, curl, delete_dir, free_space, hex64, hold, is_id, new_dir, now, real_dir, reparse, save_state, sha256_hex,
@@ -29,8 +28,7 @@ mod sites;
 #[cfg(target_os = "linux")]
 mod wine;
 
-#[cfg(not(windows))]
-use checks::graphics;
+pub(crate) use checks::graphics;
 pub use apple::apple_files;
 #[cfg(target_os = "linux")]
 pub(crate) use wine::SHA256 as WINE_SHA256;
@@ -125,7 +123,7 @@ pub struct Item {
     pub needs_wine: bool,
     /// The one in use is the system's own.
     pub system: bool,
-    /// Off Windows: the PC has the graphics it is for.
+    /// The PC has the graphics it is for.
     pub card: bool,
 }
 
@@ -906,21 +904,21 @@ impl Op<'_> {
         if used == Use::Nothing && kind == Kind::All {
             return Ok(Outcome::NotInstalled);
         }
-        // the libraries for scripts, VCEEncC, QSVEncC and the HDR tools only by their own click
-        if used == Use::Nothing && (tool.is_dll() || tool.is_rigaya() || tool.is_hdr()) && !matches!(kind, Kind::One(_)) {
+        // the libraries for scripts only by their own click
+        if used == Use::Nothing && tool.is_dll() && !matches!(kind, Kind::One(_)) {
             return Ok(Outcome::NotInstalled);
         }
         // optional: it needs Apple's files, and off Windows Wine
         if used == Use::Nothing && tool == Tool::Qaac && kind == Kind::Install {
             return Ok(Outcome::NotInstalled);
         }
-        // "Install tools" does not ask for it where there is no driver
-        if used == Use::Nothing && tool == Tool::Nvencc && kind == Kind::Install && !self.steps.nvenc() {
+        // "Install tools" does not ask for a card's encoder program where there is no such card or driver
+        if used == Use::Nothing && kind == Kind::Install && (tool == Tool::Nvencc && !self.steps.nvenc() || tool.is_rigaya() && !self.steps.graphics(tool)) {
             return Ok(Outcome::NotInstalled);
         }
         // nothing is asked of GitHub for a card that is not there
         if used == Use::Nothing && tool.is_rigaya() {
-            self.has_card(tool, &overlay(self.originals.clone()).ffmpeg)?;
+            self.has_card(tool)?;
         }
         // a click brings the Wine that an installed qaac lacks, also with nothing newer
         #[cfg(target_os = "linux")]
@@ -1064,11 +1062,12 @@ impl Op<'_> {
             return Err(Why::Pc(NO_GPU.into()));
         }
         if tool.is_rigaya() && exists {
-            self.has_card(tool, &in_use.ffmpeg)?;
+            self.has_card(tool)?;
         }
         // on Linux a click brings its own, below; the daily check fetches none
         if tool == Tool::Qaac && (check || !cfg!(target_os = "linux")) && !tools::wine_ready(&in_use.qaac) {
-            need(&["wine"]).map_err(|e| Why::Pc(e.to_string()))?;
+            let why = |e: Error| if cfg!(target_os = "linux") { "qaac needs Wine: install it in Settings".into() } else { e.to_string() };
+            need(&["wine"]).map_err(|e| Why::Pc(why(e)))?;
         }
         // Wine and the system's loader separate folders with them
         for (needs, mark) in [(Tool::Qaac, ';'), (Tool::Mkvtoolnix, ':')] {
@@ -1366,10 +1365,7 @@ impl Op<'_> {
             needs_files,
             needs_wine,
             system: system.is_some(),
-            #[cfg(windows)]
-            card: true,
-            #[cfg(not(windows))]
-            card: !(tool.is_rigaya() || tool == Tool::Nvencc) || graphics(tool),
+            card: !(tool.is_rigaya() || tool == Tool::Nvencc) || self.steps.graphics(tool),
         }
     }
 }

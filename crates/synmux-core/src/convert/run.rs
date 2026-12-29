@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::convert::chunk;
-use crate::convert::encode::{self, EncodedVideo, MuxInput, MuxTrack, Program, Source};
+use crate::convert::encode::{self, EncodedVideo, MuxInput, MuxTrack, Source};
 use crate::tools::engine::{self, Engine};
 use crate::filters::filter;
 use crate::media::model::{AudioCodec, AudioPick, Color, Container, Content, Crop, Deint, Filters, Job, Kind, Media, Mode, Options, Rate, RateMode, Rotate, State, Track, VideoCodec, VideoInfo, VideoOptions, Volume};
@@ -40,7 +40,6 @@ mod pth;
 mod search;
 mod tone;
 
-pub(crate) use cards::encoder_trial;
 pub(crate) use dynamic::{count_rpus, count_scenes};
 pub use cards::{encoder_works, hardware_encoders, nvenc_encoders};
 pub use files::{make_ready, model_stamp, move_noreplace, place, read_script, NotReady, MARKER};
@@ -59,7 +58,7 @@ pub use preview::preview;
 pub use process::on_end_signals;
 pub use process::{Control, Temp};
 pub(crate) use process::{capture_scoped, Fail};
-use cards::{program_choice, rigaya_exe, rigaya_works, Choice};
+use cards::rigaya_exe;
 use prepared::Prepared;
 use search::{converted, DAMAGED, WHOLE};
 use tone::Tone;
@@ -254,8 +253,6 @@ struct Runner<'a> {
     span: (f32, f32),
     /// The source is a script: what reads it.
     host: Option<Host>,
-    /// What encodes the current video track, for AMD and Intel.
-    program: Program,
     /// The last video encode, for the track's tags.
     seen: Seen,
     /// The current video track's AI models that TensorRT runs; DirectML runs the others.
@@ -1158,22 +1155,20 @@ impl<'a> Runner<'a> {
                 VideoCodec::X265 => &tl.x265,
                 VideoCodec::SvtAv1 => &tl.svtav1,
                 c if c.apple() => &tl.ffmpeg,
-                c if c.ffmpeg_hw() => {
-                    let rigaya = rigaya_exe(&tl, c);
-                    match program_choice(&vo.extra, rigaya.exists()) {
-                        Choice::Missing => {
-                            let name = if rigaya == &tl.vceencc { "VCEEncC" } else { "QSVEncC" };
-                            return Err(Fail::msg(format!("{name} not found")));
-                        }
-                        Choice::Rigaya => rigaya,
-                        Choice::Ffmpeg | Choice::Trial => &tl.ffmpeg,
-                    }
-                }
+                c if c.amd_or_intel() => rigaya_exe(&tl, c),
                 _ => &tl.nvencc,
             };
             if !exe.exists() {
                 if o.video == VideoCodec::SvtAv1 && updates::cpu() != updates::Cpu::Avx2 {
                     return Err(Fail::msg(NO_SVT));
+                }
+                if o.video.amd_or_intel() {
+                    let amd = exe == &tl.vceencc;
+                    // Settings cannot install them on a Mac
+                    if cfg!(target_os = "macos") {
+                        return Err(Fail::msg(if amd { NO_AMF } else { NO_QSV }));
+                    }
+                    return Err(Fail::msg(format!("{} not found: install it in Settings", if amd { "VCEEncC" } else { "QSVEncC" })));
                 }
                 return Err(Fail::msg(format!("{} not found", exe.file_name().unwrap_or_default().to_string_lossy())));
             }
@@ -1471,35 +1466,15 @@ impl<'a> Runner<'a> {
                         (e, _) => e,
                     })?;
                     let color = encode::effective_color(out);
-                    let mut exe = match o.video {
+                    let exe = match o.video {
                         VideoCodec::X264 => tl.x264.clone(),
                         VideoCodec::X265 => tl.x265.clone(),
                         VideoCodec::SvtAv1 => tl.svtav1.clone(),
-                        c if c.ffmpeg_hw() => tl.ffmpeg.clone(),
+                        c if c.apple() => tl.ffmpeg.clone(),
+                        c if c.amd_or_intel() => rigaya_exe(&tl, c).clone(),
                         _ => tl.nvencc.clone(),
                     };
                     let mut vo = vo.clone();
-                    // one program for this track's samples and its encode
-                    self.program = Program::Ffmpeg;
-                    if o.video.ffmpeg_hw() && !o.video.apple() {
-                        let rigaya = rigaya_exe(&tl, o.video);
-                        let used = match program_choice(&vo.extra, rigaya.exists()) {
-                            Choice::Rigaya => true,
-                            Choice::Trial => {
-                                let works = rigaya_works(&tl, rigaya, o.video, &vo, o.content, &color, (out.width, out.height), out_fps, &self.tmp, self.ctl);
-                                self.check()?;
-                                works
-                            }
-                            Choice::Ffmpeg | Choice::Missing => false,
-                        };
-                        if used {
-                            self.program = Program::Rigaya;
-                            exe = rigaya.clone();
-                        } else if cfg!(target_os = "macos") {
-                            // ffmpeg has neither there
-                            return Err(Fail::msg(if rigaya == &tl.vceencc { NO_AMF } else { NO_QSV }));
-                        }
-                    }
                     let scan = if scan {
                         self.begin("Analysing");
                         Some(self.scan(&source, dur)?)
@@ -1606,7 +1581,7 @@ impl<'a> Runner<'a> {
                             let data = keep.encoder_args(o.video, vn - 1);
                             let mut all = limits.clone();
                             all.extend(data.iter().cloned());
-                            let enc = encode::encoder_args(o.video, self.program, &vo, o.content, &color, out_fps, &all, &name);
+                            let enc = encode::encoder_args(o.video, &vo, o.content, &color, out_fps, &all, &name);
                             self.seen.args = vec![enc.clone()];
                             let mut draw_failed = false;
                             match self.pipeline((&tl.ffmpeg, dec.clone()), script.as_ref(), draw.as_deref(), (&exe, enc), &name, dur, &mut draw_failed) {
@@ -1659,8 +1634,8 @@ impl<'a> Runner<'a> {
                             banner = Some((exe.clone(), said.unwrap_or_default()));
                         }
                         let said = format!("{}\n{}", banner.as_ref().map_or("", |b| &b.1), self.seen.build);
-                        let encoder = encode::encoder_text(o.video, self.program, &said, vo.ten_bit);
-                        let xml = encode::tags_xml(&encoder, &encode::common_settings(o.video, self.program, &self.seen.args));
+                        let encoder = encode::encoder_text(o.video, &said, vo.ten_bit);
+                        let xml = encode::tags_xml(&encoder, &encode::common_settings(o.video, &self.seen.args));
                         let file = format!("enctags{i}.xml");
                         // without it the file only lacks the two lines
                         if std::fs::write(self.tmp.join(&file), xml).is_ok() {
@@ -2220,7 +2195,7 @@ pub fn real_range(tools: &Tools, job: &Job, o: &Options, control: &Control) -> R
     }
     let tmp = make_tmp(&std::env::temp_dir()).map_err(|e| format!("Cannot make a temporary folder: {e}"))?;
     let mut report = |_: String, _: f32, _: Speed| {};
-    let mut r = Runner { tools, job, o, ctl: control, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
+    let mut r = Runner { tools, job, o, ctl: control, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.find_range(asked, video, None, o.vo().ten_bit)));
     remove_tmp(&tmp);
     match res {
@@ -2263,7 +2238,7 @@ fn run_inner(tools: &Tools, job: &Job, o: &Options, taken: &[PathBuf], ctl: &Con
             return Err(if ctl.cancelled() { Fail::Cancelled } else { e });
         }
     };
-    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
+    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
     let res = match o.mode {
         Mode::Convert => r.convert(taken),
         Mode::Extract => r.extract(),

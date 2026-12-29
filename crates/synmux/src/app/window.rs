@@ -23,7 +23,6 @@ use synmux_core::media::probe;
 use synmux_core::convert::run::{self, Control, Kept, NotReady, Temp};
 use synmux_core::convert::trim;
 use synmux_core::tools::Tools;
-use synmux_core::tools::engine::nvidia_driver;
 use synmux_core::tools::updates::{cpu, Cpu};
 
 use crate::app::theme::{self, Theme};
@@ -198,13 +197,10 @@ enum ProfileRow {
     Delete(String),
 }
 
-/// `Tools::missing` without those this PC cannot use: NVEncC with no NVIDIA driver, SVT-AV1 without AVX2.
+/// `Tools::missing` without SVT-AV1 where this processor, without AVX2, cannot use it.
 fn lacked(tools: &Tools) -> Vec<String> {
-    let unfit: Vec<_> = [(&tools.nvencc, nvidia_driver()), (&tools.svtav1, cpu() == Cpu::Avx2)]
-        .into_iter()
-        .filter_map(|(exe, fits)| if fits { None } else { exe.file_name() })
-        .collect();
-    tools.missing().into_iter().filter(|name| !unfit.iter().any(|u| *u == name.as_str())).collect()
+    let unfit = tools.svtav1.file_name().filter(|_| cpu() != Cpu::Avx2);
+    tools.missing().into_iter().filter(|name| !unfit.is_some_and(|u| u == name.as_str())).collect()
 }
 
 struct MainWindow {

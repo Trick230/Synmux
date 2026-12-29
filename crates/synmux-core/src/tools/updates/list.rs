@@ -59,9 +59,9 @@ pub(super) const FILTERS: &[&str] = &[
 ];
 #[cfg(not(target_os = "macos"))]
 pub(super) const ENCODERS: &[&str] = &[
-    "ffv1", "rawvideo", "pcm_f32le", "srt", "mov_text", "h264_amf", "hevc_amf", "av1_amf", "h264_qsv", "hevc_qsv", "av1_qsv",
+    "ffv1", "rawvideo", "pcm_f32le", "srt", "mov_text",
 ];
-// no card's encoders here: the two programs' and Apple's are asked for instead
+// Apple's are asked for too, and the two programs'
 #[cfg(target_os = "macos")]
 pub(super) const ENCODERS: &[&str] = &["ffv1", "rawvideo", "pcm_f32le", "srt", "mov_text", "libx264", "libx265", "h264_videotoolbox", "hevc_videotoolbox"];
 pub(super) const DECODERS: &[&str] = &["h264", "hevc", "av1", "ffv1"];
@@ -363,11 +363,6 @@ impl Tool {
     /// VCEEncC and QSVEncC: of use with one brand of graphics only.
     pub(super) fn is_rigaya(self) -> bool {
         matches!(self, Tool::Vceencc | Tool::Qsvencc)
-    }
-
-    /// dovi_tool and hdr10plus_tool: of use for HDR10+ and Dolby Vision sources only.
-    pub(super) fn is_hdr(self) -> bool {
-        matches!(self, Tool::DoviTool | Tool::Hdr10plusTool)
     }
 
     pub fn name(self) -> &'static str {

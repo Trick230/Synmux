@@ -51,7 +51,7 @@ fn changes(codec: VideoCodec, extra: &str) -> bool {
     let ffmpeg = ["-vf", "-filter", "-s", "-color_primaries", "-color_trc", "-colorspace", "-color_range", "-pix_fmt"];
     chunk::uses(extra, LONG, short)
         || encode::split_args(extra).iter().any(|a| a.starts_with("--vpp-"))
-        || (codec.ffmpeg_hw() && quality::uses_ffmpeg(extra, &ffmpeg))
+        || (codec.apple() && quality::uses_ffmpeg(extra, &ffmpeg))
 }
 
 /// What is kept, and a note for each kind of data that is not.
@@ -527,7 +527,7 @@ mod tests {
             (VideoCodec::NvencHevc, "--dhdr10-gen hdr10plus"),
             (VideoCodec::NvencHevc, "--vpp-resize spline36"),
             (VideoCodec::SvtAv1, "-w 100"),
-            (VideoCodec::QsvHevc, "-vf scale=100:-2"),
+            (VideoCodec::VtHevc, "-vf scale=100:-2"),
         ] {
             dropped(&Case { codec, extra, ..case(&v) }, "the extra arguments change the picture or this data");
         }

@@ -18,7 +18,7 @@
 Synmux is a small desktop app, written in Rust with GPUI, for people who want to convert one file or a whole batch without writing command lines. It does not encode anything itself: it runs FFmpeg, MKVToolNix, x264, x265, SVT-AV1, NVEncC, VCEEncC, QSVEncC, qaac, the Opus tools, dovi_tool and hdr10plus_tool, and checks the result.
 
 > [!IMPORTANT]
-> Synmux does not include the encoders or muxers. Settings (the gear) installs FFmpeg, MKVToolNix, x264, x265, SVT-AV1, opusenc, qaac, dovi_tool and hdr10plus_tool, and for NVIDIA, AMD or Intel graphics NVEncC, VCEEncC or QSVEncC; qaac also needs [Apple's files for AAC](#apples-files-for-aac). Only FFmpeg, mkvmerge and mkvextract are required.
+> Synmux does not include the encoders or muxers. Settings (the gear) installs FFmpeg, MKVToolNix, x264, x265, SVT-AV1, opusenc, qaac, dovi_tool and hdr10plus_tool, and for NVIDIA, AMD or Intel graphics NVEncC, VCEEncC or QSVEncC; qaac also needs [Apple's files for AAC](#apples-files-for-aac). **Install tools** gets all of these but qaac. Only FFmpeg, mkvmerge and mkvextract are required.
 
 ## Contents
 
@@ -37,7 +37,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 
 - **One file or a batch.** Set the options once and apply them to all, save them as a named profile, give a source its own, or [watch a folder](docs/GUIDE.md#watch-folder) and convert the videos that appear in it.
 - **Convert, extract or join.** Encode and mux into one file, write each kept track to its own file, or put matching parts into one MKV [without re-encoding](docs/GUIDE.md#joining-files).
-- **Hardware encoding.** H.264, HEVC and AV1 on NVIDIA, AMD and Intel graphics, and H.264 and HEVC on Apple silicon, listed only when your computer has them. The AMD, Intel and Apple ones are not tested on real hardware yet.
+- **Hardware encoding.** H.264, HEVC and AV1 on NVIDIA, AMD and Intel graphics, and H.264 and HEVC on Apple silicon, listed only when your computer has them. Of the AMD, Intel and Apple ones, only H.264 and HEVC on AMD have been tested on real hardware so far.
 - **HDR kept.** HDR10 metadata goes to x265, SVT-AV1 and the HEVC and AV1 hardware encoders. HDR10+ and Dolby Vision of an HEVC source are kept in 10-bit HEVC or AV1, or dropped with a note saying why. Or turn HDR into SDR.
 - **Video filters.** Deinterlace, crop, denoise, AI models, resize, deband and more, all off by default, or a VapourSynth script of your own. Subtitles can be [burned in](docs/GUIDE.md#burned-in-subtitles).
 - **Trim and frame rate.** Keep only [a part of the video](docs/GUIDE.md#trim), convert to a fixed rate, or change the speed with sound, subtitles and chapters following it.

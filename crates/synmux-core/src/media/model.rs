@@ -254,23 +254,17 @@ impl VideoCodec {
         matches!(self, VideoCodec::VtH264 | VideoCodec::VtHevc)
     }
 
-    /// Encoded by ffmpeg on the hardware: AMD AMF, Intel QSV or Apple VideoToolbox.
-    pub fn ffmpeg_hw(self) -> bool {
+    /// Encoded by VCEEncC (AMD) or QSVEncC (Intel).
+    pub fn amd_or_intel(self) -> bool {
         matches!(
             self,
             VideoCodec::AmfAv1 | VideoCodec::AmfHevc | VideoCodec::AmfH264 | VideoCodec::QsvAv1 | VideoCodec::QsvHevc | VideoCodec::QsvH264
-        ) || self.apple()
+        )
     }
 
-    /// ffmpeg's name for the AMD, Intel and Apple encoders.
+    /// ffmpeg's name for Apple's encoders.
     pub fn ffmpeg_name(self) -> Option<&'static str> {
         Some(match self {
-            VideoCodec::AmfAv1 => "av1_amf",
-            VideoCodec::AmfHevc => "hevc_amf",
-            VideoCodec::AmfH264 => "h264_amf",
-            VideoCodec::QsvAv1 => "av1_qsv",
-            VideoCodec::QsvHevc => "hevc_qsv",
-            VideoCodec::QsvH264 => "h264_qsv",
             VideoCodec::VtH264 => "h264_videotoolbox",
             VideoCodec::VtHevc => "hevc_videotoolbox",
             _ => return None,
@@ -292,7 +286,7 @@ impl VideoCodec {
     }
 
     pub fn hardware(self) -> bool {
-        self.nvenc() || self.ffmpeg_hw()
+        self.nvenc() || self.amd_or_intel() || self.apple()
     }
 
     /// The H.264 hardware encoders take 8 bits only.
@@ -1255,9 +1249,9 @@ mod tests {
         let two = VideoCodec::offered(&[&software[..], &[VideoCodec::AmfHevc, VideoCodec::AmfH264]].concat(), VideoCodec::X264);
         assert_eq!(two[4..], [VideoCodec::AmfH264, VideoCodec::AmfHevc]);
         for c in VideoCodec::ALL {
-            assert_eq!(c.ffmpeg_name().is_some(), c.ffmpeg_hw());
+            assert_eq!(c.ffmpeg_name().is_some(), c.apple());
             let d = c.defaults();
-            assert_eq!(c.hardware(), c.nvenc() || c.ffmpeg_hw());
+            assert_eq!(c.hardware(), c.nvenc() || c.amd_or_intel() || c.apple());
             assert!(c.ten_bit_ok() || !d.ten_bit, "{c:?}");
             if c.hardware() {
                 assert_eq!(c.quality_range(), (1, if c == VideoCodec::NvencAv1 { 63 } else { 51 }), "{c:?}");

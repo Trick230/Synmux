@@ -421,7 +421,7 @@ impl<'a> Runner<'a> {
             .map(|(k, &(first, frames))| Pair {
                 dec: s.chunk_args(s.seek_of(first, scan.phase), frames, &format!("c{k}.crc")),
                 exe: exe.to_path_buf(),
-                enc: encode::encoder_args(codec, self.program, vo, self.o.content, &color, s.fps, &share, &name(k)),
+                enc: encode::encoder_args(codec, vo, self.o.content, &color, s.fps, &share, &name(k)),
                 frames,
                 draw: self.drawing(first, s.fps, s.info, s.ten_bit),
             })
@@ -562,7 +562,7 @@ impl<'a> Runner<'a> {
                 .map(|(i, d)| Pair {
                     dec: d.clone(),
                     exe: exe.to_path_buf(),
-                    enc: encode::encoder_args(codec, self.program, &vo, self.o.content, &color, s.fps, &share, &name(i)),
+                    enc: encode::encoder_args(codec, &vo, self.o.content, &color, s.fps, &share, &name(i)),
                     frames,
                     draw: None,
                 })
