@@ -197,15 +197,17 @@ fn sdr_after_the_filters_and_a_script() {
     let same = own_script(&c, "same.vpy", "clip.set_output()\n");
     for (name, filters) in [("crop", Filters { crop: Crop::Custom, crop_px: [0, 20, 0, 20], ..Default::default() }), ("script", same)] {
         let (out, note) = done(run(&c, &job(&c, &src), &sdr(filter_opts(&c.dir.join(name), filters.clone())), &[]));
-        assert!(!note.contains(TO_SDR), "{name}: {note}");
+        assert!(if BY_PROCESSOR { note.contains(PROCESSOR_NOTE) } else { !note.contains(TO_SDR) }, "{name}: {note}");
         is_sdr(&c, &out);
         let got = level(&c, &out, 12, "80:80:40:30", "YAVG");
-        assert!((got - 235.0).abs() <= 2.0, "{name}: {got}");
+        // the processor makes this white darker, as in sdr_white_and_black
+        let (wanted, shown) = if BY_PROCESSOR { (202.5, 205..=229) } else { (235.0, 246..=255) };
+        assert!((got - wanted).abs() <= 2.0, "{name}: {got}");
         let (after, notes) = drawn(&c, &request(&c, &src, Filters { sdr: true, ..filters }, 12), &Kept::default());
-        assert!(notes.is_empty(), "{name}: {notes:?}");
+        assert!(if BY_PROCESSOR { notes == [PROCESSOR_NOTE] } else { notes.is_empty() }, "{name}: {notes:?}");
         // the middle of the left half
         let p = after.after;
         let at = (p.height / 2 * p.width + p.width / 4) as usize * 4;
-        assert!(p.bgra[at..at + 3].iter().all(|&v| v > 245), "{name}: {:?}", &p.bgra[at..at + 3]);
+        assert!(p.bgra[at..at + 3].iter().all(|v| shown.contains(v)), "{name}: {:?}", &p.bgra[at..at + 3]);
     }
 }

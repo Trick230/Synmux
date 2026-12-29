@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use synmux_core::tools::engine::Engine;
+#[cfg(windows)]
 use synmux_core::media::model::*;
 #[cfg(windows)]
 use synmux_core::convert::run::{run_job, Control};

@@ -704,6 +704,10 @@ impl<'a> Runner<'a> {
             *draw_failed = true;
             return Err(Fail::msg(p.error_line()));
         }
+        // filters that ended well before the pictures did only broke its pipe; the encoder may have had no picture then
+        if !decp.ok() && midp.as_ref().is_some_and(Proc::ok) && lock(&decp.tail).iter().any(|l| l.contains("Broken pipe")) {
+            return Err(Fail::msg("The filters lost pictures: they ended before the video did"));
+        }
         // a decoder that never produced a picture is the root cause; the encoder then only lacked input
         let produced = {
             let g = lock(&decp.prog);
@@ -723,10 +727,6 @@ impl<'a> Runner<'a> {
             return Err(Fail::msg(p.error_line()));
         }
         if !decp.ok() {
-            // filters that ended well before the pictures did only broke its pipe
-            if midp.as_ref().is_some_and(Proc::ok) && lock(&decp.tail).iter().any(|l| l.contains("Broken pipe")) {
-                return Err(Fail::msg("The filters lost pictures: they ended before the video did"));
-            }
             return Err(Fail::msg(decp.error_line()));
         }
         if let Some(p) = midp.as_ref().filter(|p| !p.ok()) {
