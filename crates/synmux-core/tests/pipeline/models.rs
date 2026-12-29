@@ -73,9 +73,10 @@ fn ai_check_says_what_a_model_is() {
     ];
     for (name, data, expected) in cases {
         let said = checked_model(&c, &src, &model_file(&c, name, &data));
-        // Core ML may compute in full precision
-        let full = cfg!(target_os = "macos") && name == "nan.onnx" && said == "1 1 0";
-        assert!(said == expected || full, "{name}: {said}");
+        // Core ML may compute in full precision; the processor, all that Linux has, does
+        let full = cfg!(not(windows)) && name == "nan.onnx" && said == "1 1 0";
+        let half = said == expected && !(cfg!(target_os = "linux") && name == "nan.onnx");
+        assert!(half || full, "{name}: {said}");
     }
     assert_eq!(checked_model(&c, &src, &c.dir.join("none.onnx")), "Filters: AI model: The model file is missing");
 }
@@ -220,11 +221,11 @@ fn ai_model_that_reads_several_pictures_gives_the_middle_one() {
 fn ai_fit_tries_a_picture_and_tiles_match_the_whole() {
     let Some(c) = ai_ctx("ai_fit") else { return };
     // the memory query answers in the engine's Python: a try would otherwise only count errors
-    let code = "import importlib.util as u, sys\ns = u.spec_from_file_location('f', sys.argv[1]); f = u.module_from_spec(s); s.loader.exec_module(f)\ntry: own = 1 << 30 if sys.platform == 'darwin' else f.card(True)[0]\nexcept RuntimeError: own = 0\nprint('small' if own < 1 << 30 else f.memory_full() is not None)";
+    let code = "import importlib.util as u, sys\ns = u.spec_from_file_location('f', sys.argv[1]); f = u.module_from_spec(s); s.loader.exec_module(f)\ntry: own = 1 << 30 if sys.platform == 'darwin' else f.card(True)[0] if sys.platform == 'win32' else 0\nexcept RuntimeError: own = 0\nprint('small' if own < 1 << 30 else f.memory_full() is not None)";
     let e = Engine::find(&c.t).unwrap();
     let o = synmux_core::tools::engine::engine_command(&e.dir, &e.python).args(["-B", "-c", code]).arg(root().join("crates").join("synmux-core").join("src").join("filters").join("filter.py")).output().unwrap();
     match String::from_utf8_lossy(&o.stdout).trim() {
-        "small" => eprintln!("SKIP ai_fit memory query: no card with 1 GB of its own"),
+        "small" => eprintln!("SKIP ai_fit memory query: not asked on Linux, or no card with 1 GB of its own"),
         said => assert_eq!(said, "True", "{}", String::from_utf8_lossy(&o.stderr)),
     }
     let video = filter_clip(&c, "testsrc2=size=1280x704:rate=24:duration=0.25", &[]);

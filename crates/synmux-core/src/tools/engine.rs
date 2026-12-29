@@ -48,13 +48,13 @@ const REQUIREMENTS: &[&str] = &[
 ];
 
 /// REQUIREMENTS without what this system cannot use. fmtconv has no Linux wheel (vsjetpack asks it only for BM3D on RGB);
-/// the AI models' plugin runs on DirectX in Windows and on Core ML in macOS, and has only the processor on Linux; CUDA is
-/// 270 MB of downloads.
+/// the AI models' plugin runs on DirectX in Windows, on Core ML in macOS and, as installed here, on the processor in Linux;
+/// CUDA is 270 MB of downloads.
 /// macOS has neither CUDA nor a build of DFTTest's usual processor backend for Apple silicon.
 fn requirements(os: &str, nvidia: bool) -> Vec<&'static str> {
     let (windows, macos) = (os == "windows", os == "macos");
     let nvidia = nvidia && !macos;
-    let kept = REQUIREMENTS.iter().filter(|r| windows || **r != "vapoursynth-fmtconv" && (macos || **r != "vapoursynth-mlrt-ort"));
+    let kept = REQUIREMENTS.iter().filter(|r| windows || **r != "vapoursynth-fmtconv");
     if windows || nvidia {
         return kept.copied().collect();
     }
@@ -1815,9 +1815,9 @@ mod tests {
     fn linux_leaves_out_what_it_cannot_use() {
         assert_eq!(requirements("windows", false), REQUIREMENTS);
         let nvidia = requirements("linux", true);
-        assert!(nvidia.contains(&"dfttest2[cpu,cufft]") && nvidia.len() == REQUIREMENTS.len() - 2);
+        assert!(nvidia.contains(&"dfttest2[cpu,cufft]") && nvidia.contains(&"vapoursynth-mlrt-ort") && nvidia.len() == REQUIREMENTS.len() - 1);
         let other = requirements("linux", false);
-        assert!(other.contains(&"dfttest2[cpu]") && !other.contains(&"vapoursynth-vszipcu") && other.len() == REQUIREMENTS.len() - 3);
+        assert!(other.contains(&"dfttest2[cpu]") && !other.contains(&"vapoursynth-vszipcu") && other.len() == REQUIREMENTS.len() - 2);
         let mac = requirements("macos", false);
         assert_eq!(requirements("macos", true), mac);
         let gone = ["vapoursynth-fmtconv", "vapoursynth-vszipcu", "dfttest2[cpu,cufft]"];

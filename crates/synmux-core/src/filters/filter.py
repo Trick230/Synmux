@@ -328,7 +328,7 @@ def around(rgb, count, luma=None):
 
 def provider():
     """core.ort.Model's arguments for where it runs."""
-    if on_processor:
+    if on_processor or sys.platform not in ("win32", "darwin"):  # the Linux engine has nothing else for them
         return {"provider": "CPU"}
     if sys.platform == "darwin":  # ML program: the Core ML format with far more operations
         return {"provider": "COREML", "ml_program": 1}
@@ -1313,7 +1313,8 @@ if __name__ == "__main__":  # multiprocessing in a script imports this file agai
         if step == "filters" and text.startswith("Traceback"):  # a script's own function, run for a picture
             text = text.splitlines()[-1]
         text = " ".join(text.split()) or type(e).__name__
-        if modelled and ("ortapi->" in text or not trt and "operator ()" in text):
+        # the plugin's own errors start with the name of a C++ function, which each compiler writes its way
+        if modelled and ("ortapi->" in text or not trt and ("operator ()" in text or "operator(): " in text)):
             step, text = "AI model", model_error(text)
             # a converted model that PyTorch ran: the card is what cannot
             if any(a.startswith("want=") for a in sys.argv) and text not in (NO_MEMORY, "No DirectX 12 graphics card", "The model file cannot be read"):

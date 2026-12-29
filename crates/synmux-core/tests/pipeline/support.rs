@@ -583,8 +583,8 @@ pub fn model_file(c: &Ctx, name: &str, data: &[u8]) -> PathBuf {
 }
 
 pub fn ai_ctx(name: &str) -> Option<Ctx> {
-    // the models do not use AviSynth+, which the Mac that runs these tests has not
-    let c = if cfg!(target_os = "macos") { ctx(name, &["x264"])? } else { filter_ctx(name)? };
+    // the models do not use AviSynth+, which the Mac that runs these tests and Linux have not
+    let c = if cfg!(not(windows)) { ctx(name, &["x264"])? } else { filter_ctx(name)? };
     if !Engine::find(&c.t).is_some_and(|e| e.ort) {
         eprintln!("SKIP {name}: the filter engine has no AI model plugin (update it in Settings)");
         return None;
