@@ -514,7 +514,7 @@ Opus uses opusenc, AAC uses qaac (on Linux [in Wine](#tool-updates)) and FLAC us
 copied, unless Channels or Volume change its sound or a FLAC has another bit depth than the one asked for.
 Copy never touches the audio.
 
-The format lists hold Copy and the formats whose encoder is installed (qaac also needs Wine off Windows). Once
+The format lists hold Copy and the formats whose encoder is installed (qaac also needs Wine on Linux, and is not offered on macOS). Once
 Settings has read the tools, AAC is left out while qaac lacks Apple's files or Wine. A chosen format that is not there
 stays in the list, marked "missing".
 
@@ -676,6 +676,7 @@ A finished job can carry a note about what was changed or left out.
 | Dropdowns | Enter, Space or Down open; Up and Down choose; Escape closes |
 | Number fields, Convert / Extract, tabs | Arrow keys |
 | Settings page | Escape goes back |
+| Preview | See [Preview](#preview), **Position** |
 
 ## Video filters
 
@@ -831,8 +832,9 @@ malicious file.
   one. Only `.onnx` files.
 - Before a model is used, its picture on the card is compared with the processor's. A model that ncnn cannot load or
   draws wrong runs on the processor, as all do without such a card: slowly, with a note.
-- Tested only in short runs on one integrated AMD card (Ryzen 7 7730U). There a light x2 model alone ran at about 1.6 fps
-  from 720p and 0.8 fps from 1080p, and heavier ones at 0.5 and 0.3 fps from 720p: practical only for short clips.
+- Tested only on one integrated AMD card (Ryzen 7 7730U), in runs of up to five and a half minutes, with
+  steady memory. There a light x2 model ran at about 1.6 fps from 720p (1.5 fps with the encoding) and 0.8 fps from
+  1080p, and heavier ones at 0.5 and 0.3 fps from 720p: practical only for short clips. Two models in a row work too.
 - Denoise and anti-aliasing run on the processor with a model on the card, and [HDR to SDR](#hdr-to-sdr)
   with any model chosen in **AI model**.
 - Pictures are cut into overlapping pieces of at most 256 pixels a side, or the model's own fixed square.
@@ -1005,8 +1007,8 @@ QTGMC. A script of your own is started again for each picture. This is not real-
 - **Zoom:** Fit, 100% or 200%; drag to pan. At 100% each row of the after picture takes one screen
   pixel row, and with a resize the before picture is scaled to match.
 - **Position:** the seek bar, **-1 s**, **<**, **>** and **+1 s**. Left and Right move one picture (outside the Crop view),
-  Shift+Left and Shift+Right one second, Space swaps before and after. After Tab, Space presses the
-  focused button.
+  Shift+Left and Shift+Right one second, Space swaps before and after. I and O set the [Trim](#trim) **Start** and
+  **End** at the picture shown. After Tab, Space presses the focused button.
 - **Reload** (with a script of your own): reads the script again after an edit.
 - **While converting:** the window says "Paused while converting". While the run itself is paused the
   preview works, without TensorRT, and **Resume** ends a picture in progress. **Start** cancels a preview in
@@ -1027,8 +1029,8 @@ video filters that need VapourSynth use it; see [Video filters](#video-filters).
 
 **Requirements**
 
-- Windows x64, or Linux x64 with glibc 2.35 (Ubuntu 22.04) and `curl`, `tar` and `gzip`.
-- A processor with SSE4.2 and POPCNT (Intel since 2008, AMD since 2011). Without them the engine's row says
+- Windows x64, or Linux x64 with glibc 2.35 (Ubuntu 22.04) and `curl`, `tar` and `gzip`, or macOS on Apple silicon.
+- On Windows and Linux, a processor with SSE4.2 and POPCNT (Intel since 2008, AMD since 2011). Without them the engine's row says
   so, with no **Install**, and nothing installs or updates it by itself. With AVX2 the filters are faster.
 - FFmpeg in the tools folder: the self-test uses it.
 - About 440 MB downloaded and 1 GB on disk (on Linux without an NVIDIA driver 200 MB and 600 MB, as the CUDA
@@ -1132,12 +1134,17 @@ for the newest systems. One x265 serves every processor. MKVToolNix is the proje
 no FUSE. BestSource comes with the filter engine. qaac is the Windows program, run in Wine. On Linux its **Install**
 also fetches a portable Wine, the 11.23 build of [Kron4ek/Wine-Builds](https://github.com/Kron4ek/Wine-Builds) (about
 100 MB, checked against a SHA-256 that Synmux holds), into `tools/qaac/wine-11.23` with a Wine folder of its own
-(about 750 MB together). It needs no `wine` or `unzip` from the package manager and does not update itself: a newer
+(about 800 MB together). It needs no `wine` or `unzip` from the package manager and does not update itself: a newer
 Wine comes with a newer Synmux. If it cannot be set up, a `wine` that is installed is used. A qaac that already runs in
-the system's Wine keeps doing so. On macOS qaac needs `wine` installed. Synmux uses its own
+the system's Wine keeps doing so. Synmux uses its own
 tools. Only with less than 1 GB free on the drive of the tools folder, too little to install them, is a tool the
-system has (except SVT-AV1) used until **Install Synmux's** is clicked. On macOS the system's are
-used whatever the free space.
+system has (except SVT-AV1) used until **Install Synmux's** is clicked. On macOS the system's
+(except SVT-AV1 and AviSynth+) are used, whatever the free space, for the tools that are not in the folder.
+
+On macOS there is no qaac and no NVEncC, VCEEncC or QSVEncC, and BestSource comes with the filter engine. FFmpeg, x264,
+x265, opusenc and AviSynth+ are to come from synmux-tools, which has not published them for the Mac yet: until then
+their **Install** finds nothing, and the ones installed with Homebrew are used, except AviSynth+: `.avs` scripts do not open there yet. The others come
+from their own projects.
 
 **Processor**
 
@@ -1322,7 +1329,8 @@ tool or GPU is missing is skipped.
 
 `packaging/linux/build.sh` makes the Linux packages in `build/package/linux/out`: `.deb`, `.rpm`, pacman, AppImage,
 `tar.gz` and the `PKGBUILD` for the AUR. The Flatpak in `packaging/flatpak` packs the same programs. The workflow
-`linux.yml` runs both and tests every package in clean containers; it publishes nothing. In the AppImage, `--cli` as
+`linux.yml` runs both and tests every package in clean containers; it publishes nothing. `packaging/macos/build.sh` makes
+the macOS app, which `macos.yml` builds and tests. In the AppImage, `--cli` as
 the first argument runs `synmux-cli`. The Flatpak has no **When done** choices to sleep or shut down, as its sandbox
 has not the system's services. AAC has not been tested in the Flatpak.
 
