@@ -22,7 +22,7 @@ impl Runner<'_> {
         let ff = self.tools.ffmpeg.clone();
         let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, 0.0)?;
         if !p.ok() {
-            return Err(Fail::msg(p.error_line()));
+            return Err(self.failed(&p));
         }
         let list = self.tmp.join(LIST);
         let mut found = std::fs::File::open(&list).map(|f| trim::parse_packets(BufReader::new(f))).unwrap_or_default();
@@ -237,7 +237,7 @@ impl Runner<'_> {
         let mm = self.tools.mkvmerge.clone();
         let p = self.run_tool("mkvmerge", &mm, &args, Flavor::Mkv, 0.0)?;
         if !matches!(p.code(), Some(0) | Some(1)) {
-            return Err(Fail::msg(p.error_line()));
+            return Err(self.failed(&p));
         }
         Ok(a(&self.tmp.join(name)))
     }
@@ -251,7 +251,7 @@ impl Runner<'_> {
         let ff = self.tools.ffmpeg.clone();
         let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, 0.0)?;
         if !p.ok() {
-            return Err(Fail::msg(p.error_line()));
+            return Err(self.failed(&p));
         }
         Ok(a(&self.tmp.join(name)))
     }
@@ -262,7 +262,7 @@ impl Runner<'_> {
         let tool = self.tools.mkvextract.clone();
         let p = self.run_tool("mkvextract", &tool, &args, Flavor::Mkv, 0.0)?;
         if !matches!(p.code(), Some(0) | Some(1)) {
-            return Err(Fail::msg(p.error_line()));
+            return Err(self.failed(&p));
         }
         Ok(())
     }

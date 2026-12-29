@@ -14,21 +14,13 @@ LENGTH = 120120000  # the real length is only known when the input ends; 2^6*3*5
 MOST = 15  # pictures an AI model may read for one: the preview runs 8 on each side of the one it shows, fewer than two models of over 9 look at
 SCENE = 0.1  # the mean change of the luma, of 1, that starts a scene
 NOT_IMAGE = "Not an image model (3 colour channels in and out, any picture size)"
-LINUX = sys.platform.startswith("linux")
-NO_MEMORY = "Not enough free memory for this model" if LINUX else "Not enough graphics card memory for this model"
-FLOOR = 3 << 29  # bytes of memory that a model leaves free on Linux
-START = 4 << 30  # the least there must be to load one
-LOCK_WAIT = 30  # seconds for another process's model to leave
 WRONG = "The graphics card draws this model wrong"
-step = "start"
 assumed = False  # a script changed the size without saying what shape its pixels are
 modelled = False  # an AI model is in the graph: it takes few pictures at a time
 enlarged = False  # an AI model made the picture bigger
 trt = {}  # (ONNX path, row): the prepared model that TensorRT runs in its place, and the CUDA device
 windows = False  # pictures come in windows (keep), whose numbers may come back with other pictures
 on_processor = False  # AI models run on the processor, to compare with Core ML
-guarded = None  # the lock's file, once guard() ran
-refused = None  # why it did not get it
 
 
 class BadInput(Exception):
@@ -36,14 +28,6 @@ class BadInput(Exception):
 
 
 class EncoderLeft(Exception):
-    pass
-
-
-class NoFit(Exception):
-    pass
-
-
-class Refused(Exception):
     pass
 
 
@@ -274,69 +258,6 @@ def memory_full():
         return ask(0, 0, ctypes.byref(m)) >= 0 and m.budget > 0 and m.used * 10 > m.budget * 9
 
     return full
-
-
-def available():
-    """Linux: the bytes of memory that can still be had."""
-    with open("/proc/meminfo", "rb") as f:
-        for line in f:
-            if line.startswith(b"MemAvailable:"):
-                return int(line.split()[1]) * 1024
-    raise OSError("no MemAvailable")
-
-
-def room(need):
-    """Linux: raises NoFit unless `need` bytes of memory can be had."""
-    if available() < need:
-        raise NoFit(NO_MEMORY)
-
-
-def guard():
-    """Linux, once per process and before a model is loaded: the kernel is to take this process first, one process at a
-    time has a model, and it ends before the memory does, which the graphics card shares."""
-    global guarded, refused
-    if guarded is not None:
-        return
-    if refused:
-        raise RuntimeError(refused)
-    import fcntl
-    try:
-        with open("/proc/self/oom_score_adj", "w") as f:
-            f.write("1000")
-    except OSError:
-        pass
-    folder = os.environ.get("XDG_RUNTIME_DIR", "")
-    path = os.path.join(folder, "synmux-ai.lock") if os.path.isdir(folder) else f"/tmp/synmux-ai-{os.getuid()}.lock"
-    try:
-        held = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        until = time.monotonic() + LOCK_WAIT
-        while True:
-            try:
-                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= until:
-                    refused = "Another AI model is already running in Synmux"
-                    raise RuntimeError(refused)
-                time.sleep(0.1)
-    except OSError as e:
-        raise RuntimeError(f"Cannot lock {path}: {e.strerror}") from e
-    try:
-        available()
-    except OSError as e:
-        refused = "Cannot read the free memory (/proc/meminfo)"
-        raise RuntimeError(refused) from e
-
-    def watch():
-        try:
-            while available() >= FLOOR:
-                time.sleep(0.02)
-            print(f"\nFilters: {step}: {NO_MEMORY}", file=ERR, flush=True)
-        finally:
-            os._exit(4)
-
-    threading.Thread(target=watch, daemon=True).start()
-    guarded = held
 
 
 def limited(path, w, h, tile):
@@ -1160,7 +1081,7 @@ def script(path, name, space):
     with open(path, encoding="utf-8-sig") as f:
         text = f.read()
     # a model the script loads by itself is guarded too; the size of its pieces cannot be limited here
-    if LINUX and re.search(r"\b(ort|onnx|mlrt|vsscale)\b", text):
+    if LINUX and re.search(AI, text):
         modelled, step = True, "AI model"
         guard()
         room(START)

@@ -46,7 +46,7 @@ pub use cards::{encoder_works, hardware_encoders, nvenc_encoders};
 pub use files::{make_ready, model_stamp, move_noreplace, place, read_script, NotReady, MARKER};
 pub use pth::pytorch_ready;
 use pth::{converted as torch, models_dir};
-use files::{check_model, forget_fitted, make_tmp, mark_tmp, remove_tmp, script_gone, signalled, LINUX, NO_ROOM, OWN_SCRIPT, PROBE_LIMIT, SCRIPT};
+use files::{check_model, forget_fitted, make_tmp, mark_tmp, remove_tmp, script_gone, signalled, source_short, LINUX, NO_ROOM, OWN_SCRIPT, PROBE_LIMIT, SCRIPT, SOURCE_AI};
 use process::{capture_within, lock, make_pipe, reader, run_task, run_task_limited, run_task_with, signal, Flavor, Proc, Prog, BAD_CPU, NO_AMF, NO_APPLE, NO_QSV, R, UPDATE_CPU};
 #[cfg(windows)]
 use process::winjob;
@@ -89,7 +89,7 @@ pub fn write_script(tools: &Tools, filters: &Filters, path: &Path) -> Result<(),
     let tmp = make_tmp(&std::env::temp_dir()).map_err(|e| format!("Cannot make a temporary folder: {e}"))?;
     let res = (|| {
         let engine = Engine::find(&tools).ok_or_else(|| Fail::msg(NO_ENGINE))?;
-        std::fs::write(tmp.join(SCRIPT), include_str!("../filters/filter.py")).map_err(|e| Fail::msg(format!("Cannot write the filter script: {e}")))?;
+        std::fs::write(tmp.join(SCRIPT), filter::FILTER_PY).map_err(|e| Fail::msg(format!("Cannot write the filter script: {e}")))?;
         let filters = torch(&tools, &engine, &Control::new(), filters, &mut |_| {})?;
         let mut models = Vec::new();
         for (_, path) in filters.models() {
@@ -149,10 +149,18 @@ fn on_card(args: &[String], script_text: Option<&[u8]>) -> bool {
     denoise || aa
 }
 
+/// Linux: why source.py stopped, when the script's own AI model is why (`ai`: it names a plugin).
+pub(crate) fn script_short(ai: bool, code: Option<i32>, signal: Option<i32>, last: impl FnOnce() -> String) -> Option<String> {
+    LINUX.then(|| source_short(code, signal, ai, last)).flatten()
+}
+
+/// The words of AI in guard.py.
+const AI_WORDS: [&str; 7] = ["ort", "onnx", "mlrt", "vsscale", "vsmlrt", "DPIR", "ArtCNN"];
+
 /// Whether filter.py runs an AI model with these arguments; `script_text`: the user's script, which may load one itself.
-fn has_model(args: &[String], script_text: Option<&[u8]>) -> bool {
-    // the words guard() in filter.py looks for, and ai_model(), which guards in enlarge()
-    let loads = |text: &[u8]| text.split(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).any(|w| matches!(w, b"ort" | b"onnx" | b"mlrt" | b"vsscale" | b"ai_model"));
+pub(crate) fn has_model(args: &[String], script_text: Option<&[u8]>) -> bool {
+    // and ai_model(), which guards in enlarge()
+    let loads = |text: &[u8]| text.split(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).any(|w| w == b"ai_model" || AI_WORDS.iter().any(|a| a.as_bytes() == w));
     args.iter().any(|a| a.starts_with("model=") || a.starts_with("model2=")) || script_text.is_some_and(loads)
 }
 
@@ -593,6 +601,17 @@ impl<'a> Runner<'a> {
         self.check()
     }
 
+    /// Linux: why the script that `p` reads stopped, when its own AI model is why.
+    fn source_memory(&self, p: &Proc) -> Option<String> {
+        let f = p.feeder.as_ref().filter(|f| LINUX && !f.unwanted)?;
+        script_short(self.host.as_ref()?.ai(), f.code(), f.status.and_then(signal), || f.last_line())
+    }
+
+    /// The failure of a program that did not work.
+    fn failed(&self, p: &Proc) -> Fail {
+        self.source_memory(p).map_or_else(|| Fail::msg(p.error_line()), Fail::Memory)
+    }
+
     /// Decoder into encoder, through the filter script when there is one, then the drawing step (`draw`). Returns the
     /// decoder's final numbers, with the script's picture count. When the script fails with TensorRT, all is run once more with DirectML;
     /// when it fails on the graphics card, once more on the processor.
@@ -706,6 +725,10 @@ impl<'a> Runner<'a> {
             }
             return Err(e);
         }
+        // a script source's own model first: what the others say only follows from that
+        if let Some(line) = [Some(&decp), drawp.as_ref()].into_iter().flatten().find_map(|p| self.source_memory(p)) {
+            return Err(Fail::Memory(line));
+        }
         // the script failed or crashed; 1 (the encoder left) and 3 (bad input) are judged after the others
         if let Some(p) = midp.as_ref().filter(|p| prepared::own_failure(p.code())) {
             // too little memory for a model, or a crash with one; a kill of ours never gets here
@@ -726,7 +749,7 @@ impl<'a> Runner<'a> {
         // the drawing step's own, before the others: they fail when its pipes break
         if let Some(p) = drawp.as_ref().filter(|p| burn::failed_by_itself(p.ok(), &lock(&p.tail))) {
             *draw_failed = true;
-            return Err(Fail::msg(p.error_line()));
+            return Err(self.failed(p));
         }
         // filters that ended well before the pictures did only broke its pipe; the encoder may have had no picture then
         if !decp.ok() && midp.as_ref().is_some_and(Proc::ok) && lock(&decp.tail).iter().any(|l| l.contains("Broken pipe")) {
@@ -748,7 +771,7 @@ impl<'a> Runner<'a> {
         // before the two that feed it, which fail when its pipe breaks
         if let Some(p) = drawp.as_ref().filter(|p| !p.ok()) {
             *draw_failed = true;
-            return Err(Fail::msg(p.error_line()));
+            return Err(self.failed(p));
         }
         if !decp.ok() {
             return Err(Fail::msg(decp.error_line()));
@@ -820,7 +843,7 @@ impl<'a> Runner<'a> {
         encode::delay_input(&mut args, delay);
         let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, dur)?;
         if !p.ok() {
-            return Err(Fail::msg(p.error_line()));
+            return Err(self.failed(&p));
         }
         let peak = lock(&p.prog).peak;
         // a range may have no sound at all: the encode tells
@@ -945,7 +968,7 @@ impl<'a> Runner<'a> {
             let ff = self.tools.ffmpeg.clone();
             let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, 0.0)?;
             if !p.ok() {
-                return Err(Fail::msg(p.error_line()));
+                return Err(self.failed(&p));
             }
             let rm = self.tmp.join(&name);
             let re = probe::probe_any(&self.tools, &a(&rm)).map_err(|e| Fail::msg(format!("Cannot read the remuxed tracks: {e}")))?;
@@ -991,7 +1014,7 @@ impl<'a> Runner<'a> {
             let mm = self.tools.mkvmerge.clone();
             let p = self.run_tool("mkvmerge", &mm, &args, Flavor::Mkv, 0.0)?;
             if !matches!(p.code(), Some(0) | Some(1)) {
-                return Err(Fail::msg(p.error_line()));
+                return Err(self.failed(&p));
             }
         } else {
             if attach {
@@ -1009,7 +1032,7 @@ impl<'a> Runner<'a> {
             let ff = self.tools.ffmpeg.clone();
             let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, 0.0)?;
             if !p.ok() {
-                return Err(Fail::msg(p.error_line()));
+                return Err(self.failed(&p));
             }
         }
         let info = probe::mkv_info(&self.tools, &side).ok_or_else(|| Fail::msg("Cannot read the chapters and attachments"))?;
@@ -1020,7 +1043,7 @@ impl<'a> Runner<'a> {
     /// The installed engine, with the filter script written for it, and the user's own.
     fn load_engine(&self, f: &Filters) -> R<Engine> {
         let engine = Engine::find(&self.tools).ok_or_else(|| Fail::msg(NO_ENGINE))?;
-        std::fs::write(self.tmp.join(SCRIPT), include_str!("../filters/filter.py")).map_err(|e| Fail::msg(format!("Cannot write the filter script: {e}")))?;
+        std::fs::write(self.tmp.join(SCRIPT), filter::FILTER_PY).map_err(|e| Fail::msg(format!("Cannot write the filter script: {e}")))?;
         if let Some(path) = &f.script {
             let text = f.script_text.as_deref().ok_or_else(|| Fail::msg(script_gone(path)))?;
             std::fs::write(self.tmp.join(OWN_SCRIPT), text).map_err(|e| Fail::msg(format!("Cannot write the filter script: {e}")))?;
@@ -1706,7 +1729,7 @@ impl<'a> Runner<'a> {
                         encode::delay_input(&mut args, delay);
                         let p = self.run_tool("ffmpeg", &tl.ffmpeg, &args, Flavor::Ffmpeg, long)?;
                         if !p.ok() {
-                            return Err(Fail::msg(p.error_line()));
+                            return Err(self.failed(&p));
                         }
                         self.check_written(&name, &p.name)?;
                         flac = Some(p);
@@ -1981,7 +2004,7 @@ impl<'a> Runner<'a> {
                     }
                 }
             }
-            _ => return Err(Fail::msg(p.error_line())),
+            _ => return Err(self.failed(&p)),
         }
         Ok(())
     }
@@ -2006,7 +2029,7 @@ impl<'a> Runner<'a> {
         let ff = self.tools.ffmpeg.clone();
         let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, info.duration)?;
         if !p.ok() {
-            return Err(Fail::msg(p.error_line()));
+            return Err(self.failed(&p));
         }
         let out = self.tmp.join("out.mp4");
         let back = probe::probe_any(&self.tools, &a(&out)).map_err(|e| Fail::msg(format!("The MP4 cannot be read back: {e}")))?;
@@ -2068,7 +2091,7 @@ impl<'a> Runner<'a> {
                 self.begin("Extracting");
                 let p = self.run_tool("mkvextract", &tl.mkvextract, &tr_args, Flavor::Mkv, 0.0)?;
                 if !matches!(p.code(), Some(0) | Some(1)) {
-                    return Err(Fail::msg(p.error_line()));
+                    return Err(self.failed(&p));
                 }
                 for (t, _) in &pending {
                     if !self.tmp.join(t).exists() {
@@ -2083,7 +2106,7 @@ impl<'a> Runner<'a> {
                 self.begin("Extracting");
                 let p = self.run_tool("mkvextract", &tl.mkvextract, &args, Flavor::Mkv, 0.0)?;
                 if !matches!(p.code(), Some(0) | Some(1)) {
-                    return Err(Fail::msg(p.error_line()));
+                    return Err(self.failed(&p));
                 }
                 if !self.tmp.join(&name).exists() {
                     return Err(Fail::msg("mkvextract wrote no chapters"));
@@ -2102,7 +2125,7 @@ impl<'a> Runner<'a> {
                 self.begin("Extracting");
                 let p = self.run_tool("mkvextract", &tl.mkvextract, &args, Flavor::Mkv, 0.0)?;
                 if !matches!(p.code(), Some(0) | Some(1)) {
-                    return Err(Fail::msg(p.error_line()));
+                    return Err(self.failed(&p));
                 }
                 for (t, nm) in tmp_names.into_iter().zip(names) {
                     if self.tmp.join(&t).exists() {
@@ -2231,7 +2254,7 @@ fn run_inner(tools: &Tools, job: &Job, o: &Options, taken: &[PathBuf], ctl: &Con
             drop(marker);
             remove_tmp(&tmp);
             ctl.set_temp(None);
-            return Err(if ctl.cancelled() { Fail::Cancelled } else { Fail::Msg(e) });
+            return Err(if ctl.cancelled() { Fail::Cancelled } else { e });
         }
     };
     let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
@@ -2246,15 +2269,15 @@ fn run_inner(tools: &Tools, job: &Job, o: &Options, taken: &[PathBuf], ctl: &Con
 }
 
 /// What reads the script for a job, once it still gives what was listed.
-fn open_script(tools: &Tools, job: &Job, tmp: &Path, ctl: &Control) -> Result<Host, String> {
-    let host = Host::open(tools, &job.media.path, Some(tmp))?;
-    let now = probe::script_media(&host, ctl)?;
+fn open_script(tools: &Tools, job: &Job, tmp: &Path, ctl: &Control) -> R<Host> {
+    let host = Host::open(tools, &job.media.path, Some(tmp)).map_err(Fail::Msg)?;
+    let now = probe::script_media(&host, ctl).map_err(|e| if host.short() { Fail::Memory(e) } else { Fail::Msg(e) })?;
     let own = |m: &Media| -> Vec<_> {
         let shape = |v: &VideoInfo| (v.width, v.height, v.fps);
         m.tracks.iter().filter(|t| t.file.is_none()).map(|t| (t.index, t.kind, t.video.as_ref().map(shape))).collect()
     };
     if own(&now) != own(&job.media) || (now.duration - job.media.duration).abs() >= 0.001 {
-        return Err(script::CHANGED.into());
+        return Err(Fail::Msg(script::CHANGED.into()));
     }
     Ok(host)
 }
@@ -2262,6 +2285,13 @@ fn open_script(tools: &Tools, job: &Job, tmp: &Path, ctl: &Control) -> Result<Ho
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_lists_of_ai_words_agree() {
+        let line = include_str!("../filters/guard.py").lines().find_map(|l| l.strip_prefix(r#"AI = r"\b("#)).unwrap();
+        assert_eq!(line.split_once(r")\b").unwrap().0.split('|').collect::<Vec<_>>(), AI_WORDS);
+        assert!(AI_WORDS.iter().all(|w| has_model(&[], Some(format!("core.{w}.Model()").as_bytes()))));
+    }
 
     /// What every argument that differs hangs on: with Keep there is no new rate and no stretch.
     #[test]

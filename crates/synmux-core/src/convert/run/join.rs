@@ -450,7 +450,7 @@ impl Runner<'_> {
         let ff = self.tools.ffmpeg.clone();
         let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, 0.0)?;
         if !p.ok() {
-            return Err(Fail::msg(p.error_line()));
+            return Err(self.failed(&p));
         }
         let list = std::fs::File::open(self.tmp.join(LIST)).map_err(|e| Fail::msg(format!("Cannot count the pictures: {e}")))?;
         let lines = std::io::BufRead::lines(BufReader::new(list)).map_while(Result::ok);
@@ -473,7 +473,7 @@ impl Runner<'_> {
         let ff = self.tools.ffmpeg.clone();
         let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, 0.0)?;
         if !p.ok() {
-            return Err(Fail::msg(p.error_line()));
+            return Err(self.failed(&p));
         }
         let said = lock(&p.tail).iter().find(|l| !l.contains(SEEK_NOISE)).cloned();
         let list = self.tmp.join(LIST);

@@ -105,7 +105,11 @@ impl<'a> Runner<'a> {
             let p = self.run_tool("ffmpeg", &ff, &s.crop_args(at, &file), Flavor::Ffmpeg, 0.0);
             self.span = WHOLE;
             let path = self.tmp.join(&file);
-            if p?.ok() {
+            let p = p?;
+            if let Some(m) = self.source_memory(&p) {
+                return Err(Fail::Memory(m));
+            }
+            if p.ok() {
                 found.extend(std::fs::read_to_string(&path).ok().and_then(|t| filter::parse_crop(&t)));
             }
             let _ = std::fs::remove_file(&path);

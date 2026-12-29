@@ -273,7 +273,7 @@ fn vulkan_gives_about_the_processors_picture_and_gives_way_to_it() {
     let e = Engine::find(&c.t).unwrap();
     let none = c.dir.join("none.json");
     let o = synmux_core::tools::engine::engine_command(&e.dir, &e.python)
-        .arg(root().join("crates").join("synmux-core").join("src").join("filters").join("filter.py"))
+        .arg(filter_file(&c))
         .args(&vulkan)
         .env("VK_DRIVER_FILES", &none)
         .env("VK_ICD_FILENAMES", &none)
@@ -315,7 +315,7 @@ fn with_cuda_vulkan_gives_about_its_picture_and_gives_way_to_it() {
     // a machine whose loader finds no Vulkan driver
     let none = c.dir.join("none.json");
     let o = synmux_core::tools::engine::engine_command(&e.dir, &e.python)
-        .arg(root().join("crates").join("synmux-core").join("src").join("filters").join("filter.py"))
+        .arg(filter_file(&c))
         .args(rows)
         .env("VK_DRIVER_FILES", &none)
         .env("VK_ICD_FILENAMES", &none)

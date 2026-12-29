@@ -198,8 +198,10 @@ impl MainWindow {
                 .spawn(async move {
                     let stamp = saved::stamp(&r.source.path);
                     let job = plan::read(&tools, &r.source, &control);
+                    // a script's model found no room: there may be some later
+                    let short = job.as_ref().is_err_and(|e| e.starts_with("Script: AI model: ") && e.ends_with("Not enough free memory for this model"));
                     // Some: the watch is to be told, and whether it gives the source again
-                    let again = w.filter(|_| job.is_err() && !control.cancelled()).map(|w| !r.unchanged() || !w.lock().unwrap().readable());
+                    let again = w.filter(|_| job.is_err() && !control.cancelled()).map(|w| short || !r.unchanged() || !w.lock().unwrap().readable());
                     (stamp, job, again)
                 })
                 .await;

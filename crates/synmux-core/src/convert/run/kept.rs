@@ -64,7 +64,7 @@ impl Drop for Live {
 impl Live {
     fn start(engine: &Engine, args: Vec<String>, head: Vec<u8>, ctl: Control) -> R<Live> {
         let dir = make_tmp(&std::env::temp_dir()).map_err(|e| Fail::msg(format!("Cannot make a temporary folder: {e}")))?;
-        let started = std::fs::write(dir.join(SCRIPT), include_str!("../../filters/filter.py")).map_err(|e| Fail::msg(format!("Cannot write the filter script: {e}"))).and_then(|()| {
+        let started = std::fs::write(dir.join(SCRIPT), crate::filters::filter::FILTER_PY).map_err(|e| Fail::msg(format!("Cannot write the filter script: {e}"))).and_then(|()| {
             let mut cmd = engine::engine_command(&engine.dir, &engine.python);
             // what it says is not read: the one-shot way tells why the filters fail
             cmd.arg(dir.join(SCRIPT)).args(&args).arg("keep=1").current_dir(&dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());

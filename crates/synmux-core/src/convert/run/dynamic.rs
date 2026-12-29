@@ -357,10 +357,10 @@ impl Runner<'_> {
         .map_err(|e| Fail::msg(e.to_string()))?;
         let all = lock(&reading.prog).frames;
         if found > 0 && !reading.ok() {
-            return Err(Fail::msg(reading.error_line()));
+            return Err(self.failed(&reading));
         }
         if found > 0 && !taker.ok() {
-            return Err(Fail::msg(taker.error_line()));
+            return Err(self.failed(&taker));
         }
         let filled = lock(&taker.tail).iter().any(|l| l.contains("Filling metadata gaps"));
         Ok((found, all, filled))

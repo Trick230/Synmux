@@ -398,11 +398,18 @@ pub fn processes_naming(what: &str) -> String {
     String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 
+/// filter.py as Synmux writes it, guard.py in front, in the test's folder.
+pub fn filter_file(c: &Ctx) -> PathBuf {
+    let file = c.dir.join("filter.py");
+    std::fs::write(&file, concat!(include_str!("../../src/filters/guard.py"), "\n", include_str!("../../src/filters/filter.py"))).unwrap();
+    file
+}
+
 /// filter.py run by the engine's Python on a y4m file: exit code, standard output and standard error.
 pub fn filter_py(c: &Ctx, src: &Path, args: &[String]) -> (i32, Vec<u8>, String) {
     let e = Engine::find(&c.t).unwrap();
     let o = synmux_core::tools::engine::engine_command(&e.dir, &e.python)
-        .arg(root().join("crates").join("synmux-core").join("src").join("filters").join("filter.py"))
+        .arg(filter_file(c))
         .args(args)
         .stdin(std::fs::File::open(src).unwrap())
         .output()

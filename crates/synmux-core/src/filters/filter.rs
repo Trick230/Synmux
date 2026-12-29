@@ -23,6 +23,9 @@ pub struct Plan {
     pub model_inputs: Vec<(u32, u32)>,
 }
 
+/// filter.py as it is written and run: guard.py in front of it.
+pub(crate) const FILTER_PY: &str = concat!(include_str!("guard.py"), "\n", include_str!("filter.py"));
+
 /// What a script makes of the decoder's pictures, as filter.py's probe says it.
 pub struct Answer {
     pub size: (u32, u32),

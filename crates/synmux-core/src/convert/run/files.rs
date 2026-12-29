@@ -119,6 +119,19 @@ pub(super) fn signalled(signal: i32) -> String {
     }
 }
 
+/// How source.py's line about its AI model starts.
+pub(super) const SOURCE_AI: &str = "Script: AI model: ";
+
+/// Linux: why the reader of a script source stopped, when its own AI model is why: the script names a plugin (`ai`),
+/// and a signal ended the reader, or it ended with 4 and its last line says so.
+pub(super) fn source_short(code: Option<i32>, signal: Option<i32>, ai: bool, last: impl FnOnce() -> String) -> Option<String> {
+    match signal {
+        _ if !ai => None,
+        Some(s) => Some(signalled(s).replacen("Filters: ", "Script: ", 1)),
+        None => (code == Some(4)).then(last).filter(|l| l.starts_with(SOURCE_AI)),
+    }
+}
+
 /// filter.py's name in the job's temp folder.
 pub(super) const SCRIPT: &str = "filter.py";
 
@@ -517,6 +530,20 @@ impl<'a> Runner<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_script_readers_exit_says_when_its_model_is_why() {
+        let short = |code, signal, ai| source_short(code, signal, ai, || "Script: AI model: last".into());
+        assert_eq!(short(Some(4), None, true).as_deref(), Some("Script: AI model: last"));
+        assert_eq!(short(Some(4), None, false), None);
+        assert_eq!(source_short(Some(4), None, true, || "Script: sent".into()), None);
+        for code in [0, 1, 2, 3] {
+            assert_eq!(short(Some(code), None, true), None);
+        }
+        assert_eq!(short(None, Some(9), true).as_deref(), Some("Script: AI model: Not enough free memory for this model"));
+        assert_eq!(short(None, Some(6), true).as_deref(), Some("Script: AI model: The model's engine crashed (signal 6)"));
+        assert_eq!(short(None, Some(9), false), None);
+    }
 
     #[cfg(unix)]
     #[test]

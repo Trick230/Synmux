@@ -1026,6 +1026,7 @@ impl Proc {
             Some(0) if said("Script: sent") => None,
             Some(1) if said("Script: left") => None,
             Some(2) => Some(self.last_line()),
+            Some(4) if cfg!(target_os = "linux") && self.last_line().starts_with(SOURCE_AI) => Some(self.last_line()),
             Some(c) => Some(format!("Script: crashed with exit code {c}")),
             None => Some("Script: stopped".into()),
         }
@@ -1272,7 +1273,7 @@ pub(super) fn capture_within(ctl: &Control, mut cmd: Command, limit: Duration, r
     if ctl.cancelled() {
         return Err(cancelled());
     }
-    Ok(probe::Captured { stdout, stderr, code: status.code().unwrap_or(-1) })
+    Ok(probe::Captured { stdout, stderr, code: status.code().unwrap_or(-1), signal: signal(status) })
 }
 
 #[cfg(test)]

@@ -54,7 +54,7 @@ const DOWNLOAD_TIME: Duration = Duration::from_secs(6 * 3600);
 const UNPACK_TIME: Duration = Duration::from_secs(10 * 60);
 const TEST_TIME: Duration = Duration::from_secs(5 * 60);
 const SCRIPT: &str = include_str!("tensorrt.py");
-const FILTER: &str = include_str!("../filters/filter.py");
+const FILTER: &str = crate::filters::filter::FILTER_PY;
 
 #[doc(hidden)]
 pub fn pins() -> [(u64, String); 3] {
