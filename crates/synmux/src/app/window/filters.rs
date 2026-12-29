@@ -6,13 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{Context, Task};
-use synmux_core::media::model::Row;
+use synmux_core::media::model::{AudioCodec, Row, VideoCodec};
 use synmux_core::tools::engine::{self, Engine, Error, Outcome};
 use synmux_core::convert::run::{self, Control};
 use synmux_core::tools::pytorch;
 use synmux_core::tools::tensorrt;
 use synmux_core::tools::Tools;
-use synmux_core::tools::updates::{self, Kind, Report, Status};
+use synmux_core::tools::updates::{self, cpu, Kind, Report, Status};
 
 use super::{Asked, Dialog, Done, MainWindow, RunHandle, Slot};
 
@@ -202,6 +202,7 @@ fn tools_note(op: Op, end: Option<&Ran>) -> Option<(String, bool)> {
                     _ => None,
                 })
                 .collect();
+            let young: Vec<_> = r.tools.iter().filter(|(_, o)| *o == updates::Outcome::TooNew).map(|(t, _)| t.name()).collect();
             match failed {
                 Some((name, m)) if auto && m.starts_with("The new ") => (format!("The new {name} failed; the current one stays"), false),
                 Some(_) if auto => ("Could not check for updates".to_string(), false),
@@ -209,9 +210,16 @@ fn tools_note(op: Op, end: Option<&Ran>) -> Option<(String, bool)> {
                 Some((name, m)) => (format!("{name}: {}", line(m)), true),
                 None if op == Op::AppleFiles => ("qaac has Apple's files".to_string(), false),
                 None => match new.as_slice() {
-                    [] => ("Up to date".to_string(), false),
+                    [] => match young.as_slice() {
+                        [] => ("Up to date".to_string(), false),
+                        [name] if matches!(op, Op::Tools(Kind::One(_))) => {
+                            (format!("{name}: the newest build is less than 3 days old. Try again in a few days."), false)
+                        }
+                        _ => (format!("Not installed yet, builds under 3 days old: {}", young.join(", ")), false),
+                    },
                     [(name, version)] if matches!(op, Op::Tools(Kind::One(_))) => (format!("Installed {name} {version}"), false),
-                    _ => (format!("{} updated", new.len()), false),
+                    _ if young.is_empty() => (format!("{} updated", new.len()), false),
+                    _ => (format!("{} updated; not installed yet, builds under 3 days old: {}", new.len(), young.join(", ")), false),
                 },
             }
         }
@@ -549,7 +557,9 @@ impl MainWindow {
             if self.tools.ffmpeg != before.ffmpeg || self.tools.nvencc != before.nvencc || self.tools.vceencc != before.vceencc || self.tools.qsvencc != before.qsvencc {
                 self.find_hardware(cx);
             }
-            self.missing = self.tools.missing();
+            self.missing = super::lacked(&self.tools);
+            self.software = VideoCodec::software(&self.tools, cpu());
+            self.audio_formats = AudioCodec::installed(&self.tools);
             self.blocked = !self.tools.missing_required().is_empty();
             // the window held the versions a clicked update replaced: they can go only now
             drop(before);
@@ -662,6 +672,10 @@ mod tests {
         assert_eq!(text(Kind::All, &two), ("2 updated".into(), false));
         assert_eq!(text(Kind::All, &ran(vec![(Tool::X264, O::Skipped)])).0, "Up to date");
         assert_eq!(text(Kind::One(Tool::X264), &ran(vec![(Tool::X264, new())])).0, "Installed x264 2");
+        let young = ran(vec![(Tool::X265, O::TooNew), (Tool::SvtAv1, O::TooNew)]);
+        assert_eq!(text(Kind::All, &young), ("Not installed yet, builds under 3 days old: x265, SVT-AV1".into(), false));
+        let both = ran(vec![(Tool::X264, new()), (Tool::X265, O::TooNew)]);
+        assert_eq!(text(Kind::All, &both), ("1 updated; not installed yet, builds under 3 days old: x265".into(), false));
         let failed = ran(vec![(Tool::X264, new()), (Tool::X265, O::Failed("Download\nfailed".into()))]);
         assert_eq!(text(Kind::All, &failed), ("x265: Download failed".into(), true));
         assert_eq!(text(Kind::Check, &failed), ("Could not check for updates".into(), false));

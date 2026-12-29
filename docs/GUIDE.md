@@ -383,6 +383,9 @@ also leaves out what the watch is doing, but not that a folder cannot be read.
 
 ## Video options
 
+The video codec list holds Copy and the encoders that are installed and can run here (SVT-AV1 needs a
+processor with AVX2). A chosen one that is not there stays in the list, marked "missing".
+
 | Encoder | Quality scale | Start value | Presets | Start preset | 10-bit |
 | --- | --- | --- | --- | --- | --- |
 | H.264 (x264) | 1 to 51 | 15 | ultrafast to placebo | veryslow | off |
@@ -507,6 +510,9 @@ an endless `--keyint`), are always encoded whole. So are the hardware encoders.
 Opus uses opusenc, AAC uses qaac (on Linux [in Wine](#tool-updates)) and FLAC uses FFmpeg. A track already in the chosen format is
 copied, unless Channels or Volume change its sound or a FLAC has another bit depth than the one asked for.
 Copy never touches the audio.
+
+The format lists hold Copy and the formats whose encoder is installed (qaac also needs Wine off Windows; that
+Apple's files are there is not checked). A chosen one that is not there stays in the list, marked "missing".
 
 | Format | Rate modes | Default |
 | --- | --- | --- |
@@ -672,6 +678,7 @@ A finished job can carry a note about what was changed or left out.
 The **Filters** tab of Convert mode works with any video encoder but Copy. **Add filter** adds a row
 for a filter, with its choices; the × at the end of the row takes it out. The tab shows how many are in
 use. None is by default: interlaced video is left as it is unless you add Deinterlace.
+The list is grouped (Picture, Repair, Enhance, Color) and holds only what can be added with what is installed.
 The source list says "Interlaced" after the size of such a video.
 Left interlaced, x264 marks its video as interlaced, unless it is turned, its height is not divisible by 4 or a
 filter that needs the engine is on. The other encoders keep the lines but never the mark, so a player may not
@@ -769,7 +776,7 @@ note says so. The video is encoded again, so with **Copy** it has no effect.
 ### AI model
 
 **Add filter**, **AI model** asks for an `.onnx`, `.pth`, `.pt` or `.safetensors` file and adds its row once one
-is picked; **Choose...** picks another. No model comes with Synmux, and no other format is taken. The last
+is picked; **Choose...** picks another. **AI model** is listed only when the filter engine can run models. No model comes with Synmux, and no other format is taken. The last
 three need [PyTorch models](#pytorch-models), which are Windows only.
 
 With one model in use, **Add filter** also offers **AI model 2**, which runs after it. Two models can restore
@@ -872,7 +879,7 @@ it where it is faster; the preview and saved scripts stay on DirectML. It is Win
 
 ### Your own script
 
-**Load script...** puts a VapourSynth script of your own in the place of the filters
+**Load script...**, there once the filter engine is installed, puts a VapourSynth script of your own in the place of the filters
 from Denoise to Grain. Deinterlace, Deblock, Crop and Rotate still run before it. The replaced rows are hidden and keep
 their values.
 
@@ -1120,9 +1127,10 @@ libopus release, for Windows and Linux. Its version is that of its libopus.
 On Linux, x264, x265, SVT-AV1 and AviSynth+ come from synmux-tools too: the same projects' releases, built and tested there because they publish nothing for Linux, or only
 for the newest systems. One x265 serves every processor. MKVToolNix is the project's own AppImage, unpacked: it needs
 no FUSE. BestSource comes with the filter engine. qaac is the Windows program, run in Wine: its **Install** needs `wine` and `unzip`
-from the package manager, and gives it a Wine folder of its own (`tools/qaac/wine`, about 700 MB). A tool the
-system has, except SVT-AV1, is used until **Install Synmux's** is clicked, or **Update all**, which adds Synmux's own
-FFmpeg, MKVToolNix, x264, x265 and opusenc beside the system's.
+from the package manager, and gives it a Wine folder of its own (`tools/qaac/wine`, about 700 MB). Synmux uses its own
+tools. Only with less than 1 GB free on the drive of the tools folder, too little to install them, is a tool the
+system has (except SVT-AV1) used until **Install Synmux's** is clicked, or **Update all**. On macOS the system's are
+used whatever the free space.
 
 **Processor**
 
@@ -1145,7 +1153,8 @@ FFmpeg, MKVToolNix, x264, x265 and opusenc beside the system's.
 - At most once a day (except for an x265 that cannot run here), when the app opens or a run ends, and
   never during a conversion.
 - FFmpeg is updated at most every 30 days, the others every 7.
-- A version is used only 3 days after it was published, also when you click.
+- A version is used only 3 days after it was published, also when you click. One exception: a tool that
+  Synmux's own project builds, when it is not installed and none of its builds is that old yet.
 
 **Installing**
 
@@ -1176,6 +1185,8 @@ FFmpeg, MKVToolNix, x264, x265 and opusenc beside the system's.
 
 **Missing tools**
 
+- While FFmpeg or MKVToolNix is missing, or an encoder is and no file is in the list, the main page shows
+  **Install tools** in place of **Start**: it does what **Update all** does.
 - A missing tool shows **Install**. qaac also needs Apple's DLLs, which Synmux does not bring: its line
   says **Needs Apple's files**. **Get iTunes** downloads Apple's installer in the browser, **Choose installer...**
   takes the files out of it without installing it (it needs 1 GB of free space for a moment), and **Open folder**
@@ -1186,7 +1197,7 @@ FFmpeg, MKVToolNix, x264, x265 and opusenc beside the system's.
   they are updated like the rest.
 - dovi_tool and hdr10plus_tool are optional in the same way: only their own **Install** adds them. So is qaac on Linux.
 - An `opusenc.exe` you put in the `opus` folder by hand is used like any other file of your own.
-- Install and updates need 3 GB free on the drive of the tools folder.
+- Install and updates need 1 GB free on the drive of the tools folder.
 
 **Network**
 

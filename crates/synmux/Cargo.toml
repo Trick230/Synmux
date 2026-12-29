@@ -33,6 +33,8 @@ gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
 # already in Cargo.lock, through gpui
 ash = { version = "0.38", default-features = false, features = ["loaded"] }
 yeslogic-fontconfig-sys = { version = "=6.0.2", features = ["dlopen"] }
+# the settings portal, as gpui_platform_linux uses it (already in Cargo.lock, through gpui)
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "settings"] }
 rfd = { version = "=0.18.0", default-features = false, features = ["xdg-portal"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

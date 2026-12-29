@@ -199,7 +199,7 @@ fn run(a: Args, screen: &mut Screen) -> Result<i32, String> {
     let tools = Tools::find();
     let missing = tools.missing_required();
     if !missing.is_empty() {
-        return Err(format!("missing tools: {}", missing.join(", ")));
+        return Err(format!("missing tools: {}; open Synmux and click \"Install tools\"", missing.join(", ")));
     }
     if a.join {
         return join(&tools, &a, screen);

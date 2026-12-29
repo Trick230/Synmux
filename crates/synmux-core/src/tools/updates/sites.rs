@@ -148,8 +148,8 @@ fn asset(tool: Tool, cpu: Cpu, name: &str) -> Option<&str> {
 }
 
 /// The greatest version among a repository's releases that can be used and, for SVT-AV1, the greatest one of an
-/// older series (the first two numbers).
-pub(super) fn github(tool: Tool, cpu: Cpu, json: &str, now: u64) -> Result<(Option<Candidate>, Option<Candidate>), String> {
+/// older series (the first two numbers). `first`: the tool is not installed.
+pub(super) fn github(tool: Tool, cpu: Cpu, json: &str, now: u64, first: bool) -> Result<(Option<Candidate>, Option<Candidate>), String> {
     let v: Value = serde_json::from_str(json).map_err(|e| format!("Unexpected answer from GitHub: {e}"))?;
     let list = v.as_array().ok_or("Unexpected answer from GitHub")?;
     let repo = tool.source().0;
@@ -195,6 +195,10 @@ pub(super) fn github(tool: Tool, cpu: Cpu, json: &str, now: u64) -> Result<(Opti
         return Err("No usable release found on GitHub".into());
     }
     let mut usable: Vec<_> = list.iter().filter_map(release).collect();
+    // a tool of ours so new that no build has aged: the wait would leave the user without it
+    if usable.is_empty() && first && tool.built().is_some() {
+        return github(tool, cpu, json, u64::MAX, false);
+    }
     usable.sort_by(|a, b| a.number.cmp(&b.number));
     let newest = usable.pop();
     let older = newest
@@ -358,6 +362,28 @@ mod tests {
         assert_eq!(mkv_date(&page, file), unix(2026, 5, 24, 10, 0, 0));
         let sha = "a".repeat(64);
         assert_eq!(mkv_sha(&format!("{sha}  {file}\n"), file), Some(sha));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_first_install_of_our_own_build_does_not_wait() {
+        let now = unix(2026, 6, 10, 0, 0, 0).unwrap();
+        let (old, young) = ("2026-06-01T00:00:00Z", "2026-06-09T00:00:00Z");
+        let release = |repo: &str, tag: &str, name: String, at: &str| {
+            let url = format!("https://github.com/{repo}/releases/download/{tag}/{name}");
+            let digest = format!("sha256:{}", "a".repeat(64));
+            serde_json::json!({"draft": false, "prerelease": false, "tag_name": tag, "published_at": at,
+                "assets": [{"name": name, "updated_at": at, "digest": digest, "size": 1, "browser_download_url": url}]})
+        };
+        let x264 = |v: &str, at| release("Trick230/synmux-tools", v, format!("x264-{v}-linux-x64.tar.xz"), at);
+        let dovi = |v: &str, at| release("quietvoid/dovi_tool", v, format!("dovi_tool-{v}-x86_64-unknown-linux-musl.tar.gz"), at);
+        let found = |tool, list: Vec<Value>, first| {
+            github(tool, Cpu::Avx2, &Value::from(list).to_string(), now, first).unwrap().0.map(|c| c.version)
+        };
+        assert_eq!(found(Tool::X264, vec![x264("2", young)], true).as_deref(), Some("2"));
+        assert_eq!(found(Tool::X264, vec![x264("2", young)], false), None);
+        assert_eq!(found(Tool::X264, vec![x264("1", old), x264("2", young)], true).as_deref(), Some("1"));
+        assert_eq!(found(Tool::DoviTool, vec![dovi("2.3.5", young)], true), None);
     }
 
     #[cfg(target_os = "linux")]

@@ -71,7 +71,13 @@ impl Drop for Folder {
 
 /// An empty tools folder but for ffmpeg; None without one.
 fn folder(name: &str) -> Option<(Folder, Tools)> {
-    let ffmpeg = Tools::find().ffmpeg;
+    let mut ffmpeg = Tools::find().ffmpeg;
+    if !ffmpeg.is_file() {
+        // the system's, which Synmux itself takes only where there is no room for its own
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut found = std::env::split_paths(&path).filter(|d| d.is_absolute()).map(|d| d.join("ffmpeg"));
+        ffmpeg = found.find(|f| f.is_file()).unwrap_or(ffmpeg);
+    }
     if !ffmpeg.is_file() {
         eprintln!("SKIP {name}: no ffmpeg");
         return None;
@@ -153,6 +159,31 @@ fn a_tool_is_installed_used_and_updated() {
 }
 
 #[test]
+fn a_build_too_new_to_use_is_told_and_not_installed() {
+    let Some((dir, tools)) = folder("young") else { return };
+    /// The releases as published just now.
+    struct Young(Site);
+    impl Steps for Young {
+        fn run(&self, cmd: Command, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
+            let to = cmd.get_args().skip_while(|a| *a != "-o").nth(1).map(PathBuf::from);
+            let asked = cmd.get_program() == "curl" && cmd.get_args().last().is_some_and(|u| u.to_string_lossy().contains("/releases?"));
+            let done = self.0.run(cmd, name, timeout, ctl)?;
+            if asked {
+                let to = to.unwrap();
+                let json = std::fs::read_to_string(&to).unwrap().replace("2026-01-01", "2999-01-01");
+                std::fs::write(to, json).unwrap();
+            }
+            Ok(done)
+        }
+    }
+    let site = Young(Site(vec![hdr10plus(&dir.0, "1.7.2")]));
+    let one = Kind::One(Tool::Hdr10plusTool);
+    let r = update_with(&site, &tools, one, &Control::new(), &mut |_, _| {}).unwrap().tools;
+    assert_eq!(r, [(Tool::Hdr10plusTool, Outcome::TooNew)]);
+    assert!(!overlay(tools.clone()).hdr10plus_tool.is_file());
+}
+
+#[test]
 fn a_build_for_a_newer_linux_says_so_and_is_not_tried_again_by_itself() {
     let Some((dir, tools)) = folder("glibc") else { return };
     let script = "echo \"$0: /lib/libm.so.6: version \\`GLIBC_9.99' not found (required by $0)\" >&2\nexit 1\n";
@@ -177,6 +208,24 @@ fn a_build_for_a_newer_linux_says_so_and_is_not_tried_again_by_itself() {
 }
 
 #[test]
+fn update_all_tries_a_missing_required_tool_again() {
+    let Some((dir, tools)) = folder("retry") else { return };
+    std::fs::remove_file(&tools.ffmpeg).unwrap();
+    let site = Site(vec![Release {
+        repo: "FFmpeg-Builds/FFmpeg-Builds",
+        tag: "autobuild".into(),
+        file: "ffmpeg-N-100-gabc-linux64-gpl.tar.xz".into(),
+        data: b"not an archive".to_vec(),
+    }]);
+    for _ in 0..2 {
+        let r = update(&site, &tools, Kind::All);
+        let of = &r.iter().find(|x| x.0 == Tool::Ffmpeg).unwrap().1;
+        assert!(matches!(of, Outcome::Failed(m) if m.contains("unpacking")), "{r:?}");
+    }
+    assert!(!std::fs::read_to_string(dir.0.join("ffmpeg/state.txt")).unwrap().contains("skip=\n"));
+}
+
+#[test]
 fn the_systems_own_tools_are_listed_and_not_updated() {
     let Some((dir, tools)) = folder("system") else { return };
     // also where Synmux cannot write: "tmp" is a file
@@ -187,7 +236,22 @@ fn the_systems_own_tools_are_listed_and_not_updated() {
     std::fs::set_permissions(bin.join("x264"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::set_var("PATH", std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap());
-    let items = list_with(&Site(Vec::new()), &tools, &Control::new());
+    /// A disk with this much free space.
+    struct Space(Site, u64);
+    impl Steps for Space {
+        fn run(&self, cmd: Command, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
+            self.0.run(cmd, name, timeout, ctl)
+        }
+
+        fn free_space(&self, _: &Path) -> Option<u64> {
+            Some(self.1)
+        }
+    }
+    // with room for Synmux's own they are not looked at
+    let items = list_with(&Space(Site(Vec::new()), u64::MAX), &tools, &Control::new());
+    let x264 = items.iter().find(|i| i.tool == Tool::X264).unwrap();
+    assert!(!x264.present && !x264.system, "{x264:?}");
+    let items = list_with(&Space(Site(Vec::new()), 0), &tools, &Control::new());
     assert!(!items.iter().any(|i| i.tool == Tool::Bestsource));
     let x264 = items.iter().find(|i| i.tool == Tool::X264).unwrap();
     assert!(x264.present && x264.system && x264.version == "0.165.3222", "{x264:?}");
@@ -255,6 +319,34 @@ fn ffmpeg_and_mkvtoolnix_install() {
     for tool in [Tool::Ffmpeg, Tool::Mkvtoolnix] {
         let r = update_with(&Real, &Tools::at(&dir), Kind::One(tool), &Control::new(), &mut |_, _| {}).unwrap().tools;
         assert!(matches!(&r[0].1, Outcome::Updated { .. }), "{r:?}");
+    }
+}
+
+/// Every tool "Update all" brings, from their own sites into $SYNMUX_TEST_INSTALL, an empty folder.
+#[test]
+#[ignore]
+fn a_new_folder_gets_the_tools() {
+    let dir = PathBuf::from(std::env::var_os("SYNMUX_TEST_INSTALL").expect("SYNMUX_TEST_INSTALL"));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "{} is not empty", dir.display());
+    let began = std::time::Instant::now();
+    let r = update_with(&Real, &Tools::at(&dir), Kind::All, &Control::new(), &mut |_, _| {}).unwrap().tools;
+    let took = began.elapsed();
+    for (tool, outcome) in &r {
+        eprintln!("{tool:?}: {outcome:?}");
+    }
+    fn size(dir: &Path) -> u64 {
+        let entries = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap());
+        entries.map(|e| if e.file_type().unwrap().is_dir() { size(&e.path()) } else { e.metadata().unwrap().len() }).sum()
+    }
+    eprintln!("{} bytes in {took:?}", size(&dir));
+    let t = overlay(Tools::at(&dir));
+    let mut wanted = vec![&t.ffmpeg, &t.mkvmerge, &t.mkvextract, &t.x264, &t.x265, &t.opusenc];
+    if cpu() == Cpu::Avx2 {
+        wanted.push(&t.svtav1);
+    }
+    for f in wanted {
+        assert!(f.starts_with(&dir) && f.is_file(), "{}", f.display());
     }
 }
 

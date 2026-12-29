@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::tools::updates::{need, Cpu};
+use crate::tools::Tools;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Video,
@@ -274,9 +277,18 @@ impl VideoCodec {
         })
     }
 
-    /// The encoders to offer: hardware ones only where `found` has them. The chosen one always stays.
+    /// The software encoders whose program is there; SVT-AV1 has none for a processor without AVX2.
+    pub fn software(tools: &Tools, cpu: Cpu) -> Vec<VideoCodec> {
+        [(VideoCodec::X264, &tools.x264), (VideoCodec::X265, &tools.x265), (VideoCodec::SvtAv1, &tools.svtav1)]
+            .into_iter()
+            .filter(|(c, exe)| exe.exists() && (*c != VideoCodec::SvtAv1 || cpu == Cpu::Avx2))
+            .map(|(c, _)| c)
+            .collect()
+    }
+
+    /// The encoders to offer: Copy and those in `found`. The chosen one always stays.
     pub fn offered(found: &[VideoCodec], chosen: VideoCodec) -> Vec<VideoCodec> {
-        VideoCodec::ALL.into_iter().filter(|c| !c.hardware() || *c == chosen || found.contains(c)).collect()
+        VideoCodec::ALL.into_iter().filter(|c| *c == VideoCodec::Copy || *c == chosen || found.contains(c)).collect()
     }
 
     pub fn hardware(self) -> bool {
@@ -381,6 +393,24 @@ impl VideoCodec {
 
 impl AudioCodec {
     pub const ALL: [AudioCodec; 4] = [AudioCodec::Copy, AudioCodec::Opus, AudioCodec::Aac, AudioCodec::Flac];
+
+    /// The formats whose encoder is there; qaac needs Wine off Windows. Apple's files are not looked for: only
+    /// running qaac tells.
+    pub fn installed(tools: &Tools) -> Vec<AudioCodec> {
+        [
+            (AudioCodec::Opus, tools.opusenc.exists()),
+            (AudioCodec::Aac, tools.qaac.exists() && need(&["wine"]).is_ok()),
+            (AudioCodec::Flac, tools.ffmpeg.exists()),
+        ]
+        .into_iter()
+        .filter_map(|(c, there)| there.then_some(c))
+        .collect()
+    }
+
+    /// The formats to offer: Copy and those in `found`. The chosen one always stays.
+    pub fn offered(found: &[AudioCodec], chosen: AudioCodec) -> Vec<AudioCodec> {
+        AudioCodec::ALL.into_iter().filter(|c| *c == AudioCodec::Copy || *c == chosen || found.contains(c)).collect()
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -1213,12 +1243,16 @@ mod tests {
     fn the_hardware_encoders_ranges_presets_and_depths() {
         let known = |c: &VideoCodec| !c.hardware();
         assert!(VideoCodec::offered(&[], VideoCodec::Copy).iter().all(known));
-        assert_eq!(VideoCodec::offered(&[], VideoCodec::Copy).len(), 4);
+        assert_eq!(VideoCodec::offered(&[], VideoCodec::Copy), [VideoCodec::Copy]);
+        assert_eq!(VideoCodec::offered(&[VideoCodec::X265], VideoCodec::SvtAv1), [VideoCodec::Copy, VideoCodec::X265, VideoCodec::SvtAv1]);
+        assert_eq!(AudioCodec::offered(&[], AudioCodec::Copy), [AudioCodec::Copy]);
+        assert_eq!(AudioCodec::offered(&[AudioCodec::Flac], AudioCodec::Aac), [AudioCodec::Copy, AudioCodec::Aac, AudioCodec::Flac]);
+        let software = [VideoCodec::X264, VideoCodec::X265, VideoCodec::SvtAv1];
         assert!(VideoCodec::offered(&[], VideoCodec::NvencAv1).contains(&VideoCodec::NvencAv1));
-        let nvidia = VideoCodec::offered(&[VideoCodec::NvencH264, VideoCodec::NvencHevc], VideoCodec::Copy);
+        let nvidia = VideoCodec::offered(&[&software[..], &[VideoCodec::NvencH264, VideoCodec::NvencHevc]].concat(), VideoCodec::Copy);
         assert!(nvidia.len() == 6 && !nvidia.contains(&VideoCodec::NvencAv1));
         assert_eq!(VideoCodec::offered(&[], VideoCodec::QsvHevc).last(), Some(&VideoCodec::QsvHevc));
-        let two = VideoCodec::offered(&[VideoCodec::AmfHevc, VideoCodec::AmfH264], VideoCodec::X264);
+        let two = VideoCodec::offered(&[&software[..], &[VideoCodec::AmfHevc, VideoCodec::AmfH264]].concat(), VideoCodec::X264);
         assert_eq!(two[4..], [VideoCodec::AmfH264, VideoCodec::AmfHevc]);
         for c in VideoCodec::ALL {
             assert_eq!(c.ffmpeg_name().is_some(), c.ffmpeg_hw());

@@ -1,6 +1,6 @@
 // Updates of the command-line tools, in each tool's folder: each version is a new folder, used only after its
 // sha256 matched and it passed its self-test. The files put in the tools folder by
-// hand are never touched. On Linux only some of them are installed (`Tool::managed`); the rest are the system's.
+// hand are never touched. `Tool::managed` says which are installed here.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
@@ -13,7 +13,7 @@ use crate::convert::encode::{self, Program};
 use crate::tools::engine;
 use crate::tools::engine::{
     busy, curl, delete_dir, free_space, hex64, hold, is_id, new_dir, now, real_dir, reparse, save_state, sha256_hex,
-    tail, unpack_vcrt, value, write_synced, Done, Error, Real, Steps, DAY, FREE_NEEDED, MIN, PASSED, VCRT_DLLS,
+    tail, unpack_vcrt, value, write_synced, Done, Error, Real, Steps, DAY, MIN, PASSED, VCRT_DLLS,
     VCRT_FILE, VCRT_URL,
 };
 use crate::media::model::{Color, Content, Mastering, RateMode, VideoCodec};
@@ -42,6 +42,8 @@ const ORIGINAL: &str = "original";
 const AGE: u64 = 3 * DAY;
 const LIST_MAX: u64 = 20_000_000;
 const MKV_MAX: u64 = 100_000_000;
+/// What installing one tool needs: its download, unpacked, beside the version in use.
+const TOOLS_FREE_NEEDED: u64 = 1 << 30;
 const VCRT_MAX: u64 = 8_000_000;
 const MKV_URL: &str = "https://mkvtoolnix.download/windows/releases/";
 const MKV_LINUX_URL: &str = "https://mkvtoolnix.download/appimage/";
@@ -80,6 +82,8 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     UpToDate,
+    /// None is here, and no build is old enough to be used.
+    TooNew,
     Updated { version: String },
     /// The newest version is one that failed its self-test.
     Skipped,
@@ -355,10 +359,20 @@ fn add_dlls(from: &Path, bin: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Points each tool at its current update and keeps that folder from being removed. Off Windows, what is in neither
-/// place is the system's.
+/// Whether the system's programs stand in for the tools that are not in the folder: on macOS, and on Linux where there
+/// is no room to install them.
+fn uses_system(free: Option<u64>) -> bool {
+    cfg!(target_os = "macos") || !cfg!(windows) && free.is_some_and(|n| n < TOOLS_FREE_NEEDED)
+}
+
+/// Points each tool at its current update and keeps that folder from being removed. What is in neither place may be the
+/// system's (`uses_system`).
 #[doc(hidden)]
-pub fn overlay(mut tools: Tools) -> Tools {
+pub fn overlay(tools: Tools) -> Tools {
+    overlay_with(tools, &Real)
+}
+
+fn overlay_with(mut tools: Tools, steps: &dyn Steps) -> Tools {
     let root = updates_root(&tools);
     let own = originals(&tools);
     for tool in Tool::ALL.into_iter().filter(|t| t.managed()) {
@@ -374,7 +388,9 @@ pub fn overlay(mut tools: Tools) -> Tools {
             }
         }
     }
-    if !cfg!(windows) {
+    // the folder may not be there yet
+    let free = root.ancestors().find(|d| d.exists()).and_then(|d| steps.free_space(d));
+    if uses_system(free) {
         tools.or_system(&tools::tool_path());
     }
     tools
@@ -662,11 +678,11 @@ impl Op<'_> {
         Ok(String::from_utf8_lossy(&text?).into_owned())
     }
 
-    fn latest(&self, tool: Tool) -> Result<(Option<Candidate>, Option<Candidate>), Error> {
+    fn latest(&self, tool: Tool, first: bool) -> Result<(Option<Candidate>, Option<Candidate>), Error> {
         if tool != Tool::Mkvtoolnix {
             let (repo, count) = tool.source();
             let url = format!("https://api.github.com/repos/{repo}/releases?per_page={count}");
-            return Ok(github(tool, self.steps.cpu(), &self.read(&url)?, now())?);
+            return Ok(github(tool, self.steps.cpu(), &self.read(&url)?, now(), first)?);
         }
         let mac = cfg!(target_os = "macos");
         if !cfg!(windows) && !mac {
@@ -883,8 +899,8 @@ impl Op<'_> {
         if used == Use::Nothing && !cfg!(windows) && tool == Tool::Qaac && kind == Kind::All {
             return Ok(Outcome::NotInstalled);
         }
-        // Linux systems come without NVEncC: "Update all" does not ask for it where there is no driver
-        if used == Use::Nothing && !cfg!(windows) && tool == Tool::Nvencc && kind == Kind::All && !self.steps.nvenc() {
+        // "Update all" does not ask for it where there is no driver
+        if used == Use::Nothing && tool == Tool::Nvencc && kind == Kind::All && !self.steps.nvenc() {
             return Ok(Outcome::NotInstalled);
         }
         // nothing is asked of GitHub for a card that is not there
@@ -899,7 +915,7 @@ impl Op<'_> {
             self.save(&dir, &s)?;
             return Ok(Outcome::Own);
         }
-        let (found, older) = match self.latest(tool) {
+        let (found, older) = match self.latest(tool, used == Use::Nothing) {
             Ok(c) => c,
             Err(e) => {
                 if e != Error::Cancelled {
@@ -924,12 +940,21 @@ impl Op<'_> {
             Some(Misfit::Slower) => installed.is_none_or(|i| c.number >= i),
             None => installed.is_none_or(|i| c.number > i),
         });
-        let skipped = newer.as_ref().is_some_and(|c| c.sha256 == s.skip && !matches!(kind, Kind::One(_)));
+        // "Update all" tries again for one that is missing, but for SVT-AV1, which some systems cannot run
+        let retry = kind == Kind::All
+            && used == Use::Nothing
+            && tool != Tool::SvtAv1
+            && !tool.files(&overlay_with(self.originals.clone(), self.steps)).iter().all(|p| p.is_file());
+        let skipped = newer.as_ref().is_some_and(|c| c.sha256 == s.skip && !matches!(kind, Kind::One(_))) && !retry;
         // with none here yet, the previous series stands in for a newest one that fails
         let mut older = older.filter(|c| used == Use::Nothing && (c.sha256 != s.skip || matches!(kind, Kind::One(_))));
         let Some(mut c) = newer.and_then(|c| if skipped { older.take() } else { Some(c) }) else {
             self.save(&dir, &s)?;
-            return Ok(if skipped { Outcome::Skipped } else { Outcome::UpToDate });
+            return Ok(match () {
+                _ if skipped => Outcome::Skipped,
+                _ if used == Use::Nothing && !check => Outcome::TooNew,
+                _ => Outcome::UpToDate,
+            });
         };
         // after a cancel: still due, but what was found is known
         let cancelled = State { checked, cpu: asked_on, ..s.clone() };
@@ -1050,8 +1075,8 @@ impl Op<'_> {
         if tool == Tool::Bestsource && script::plain(&self.root).is_none() {
             return Err(Why::Pc(ACCENTS.into()));
         }
-        if free_space(&self.root).is_some_and(|n| n < FREE_NEEDED) {
-            return Err(Why::Pc("Updating the tools needs 3 GB of free disk space".into()));
+        if free_space(&self.root).is_some_and(|n| n < TOOLS_FREE_NEEDED) {
+            return Err(Why::Pc("Updating the tools needs 1 GB of free disk space".into()));
         }
         std::fs::create_dir_all(dir).map_err(|e| cannot("create the tool folder", e))?;
         if !real_dir(dir) {
@@ -1143,7 +1168,7 @@ impl Op<'_> {
             let mut tar = tools::system_command("tar");
             tar.arg("--version");
             // elsewhere xz is a program, looked for before anything is downloaded
-            let pc = free_space(&self.root).is_some_and(|n| n < FREE_NEEDED)
+            let pc = free_space(&self.root).is_some_and(|n| n < TOOLS_FREE_NEEDED)
                 || cfg!(windows) && !self.run(tar, &bin, "Unpacking", MIN)?.stdout.contains("liblzma");
             return Err(if pc { Why::Pc(why) } else { Why::Bad(why) });
         }
@@ -1297,7 +1322,7 @@ impl Op<'_> {
         };
         // only looked for elsewhere when Synmux has none
         let system = match used {
-            Use::Nothing if !cfg!(windows) && !tool.is_dll() => Some(tool.files(&overlay(self.originals.clone()))).filter(|f| f.iter().all(|p| p.is_file())),
+            Use::Nothing if !cfg!(windows) && !tool.is_dll() => Some(tool.files(&overlay_with(self.originals.clone(), self.steps))).filter(|f| f.iter().all(|p| p.is_file())),
             _ => None,
         };
         let version = match &system {
@@ -1646,6 +1671,20 @@ mod tests {
     #[test]
     fn an_unsigned_file_is_not_signed() {
         assert!(!super::signed(&std::env::current_exe().unwrap()));
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    #[test]
+    fn the_systems_programs_stand_in_only_without_room() {
+        let mac = cfg!(target_os = "macos");
+        assert_eq!(uses_system(Some(0)), !cfg!(windows));
+        assert_eq!(uses_system(Some(TOOLS_FREE_NEEDED - 1)), !cfg!(windows));
+        assert_eq!(uses_system(Some(TOOLS_FREE_NEEDED)), mac);
+        assert_eq!(uses_system(None), mac);
     }
 }
 

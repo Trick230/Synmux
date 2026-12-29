@@ -137,7 +137,7 @@ impl Tools {
 
     /// First existing of $SYNMUX_TOOLS, <exe dir>/tools, then runtime/tools of any ancestor of the exe; off Windows,
     /// a program that is installed or in an AppImage has the user's own folder in place of the last. Updated tools are used in place of the originals;
-    /// off Windows, what is in none of these is looked for in the PATH.
+    /// on macOS, and on Linux without room to install them, what is in none of these is looked for in the PATH.
     pub fn find() -> Tools {
         crate::tools::updates::overlay(Tools::originals())
     }

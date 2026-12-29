@@ -1141,6 +1141,7 @@ impl Render for PreviewWindow {
             .gap(px(8.))
             .pb(px(12.))
             .bg(c.window)
+            .map(|d| frame::round_bottom(d, window))
             .text_color(c.text)
             .text_size(px(13.))
             .child(self.picture_area(&this, window, cx))
@@ -1234,10 +1235,14 @@ impl MainWindow {
             show: !hidden,
             titlebar: Some(TitlebarOptions { title: Some("Synmux preview".into()), ..Default::default() }),
             app_id: Some(super::APP_ID.into()),
+            #[cfg(target_os = "linux")]
+            low_power_frame_interval: None,
             ..Default::default()
         };
         let open = cx.open_window(options, move |window, cx| {
             Theme::install(window, cx);
+            #[cfg(target_os = "linux")]
+            crate::app::frame::opening(window, bounds.size);
             #[cfg(all(windows, feature = "drive"))]
             {
                 if hidden {

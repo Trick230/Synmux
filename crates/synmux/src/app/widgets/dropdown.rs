@@ -89,11 +89,12 @@ pub struct Dropdown {
     menu: bool,
     bare: bool,
     of: Option<u64>,
+    headings: Vec<(usize, SharedString)>,
 }
 
 impl Dropdown {
     pub fn new(id: impl Into<SharedString>, label: impl Into<SharedString>, items: Vec<SharedString>, index: usize) -> Self {
-        Dropdown { id: id.into(), label: label.into(), items, index, width: 160., min_width: 40., stretch: false, enabled: true, on_select: None, menu: false, bare: false, of: None }
+        Dropdown { id: id.into(), label: label.into(), items, index, width: 160., min_width: 40., stretch: false, enabled: true, on_select: None, menu: false, bare: false, of: None, headings: Vec::new() }
     }
 
     /// The same list under a button that always shows `caption`: no item is the chosen one.
@@ -110,6 +111,12 @@ impl Dropdown {
     /// What a menu's items act on: an open list closes when that changes.
     pub fn of(mut self, of: Option<u64>) -> Self {
         self.of = of;
+        self
+    }
+
+    /// Names shown in the list above the items at these places. They are not items: nothing chooses them.
+    pub fn headings(mut self, headings: Vec<(usize, SharedString)>) -> Self {
+        self.headings = headings;
         self
     }
 
@@ -133,7 +140,7 @@ impl Dropdown {
 impl RenderOnce for Dropdown {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = theme::colors(cx);
-        let Dropdown { id, label, items, index, width, min_width, stretch, enabled, on_select, menu, bare, of } = self;
+        let Dropdown { id, label, items, index, width, min_width, stretch, enabled, on_select, menu, bare, of, headings } = self;
         let state = window.use_keyed_state(ElementId::from(id.clone()), cx, State::new);
         let (open, hi, at, count, was_of, focus, scroll, control) = {
             let s = state.read(cx);
@@ -314,10 +321,11 @@ impl RenderOnce for Dropdown {
 
         if open {
             let b = control.get();
-            let win_h = window.viewport_size().height;
-            let want = px(n as f32 * ROW + 8. + 2.); // the rows, their padding and the border
+            let margin = crate::app::frame::insets(window);
+            let win_h = window.viewport_size().height - margin.bottom;
+            let want = px((n + headings.len()) as f32 * ROW + 8. + 2.); // the rows, their padding and the border
             let room_below = win_h - b.bottom() - px(8.);
-            let room_above = b.top() - px(8.);
+            let room_above = b.top() - margin.top - px(8.);
             let up = want > room_below && room_above > room_below;
             let pop_h = want.min(if up { room_above } else { room_below }).max(px(ROW + 8.));
             // the usual Linux fonts are wider
@@ -330,7 +338,7 @@ impl RenderOnce for Dropdown {
             let st = state.clone();
             let rows = items.iter().enumerate().map(|(i, text)| {
                 let (hover, click) = (state.clone(), choose.clone());
-                div()
+                let row = div()
                     .id(ElementId::from(SharedString::from(format!("{id}-item-{i}"))))
                     .relative()
                     .flex_none()
@@ -356,7 +364,15 @@ impl RenderOnce for Dropdown {
                         }
                     })
                     .child(div().flex_1().min_w(px(0.)).overflow_hidden().text_ellipsis().child(text.clone()))
-                    .when(!menu, |d| d.child(div().flex_none().w(px(10.)).h(px(10.)).when(index == i, |d| d.child(tick(c.text)))))
+                    .when(!menu, |d| d.child(div().flex_none().w(px(10.)).h(px(10.)).when(index == i, |d| d.child(tick(c.text)))));
+                // in one child with its first item: scrolling to the item shows the heading too
+                match headings.iter().find(|h| h.0 == i) {
+                    Some((_, name)) => {
+                        let head = div().flex_none().h(px(ROW)).px(px(if menu { 11. } else { 7. })).flex().items_center().text_color(c.dim);
+                        div().flex_none().flex().flex_col().child(head.child(name.clone())).child(row).into_any_element()
+                    }
+                    None => row.into_any_element(),
+                }
             });
             let list = div()
                 .id(ElementId::from(SharedString::from(format!("{id}-list"))))
@@ -391,8 +407,11 @@ impl RenderOnce for Dropdown {
                 .with_animation("open", Animation::new(OPENING).with_easing(ease_out_quint()), move |d, t| {
                     d.opacity(t.clamp(0., 1.)).top(px((1. - t) * if up { 6. } else { -6. }))
                 });
+            // an open list never passes the visible window's right edge
+            let over = b.left() + pop_w - (window.viewport_size().width - margin.right);
+            let dx = if over > px(0.) { -(over + px(8.)) } else { px(0.) };
             root = root.child(
-                deferred(anchored().anchor(anchor).attach(b, corner).offset(point(px(0.), px(dy))).snap_to_window_with_margin(px(8.)).child(list))
+                deferred(anchored().anchor(anchor).attach(b, corner).offset(point(dx, px(dy))).snap_to_window_with_margin(px(8.)).child(list))
                     .priority(1),
             );
         }
