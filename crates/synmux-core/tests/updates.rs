@@ -210,7 +210,7 @@ struct Fake {
     gpu: Cell<bool>,
     nvenc: Cell<bool>,
     cpu: Cell<Cpu>,
-    /// whether ffmpeg encodes with AMD and with Intel graphics
+    /// whether there is AMD and Intel graphics
     amd: Cell<bool>,
     intel: Cell<bool>,
     signed: Cell<bool>,
@@ -542,8 +542,6 @@ impl Steps for Fake {
                          yuv420p10le(tv, bt2020nc/bt2020/smpte2084, progressive), 320x240 [SAR 1:1 DAR 4:3], 24 fps, 24 tbr\n"
                     .into(),
             }),
-            "ffmpeg" if has("lavfi") && args.iter().any(|a| a.ends_with("_amf")) => done(i32::from(!self.amd.get()), ""),
-            "ffmpeg" if has("lavfi") && args.iter().any(|a| a.ends_with("_qsv")) => done(i32::from(!self.intel.get()), ""),
             "ffmpeg" => {
                 std::fs::write(cwd.join(args.last().unwrap()), "clip").unwrap();
                 done(0, "")
@@ -596,6 +594,14 @@ impl Steps for Fake {
 
     fn nvenc(&self) -> bool {
         self.nvenc.get()
+    }
+
+    fn graphics(&self, tool: Tool) -> bool {
+        match tool {
+            Tool::Vceencc => self.amd.get(),
+            Tool::Qsvencc => self.intel.get(),
+            _ => self.nvenc.get(),
+        }
     }
 
     fn cpu(&self) -> Cpu {
@@ -949,7 +955,7 @@ fn a_removed_program_is_not_downloaded_again() {
     t.one(&f, tool);
     std::fs::remove_file(overlay(t.tools.clone()).x264).unwrap();
     assert_eq!(t.used(tool), original(tool));
-    let r = t.up(&f, Kind::All).unwrap();
+    let r = t.up(&f, Kind::Install).unwrap();
     assert_eq!(r.tools[tool as usize].1, Outcome::Skipped);
     assert_eq!(f.count("download"), 8);
     assert_eq!(t.item(&f, tool).status, Status::Skipped("0.165.101".into()));
@@ -1682,11 +1688,11 @@ fn a_missing_svt_av1_falls_back_to_the_previous_series() {
     assert_eq!((t.state(tool, "skip"), f.count("download")), (newest.clone(), 2));
     // the newest is skipped: "Update all" goes straight to the older one
     f.offline.borrow_mut().extend(TOOLS.iter().map(|x| x.0).filter(|x| *x != tool));
-    let why = failed(t.up(&f, Kind::All).unwrap().tools.remove(tool as usize).1);
+    let why = failed(t.up(&f, Kind::Install).unwrap().tools.remove(tool as usize).1);
     assert!(!why.contains("Svt[error]"), "{why}");
     assert_eq!((t.state(tool, "skip"), f.count("download")), (newest.clone(), 3));
     f.bad.borrow_mut().clear();
-    assert_eq!(t.up(&f, Kind::All).unwrap().tools.remove(tool as usize).1, updated(tool, "2.3.2"));
+    assert_eq!(t.up(&f, Kind::Install).unwrap().tools.remove(tool as usize).1, updated(tool, "2.3.2"));
     assert_eq!((t.state(tool, "skip"), f.count("download")), (newest, 4));
 
     // one that works is never replaced by an older series
@@ -1993,7 +1999,7 @@ fn the_libraries_are_installed_only_by_their_own_click() {
     let t = Folder::new("dll");
     let f = Fake::new();
     let libraries = [Tool::Avisynth, Tool::Bestsource];
-    for kind in [Kind::Check, Kind::All] {
+    for kind in [Kind::Check, Kind::All, Kind::Install] {
         let r = t.up(&f, kind).unwrap();
         assert!(r.tools[PROGRAMS..].iter().all(|x| x.1 == Outcome::NotInstalled), "{r:?}");
     }
@@ -2071,7 +2077,7 @@ fn vceencc_and_qsvencc_wait_for_a_click_and_a_card() {
     let rigaya = [(Tool::Vceencc, "AMD graphics card"), (Tool::Qsvencc, "Intel graphics")];
     // asking GitHub for them would fail
     f.offline.borrow_mut().extend(rigaya.map(|x| x.0));
-    for kind in [Kind::Check, Kind::All] {
+    for kind in [Kind::Check, Kind::All, Kind::Install] {
         let r = t.up(&f, kind).unwrap();
         for (tool, _) in rigaya {
             assert_eq!(r.tools[tool as usize].1, Outcome::NotInstalled);
@@ -2095,6 +2101,16 @@ fn vceencc_and_qsvencc_wait_for_a_click_and_a_card() {
         assert_eq!(t.up(&f, Kind::All).unwrap().tools[tool as usize].1, Outcome::UpToDate);
     }
     t.untouched();
+}
+
+#[test]
+fn install_brings_the_program_of_the_card_there_is() {
+    let t = Folder::new("rigaya-install");
+    let f = Fake::new();
+    f.amd.set(true);
+    let r = t.up(&f, Kind::Install).unwrap();
+    assert_eq!(r.tools[Tool::Vceencc as usize].1, updated(Tool::Vceencc, "9.26"));
+    assert_eq!(r.tools[Tool::Qsvencc as usize].1, Outcome::NotInstalled);
 }
 
 #[test]
@@ -2613,7 +2629,7 @@ fn real_update() {
     for round in ["first", "second"] {
         let started = Instant::now();
         let mut progress = |s: String, p: f32| println!("{:>7.1}s {p:.2} {s}", started.elapsed().as_secs_f32());
-        let r = update(&tools, Kind::All, &Control::new(), &mut progress).unwrap();
+        let r = update(&tools, Kind::Install, &Control::new(), &mut progress).unwrap();
         println!("{round}: {:.1} s, updates {} MB\n{r:#?}", started.elapsed().as_secs_f32(), size());
         assert!(!r.tools.iter().any(|x| matches!(x.1, Outcome::Failed(_))));
         let mut all = added();

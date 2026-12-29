@@ -26,10 +26,22 @@ pub fn root() -> PathBuf {
 
 /// Takes the lock, makes a fresh folder under build/test, and returns None (after saying so) when a tool is missing.
 pub fn ctx(name: &str, need: &[&str]) -> Option<Ctx> {
+    // no test reaches this PC's graphics card: set once, before any thread of this process starts a child
+    #[cfg(target_os = "linux")]
+    {
+        static NO_VULKAN: std::sync::Once = std::sync::Once::new();
+        NO_VULKAN.call_once(|| {
+            for (name, value) in NO_CARD {
+                std::env::set_var(name, value);
+            }
+            std::env::remove_var("NCNN_VULKAN_DRIVER");
+        });
+    }
     let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let t = Tools::find();
-    // `missing` leaves these out on Linux
-    let quiet = [&t.svtav1, &t.nvencc, &t.qaac].into_iter().filter(|p| !cfg!(windows) && !p.exists());
+    // `missing` leaves NVEncC out, and the others on Linux
+    let linux = [&t.svtav1, &t.qaac].into_iter().filter(|_| !cfg!(windows));
+    let quiet = [&t.nvencc].into_iter().chain(linux).filter(|p| !p.exists());
     let quiet = quiet.filter_map(|p| Some(p.file_name()?.to_string_lossy().into_owned()));
     let miss: Vec<String> = t
         .missing()
@@ -398,11 +410,26 @@ pub fn processes_naming(what: &str) -> String {
     String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 
+/// filter.py as Synmux writes it, guard.py in front, in the test's folder.
+pub fn filter_file(c: &Ctx) -> PathBuf {
+    let file = c.dir.join("filter.py");
+    std::fs::write(&file, concat!(include_str!("../../src/filters/guard.py"), "\n", include_str!("../../src/filters/filter.py"))).unwrap();
+    file
+}
+
+/// No engine that a test starts finds a graphics card on Linux: the Vulkan loader gets a driver file that is not there.
+pub const NO_CARD: &[(&str, &str)] = if cfg!(target_os = "linux") {
+    &[("VK_DRIVER_FILES", "/nonexistent/none.json"), ("VK_ICD_FILENAMES", "/nonexistent/none.json")]
+} else {
+    &[]
+};
+
 /// filter.py run by the engine's Python on a y4m file: exit code, standard output and standard error.
 pub fn filter_py(c: &Ctx, src: &Path, args: &[String]) -> (i32, Vec<u8>, String) {
     let e = Engine::find(&c.t).unwrap();
     let o = synmux_core::tools::engine::engine_command(&e.dir, &e.python)
-        .arg(root().join("crates").join("synmux-core").join("src").join("filters").join("filter.py"))
+        .envs(NO_CARD.iter().copied())
+        .arg(filter_file(c))
         .args(args)
         .stdin(std::fs::File::open(src).unwrap())
         .output()
@@ -583,8 +610,8 @@ pub fn model_file(c: &Ctx, name: &str, data: &[u8]) -> PathBuf {
 }
 
 pub fn ai_ctx(name: &str) -> Option<Ctx> {
-    // the models do not use AviSynth+, which the Mac that runs these tests has not
-    let c = if cfg!(target_os = "macos") { ctx(name, &["x264"])? } else { filter_ctx(name)? };
+    // the models do not use AviSynth+, which the Mac that runs these tests and Linux have not
+    let c = if cfg!(not(windows)) { ctx(name, &["x264"])? } else { filter_ctx(name)? };
     if !Engine::find(&c.t).is_some_and(|e| e.ort) {
         eprintln!("SKIP {name}: the filter engine has no AI model plugin (update it in Settings)");
         return None;

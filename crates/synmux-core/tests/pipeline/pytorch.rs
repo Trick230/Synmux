@@ -153,6 +153,7 @@ impl Pth {
         std::fs::write(&script, PTH_MODELS).unwrap();
         let e = Engine::find(&self.c.t).unwrap();
         let o = synmux_core::tools::engine::engine_command(&e.dir, &e.python)
+            .envs(NO_CARD.iter().copied())
             .current_dir(&self.torch)
             .args(["-I", "-B"])
             .arg(&script)

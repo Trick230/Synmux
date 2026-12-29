@@ -602,7 +602,8 @@ impl MainWindow {
         let total = lines.len();
         let check = lines.iter().filter(|r| r.warn).count();
         // about as many characters as a chip has room for
-        let room = (f32::from(window.viewport_size().width) - STATUS - 80.) / 3.;
+        let margin = crate::app::frame::insets(window);
+        let room = (f32::from(window.viewport_size().width - margin.left - margin.right) - STATUS - 80.) / 3.;
         let max = ((room - 50.) / 6.5).max(16.) as usize;
 
         let toggle = this.downgrade();

@@ -104,9 +104,15 @@ impl<'a> Runner<'a> {
             let draw = |r: &Runner, first: u64| subtitles.as_ref().and_then(|(out, fps)| r.drawing(first, *fps, out, req.ten_bit));
             let said = r.notes.len();
             let mut after = None;
+            // on Linux a process with a model is not kept: it holds the lock that lets one run
+            let locks = LINUX && !req.filters.models().is_empty();
             if let Some(s) = script.as_ref().filter(|_| req.filters.script.is_none() && r.host.is_none()) {
                 let one = draw(r, from + offset);
-                after = kept.picture(r, &dec, s, (offset, matrix), one.as_deref(), size)?;
+                let made = kept.picture(r, &dec, s, (offset, matrix), one.as_deref(), size);
+                if locks {
+                    kept.end();
+                }
+                after = made?;
             }
             let after = match after {
                 Some(p) => p,
@@ -153,10 +159,10 @@ impl<'a> Runner<'a> {
         std::thread::scope(|s| {
             let other = s.spawn(move || {
                 let mut report = |_: String, _: f32, _: Speed| {};
-                let mut r = Runner { tools, job, o, ctl, report: &mut report, tmp, notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
+                let mut r = Runner { tools, job, o, ctl, report: &mut report, tmp, notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
                 match make_before(&mut r) {
                     // without it the other one is no use
-                    Err(Fail::Msg(m)) if !ctl.cancelled() => {
+                    Err(Fail::Msg(m) | Fail::Memory(m)) if !ctl.cancelled() => {
                         ctl.cancel();
                         Some(m)
                     }
@@ -226,12 +232,15 @@ impl<'a> Runner<'a> {
 /// soon as it is there. Writes nothing next to the source. `ctl` serves one call: a failure may use it to stop the rest.
 pub fn preview(tools: &Tools, req: &Request, kept: &Kept, before: &(dyn Fn(Before) + Sync), ctl: &Control) -> Result<Shown, preview::Error> {
     let res = preview_inner(tools, req, kept, before, ctl);
+    if matches!(res, Err(Fail::Memory(_))) {
+        forget_fitted();
+    }
     match res {
         Ok(Err(m)) => Err(preview::Error::Failed(m)),
         _ if ctl.cancelled() => Err(preview::Error::Cancelled),
         Ok(Ok(shown)) => Ok(shown),
         Err(Fail::Cancelled) => Err(preview::Error::Cancelled),
-        Err(Fail::Msg(m)) => Err(preview::Error::Failed(m)),
+        Err(Fail::Msg(m) | Fail::Memory(m)) => Err(preview::Error::Failed(m)),
     }
 }
 
@@ -262,7 +271,7 @@ fn preview_inner(tools: &Tools, req: &Request, kept: &Kept, before: &(dyn Fn(Bef
     let mut o = Options::default();
     o.filters = req.filters.clone();
     let mut report = |_: String, _: f32, _: Speed| {};
-    let mut r = Runner { tools, job: &job, o: &o, ctl, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
+    let mut r = Runner { tools, job: &job, o: &o, ctl, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.preview(req, kept, before)));
     remove_tmp(&tmp);
     res.unwrap_or_else(|_| Err(Fail::msg("Internal error")))

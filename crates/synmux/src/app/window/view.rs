@@ -57,6 +57,39 @@ enum ProfileAct {
     Delete,
 }
 
+/// The "Add filter" menu's groups.
+const FILTER_GROUPS: [(&str, &[&str]); 4] = [
+    ("Picture", &["Crop", "Rotate", "Resize"]),
+    ("Repair", &["Deinterlace", "Deblock", "Denoise", "Dehalo", "Anti-aliasing", "Deband"]),
+    ("Enhance", &["AI model", "AI model 2", "Sharpen", "Grain"]),
+    ("Color", &["HDR to SDR"]),
+];
+
+/// The menu's items that `can` be added, and the name of each group that has any with the place of its first item.
+fn filter_menu(can: impl Fn(&str) -> bool) -> (Vec<&'static str>, Vec<(usize, SharedString)>) {
+    let (mut items, mut groups) = (Vec::new(), Vec::new());
+    for (group, names) in FILTER_GROUPS {
+        let at = items.len();
+        items.extend(names.iter().copied().filter(|name| can(name)));
+        if items.len() > at {
+            groups.push((at, group.into()));
+        }
+    }
+    (items, groups)
+}
+
+/// A choice's name in its list; one that stays only because it is chosen says so.
+fn marked(label: &str, installed: bool) -> SharedString {
+    match installed {
+        true => label.to_string().into(),
+        false => format!("{label}, missing").into(),
+    }
+}
+
+fn audio_label(codec: AudioCodec, installed: &[AudioCodec]) -> SharedString {
+    marked(codec.label(), codec == AudioCodec::Copy || installed.contains(&codec))
+}
+
 /// What an item of the footer's "Queue" menu does.
 #[derive(Clone, Copy)]
 enum QueueAct {
@@ -644,7 +677,7 @@ fn file_row(r: Row, pos: usize, total: usize, headed: bool, c: Colors, this: &Me
 /// `pos`: its place in the output's order; `mark`: said after its columns; `edit`: whether its edit line is open,
 /// None where there is no such button.
 #[allow(clippy::too_many_arguments)]
-fn track_row(pos: usize, i: usize, t: &Track, mark: &str, edit: Option<bool>, id: u64, locked: bool, o: &Options, c: Colors, this: &Me) -> impl IntoElement {
+fn track_row(pos: usize, i: usize, t: &Track, mark: &str, edit: Option<bool>, id: u64, locked: bool, o: &Options, installed: &[AudioCodec], c: Colors, this: &Me) -> impl IntoElement {
     let convert = o.mode == Mode::Convert;
     let mut parts = text::track_label(t);
     if let Some(last) = parts.last_mut() {
@@ -691,11 +724,12 @@ fn track_row(pos: usize, i: usize, t: &Track, mark: &str, edit: Option<bool>, id
                 .gap(px(8.))
                 .when(convert && t.kind == Kind::Audio, |d| {
                     let mut formats: Vec<SharedString> = vec!["Same as output".into()];
-                    formats.extend(AudioCodec::ALL.iter().map(|a| SharedString::from(a.label())));
-                    let at = t.audio.map_or(0, |own| 1 + AudioCodec::ALL.iter().position(|a| *a == own.codec).unwrap_or(0));
+                    let offered = AudioCodec::offered(installed, t.audio.map_or(AudioCodec::Copy, |own| own.codec));
+                    formats.extend(offered.iter().map(|a| audio_label(*a, installed)));
+                    let at = t.audio.map_or(0, |own| 1 + offered.iter().position(|a| *a == own.codec).unwrap_or(0));
                     let enabled = !locked && t.keep;
                     // a newly chosen format starts in the Output tab's mode
-                    let picks = AudioCodec::ALL.map(|c| o.pick(c, o.rate(c), t.audio.map(|own| own.number)));
+                    let picks: Vec<AudioPick> = offered.iter().map(|c| o.pick(*c, o.rate(*c), t.audio.map(|own| own.number))).collect();
                     d.child(
                         Dropdown::new(format!("audio-{id}-{i}"), "Audio format", formats, at)
                             .width(140.)
@@ -986,19 +1020,12 @@ impl MainWindow {
                 let row = row().flex_wrap().min_h(px(theme::HEIGHT)).child(cell(if cfg!(windows) { 90. } else { 110. }, item.name.to_string()));
                 if !item.present {
                     let row = row.child(cell(110., "Not installed".into()).text_color(c.dim));
-                    #[cfg(windows)]
-                    let found = |codecs: [VideoCodec; 3]| codecs.iter().any(|c| self.hardware.contains(c));
                     let why = match tool {
                         Tool::SvtAv1 if cpu() != Cpu::Avx2 => Some("Needs a processor with AVX2"),
                         // they cannot be tested, nor used, without their brand of graphics
-                        // off Windows ffmpeg's encoders do not tell
                         Tool::Nvencc if !item.card => Some("Needs an NVIDIA graphics card"),
                         Tool::Vceencc if !item.card => Some("Needs an AMD graphics card"),
                         Tool::Qsvencc if !item.card => Some("Needs Intel graphics"),
-                        #[cfg(windows)]
-                        Tool::Vceencc if !found([VideoCodec::AmfAv1, VideoCodec::AmfHevc, VideoCodec::AmfH264]) => Some("Needs an AMD graphics card"),
-                        #[cfg(windows)]
-                        Tool::Qsvencc if !found([VideoCodec::QsvAv1, VideoCodec::QsvHevc, VideoCodec::QsvH264]) => Some("Needs Intel graphics"),
                         _ => None,
                     };
                     return match why {
@@ -1020,17 +1047,24 @@ impl MainWindow {
                 };
                 let (status, color) = match item.needs_files {
                     true => ("Needs Apple's files".to_string(), c.warn),
+                    false if item.needs_wine => ("Needs Wine".to_string(), c.warn),
                     // the line above the list says it for all that are up to date
                     false if item.status == Status::Current => (String::new(), color),
                     false => (status_text(&item.status, item.asked, now), color),
                 };
                 row.child(cell(110., version))
                     .child(cell(210., status).text_color(color))
-                    .when(item.status != Status::Current, |d| d.child(button("update", "Update", update)))
+                    .when(item.status != Status::Current || item.needs_wine, |d| d.child(button("update", "Update", update)))
                     .when(item.needs_files, |d| {
                         let choose = act(this, |t, window, cx| t.browse(Dialog::ITunes, window, cx));
                         let d = d.child(Btn::new("qaac-get", "Get iTunes").on_click(act(this, |_, _, cx| cx.open_url(ITUNES))));
                         let d = d.child(Btn::new("qaac-itunes", "Choose installer...").enabled(free).on_click(choose));
+                        let d = d.when_some(self.filters.found.clone(), |d, (path, about)| {
+                            let take = act(this, move |t, _, cx| t.picked_itunes(path.clone(), true, cx));
+                            let d = d.child(Btn::new("qaac-found", "Use the one in Downloads").enabled(free).on_click(take));
+                            // Windows checks its signature at the click; elsewhere the user judges by this
+                            d.when(!cfg!(windows), |d| d.child(div().text_color(c.dim).child(about)))
+                        });
                         d.child(Btn::new("qaac-folder", "Open folder").on_click(act(this, |t, _, _| {
                             // qaac looks beside its exe before the PATH
                             let beside = t.tools.qaac.with_file_name("QTfiles64");
@@ -1147,7 +1181,7 @@ impl MainWindow {
         let edits = o.mode == Mode::Convert;
         let movable = edits && !locked;
         let open = edits && self.track_open.as_ref().is_some_and(|o| o.id == id && o.at == i && o.holds(job));
-        let row = track_row(pos, i, t, text::default_mark(job, i), edits.then_some(open), id, locked, o, c, this);
+        let row = track_row(pos, i, t, text::default_mark(job, i), edits.then_some(open), id, locked, o, &self.audio_formats, c, this);
         let name = text::track_label(t).into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", ");
         let drag = TrackDrag { id, pos, track: i, name: name.into() };
         let accent = c.accent;
@@ -1431,8 +1465,13 @@ impl MainWindow {
         if convert {
             let vo = o.vo();
             let (lo, hi) = o.video.quality_range();
-            let offered = VideoCodec::offered(&self.hardware, o.video);
-            let codecs: Vec<SharedString> = offered.iter().map(|v| SharedString::from(v.label())).collect();
+            let found = [&self.hardware[..], &self.software[..]].concat();
+            let offered = VideoCodec::offered(&found, o.video);
+            let codecs: Vec<SharedString> = offered
+                .iter()
+                // the hardware is still being looked for at the start
+                .map(|v| marked(v.label(), *v == VideoCodec::Copy || found.contains(v) || v.hardware() && !self.hardware_found))
+                .collect();
             let at = offered.iter().position(|v| *v == o.video).unwrap_or(0);
             panel = panel.child(
                 row()
@@ -1463,7 +1502,8 @@ impl MainWindow {
             if o.video == VideoCodec::SvtAv1 && cpu() != Cpu::Avx2 {
                 panel = panel.child(div().text_color(c.warn).child(NO_SVT));
             }
-            let audios: Vec<SharedString> = AudioCodec::ALL.iter().map(|a| SharedString::from(a.label())).collect();
+            let formats = AudioCodec::offered(&self.audio_formats, o.audio);
+            let audios: Vec<SharedString> = formats.iter().map(|a| audio_label(*a, &self.audio_formats)).collect();
             let (codec, rate) = (o.audio, o.rate(o.audio));
             let choices = codec.choices(rate);
             let numbers: Vec<SharedString> = choices.iter().map(|n| SharedString::from(codec.choice_label(rate, *n))).collect();
@@ -1471,10 +1511,10 @@ impl MainWindow {
                 row()
                     .child(lead("Audio"))
                     .child(
-                        Dropdown::new("audio-codec", "Audio codec", audios, AudioCodec::ALL.iter().position(|a| *a == o.audio).unwrap_or(0))
+                        Dropdown::new("audio-codec", "Audio codec", audios, formats.iter().position(|a| *a == o.audio).unwrap_or(0))
                             .width(160.)
                             .enabled(!locked)
-                            .on_select(act1(this, |t, i: usize, _, _| t.edit_options(|o| o.audio = AudioCodec::ALL[i]))),
+                            .on_select(act1(this, move |t, i: usize, _, _| t.edit_options(|o| o.audio = formats[i]))),
                     )
                     .when(!choices.is_empty(), |d| {
                         d.child(rate_pick(codec, rate, o.flac_bits, !locked, this)).child(
@@ -1700,30 +1740,22 @@ impl MainWindow {
 
         // what is not in use and can be taken; a script leaves only the first four and the last
         let rows_free = script.is_none();
-        let add: Vec<&'static str> = [
-            ("Crop", engine),
-            ("Rotate", true),
-            ("Deinterlace", true),
-            ("Deblock", engine),
-            ("Denoise", engine && rows_free),
-            ("Dehalo", engine && rows_free),
-            ("Anti-aliasing", engine && rows_free),
-            ("AI model", cfg!(any(windows, target_os = "macos")) && engine && rows_free),
-            ("AI model 2", cfg!(any(windows, target_os = "macos")) && engine && rows_free && f.model.is_some()),
-            ("Resize", engine && rows_free),
-            ("Sharpen", engine && rows_free),
-            ("Deband", engine && rows_free),
-            ("Grain", engine && rows_free),
-            ("HDR to SDR", true),
-        ]
-        .into_iter()
-        .filter_map(|(name, can)| (can && !used.contains(&name)).then_some(name))
-        .collect();
+        let ort = self.filters.installed.as_ref().is_some_and(|e| e.ort);
+        let (add, groups) = filter_menu(|name| {
+            !used.contains(&name)
+                && match name {
+                    "Rotate" | "Deinterlace" | "HDR to SDR" => true,
+                    "Crop" | "Deblock" => engine,
+                    "AI model" => ort && rows_free,
+                    "AI model 2" => ort && rows_free && f.model.is_some(),
+                    _ => engine && rows_free,
+                }
+        });
         let items: Vec<SharedString> = add.iter().map(|name| (*name).into()).collect();
         let any = !add.is_empty();
         panel = panel.child(
             line()
-                .child(Dropdown::menu("filter-add", "Add filter", items).width(130.).enabled(free && any).on_select(act1(
+                .child(Dropdown::menu("filter-add", "Add filter", items).headings(groups).width(130.).enabled(free && any).on_select(act1(
                     this,
                     move |t, i: usize, w, cx| {
                         // added once a file is picked
@@ -1771,7 +1803,8 @@ impl MainWindow {
                     },
                 )))
                 .child(Btn::new("preview", "Preview...").enabled((!self.running || self.holding()) && self.has_preview_source()).on_click(act(this, |t, _, cx| t.open_preview(cx))))
-                .when(rows_free, |d| {
+                // the dialog takes a .vpy, which the engine reads
+                .when(rows_free && engine, |d| {
                     d.child(
                         Btn::new("script-load", "Load script...")
                             .enabled(free && !saving)
@@ -2459,8 +2492,18 @@ impl Render for MainWindow {
         let at = self.list.lock().unwrap().iter().find(|e| matches!(e.state, State::Running { .. })).map(|e| e.id);
         let last_output = self.last_output();
         let offer = joining.is_none() && self.watching.is_none() && !self.ending.choices.is_empty();
+        // tools are missing and the footer offers to install them
+        let lacking = !running && joining.is_none() && !self.settings && (self.blocked || (sources == 0 && !self.missing.is_empty()));
         let missing = || {
-            (format!("Missing tools: {} (see Settings)", self.missing.join(", ")), true)
+            let see = if lacking { "" } else { " (see Settings)" };
+            let list = format!("Missing tools: {}{see}", self.missing.join(", "));
+            match &self.filters.tools_note {
+                // beside the button, also why a click brought nothing
+                Some((note, warn)) if *warn || lacking && note != "Up to date" && !note.ends_with(" updated") && !note.starts_with("Installed ") => {
+                    (format!("{list}{}{note}", text::GAP), true)
+                }
+                _ => (list, true),
+            }
         };
         let two = {
             let l = self.list.lock().unwrap();
@@ -2477,6 +2520,8 @@ impl Render for MainWindow {
             j.status()
         } else if profiles::is_error(&self.message) {
             (self.message.clone(), true)
+        } else if let Some(progress) = self.filters.progress().filter(|_| lacking || self.blocked && self.filters.clicked()) {
+            (progress, false)
         } else if self.blocked {
             missing()
         } else if !self.message.is_empty() {
@@ -2626,6 +2671,20 @@ impl Render for MainWindow {
                             t.start_join(cx);
                         }
                     })),
+                None if lacking && !self.start_when_read => {
+                    let installing = self.filters.clicked() && self.filters.op().is_some_and(|op| op.tools());
+                    Btn::new("install-tools", if installing { "Cancel" } else { "Install tools" })
+                        .solid(!installing)
+                        .min_width(120.)
+                        .enabled(installing || self.filters.op().is_none())
+                        .on_click(act(&this, |t, _, cx| {
+                            if t.filters.clicked() && t.filters.op().is_some_and(|op| op.tools()) {
+                                t.filters.cancel();
+                            } else {
+                                t.start_filters(Op::Tools(Updates::Install), cx);
+                            }
+                        }))
+                }
                 // pressed while the files are read, it says Cancel too and takes that back
                 None => Btn::new("start", if running || self.start_when_read { "Cancel" } else { "Start" })
                     .solid(!(running || self.start_when_read))
@@ -2708,6 +2767,7 @@ impl Render for MainWindow {
             .p(px(16.))
             .gap(px(12.))
             .bg(c.window)
+            .map(|d| frame::round_bottom(d, window))
             .text_color(c.text)
             .text_size(px(13.))
             .child(top)
@@ -2720,5 +2780,27 @@ impl Render for MainWindow {
             .children(not_used)
             .child(footer);
         frame::framed(window, cx, "Synmux", act(&this, |t, _, cx| t.leave(cx)), page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_filter_menu_is_grouped_and_leaves_empty_groups_out() {
+        let (all, groups) = filter_menu(|_| true);
+        assert_eq!(all.len(), 14);
+        assert_eq!(groups.iter().map(|g| (g.0, &*g.1)).collect::<Vec<_>>(), [(0, "Picture"), (3, "Repair"), (9, "Enhance"), (13, "Color")]);
+        let (some, groups) = filter_menu(|name| matches!(name, "Rotate" | "Deinterlace" | "HDR to SDR"));
+        assert_eq!(some, ["Rotate", "Deinterlace", "HDR to SDR"]);
+        assert_eq!(groups.iter().map(|g| (g.0, &*g.1)).collect::<Vec<_>>(), [(0, "Picture"), (1, "Repair"), (2, "Color")]);
+    }
+
+    #[test]
+    fn a_choice_that_is_not_installed_says_so() {
+        assert_eq!(audio_label(AudioCodec::Copy, &[]), "Copy");
+        assert_eq!(audio_label(AudioCodec::Opus, &[AudioCodec::Opus]), "Opus");
+        assert_eq!(audio_label(AudioCodec::Aac, &[AudioCodec::Opus]), "AAC (qaac), missing");
     }
 }

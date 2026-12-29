@@ -105,7 +105,11 @@ impl<'a> Runner<'a> {
             let p = self.run_tool("ffmpeg", &ff, &s.crop_args(at, &file), Flavor::Ffmpeg, 0.0);
             self.span = WHOLE;
             let path = self.tmp.join(&file);
-            if p?.ok() {
+            let p = p?;
+            if let Some(m) = self.source_memory(&p) {
+                return Err(Fail::Memory(m));
+            }
+            if p.ok() {
                 found.extend(std::fs::read_to_string(&path).ok().and_then(|t| filter::parse_crop(&t)));
             }
             let _ = std::fs::remove_file(&path);
@@ -417,7 +421,7 @@ impl<'a> Runner<'a> {
             .map(|(k, &(first, frames))| Pair {
                 dec: s.chunk_args(s.seek_of(first, scan.phase), frames, &format!("c{k}.crc")),
                 exe: exe.to_path_buf(),
-                enc: encode::encoder_args(codec, self.program, vo, self.o.content, &color, s.fps, &share, &name(k)),
+                enc: encode::encoder_args(codec, vo, self.o.content, &color, s.fps, &share, &name(k)),
                 frames,
                 draw: self.drawing(first, s.fps, s.info, s.ten_bit),
             })
@@ -486,11 +490,11 @@ impl<'a> Runner<'a> {
         Ok(Ok(()))
     }
 
-    /// Only a cancel ends the job; any other failure to measure becomes its reason.
+    /// Only a cancel or a lack of memory ends the job; any other failure to measure becomes its reason.
     pub(super) fn measured<T>(&self, r: Result<T, Stop>) -> R<Result<T, String>> {
         match r {
             Ok(v) => Ok(Ok(v)),
-            Err(Stop::Fail(Fail::Cancelled)) => Err(Fail::Cancelled),
+            Err(Stop::Fail(e @ (Fail::Cancelled | Fail::Memory(_)))) => Err(e),
             // no other quality would do either: the file fails now
             Err(Stop::Encoder(m)) if m == NO_AMF || m == NO_QSV || m == NO_APPLE || m == NO_SVT || m.ends_with(BAD_CPU) || m.ends_with(UPDATE_CPU) => Err(Fail::Msg(m)),
             Err(Stop::Fail(Fail::Msg(m)) | Stop::Encoder(m) | Stop::Pictures(m)) => {
@@ -558,7 +562,7 @@ impl<'a> Runner<'a> {
                 .map(|(i, d)| Pair {
                     dec: d.clone(),
                     exe: exe.to_path_buf(),
-                    enc: encode::encoder_args(codec, self.program, &vo, self.o.content, &color, s.fps, &share, &name(i)),
+                    enc: encode::encoder_args(codec, &vo, self.o.content, &color, s.fps, &share, &name(i)),
                     frames,
                     draw: None,
                 })

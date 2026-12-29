@@ -35,7 +35,10 @@ impl Runner<'_> {
             return Ok(());
         }
         let color = encode::effective_color(out);
+        // on Linux an AI model has the card for itself
+        let shared = cfg!(target_os = "linux") && (self.o.filters.model.is_some() || self.o.filters.model2.is_some());
         let card = match self.card {
+            _ if shared => false,
             Some(works) => works,
             None => {
                 let works = card_works(&self.tools, &color, self.ctl);
@@ -43,7 +46,7 @@ impl Runner<'_> {
                 *self.card.insert(works)
             }
         };
-        if !card {
+        if !card && !shared {
             self.note(CPU_NOTE.into());
         }
         self.tone = Some(Tone { filters: encode::tone_filters(card, &color, ten_bit), ten_bit });

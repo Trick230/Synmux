@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -37,6 +37,10 @@ pub struct Host {
     script: PathBuf,
     stamp: Stamp,
     by: By,
+    /// A .vpy that names an AI plugin.
+    ai: bool,
+    /// Linux: `info` stopped for the memory of the script's AI model.
+    short: AtomicBool,
 }
 
 enum By {
@@ -268,25 +272,41 @@ impl Host {
             "avs" => By::AviSynth(Folder::new(&tools, &script, run)?),
             _ => By::Engine(Engine::find(&tools).ok_or(NO_ENGINE)?),
         };
-        Ok(Host { script, stamp, by })
+        let ai = matches!(by, By::Engine(_)) && std::fs::read(&script).is_ok_and(|t| run::has_model(&[], Some(&t)));
+        Ok(Host { script, stamp, by, ai, short: AtomicBool::new(false) })
     }
 
     /// source.py on a .vpy.
     fn reader(&self, engine: &Engine, what: &str) -> Command {
         let time = self.stamp.1.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
         let mut c = engine::engine_command(&engine.dir, &engine.python);
-        c.args(["-c", include_str!("source.py")]).arg(&self.script).arg(format!("{}:{time}", self.stamp.0)).arg(what);
+        c.args(["-c", concat!(include_str!("../filters/guard.py"), "\n", include_str!("source.py"))]).arg(&self.script).arg(format!("{}:{time}", self.stamp.0)).arg(what);
         c
     }
 
     /// What a .vpy is, in source.py's JSON; None: an .avs.
     pub(crate) fn info(&self, ctl: &Control) -> Option<Result<serde_json::Value, String>> {
         let By::Engine(e) = &self.by else { return None };
-        Some(run::capture_scoped(ctl, self.reader(e, "info")).and_then(|c| match c.code {
-            0 => serde_json::from_str(&c.stdout).map_err(|_| "The script cannot be read".into()),
-            2 => Err(c.stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("Script: failed").to_string()),
-            n => Err(format!("Script: crashed with exit code {n}")),
+        Some(run::capture_scoped(ctl, self.reader(e, "info")).and_then(|c| {
+            let last = || c.stderr.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("Script: failed").to_string();
+            if let Some(m) = run::script_short(self.ai, Some(c.code), c.signal, last) {
+                self.short.store(true, Ordering::Relaxed);
+                return Err(m);
+            }
+            match c.code {
+                0 => serde_json::from_str(&c.stdout).map_err(|_| "The script cannot be read".into()),
+                2 => Err(last()),
+                n => Err(format!("Script: crashed with exit code {n}")),
+            }
         }))
+    }
+
+    pub(crate) fn ai(&self) -> bool {
+        self.ai
+    }
+
+    pub(crate) fn short(&self) -> bool {
+        self.short.load(Ordering::Relaxed)
     }
 
     /// For a .vpy: ffmpeg's `args` with `-i <the script>` read from stdin instead, and what writes to it.

@@ -317,6 +317,10 @@ fn a_record_takes_the_options_trim_and_files_of_now() {
 #[test]
 fn a_row_is_rebuilt_with_its_external_file_and_reset_when_the_file_changed() {
     let tools = Tools::find();
+    if !tools.ffmpeg.is_file() {
+        eprintln!("SKIP rebuild: no ffmpeg");
+        return;
+    }
     let dir = folder("rebuild");
     let (video, srt) = (dir.join("a.mkv"), dir.join("a.srt"));
     let mut make = std::process::Command::new(&tools.ffmpeg);

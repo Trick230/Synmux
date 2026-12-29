@@ -567,6 +567,8 @@ pub struct Captured {
     pub stdout: String,
     pub stderr: String,
     pub code: i32,
+    /// Linux, from `capture_scoped`: the signal that ended it.
+    pub signal: Option<i32>,
 }
 
 /// Runs a tool to the end (probing is quick), without a console window.
@@ -580,6 +582,7 @@ pub fn capture(exe: &Path, args: &[&std::ffi::OsStr]) -> Result<Captured, String
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         code: out.status.code().unwrap_or(-1),
+        signal: None,
     })
 }
 

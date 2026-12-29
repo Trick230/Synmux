@@ -122,7 +122,7 @@ impl Op<'_> {
             color.cll = Some((1000, 400));
         }
         let mut c = tools::command(exe);
-        c.args(encode::encoder_args(codec, Program::Rigaya, &options, Content::Film, &color, (24, 1), &[], &out));
+        c.args(encode::encoder_args(codec, &options, Content::Film, &color, (24, 1), &[], &out));
         let c = Self::prepare(c, work);
         // VCEEncC and QSVEncC can hang on an error
         let limit = if matches!(codec, VideoCodec::AmfH264 | VideoCodec::QsvH264) { MIN } else { TEST_TIME };
@@ -327,35 +327,19 @@ impl Op<'_> {
         Ok(())
     }
 
-    /// Whether `ffmpeg` encodes something with the graphics `tool` is for.
-    pub(super) fn has_card(&self, tool: Tool, ffmpeg: &Path) -> Result<(), Error> {
-        // here they also encode through the open driver, which ffmpeg is not asked to use
-        #[cfg(not(windows))]
-        if tool.is_rigaya() {
-            return match graphics(tool) {
-                true => Ok(()),
-                false => Err(Error::Failed(if tool == Tool::Vceencc { NO_AMD } else { NO_INTEL }.into())),
-            };
+    /// Whether the PC has the graphics `tool` is for. They also encode through the open driver, which ffmpeg is
+    /// not asked to use: a trial of its encoders would not tell.
+    pub(super) fn has_card(&self, tool: Tool) -> Result<(), Error> {
+        match self.steps.graphics(tool) {
+            true => Ok(()),
+            false => Err(Error::Failed(if tool == Tool::Vceencc { NO_AMD } else { NO_INTEL }.into())),
         }
-        let (names, why) = match tool {
-            Tool::Vceencc => (["h264_amf", "hevc_amf", "av1_amf"], NO_AMD),
-            _ => (["h264_qsv", "hevc_qsv", "av1_qsv"], NO_INTEL),
-        };
-        if !ffmpeg.is_file() {
-            return Err(Error::Failed(format!("ffmpeg not found: it is needed to test {}", tool.name())));
-        }
-        for name in names {
-            if self.run(run::encoder_trial(ffmpeg, name), &self.tmp()?, "ffmpeg", MIN)?.code == Some(0) {
-                return Ok(());
-            }
-        }
-        Err(Error::Failed(why.into()))
     }
 }
 
 /// Whether the PC has graphics of the brand `tool` is for, by the kernel's list.
 #[cfg(not(windows))]
-pub(super) fn graphics(tool: Tool) -> bool {
+pub(crate) fn graphics(tool: Tool) -> bool {
     let vendor = match tool {
         Tool::Vceencc => "0x1002",
         Tool::Qsvencc => "0x8086",
@@ -364,4 +348,38 @@ pub(super) fn graphics(tool: Tool) -> bool {
     let nodes = std::fs::read_dir("/sys/class/drm").into_iter().flatten().flatten();
     let nodes = nodes.filter(|e| e.file_name().to_string_lossy().starts_with("renderD"));
     nodes.filter_map(|e| std::fs::read_to_string(e.path().join("device/vendor")).ok()).any(|v| v.trim() == vendor)
+}
+
+/// Whether the PC has graphics of the brand `tool` is for, by the present display devices: also a laptop's second
+/// card, which has no screen of its own.
+#[cfg(windows)]
+pub(crate) fn graphics(tool: Tool) -> bool {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW, DIGCF_PRESENT,
+        GUID_DEVCLASS_DISPLAY, SP_DEVINFO_DATA,
+    };
+    let vendor = match tool {
+        Tool::Vceencc => "VEN_1002",
+        Tool::Qsvencc => "VEN_8086",
+        _ => return engine::nvidia_driver(),
+    };
+    // SAFETY: the list is closed below, once
+    let list = unsafe { SetupDiGetClassDevsW(&GUID_DEVCLASS_DISPLAY, std::ptr::null(), std::ptr::null_mut(), DIGCF_PRESENT) };
+    if list == -1 {
+        return false;
+    }
+    // "PCI\VEN_1002&DEV_7480&..."
+    let id = |i| {
+        // SAFETY: a zeroed structure with its size is what the call fills; the text's length goes with it
+        let mut d: SP_DEVINFO_DATA = unsafe { std::mem::zeroed() };
+        d.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
+        let mut text = [0u16; 512];
+        (unsafe { SetupDiEnumDeviceInfo(list, i, &mut d) } != 0).then(|| {
+            unsafe { SetupDiGetDeviceInstanceIdW(list, &d, text.as_mut_ptr(), text.len() as u32, std::ptr::null_mut()) };
+            String::from_utf16_lossy(&text).to_uppercase()
+        })
+    };
+    let found = (0..).map_while(id).any(|t| t.contains(vendor));
+    unsafe { SetupDiDestroyDeviceInfoList(list) };
+    found
 }

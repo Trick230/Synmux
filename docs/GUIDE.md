@@ -135,6 +135,9 @@ during a run changes what comes next.
 A join has only **Cancel**. **Retry failed**, at the top of the list when a file has failed, queues
 every failed file: with no run it starts just those, and during a run they join it.
 
+On Linux the queue or watch also stops when an AI model runs out of memory, crashes or takes too long
+on one piece. The other files stay waiting, and nothing is tried again until you start it.
+
 **When done**: **Queue**, beside **Start** and also there during a run, offers **When done:
 nothing**, **sleep** or **shut down**. It is off at every launch and is never saved. While it is not
 nothing, a line under the top row says so, with **Do nothing** to drop it.
@@ -142,7 +145,8 @@ On Linux it needs systemd, and **shut down** is offered only on Plasma, on XFCE,
 that come from it, where other programs can stop it.
 
 - It happens only when the queue ends by itself with at least one file converted or attempted. Failed
-  files do not stop it. After **Cancel**, **Stop after this one**, a join or a watched folder it does not.
+  files do not stop it. After **Cancel**, **Stop after this one**, a stop because of
+  the AI model, a join or a watched folder it does not.
 - Nothing is counted down if files are left to do and the list cannot keep them: a second Synmux, a saved
   list that is unreadable or from a newer version, or a source whose path is not Unicode.
 - The list is saved, then a 60 second countdown starts. **Cancel** or Escape stops it, and so does
@@ -342,10 +346,10 @@ are converted too. It is not turned on again at the next start.
 ./synmux-cli.exe -p "Anime AV1" -o D:\Done --watch D:\In
 ```
 
-It takes no files or other folders and no `--dry-run`; `--skip-existing` is implied. Lines are numbered
-`[1]`, `[2]`..., with no totals in advance. Ctrl+C ends it with exit code 130, also when sources failed;
-2 means it was not started. `--quiet` also leaves out what the watch is doing, but not that a folder
-cannot be read.
+It takes no files or other folders and no `--dry-run`; `--skip-existing` is implied. Lines are
+numbered `[1]`, `[2]`..., with no totals in advance. Ctrl+C ends it with exit code 130, also when
+sources failed; 2 means it was not started, and 1 that an AI model stopped it (Linux). `--quiet`
+also leaves out what the watch is doing, but not that a folder cannot be read.
 
 **What is converted**
 
@@ -378,6 +382,9 @@ cannot be read.
 - Off Windows nothing tells whether a file is open for writing; only the 10 seconds protect it.
 
 ## Video options
+
+The video codec list holds Copy and the encoders that are installed and can run here (SVT-AV1 needs a
+processor with AVX2). A chosen one that is not there stays in the list, marked "missing".
 
 | Encoder | Quality scale | Start value | Presets | Start preset | 10-bit |
 | --- | --- | --- | --- | --- | --- |
@@ -433,20 +440,23 @@ Previews, comparisons and Auto quality samples never carry it.
 
 ### Hardware encoders
 
-NVENC runs through NVEncC. AMD (AMF) and Intel (Quick Sync) run through FFmpeg, or through VCEEncC
-and QSVEncC. With an AMD card or Intel graphics you can install VCEEncC or QSVEncC in Settings. The
-app uses it when it works, and FFmpeg otherwise. Extra arguments with two dashes go to it, also when
-some have one dash; if it is not installed, the file fails with "VCEEncC not found" (or "QSVEncC not
-found"). Extra arguments with only one dash (`-g 48`) go to FFmpeg, so they are also the way to force
-FFmpeg. The card and its driver decide which formats work: AV1 needs a recent card, for NVIDIA an RTX
-40 or newer. When it starts, the app asks NVEncC which formats each NVIDIA card has, tries each AMD
-and Intel encoder, and lists only what works. With an NVIDIA driver but no NVEncC yet, all three NVENC
-ones are listed. 10-bit is not checked: if HEVC is listed but fails on an older card, turn 10-bit off.
-If the chosen encoder is gone, the file fails and says so. A bitrate of your own (`-b:v 5M`) replaces
-the quality number.
+NVENC runs through NVEncC, AMD (AMF) through VCEEncC and Intel (Quick Sync) through QSVEncC; none of
+them through FFmpeg. **Install tools** installs the program of each card the PC has, and each also has
+its own **Install** in Settings. Extra arguments go to it as typed, also those with one dash (its short
+options). If it is not installed, the file fails with "VCEEncC not found: install it in Settings" (or
+"QSVEncC not found: install it in Settings"); if it cannot encode what was asked, the file fails with
+its reason. The card and its driver decide which formats work: AV1 needs a recent card, for NVIDIA an
+RTX 40 or newer. When it starts, the app asks NVEncC which formats each NVIDIA card has, has VCEEncC
+and QSVEncC encode a few pictures in each format, and lists only what works. So the AMD and Intel
+encoders are listed once their program is installed. 10-bit is not checked: if HEVC is listed but fails on an older card, turn 10-bit
+off. If the chosen encoder is gone, the file fails and says so. A bitrate of your own (`--vbr 5000`)
+replaces the quality number.
 
-The AMD and Intel encoders, with FFmpeg, VCEEncC or QSVEncC, have not been run on real hardware
-yet: only their arguments, the missing card and the rest of the job are tested.
+FFmpeg-style arguments saved for AMD or Intel by an older version must be replaced: `-b:v 5M` is now
+`--vbr 5000`.
+
+On real hardware, only H.264 and HEVC on one AMD card, on Linux, have been run so far. AV1 on AMD and
+all of Intel have not. A Mac has none of these encoders.
 
 On a Mac there are Apple's H.264 and HEVC encoders (VideoToolbox), through FFmpeg; there is no AV1.
 Each is listed when it works. They have two presets, speed and quality, and the quality number is
@@ -503,6 +513,10 @@ an endless `--keyint`), are always encoded whole. So are the hardware encoders.
 Opus uses opusenc, AAC uses qaac (on Linux [in Wine](#tool-updates)) and FLAC uses FFmpeg. A track already in the chosen format is
 copied, unless Channels or Volume change its sound or a FLAC has another bit depth than the one asked for.
 Copy never touches the audio.
+
+The format lists hold Copy and the formats whose encoder is installed (qaac also needs Wine on Linux, and is not offered on macOS). Once
+Settings has read the tools, AAC is left out while qaac lacks Apple's files or Wine. A chosen format that is not there
+stays in the list, marked "missing".
 
 | Format | Rate modes | Default |
 | --- | --- | --- |
@@ -662,12 +676,14 @@ A finished job can carry a note about what was changed or left out.
 | Dropdowns | Enter, Space or Down open; Up and Down choose; Escape closes |
 | Number fields, Convert / Extract, tabs | Arrow keys |
 | Settings page | Escape goes back |
+| Preview | See [Preview](#preview), **Position** |
 
 ## Video filters
 
 The **Filters** tab of Convert mode works with any video encoder but Copy. **Add filter** adds a row
 for a filter, with its choices; the × at the end of the row takes it out. The tab shows how many are in
 use. None is by default: interlaced video is left as it is unless you add Deinterlace.
+The list is grouped (Picture, Repair, Enhance, Color) and holds only what can be added with what is installed.
 The source list says "Interlaced" after the size of such a video.
 Left interlaced, x264 marks its video as interlaced, unless it is turned, its height is not divisible by 4 or a
 filter that needs the engine is on. The other encoders keep the lines but never the mark, so a player may not
@@ -765,7 +781,7 @@ note says so. The video is encoded again, so with **Copy** it has no effect.
 ### AI model
 
 **Add filter**, **AI model** asks for an `.onnx`, `.pth`, `.pt` or `.safetensors` file and adds its row once one
-is picked; **Choose...** picks another. No model comes with Synmux, and no other format is taken. The last
+is picked; **Choose...** picks another. **AI model** is listed only when the filter engine can run models. No model comes with Synmux, and no other format is taken. The last
 three need [PyTorch models](#pytorch-models), which are Windows only.
 
 With one model in use, **Add filter** also offers **AI model 2**, which runs after it. Two models can restore
@@ -777,7 +793,7 @@ enough. Removing the first leaves the second as the only model, in its own place
 **Only use models you trust.** The model runs in a separate process, which does not protect you from a
 malicious file.
 
-- Windows, and macOS on Apple silicon.
+- Windows, macOS on Apple silicon, and Linux with the limits [below](#ai-models-on-linux).
 - Needs the [filter engine](#filter-engine) with its ONNX plugin (an engine installed before it: **Update**
   it in Settings).
 - On Windows it needs a DirectX 12 graphics card. There is no processor fallback. Of several cards, the one
@@ -794,7 +810,7 @@ malicious file.
   at a change of scene the nearest picture of the same scene is given again. Only `.onnx` files: the
   conversion of `.pth` files does not know these architectures.
 - When a picture does not fit the graphics card's memory, Synmux cuts it into overlapping pieces, as
-  large as fit (at most 1024, 768, 512 or 256 pixels a side). Small ones are slower.
+  large as fit (at most 1024, 768, 512 or 256 pixels a side; on Linux always at most 256). Small ones are slower.
 - A picture that is exactly the one before it is not enlarged again, which helps with screen recordings and
   a variable frame rate. After lossy compression held drawings are rarely exactly equal.
   A model that reads several pictures runs for every picture.
@@ -809,6 +825,30 @@ malicious file.
 - Most models are made for SDR video; an HDR source gets a note.
 - Slow. One measured example, the model alone on the RTX 4060 with DirectML: a light x2 model ran at about 7 fps from
   1080p to 4K.
+
+#### AI models on Linux
+
+- Models run on a graphics card with Vulkan, through ncnn: a dedicated card if there is one, else the integrated
+  one. Only `.onnx` files.
+- Before a model is used, its picture on the card is compared with the processor's. A model that ncnn cannot load or
+  draws wrong runs on the processor, as all do without such a card: slowly, with a note.
+- Tested only on one integrated AMD card (Ryzen 7 7730U), in runs of up to five and a half minutes, with
+  steady memory. There a light x2 model ran at about 1.6 fps from 720p (1.5 fps with the encoding) and 0.8 fps from
+  1080p, and heavier ones at 0.5 and 0.3 fps from 720p: practical only for short clips. Two models in a row work too.
+- Denoise and anti-aliasing run on the processor with a model on the card, and [HDR to SDR](#hdr-to-sdr)
+  with any model chosen in **AI model**.
+- Pictures are cut into overlapping pieces of at most 256 pixels a side, or the model's own fixed square.
+- A model needs 4 GB of free memory to start. Its process ends by itself when less than 1.5 GB is left. On the card it
+  also needs 1 GB of the card's memory free (1.25 GB on a dedicated card), and ends above 85 % of it, where the driver tells how much is in use.
+- One model process runs at a time for each user, also with two Synmux windows. Another waits up to 30 seconds
+  and then fails with a message.
+- When memory runs out or the model crashes, the job stops, is not tried again, and the queue or watch stops too.
+  So it does when the try of one piece before a conversion takes too long; with a script there is no such try.
+- A `.vpy` source that loads an AI model by itself (it names ort, onnx, mlrt, ncnn, vsscale, vsmlrt, DPIR or
+  ArtCNN) gets the same memory limits and the wait, but not the limit on the pieces: a large picture may not fit.
+  The same goes for a filter script that calls `core.ort` itself instead of `ai_model`. A model loaded by another
+  module that the script imports may not be recognised.
+- Scripts cannot load the ncnn plugin themselves.
 
 #### PyTorch models
 
@@ -845,7 +885,7 @@ it where it is faster; the preview and saved scripts stay on DirectML. It is Win
 
 ### Your own script
 
-**Load script...** puts a VapourSynth script of your own in the place of the filters
+**Load script...**, there once the filter engine is installed, puts a VapourSynth script of your own in the place of the filters
 from Denoise to Grain. Deinterlace, Deblock, Crop and Rotate still run before it. The replaced rows are hidden and keep
 their values.
 
@@ -875,6 +915,10 @@ The script finds these names ready:
 | `ai_model(clip, path, factor, half, tile, matrix)` | Runs an ONNX model; **Save as script...** fills it in, with `'model2'` last for a second model |
 | `matrix` | The video's colour matrix, for `ai_model` |
 
+`factor` is how many times the model enlarges; `half` is half precision (on Linux only on the card); `tile` is the largest
+side of a piece, 0 for the whole picture (on Linux still at most 256). For example:
+`clip = ai_model(clip, "/path/model.onnx", 2, False, 0, matrix)`.
+
 The result is output 0 (`clip.set_output()`), or the `clip` variable without one. For example:
 
 ```python
@@ -892,7 +936,9 @@ clip.set_output()
 
 **Limits**
 
-- `ai_model` works on Windows and macOS only.
+- On Linux `ai_model` runs on the processor, or on the graphics card with `on='card'` last: see
+  [AI models on Linux](#ai-models-on-linux). In a script the card's picture is not compared with the processor's,
+  and without a usable card the model runs on the processor with no note.
 - Every source is decoded to 4:2:0 before the filters, so the colour of 4:2:2 sources is reduced
   first. In interlaced video whose height is not divisible by 4 this can blur colour between the fields.
 
@@ -910,7 +956,7 @@ clip.set_output()
 | The model is gone: NAME | The chosen model is not there any more. Choose another or remove it |
 | Update the filter engine in Settings | The engine was installed without the ONNX plugin |
 | Install PyTorch models in Settings to use NAME | A `.pth`, `.pt` or `.safetensors` model needs [PyTorch models](#pytorch-models) |
-| PyTorch models can only be used on Windows for now | On macOS, choose an `.onnx` model |
+| PyTorch models can only be used on Windows for now | On macOS and Linux, use an `.onnx` model |
 | NAME carries code or is damaged and was not opened | The file is not only weights, or cannot be read |
 | NAME is a TorchScript file, which is not supported | Use a file with the weights only |
 | NAME is not a model Synmux knows. If its author has an .onnx file of it, choose that one | Not a picture model that spandrel recognises. Those that read several pictures are among them |
@@ -923,8 +969,16 @@ clip.set_output()
 | Filters: AI model: The model does not give the middle one of the pictures it reads | It would move the video in time: the model is refused |
 | AI model: reads N pictures for each one | The model also looks at the pictures around the one it gives |
 | Filters: AI model: The graphics card draws this model wrong | The card's picture is not PyTorch's: the converted model is not used. On macOS, Core ML's picture is not the processor's: the model is not used |
-| Filters: AI model: The graphics card cannot run this model | DirectML cannot load or run the converted model |
+| Filters: AI model: The graphics card cannot run this model | The card cannot load or run the converted model |
 | Filters: AI model: The converted model is damaged. Delete the models folder beside the tools folder | A kept file is not whole |
+| AI model: runs on the processor, slowly | On Linux there is no card with Vulkan that can run this model, or the filter engine needs an **Update** in Settings: the processor runs it. Only short clips are practical. The job goes on |
+| Filters: AI model: Not enough free memory for this model | On Linux, close other programs or use a lighter model. The queue stops |
+| Filters: AI model: The graphics card cannot be used | On Linux, the card was there when the model was chosen but not when it ran. The queue stops |
+| Filters: AI model: The graphics card failed: REASON | On Linux, the driver reported an error while the model ran. The queue stops |
+| Filters: AI model: The model's engine crashed (signal N) | On Linux, the model's process was ended by a signal. The queue stops |
+| Filters: AI model: The model took longer than N s for one piece | On Linux, one piece took longer than N seconds. The queue stops and nothing is tried again |
+| Another AI model is already running in Synmux | On Linux, another model's process holds the lock. Wait for it to finish, then start again. The job fails |
+| Scripts can use the graphics card for AI models only through ai_model() | On Linux, a script loaded the ncnn plugin itself, which is refused. Use `ai_model()` in the script |
 | The graphics card failed in the filters. The processor was used. | The filters failed on the card and were run again on the processor. The job goes on, only slower |
 | TensorRT could not be used with this model: REASON. DirectML was used. | See [AI model](#ai-model). The job goes on, only slower |
 | The picture after the AI model would be over 16384 pixels a side. Put Resize before the model or choose one that enlarges less. | A model would give a picture that large. The job or preview fails |
@@ -953,8 +1007,8 @@ QTGMC. A script of your own is started again for each picture. This is not real-
 - **Zoom:** Fit, 100% or 200%; drag to pan. At 100% each row of the after picture takes one screen
   pixel row, and with a resize the before picture is scaled to match.
 - **Position:** the seek bar, **-1 s**, **<**, **>** and **+1 s**. Left and Right move one picture (outside the Crop view),
-  Shift+Left and Shift+Right one second, Space swaps before and after. After Tab, Space presses the
-  focused button.
+  Shift+Left and Shift+Right one second, Space swaps before and after. I and O set the [Trim](#trim) **Start** and
+  **End** at the picture shown. After Tab, Space presses the focused button.
 - **Reload** (with a script of your own): reads the script again after an edit.
 - **While converting:** the window says "Paused while converting". While the run itself is paused the
   preview works, without TensorRT, and **Resume** ends a picture in progress. **Start** cancels a preview in
@@ -969,13 +1023,14 @@ QTGMC. A script of your own is started again for each picture. This is not real-
 ## Filter engine
 
 **Filter engine** in Settings (the gear) installs an isolated Python 3.14 with
-VapourSynth, filter plugins and, on Windows and macOS, the ONNX plugin for AI models into `<tools folder>/filters`. Nothing is installed in or changed on
-the system. Only the video filters that need VapourSynth use it; see [Video filters](#video-filters).
+VapourSynth, filter plugins and the ONNX plugin for AI models into `<tools folder>/filters`; on Linux also the ncnn
+plugin, which runs them on the graphics card, at a fixed version and SHA-256. Nothing is installed in or changed on the system. Only the
+video filters that need VapourSynth use it; see [Video filters](#video-filters).
 
 **Requirements**
 
-- Windows x64, or Linux x64 with glibc 2.35 (Ubuntu 22.04) and `curl`, `tar` and `gzip`.
-- A processor with SSE4.2 and POPCNT (Intel since 2008, AMD since 2011). Without them the engine's row says
+- Windows x64, or Linux x64 with glibc 2.35 (Ubuntu 22.04) and `curl`, `tar` and `gzip`, or macOS on Apple silicon.
+- On Windows and Linux, a processor with SSE4.2 and POPCNT (Intel since 2008, AMD since 2011). Without them the engine's row says
   so, with no **Install**, and nothing installs or updates it by itself. With AVX2 the filters are faster.
 - FFmpeg in the tools folder: the self-test uses it.
 - About 440 MB downloaded and 1 GB on disk (on Linux without an NVIDIA driver 200 MB and 600 MB, as the CUDA
@@ -1052,8 +1107,7 @@ see [Tool updates](#tool-updates).
 
 **Tools** in Settings (the gear) keeps the command-line tools current. It has
 **Update automatically** (on by default, setting `auto_update=1`) and **Update all**, which updates
-every tool now and installs the missing ones (except VCEEncC, QSVEncC, dovi_tool,
-hdr10plus_tool, AviSynth+ and BestSource). Beside them a
+every installed tool now and installs none. Beside them a
 summary says whether everything is up to date, how many updates are available or skipped, or how
 many tools were not checked yet. After an update, its result takes the place of the summary.
 A dot shows on the gear when an update is available, in the warning colour when x265 is for another
@@ -1077,10 +1131,20 @@ libopus release, for Windows and Linux. Its version is that of its libopus.
 
 On Linux, x264, x265, SVT-AV1 and AviSynth+ come from synmux-tools too: the same projects' releases, built and tested there because they publish nothing for Linux, or only
 for the newest systems. One x265 serves every processor. MKVToolNix is the project's own AppImage, unpacked: it needs
-no FUSE. BestSource comes with the filter engine. qaac is the Windows program, run in Wine: its **Install** needs `wine` and `unzip`
-from the package manager, and gives it a Wine folder of its own (`tools/qaac/wine`, about 700 MB). A tool the
-system has, except SVT-AV1, is used until **Install Synmux's** is clicked, or **Update all**, which adds Synmux's own
-FFmpeg, MKVToolNix, x264, x265 and opusenc beside the system's.
+no FUSE. BestSource comes with the filter engine. qaac is the Windows program, run in Wine. On Linux its **Install**
+also fetches a portable Wine, the 11.23 build of [Kron4ek/Wine-Builds](https://github.com/Kron4ek/Wine-Builds) (about
+100 MB, checked against a SHA-256 that Synmux holds), into `tools/qaac/wine-11.23` with a Wine folder of its own
+(about 800 MB together). It needs no `wine` or `unzip` from the package manager and does not update itself: a newer
+Wine comes with a newer Synmux. If it cannot be set up, a `wine` that is installed is used. A qaac that already runs in
+the system's Wine keeps doing so. Synmux uses its own
+tools. Only with less than 1 GB free on the drive of the tools folder, too little to install them, is a tool the
+system has (except SVT-AV1) used until **Install Synmux's** is clicked. On macOS the system's
+(except SVT-AV1 and AviSynth+) are used, whatever the free space, for the tools that are not in the folder.
+
+On macOS there is no qaac and no NVEncC, VCEEncC or QSVEncC, and BestSource comes with the filter engine. FFmpeg, x264,
+x265, opusenc and AviSynth+ are to come from synmux-tools, which has not published them for the Mac yet: until then
+their **Install** finds nothing, and the ones installed with Homebrew are used, except AviSynth+: `.avs` scripts do not open there yet. The others come
+from their own projects.
 
 **Processor**
 
@@ -1103,7 +1167,8 @@ FFmpeg, MKVToolNix, x264, x265 and opusenc beside the system's.
 - At most once a day (except for an x265 that cannot run here), when the app opens or a run ends, and
   never during a conversion.
 - FFmpeg is updated at most every 30 days, the others every 7.
-- A version is used only 3 days after it was published, also when you click.
+- A version is used only 3 days after it was published, also when you click. One exception: a tool that
+  Synmux's own project builds, when it is not installed and none of its builds is that old yet.
 
 **Installing**
 
@@ -1134,17 +1199,28 @@ FFmpeg, MKVToolNix, x264, x265 and opusenc beside the system's.
 
 **Missing tools**
 
+- While FFmpeg or MKVToolNix is missing, or an encoder, dovi_tool or hdr10plus_tool is and no file is in
+  the list, the main page shows **Install tools** in place of **Start**: it does what **Update all** does,
+  and installs the missing tools (except qaac, AviSynth+ and BestSource), with NVEncC, VCEEncC and
+  QSVEncC for the graphics the PC has. One of these three that fails its test (driver, too old a card) is
+  reported, and the others are still installed. They do not by themselves bring the button up. Without
+  dovi_tool or hdr10plus_tool a conversion still runs, without that data, and a note says so.
 - A missing tool shows **Install**. qaac also needs Apple's DLLs, which Synmux does not bring: its line
   says **Needs Apple's files**. **Get iTunes** downloads Apple's installer in the browser, **Choose installer...**
   takes the files out of it without installing it (it needs 1 GB of free space for a moment), and **Open folder**
-  opens `tools/qaac/QTfiles64`, where they go (see [README](../README.md#apples-files-for-aac)).
+  opens `tools/qaac/QTfiles64`, where they go (see [README](../README.md#apples-files-for-aac)). When Downloads
+  holds an `iTunes64Setup*.exe` over 50 MB, **Use the one in Downloads** takes the newest one; nothing is read from it
+  before the click, and it is never run. On Windows it must be signed by Apple; elsewhere nothing checks that, so
+  the line shows its path, size and date.
+- On Linux, a qaac with no Wine to run in says **Needs Wine**, and its **Update** fetches it.
 - VCEEncC and QSVEncC show **Install** only with the graphics they are for; without them, their line
-  says what is needed. Only their own **Install** adds them. After that they are updated like the rest.
+  says what is needed. **Install tools** and their own **Install** add them. After that they are updated
+  like the rest.
 - AviSynth+ and BestSource are optional: only their own **Install** adds them, AviSynth+ first. After that
   they are updated like the rest.
-- dovi_tool and hdr10plus_tool are optional in the same way: only their own **Install** adds them. So is qaac on Linux.
+- qaac is optional in the same way: only its own **Install** adds it.
 - An `opusenc.exe` you put in the `opus` folder by hand is used like any other file of your own.
-- Install and updates need 3 GB free on the drive of the tools folder.
+- Install and updates need 1 GB free on the drive of the tools folder; setting up Wine on Linux needs 1.5 GB.
 
 **Network**
 
@@ -1214,13 +1290,13 @@ tools/
 ├── x264/x264.exe
 ├── x265/x265.exe
 ├── svtav1/SvtAv1EncApp.exe
-├── nvencc/NVEncC64.exe          optional, for NVIDIA graphics
-├── vceencc/VCEEncC64.exe        optional, for AMD graphics
-├── qsvencc/QSVEncC64.exe        optional, for Intel graphics
+├── nvencc/NVEncC64.exe          for NVIDIA graphics
+├── vceencc/VCEEncC64.exe        for AMD graphics
+├── qsvencc/QSVEncC64.exe        for Intel graphics
 ├── qaac/qaac64.exe, QTfiles64/  QTfiles64 holds Apple's files
 ├── opus/opusenc.exe
-├── dovi_tool/dovi_tool.exe      optional, to keep Dolby Vision
-├── hdr10plus_tool/hdr10plus_tool.exe  optional, to keep HDR10+
+├── dovi_tool/dovi_tool.exe      to keep Dolby Vision
+├── hdr10plus_tool/hdr10plus_tool.exe  to keep HDR10+
 ├── avisynth/AviSynth.dll        optional, for .avs scripts
 ├── bestsource/BestSource.dll    optional, so that .avs scripts can open videos
 ├── scripts/                 made by the app while it reads a .avs script
@@ -1253,9 +1329,10 @@ tool or GPU is missing is skipped.
 
 `packaging/linux/build.sh` makes the Linux packages in `build/package/linux/out`: `.deb`, `.rpm`, pacman, AppImage,
 `tar.gz` and the `PKGBUILD` for the AUR. The Flatpak in `packaging/flatpak` packs the same programs. The workflow
-`linux.yml` runs both and tests every package in clean containers; it publishes nothing. In the AppImage, `--cli` as
-the first argument runs `synmux-cli`. The Flatpak has no **When done** choices to sleep or shut down, and no AAC, as
-its sandbox has neither the system's services nor Wine.
+`linux.yml` runs both and tests every package in clean containers; it publishes nothing. `packaging/macos/build.sh` makes
+the macOS app, which `macos.yml` builds and tests. In the AppImage, `--cli` as
+the first argument runs `synmux-cli`. The Flatpak has no **When done** choices to sleep or shut down, as its sandbox
+has not the system's services. AAC has not been tested in the Flatpak.
 
 The `drive` cargo feature, off in normal builds, plays a script of input into the window for
 automated interface checks; `crates/synmux/src/app/drive.rs` lists its steps.

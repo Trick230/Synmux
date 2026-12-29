@@ -49,8 +49,8 @@ fn check_all(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLoc
 /// The worker: takes the queued sources in list order, one at a time, until none is left (or a
 /// cancel, or the job it was told to stop after). A source is read from the list when its turn comes,
 /// so late track changes count. With a watch it waits for more until then.
-/// None: cancelled, or told to stop. Some: it ran out of sources (one queued since then is still marked, for the
-/// window to see), true when it gave one at least to be converted.
+/// None: cancelled, told to stop, or a model's memory failure. Some: it ran out of sources (one queued since then is
+/// still marked, for the window to see), true when it gave one at least to be converted.
 pub fn work(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLock<String>, control: &Control, watch: Option<&Mutex<Watch>>) -> Option<bool> {
     work_with(list, tools, engine, problem, control, watch, &mut |job, options, taken, ctl, report| run::run_job(tools, job, options, taken, ctl, report))
 }
@@ -127,6 +127,9 @@ fn work_with(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLoc
                 e.state = State::Running { stage, progress, fps, left, started };
             }
         });
+        if ctl.memory_failed() {
+            control.set_memory_failed();
+        }
         if let State::Done { output, .. } = &state {
             taken.push(output.clone());
         }
@@ -147,7 +150,7 @@ fn work_with(list: &List, tools: &Tools, engine: Option<bool>, problem: &OnceLoc
             w.lock().unwrap().ended(&r, how);
         }
     }
-    // after a cancel, or a stop after a job, the rest stay waiting
+    // after a cancel, a stop after a job or a model's memory failure, the rest stay waiting
     if control.cancelled() || control.stop_after() {
         for e in list.lock().unwrap().iter_mut() {
             e.queued = false;
@@ -311,6 +314,26 @@ mod tests {
             done()
         }));
         assert_eq!(states(&list), [("done", false), ("waiting", false)]);
+    }
+
+    #[test]
+    fn a_lack_of_memory_stops_the_run() {
+        let (list, control) = (two(), Control::new());
+        let mut seen = vec![];
+        assert!(!drive(&list, &control, &mut |job, _, _, ctl, _| {
+            seen.push(id(job));
+            ctl.set_memory_failed();
+            State::Failed { error: "no room".into() }
+        }));
+        assert_eq!(seen, [1]);
+        assert_eq!(states(&list), [("failed", false), ("waiting", false)]);
+    }
+
+    #[test]
+    fn an_ordinary_failure_goes_on_to_the_next() {
+        let (list, control) = (two(), Control::new());
+        assert!(drive(&list, &control, &mut |_, _, _, _, _| State::Failed { error: "no".into() }));
+        assert_eq!(states(&list), [("failed", false), ("failed", false)]);
     }
 
     #[test]

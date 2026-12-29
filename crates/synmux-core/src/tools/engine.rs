@@ -47,20 +47,26 @@ const REQUIREMENTS: &[&str] = &[
     "vapoursynth-vszip>=24,<25",
 ];
 
+/// The plugin that runs AI models on the card, Linux only, and the one file of it that is accepted.
+const NCNN: &str = "vapoursynth-mlrt-ncnn==17.1.2";
+const NCNN_SHA256: &str = "a87d642169c9ff60e80bff54c178991943e3ec4403dca111558dc38702969e44";
+
 /// REQUIREMENTS without what this system cannot use. fmtconv has no Linux wheel (vsjetpack asks it only for BM3D on RGB);
-/// the AI models' plugin runs on DirectX in Windows and on Core ML in macOS, and has only the processor on Linux; CUDA is
-/// 270 MB of downloads.
+/// the AI models' plugin runs on DirectX in Windows, on Core ML in macOS and, as installed here, on the processor in Linux;
+/// CUDA is 270 MB of downloads.
 /// macOS has neither CUDA nor a build of DFTTest's usual processor backend for Apple silicon.
 fn requirements(os: &str, nvidia: bool) -> Vec<&'static str> {
     let (windows, macos) = (os == "windows", os == "macos");
     let nvidia = nvidia && !macos;
-    let kept = REQUIREMENTS.iter().filter(|r| windows || **r != "vapoursynth-fmtconv" && (macos || **r != "vapoursynth-mlrt-ort"));
+    let kept = REQUIREMENTS.iter().filter(|r| windows || **r != "vapoursynth-fmtconv");
+    // AI models on the card
+    let ncnn = (os == "linux").then_some(NCNN);
     if windows || nvidia {
-        return kept.copied().collect();
+        return kept.copied().chain(ncnn).collect();
     }
     let kept = kept.filter(|r| **r != "vapoursynth-vszipcu");
     let dfttest = if macos { "dfttest2[gcc]" } else { "dfttest2[cpu]" };
-    kept.map(|r| if *r == "dfttest2[cpu,cufft]" { dfttest } else { r }).collect()
+    kept.map(|r| if *r == "dfttest2[cpu,cufft]" { dfttest } else { r }).chain(ncnn).collect()
 }
 
 const PY_MINOR: u32 = 14;
@@ -99,7 +105,7 @@ const BUILD_END: &str = if cfg!(target_os = "macos") {
 const PYPI: &str = "https://pypi.org/simple";
 const API: &str = "https://www.python.org/api/v2/downloads";
 /// Raise it when the self-test changes: a lock that failed the old one is tried again.
-const SELFTEST_REV: u32 = 4;
+const SELFTEST_REV: u32 = 5;
 const MARKER: &str = "synmux-engine.txt";
 pub(crate) const PASSED: &str = "passed";
 const RESULT: &str = "SYNMUX-RESULT ";
@@ -117,7 +123,8 @@ const INSTALL_TIME: Duration = Duration::from_secs(30 * 60);
 const TEST_TIME: Duration = Duration::from_secs(2 * 60);
 
 /// Run by python (modes names, full, gpu, vulkan, cuda; ends with one result line) and by vspipe (mode vspipe).
-const SELFTEST: &str = r#"import sys
+const SELFTEST: &str = r#"import os
+import sys
 
 VSPIPE = __name__ == "__vapoursynth__"
 CPU = "akarin awarp bm3d bs bwdif deblock descale dfttest2_cpu dmetrics edgemasks fmtc hysteresis mvu noise resize2 sangnom std vivtc vszip znedi3 zsmooth".split()
@@ -255,7 +262,14 @@ def run(mode, path, out):
         step = "render"
         with open(out, "wb") as f:
             clip.output(f, y4m=True)
-    return f"ok version={version} gpu_missing={','.join(n for n in GPU if n not in have)} ort={int('ort' in have)}"
+    # outside the folder VapourSynth loads by itself; no device is asked for here
+    ncnn = os.path.join(os.path.dirname(vs.__file__), "ncnn", "libvsncnn.so")
+    found = sys.platform == "linux" and os.path.isfile(ncnn)
+    if found:
+        step = "ncnn"
+        core.std.LoadPlugin(ncnn)
+        core.ncnn.Version()
+    return f"ok version={version} gpu_missing={','.join(n for n in GPU if n not in have)} ort={int('ort' in have)} ncnn={int(found)}"
 
 
 if VSPIPE:
@@ -341,6 +355,17 @@ pub trait Steps {
         VCRT_SHA256.into()
     }
 
+    /// Of the Wine that Synmux fetches for qaac.
+    #[cfg(target_os = "linux")]
+    fn wine_sha256(&self) -> String {
+        crate::tools::updates::WINE_SHA256.into()
+    }
+
+    /// Whether the PC has graphics of the brand `tool` is for.
+    fn graphics(&self, tool: crate::tools::updates::Tool) -> bool {
+        crate::tools::updates::graphics(tool)
+    }
+
     /// Whether Windows itself has the Visual C++ DLLs the tools need.
     fn has_vcrt(&self) -> bool {
         vcrt_in(&system_dir())
@@ -354,6 +379,11 @@ pub trait Steps {
     /// The same, by NVIDIA.
     fn nvidia(&self, file: &Path) -> bool {
         self.signed(file) && organization(file).as_deref() == Some("NVIDIA Corporation")
+    }
+
+    /// The same, by Apple.
+    fn apple(&self, file: &Path) -> bool {
+        self.signed(file) && organization(file).as_deref() == Some("Apple Inc.")
     }
 
     /// Like `run`, calling `tick` while it waits.
@@ -427,7 +457,7 @@ fn run_child(mut cmd: Command, stdin: Stdio, name: &str, timeout: Duration, ctl:
     cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = ctl.spawn(cmd, name).map_err(|e| match e {
         Fail::Cancelled => Error::Cancelled,
-        Fail::Msg(m) => Error::Failed(m),
+        Fail::Msg(m) | Fail::Memory(m) => Error::Failed(m),
     })?;
     let out = child.stdout.take().map(drain);
     let err = child.stderr.take().map(drain);
@@ -526,6 +556,8 @@ pub struct Engine {
     pub cpu: String,
     /// The plugin that runs AI models is there.
     pub ort: bool,
+    /// The one that runs them on the graphics card, on Linux.
+    pub ncnn: bool,
     _marker: Arc<File>,
 }
 
@@ -564,6 +596,7 @@ impl Engine {
             vulkan: value(&passed, "vulkan").unwrap_or_default().to_string(),
             cpu: value(&passed, "cpu").unwrap_or_default().to_string(),
             ort: value(&passed, "ort") == Some("1"),
+            ncnn: value(&passed, "ncnn") == Some("1"),
             dir,
             _marker: Arc::new(marker),
         })
@@ -796,8 +829,10 @@ impl Drop for NewDir {
             return;
         }
         // children just killed let go of their files a moment later
+        let del = self.0.with_extension("del");
         for _ in 0..20 {
-            if delete_dir(&self.0) || !self.0.exists() {
+            // once renamed, what could not be removed is under the other name
+            if delete_dir(&self.0) || !self.0.exists() && (delete_dir(&del) || !del.exists()) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -824,13 +859,23 @@ pub(crate) fn new_dir(root: &Path, marker: &str, noun: &str) -> Result<NewDir, E
     }
 }
 
+/// A held lock. It is unlocked, not only closed: a program being started has a copy of the open file until its own
+/// code runs, and that copy would keep the lock.
+pub(crate) struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// The lock held for a whole operation; None when another one has it.
-pub(crate) fn busy(root: &Path) -> Result<Option<File>, Error> {
+pub(crate) fn busy(root: &Path) -> Result<Option<Lock>, Error> {
     let failed = |e: std::io::Error| Error::Failed(format!("Cannot write in {}: {e}", root.display()));
     std::fs::create_dir_all(root).map_err(failed)?;
     let f = OpenOptions::new().create(true).write(true).truncate(false).open(root.join("busy")).map_err(failed)?;
     match f.try_lock() {
-        Ok(()) => Ok(Some(f)),
+        Ok(()) => Ok(Some(Lock(f))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(failed(e)),
     }
@@ -936,6 +981,9 @@ fn lock_from_report(json: &str, wanted: &[&str]) -> Result<String, String> {
             return Err(format!("{name}: a direct reference is not accepted"));
         }
         let sha = info["archive_info"]["hashes"]["sha256"].as_str().filter(|s| hex64(s)).ok_or_else(|| format!("{name}: no sha256"))?;
+        if NCNN.starts_with(&format!("{name}==")) && !sha.eq_ignore_ascii_case(NCNN_SHA256) {
+            return Err(format!("{name}: not the expected file"));
+        }
         lines.push(format!("{name}=={version} --hash=sha256:{}\n", sha.to_ascii_lowercase()));
         names.push(name);
     }
@@ -1242,6 +1290,9 @@ impl Op<'_> {
         if cfg!(target_os = "macos") {
             name_dylib(&vspipe_exe(&dir).with_file_name("plugins")).map_err(failed)?;
         }
+        if cfg!(target_os = "linux") {
+            put_ncnn_aside(vspipe_exe(&dir).parent().unwrap()).map_err(failed)?;
+        }
         self.add_vcrt(&dir)?;
 
         self.stage("Testing the engine", 0.85)?;
@@ -1294,7 +1345,8 @@ impl Op<'_> {
         let version = value(&rest.replace(' ', "\n"), "version").unwrap_or_default().to_string();
         let gpu_missing = value(&rest.replace(' ', "\n"), "gpu_missing").unwrap_or_default().to_string();
         let ort = value(&rest.replace(' ', "\n"), "ort").unwrap_or_default().to_string();
-        let passed = format!("version={version}\ngpu={}\ngpu_missing={gpu_missing}\n{faster}ort={ort}\n", u8::from(gpu));
+        let ncnn = value(&rest.replace(' ', "\n"), "ncnn").unwrap_or_default().to_string();
+        let passed = format!("version={version}\ngpu={}\ngpu_missing={gpu_missing}\n{faster}ort={ort}\nncnn={ncnn}\n", u8::from(gpu));
         Ok((version, passed))
     }
 
@@ -1504,6 +1556,13 @@ fn delete_pdb(dir: &Path) {
 fn name_dylib(plugins: &Path) -> std::io::Result<()> {
     let so = plugins.join("libdfttest2_gcc.so");
     if so.is_file() { std::fs::rename(&so, so.with_extension("dylib")) } else { Ok(()) }
+}
+
+/// filter.py loads it when a model is to run on the card: it must not be in the folder VapourSynth loads by itself.
+/// Its libraries are still found from the new folder.
+fn put_ncnn_aside(vapoursynth: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(vapoursynth.join("ncnn"))?;
+    std::fs::rename(vapoursynth.join("plugins/libvsncnn.so"), vapoursynth.join("ncnn/libvsncnn.so"))
 }
 
 const NOT_AVAILABLE: &str = "The filter engine is not available on this system";
@@ -1780,6 +1839,35 @@ mod tests {
     const B: &str = "20260102-000000";
     const C: &str = "20260103-000000";
 
+    /// A program being started has a copy of every open file until its own code runs.
+    #[cfg(not(windows))]
+    #[test]
+    fn the_lock_ends_while_a_program_is_being_started() {
+        use std::os::unix::process::CommandExt;
+        let root = dir("lock");
+        let held = busy(&root).unwrap().unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        let starting = std::thread::spawn(move || {
+            let mut c = Command::new("true");
+            // SAFETY: only a sleep, which takes no lock.
+            unsafe {
+                c.pre_exec(|| {
+                    libc::usleep(900_000);
+                    Ok(())
+                });
+            }
+            tell.send(()).unwrap();
+            c.status().unwrap();
+        });
+        told.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        drop(held);
+        let free = busy(&root).unwrap().is_some();
+        starting.join().unwrap();
+        assert!(free);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn python_is_the_numerically_highest_with_the_exact_zip() {
         let list = r#"[{"name":"Python 3.14.9","resource_uri":"https://x/release/9/"},{"name":"Python 3.14.10","resource_uri":"https://x/release/10/"},
@@ -1815,13 +1903,14 @@ mod tests {
     fn linux_leaves_out_what_it_cannot_use() {
         assert_eq!(requirements("windows", false), REQUIREMENTS);
         let nvidia = requirements("linux", true);
-        assert!(nvidia.contains(&"dfttest2[cpu,cufft]") && nvidia.len() == REQUIREMENTS.len() - 2);
+        assert!(nvidia.contains(&"dfttest2[cpu,cufft]") && nvidia.contains(&"vapoursynth-mlrt-ort") && nvidia.len() == REQUIREMENTS.len());
         let other = requirements("linux", false);
-        assert!(other.contains(&"dfttest2[cpu]") && !other.contains(&"vapoursynth-vszipcu") && other.len() == REQUIREMENTS.len() - 3);
+        assert!(nvidia.contains(&NCNN) && other.contains(&NCNN) && !requirements("windows", true).contains(&NCNN));
+        assert!(other.contains(&"dfttest2[cpu]") && !other.contains(&"vapoursynth-vszipcu") && other.len() == REQUIREMENTS.len() - 1);
         let mac = requirements("macos", false);
         assert_eq!(requirements("macos", true), mac);
         let gone = ["vapoursynth-fmtconv", "vapoursynth-vszipcu", "dfttest2[cpu,cufft]"];
-        assert!(mac.contains(&"dfttest2[gcc]") && mac.contains(&"vapoursynth-mlrt-ort") && !mac.iter().any(|r| gone.contains(r)) && mac.len() == REQUIREMENTS.len() - 2);
+        assert!(mac.contains(&"dfttest2[gcc]") && mac.contains(&"vapoursynth-mlrt-ort") && !mac.iter().any(|r| gone.contains(r) || *r == NCNN) && mac.len() == REQUIREMENTS.len() - 2);
     }
 
     #[test]

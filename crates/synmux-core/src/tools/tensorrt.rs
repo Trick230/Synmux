@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::convert::run::Control;
 use crate::tools::engine::{
-    busy, curl, delete_dir, engine_command, folders, has_passed, hold, is_id, new_dir, result_line, system_dir,
+    busy, curl, delete_dir, engine_command, folders, has_passed, hold, is_id, new_dir, result_line, system_dir, Lock,
     tail, value, write_synced, Engine, Error, NewDir, Outcome, Real, Steps, MIN, PASSED,
 };
 use crate::tools::{self, Tools};
@@ -54,7 +54,7 @@ const DOWNLOAD_TIME: Duration = Duration::from_secs(6 * 3600);
 const UNPACK_TIME: Duration = Duration::from_secs(10 * 60);
 const TEST_TIME: Duration = Duration::from_secs(5 * 60);
 const SCRIPT: &str = include_str!("tensorrt.py");
-const FILTER: &str = include_str!("../filters/filter.py");
+const FILTER: &str = crate::filters::filter::FILTER_PY;
 
 #[doc(hidden)]
 pub fn pins() -> [(u64, String); 3] {
@@ -117,7 +117,7 @@ pub struct TensorRt {
 
 impl TensorRt {
     /// The lock of an operation on the installs; None when another one has it.
-    pub(crate) fn busy(&self) -> Result<Option<File>, Error> {
+    pub(crate) fn busy(&self) -> Result<Option<Lock>, Error> {
         busy(self.dir.parent().unwrap_or(&self.dir))
     }
 }

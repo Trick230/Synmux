@@ -84,6 +84,7 @@ fn halved(c: &Ctx, model: &[u8]) -> Result<Vec<u8>, String> {
     let e = Engine::find(&c.t).unwrap();
     let code = "import sys\nsys.path.insert(0, sys.argv[1])\nfrom half import convert\nwith open(sys.argv[2], 'rb') as f:\n    sys.stdout.buffer.write(convert(f.read()))";
     let o = synmux_core::tools::engine::engine_command(&e.dir, &e.python)
+        .envs(NO_CARD.iter().copied())
         .args(["-B", "-c", code])
         .arg(root().join("crates").join("synmux-core").join("src").join("filters"))
         .arg(model_file(c, "half.onnx", model))

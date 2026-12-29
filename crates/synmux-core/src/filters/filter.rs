@@ -23,6 +23,9 @@ pub struct Plan {
     pub model_inputs: Vec<(u32, u32)>,
 }
 
+/// filter.py as it is written and run: guard.py in front of it.
+pub(crate) const FILTER_PY: &str = concat!(include_str!("guard.py"), "\n", include_str!("filter.py"));
+
 /// What a script makes of the decoder's pictures, as filter.py's probe says it.
 pub struct Answer {
     pub size: (u32, u32),
@@ -45,16 +48,25 @@ pub struct Model {
     pub tile: u32,
     /// How many pictures it reads for each one it gives.
     pub pictures: u32,
+    /// It runs on the graphics card with the plugin Linux has for that.
+    pub on_card: bool,
     /// The file that was checked: `len:time`.
     pub stamp: String,
 }
 
-/// `factor half tile`, then the pictures it reads when it says so.
+/// The model's `_run` text for filter.py: `factor:half:tile`, then `:card` when it runs there.
+pub(crate) fn run_text(m: &Model, tile: u32) -> String {
+    format!("{}:{}:{tile}{}", m.factor, u8::from(m.half), if m.on_card { ":card" } else { "" })
+}
+
+/// `factor half tile`, then the pictures it reads and `card` or `cpu` when it says so, on the last line.
 pub fn parse_model(text: &str, stamp: &str) -> Option<Model> {
-    let mut words = text.split_whitespace().map(|w| w.parse::<u32>().ok());
+    let line = text.trim_end().lines().last()?;
+    let on_card = line.split_whitespace().any(|w| w == "card");
+    let mut words = line.split_whitespace().map(|w| w.parse::<u32>().ok());
     let (factor, half, tile) = (words.next()??, words.next()??, words.next()??);
     let pictures = words.next().flatten().unwrap_or(1);
-    (factor > 0).then(|| Model { factor, half: half == 1, tile, pictures, stamp: stamp.into() })
+    (factor > 0).then(|| Model { factor, half: half == 1, tile, pictures, on_card, stamp: stamp.into() })
 }
 
 /// `WxH@num:den par=n:d`, then `assumed` and `enlarged`, each when it is so.
@@ -170,7 +182,7 @@ fn rows(f: &Filters, models: &[Model], resize: Option<(&str, String)>, arg: &mut
     }
     for (row, path, m) in in_fields(f, models) {
         arg(row.key(), path.to_string_lossy().into_owned());
-        arg(&format!("{}_run", row.key()), format!("{}:{}:{}", m.factor, u8::from(m.half), m.tile));
+        arg(&format!("{}_run", row.key()), run_text(m, m.tile));
     }
     if let Some((key, value)) = resize {
         arg(key, value);
@@ -467,6 +479,11 @@ mod tests {
         let turned = Filters { rotate: Rotate::Right, ..f.clone() };
         assert_eq!(run(&turned).input, (432, 720));
         let tiled = Model { tile: 512, ..m.clone() };
+        // the answer of Linux's check, after its marker
+        let card = parse_model("on-card\non-card\n2 1 0 1 card\n", "9:7").unwrap();
+        assert!(card.on_card && !m.on_card && !parse_model("2 0 0 1 cpu", "9:7").unwrap().on_card);
+        assert_eq!((run_text(&card, 256), run_text(&m, 0)), ("2:1:256:card".to_string(), "2:1:0".to_string()));
+        assert_eq!(parse_model("on-card\n", "9:7"), None);
         let p = plan(&v, FILM, &f, None, false, std::slice::from_ref(&tiled), None, &mut Vec::new()).unwrap();
         assert!(p.args.contains(&"model_run=2:1:512".into()), "{:?}", p.args);
         assert_eq!(row_args(&f, std::slice::from_ref(&m)), ["model=D:\\m.onnx", "model_run=2:1:0", "height=2160"]);

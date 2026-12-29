@@ -7,8 +7,8 @@ use synmux_core::convert::run::{run_job, Control, Kept};
 use crate::support::*;
 
 const TO_SDR: &str = "HDR to SDR";
-/// macOS has no Vulkan, so the processor makes it there, and a note says so.
-const BY_PROCESSOR: bool = cfg!(target_os = "macos");
+/// macOS has no Vulkan and the tests hide it on Linux, so the processor makes it there, and a note says so.
+const BY_PROCESSOR: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 const PROCESSOR_NOTE: &str = "HDR to SDR: made by the processor (the graphics card could not be used)";
 /// The left half white at 203 nits in PQ, the right half black.
 const PQ_WHITE: &str = "geq=lum='if(lt(X,W/2),573,64)':cb=512:cr=512";

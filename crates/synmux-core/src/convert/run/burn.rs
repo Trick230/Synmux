@@ -130,7 +130,7 @@ impl Runner<'_> {
         let ff = self.tools.ffmpeg.clone();
         let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, self.job.media.duration)?;
         if !p.ok() {
-            return Err(Fail::msg(p.error_line()));
+            return Err(self.failed(&p));
         }
         Ok(())
     }
@@ -241,7 +241,7 @@ impl Runner<'_> {
         let ff = self.tools.ffmpeg.clone();
         let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, media.duration)?;
         if !p.ok() {
-            return Err(Fail::msg(p.error_line()));
+            return Err(self.failed(&p));
         }
         let list = std::fs::File::open(self.tmp.join("burn.pic.crc")).map_err(|e| Fail::msg(format!("Cannot read the subtitles: {e}")))?;
         let packets = trim::parse_packets(BufReader::new(list));
@@ -312,7 +312,7 @@ impl Runner<'_> {
         let ff = self.tools.ffmpeg.clone();
         let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, media.duration)?;
         if !p.ok() {
-            return Err(Fail::msg(p.error_line()));
+            return Err(self.failed(&p));
         }
         if let Some(l) = lock(&p.tail).iter().find(|l| l.contains("Invalid UTF-8")) {
             return Err(Fail::msg(l.clone()));

@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::convert::chunk;
-use crate::convert::encode::{self, EncodedVideo, MuxInput, MuxTrack, Program, Source};
+use crate::convert::encode::{self, EncodedVideo, MuxInput, MuxTrack, Source};
 use crate::tools::engine::{self, Engine};
 use crate::filters::filter;
 use crate::media::model::{AudioCodec, AudioPick, Color, Container, Content, Crop, Deint, Filters, Job, Kind, Media, Mode, Options, Rate, RateMode, Rotate, State, Track, VideoCodec, VideoInfo, VideoOptions, Volume};
@@ -40,14 +40,13 @@ mod pth;
 mod search;
 mod tone;
 
-pub(crate) use cards::encoder_trial;
 pub(crate) use dynamic::{count_rpus, count_scenes};
 pub use cards::{encoder_works, hardware_encoders, nvenc_encoders};
 pub use files::{make_ready, model_stamp, move_noreplace, place, read_script, NotReady, MARKER};
 pub use pth::pytorch_ready;
 use pth::{converted as torch, models_dir};
-use files::{check_model, make_tmp, mark_tmp, remove_tmp, script_gone, OWN_SCRIPT, PROBE_LIMIT, SCRIPT};
-use process::{capture_within, lock, make_pipe, reader, run_task, run_task_limited, run_task_with, Flavor, Proc, Prog, BAD_CPU, NO_AMF, NO_APPLE, NO_QSV, R, UPDATE_CPU};
+use files::{check_model, forget_fitted, make_tmp, mark_tmp, remove_tmp, script_gone, signalled, source_short, LINUX, NO_ROOM, OWN_SCRIPT, PROBE_LIMIT, SCRIPT, SOURCE_AI};
+use process::{capture_within, lock, make_pipe, reader, run_task, run_task_limited, run_task_with, signal, Flavor, Proc, Prog, BAD_CPU, NO_AMF, NO_APPLE, NO_QSV, R, UPDATE_CPU};
 #[cfg(windows)]
 use process::winjob;
 pub use join::join;
@@ -59,7 +58,7 @@ pub use preview::preview;
 pub use process::on_end_signals;
 pub use process::{Control, Temp};
 pub(crate) use process::{capture_scoped, Fail};
-use cards::{program_choice, rigaya_exe, rigaya_works, Choice};
+use cards::rigaya_exe;
 use prepared::Prepared;
 use search::{converted, DAMAGED, WHOLE};
 use tone::Tone;
@@ -67,7 +66,7 @@ use tone::Tone;
 /// Why a job (and a Start) with filters cannot run without the engine.
 pub const NO_ENGINE: &str = "The filters need VapourSynth: install it in Settings";
 /// Why an AI model cannot run: the engine was installed without its plugin.
-pub const NO_ORT: &str = if cfg!(any(windows, target_os = "macos")) { "Update the filter engine in Settings" } else { "AI models can only be used on Windows and macOS for now" };
+pub const NO_ORT: &str = "Update the filter engine in Settings";
 const TOO_BIG: &str = "The enlarged picture is too big for this encoder. Choose a smaller Resize after the AI model or another encoder.";
 const DOVI_5: &str = "Dolby Vision profile 5 cannot be re-encoded without wrong colours";
 const FPS_ASSUMED: &str = "Frame rate unknown, 25 fps assumed";
@@ -89,7 +88,7 @@ pub fn write_script(tools: &Tools, filters: &Filters, path: &Path) -> Result<(),
     let tmp = make_tmp(&std::env::temp_dir()).map_err(|e| format!("Cannot make a temporary folder: {e}"))?;
     let res = (|| {
         let engine = Engine::find(&tools).ok_or_else(|| Fail::msg(NO_ENGINE))?;
-        std::fs::write(tmp.join(SCRIPT), include_str!("../filters/filter.py")).map_err(|e| Fail::msg(format!("Cannot write the filter script: {e}")))?;
+        std::fs::write(tmp.join(SCRIPT), filter::FILTER_PY).map_err(|e| Fail::msg(format!("Cannot write the filter script: {e}")))?;
         let filters = torch(&tools, &engine, &Control::new(), filters, &mut |_| {})?;
         let mut models = Vec::new();
         for (_, path) in filters.models() {
@@ -105,7 +104,7 @@ pub fn write_script(tools: &Tools, filters: &Filters, path: &Path) -> Result<(),
     remove_tmp(&tmp);
     res.map_err(|e| match e {
         Fail::Cancelled => "Cancelled".into(),
-        Fail::Msg(m) => m,
+        Fail::Msg(m) | Fail::Memory(m) => m,
     })
 }
 
@@ -149,9 +148,29 @@ fn on_card(args: &[String], script_text: Option<&[u8]>) -> bool {
     denoise || aa
 }
 
+/// Linux: why source.py stopped, when the script's own AI model is why (`ai`: it names a plugin).
+pub(crate) fn script_short(ai: bool, code: Option<i32>, signal: Option<i32>, last: impl FnOnce() -> String) -> Option<String> {
+    LINUX.then(|| source_short(code, signal, ai, last)).flatten()
+}
+
+/// The words of AI in guard.py.
+const AI_WORDS: [&str; 8] = ["ort", "onnx", "mlrt", "ncnn", "vsscale", "vsmlrt", "DPIR", "ArtCNN"];
+
+/// Whether filter.py runs an AI model with these arguments; `script_text`: the user's script, which may load one itself.
+pub(crate) fn has_model(args: &[String], script_text: Option<&[u8]>) -> bool {
+    // and ai_model(), which guards in enlarge()
+    let loads = |text: &[u8]| text.split(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).any(|w| w == b"ai_model" || AI_WORDS.iter().any(|a| a.as_bytes() == w));
+    args.iter().any(|a| a.starts_with("model=") || a.starts_with("model2=")) || script_text.is_some_and(loads)
+}
+
 /// Whether a failed run gives up TensorRT: not when a row that can leave the card says it failed.
 fn drops_trt(trt: bool, to_processor: bool, why: &str) -> bool {
     trt && !(to_processor && ["Filters: denoise: ", "Filters: anti-aliasing: "].iter().any(|row| why.starts_with(row)))
+}
+
+/// Whether an encode given HDR data is tried once more without: the encoder may be what refused it.
+fn refused_data<T>(res: &R<T>, data: &[String], draw_failed: bool) -> bool {
+    matches!(res, Err(Fail::Msg(_))) && !data.is_empty() && !draw_failed
 }
 
 // ---------- stages and progress ----------
@@ -234,8 +253,6 @@ struct Runner<'a> {
     span: (f32, f32),
     /// The source is a script: what reads it.
     host: Option<Host>,
-    /// What encodes the current video track, for AMD and Intel.
-    program: Program,
     /// The last video encode, for the track's tags.
     seen: Seen,
     /// The current video track's AI models that TensorRT runs; DirectML runs the others.
@@ -581,6 +598,17 @@ impl<'a> Runner<'a> {
         self.check()
     }
 
+    /// Linux: why the script that `p` reads stopped, when its own AI model is why.
+    fn source_memory(&self, p: &Proc) -> Option<String> {
+        let f = p.feeder.as_ref().filter(|f| LINUX && !f.unwanted)?;
+        script_short(self.host.as_ref()?.ai(), f.code(), f.status.and_then(signal), || f.last_line())
+    }
+
+    /// The failure of a program that did not work.
+    fn failed(&self, p: &Proc) -> Fail {
+        self.source_memory(p).map_or_else(|| Fail::msg(p.error_line()), Fail::Memory)
+    }
+
     /// Decoder into encoder, through the filter script when there is one, then the drawing step (`draw`). Returns the
     /// decoder's final numbers, with the script's picture count. When the script fails with TensorRT, all is run once more with DirectML;
     /// when it fails on the graphics card, once more on the processor.
@@ -617,8 +645,12 @@ impl<'a> Runner<'a> {
         }
     }
 
+    fn script_text(&self, m: &Script) -> Option<Vec<u8>> {
+        m.args.iter().any(|a| a.starts_with("script=")).then(|| std::fs::read(self.tmp.join(OWN_SCRIPT)).unwrap_or_default())
+    }
+
     fn script_on_card(&self, m: &Script) -> bool {
-        let text = m.args.iter().any(|a| a.starts_with("script=")).then(|| std::fs::read(self.tmp.join(OWN_SCRIPT)).unwrap_or_default());
+        let text = self.script_text(m);
         on_card(&final_args(m.engine, &m.args, false), text.as_deref())
     }
 
@@ -690,8 +722,20 @@ impl<'a> Runner<'a> {
             }
             return Err(e);
         }
+        // a script source's own model first: what the others say only follows from that
+        if let Some(line) = [Some(&decp), drawp.as_ref()].into_iter().flatten().find_map(|p| self.source_memory(p)) {
+            return Err(Fail::Memory(line));
+        }
         // the script failed or crashed; 1 (the encoder left) and 3 (bad input) are judged after the others
         if let Some(p) = midp.as_ref().filter(|p| prepared::own_failure(p.code())) {
+            // too little memory for a model, or a crash with one; a kill of ours never gets here
+            let short = LINUX && p.code() == Some(4);
+            let died = p.status.and_then(signal).filter(|_| mid.is_some_and(|m| has_model(&m.args, self.script_text(m).as_deref())));
+            if short || died.is_some() {
+                let line = died.map_or_else(|| p.last_line(), signalled);
+                let at = lock(&p.prog).frames;
+                return Err(Fail::Memory(if at > 0 { format!("{line} (at picture {at})") } else { line }));
+            }
             *script_failed = true;
             return Err(Fail::msg(match p.code() {
                 Some(2) => p.last_line(),
@@ -702,7 +746,7 @@ impl<'a> Runner<'a> {
         // the drawing step's own, before the others: they fail when its pipes break
         if let Some(p) = drawp.as_ref().filter(|p| burn::failed_by_itself(p.ok(), &lock(&p.tail))) {
             *draw_failed = true;
-            return Err(Fail::msg(p.error_line()));
+            return Err(self.failed(p));
         }
         // filters that ended well before the pictures did only broke its pipe; the encoder may have had no picture then
         if !decp.ok() && midp.as_ref().is_some_and(Proc::ok) && lock(&decp.tail).iter().any(|l| l.contains("Broken pipe")) {
@@ -724,7 +768,7 @@ impl<'a> Runner<'a> {
         // before the two that feed it, which fail when its pipe breaks
         if let Some(p) = drawp.as_ref().filter(|p| !p.ok()) {
             *draw_failed = true;
-            return Err(Fail::msg(p.error_line()));
+            return Err(self.failed(p));
         }
         if !decp.ok() {
             return Err(Fail::msg(decp.error_line()));
@@ -796,7 +840,7 @@ impl<'a> Runner<'a> {
         encode::delay_input(&mut args, delay);
         let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, dur)?;
         if !p.ok() {
-            return Err(Fail::msg(p.error_line()));
+            return Err(self.failed(&p));
         }
         let peak = lock(&p.prog).peak;
         // a range may have no sound at all: the encode tells
@@ -921,7 +965,7 @@ impl<'a> Runner<'a> {
             let ff = self.tools.ffmpeg.clone();
             let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, 0.0)?;
             if !p.ok() {
-                return Err(Fail::msg(p.error_line()));
+                return Err(self.failed(&p));
             }
             let rm = self.tmp.join(&name);
             let re = probe::probe_any(&self.tools, &a(&rm)).map_err(|e| Fail::msg(format!("Cannot read the remuxed tracks: {e}")))?;
@@ -967,7 +1011,7 @@ impl<'a> Runner<'a> {
             let mm = self.tools.mkvmerge.clone();
             let p = self.run_tool("mkvmerge", &mm, &args, Flavor::Mkv, 0.0)?;
             if !matches!(p.code(), Some(0) | Some(1)) {
-                return Err(Fail::msg(p.error_line()));
+                return Err(self.failed(&p));
             }
         } else {
             if attach {
@@ -985,7 +1029,7 @@ impl<'a> Runner<'a> {
             let ff = self.tools.ffmpeg.clone();
             let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, 0.0)?;
             if !p.ok() {
-                return Err(Fail::msg(p.error_line()));
+                return Err(self.failed(&p));
             }
         }
         let info = probe::mkv_info(&self.tools, &side).ok_or_else(|| Fail::msg("Cannot read the chapters and attachments"))?;
@@ -996,7 +1040,7 @@ impl<'a> Runner<'a> {
     /// The installed engine, with the filter script written for it, and the user's own.
     fn load_engine(&self, f: &Filters) -> R<Engine> {
         let engine = Engine::find(&self.tools).ok_or_else(|| Fail::msg(NO_ENGINE))?;
-        std::fs::write(self.tmp.join(SCRIPT), include_str!("../filters/filter.py")).map_err(|e| Fail::msg(format!("Cannot write the filter script: {e}")))?;
+        std::fs::write(self.tmp.join(SCRIPT), filter::FILTER_PY).map_err(|e| Fail::msg(format!("Cannot write the filter script: {e}")))?;
         if let Some(path) = &f.script {
             let text = f.script_text.as_deref().ok_or_else(|| Fail::msg(script_gone(path)))?;
             std::fs::write(self.tmp.join(OWN_SCRIPT), text).map_err(|e| Fail::msg(format!("Cannot write the filter script: {e}")))?;
@@ -1111,22 +1155,20 @@ impl<'a> Runner<'a> {
                 VideoCodec::X265 => &tl.x265,
                 VideoCodec::SvtAv1 => &tl.svtav1,
                 c if c.apple() => &tl.ffmpeg,
-                c if c.ffmpeg_hw() => {
-                    let rigaya = rigaya_exe(&tl, c);
-                    match program_choice(&vo.extra, rigaya.exists()) {
-                        Choice::Missing => {
-                            let name = if rigaya == &tl.vceencc { "VCEEncC" } else { "QSVEncC" };
-                            return Err(Fail::msg(format!("{name} not found")));
-                        }
-                        Choice::Rigaya => rigaya,
-                        Choice::Ffmpeg | Choice::Trial => &tl.ffmpeg,
-                    }
-                }
+                c if c.amd_or_intel() => rigaya_exe(&tl, c),
                 _ => &tl.nvencc,
             };
             if !exe.exists() {
                 if o.video == VideoCodec::SvtAv1 && updates::cpu() != updates::Cpu::Avx2 {
                     return Err(Fail::msg(NO_SVT));
+                }
+                if o.video.amd_or_intel() {
+                    let amd = exe == &tl.vceencc;
+                    // Settings cannot install them on a Mac
+                    if cfg!(target_os = "macos") {
+                        return Err(Fail::msg(if amd { NO_AMF } else { NO_QSV }));
+                    }
+                    return Err(Fail::msg(format!("{} not found: install it in Settings", if amd { "VCEEncC" } else { "QSVEncC" })));
                 }
                 return Err(Fail::msg(format!("{} not found", exe.file_name().unwrap_or_default().to_string_lossy())));
             }
@@ -1151,7 +1193,13 @@ impl<'a> Runner<'a> {
                     return Err(Fail::msg(format!("{} not found", exe.file_name().unwrap_or_default().to_string_lossy())));
                 }
                 if codec == AudioCodec::Aac {
-                    updates::need(&["wine"]).map_err(|e| Fail::msg(e.to_string()))?;
+                    if !crate::tools::wine_ready(exe) {
+                        // on Linux Synmux brings one
+                        if cfg!(target_os = "linux") {
+                            return Err(Fail::msg("qaac needs Wine: see Settings"));
+                        }
+                        updates::need(&["wine"]).map_err(|e| Fail::msg(e.to_string()))?;
+                    }
                     // a cancel is seen by the check after it
                     let needs = updates::needs_files(&engine::Real, exe, &self.tmp, self.ctl).unwrap_or(false);
                     self.check()?;
@@ -1418,35 +1466,15 @@ impl<'a> Runner<'a> {
                         (e, _) => e,
                     })?;
                     let color = encode::effective_color(out);
-                    let mut exe = match o.video {
+                    let exe = match o.video {
                         VideoCodec::X264 => tl.x264.clone(),
                         VideoCodec::X265 => tl.x265.clone(),
                         VideoCodec::SvtAv1 => tl.svtav1.clone(),
-                        c if c.ffmpeg_hw() => tl.ffmpeg.clone(),
+                        c if c.apple() => tl.ffmpeg.clone(),
+                        c if c.amd_or_intel() => rigaya_exe(&tl, c).clone(),
                         _ => tl.nvencc.clone(),
                     };
                     let mut vo = vo.clone();
-                    // one program for this track's samples and its encode
-                    self.program = Program::Ffmpeg;
-                    if o.video.ffmpeg_hw() && !o.video.apple() {
-                        let rigaya = rigaya_exe(&tl, o.video);
-                        let used = match program_choice(&vo.extra, rigaya.exists()) {
-                            Choice::Rigaya => true,
-                            Choice::Trial => {
-                                let works = rigaya_works(&tl, rigaya, o.video, &vo, o.content, &color, (out.width, out.height), out_fps, &self.tmp, self.ctl);
-                                self.check()?;
-                                works
-                            }
-                            Choice::Ffmpeg | Choice::Missing => false,
-                        };
-                        if used {
-                            self.program = Program::Rigaya;
-                            exe = rigaya.clone();
-                        } else if cfg!(target_os = "macos") {
-                            // ffmpeg has neither there
-                            return Err(Fail::msg(if rigaya == &tl.vceencc { NO_AMF } else { NO_QSV }));
-                        }
-                    }
                     let scan = if scan {
                         self.begin("Analysing");
                         Some(self.scan(&source, dur)?)
@@ -1553,7 +1581,7 @@ impl<'a> Runner<'a> {
                             let data = keep.encoder_args(o.video, vn - 1);
                             let mut all = limits.clone();
                             all.extend(data.iter().cloned());
-                            let enc = encode::encoder_args(o.video, self.program, &vo, o.content, &color, out_fps, &all, &name);
+                            let enc = encode::encoder_args(o.video, &vo, o.content, &color, out_fps, &all, &name);
                             self.seen.args = vec![enc.clone()];
                             let mut draw_failed = false;
                             match self.pipeline((&tl.ffmpeg, dec.clone()), script.as_ref(), draw.as_deref(), (&exe, enc), &name, dur, &mut draw_failed) {
@@ -1571,7 +1599,7 @@ impl<'a> Runner<'a> {
                                     self.stages.restart();
                                 }
                                 // an AV1 encoder given the HDR data may be what refuses it: once more without
-                                Err(Fail::Msg(_)) if !data.is_empty() && !draw_failed => {
+                                r if refused_data(&r, &data, draw_failed) => {
                                     self.check()?;
                                     self.notes.truncate(before);
                                     for (there, what) in [(keep.dv.is_some(), "Dolby Vision"), (keep.plus, "HDR10+")] {
@@ -1606,8 +1634,8 @@ impl<'a> Runner<'a> {
                             banner = Some((exe.clone(), said.unwrap_or_default()));
                         }
                         let said = format!("{}\n{}", banner.as_ref().map_or("", |b| &b.1), self.seen.build);
-                        let encoder = encode::encoder_text(o.video, self.program, &said, vo.ten_bit);
-                        let xml = encode::tags_xml(&encoder, &encode::common_settings(o.video, self.program, &self.seen.args));
+                        let encoder = encode::encoder_text(o.video, &said, vo.ten_bit);
+                        let xml = encode::tags_xml(&encoder, &encode::common_settings(o.video, &self.seen.args));
                         let file = format!("enctags{i}.xml");
                         // without it the file only lacks the two lines
                         if std::fs::write(self.tmp.join(&file), xml).is_ok() {
@@ -1682,7 +1710,7 @@ impl<'a> Runner<'a> {
                         encode::delay_input(&mut args, delay);
                         let p = self.run_tool("ffmpeg", &tl.ffmpeg, &args, Flavor::Ffmpeg, long)?;
                         if !p.ok() {
-                            return Err(Fail::msg(p.error_line()));
+                            return Err(self.failed(&p));
                         }
                         self.check_written(&name, &p.name)?;
                         flac = Some(p);
@@ -1957,7 +1985,7 @@ impl<'a> Runner<'a> {
                     }
                 }
             }
-            _ => return Err(Fail::msg(p.error_line())),
+            _ => return Err(self.failed(&p)),
         }
         Ok(())
     }
@@ -1982,7 +2010,7 @@ impl<'a> Runner<'a> {
         let ff = self.tools.ffmpeg.clone();
         let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, info.duration)?;
         if !p.ok() {
-            return Err(Fail::msg(p.error_line()));
+            return Err(self.failed(&p));
         }
         let out = self.tmp.join("out.mp4");
         let back = probe::probe_any(&self.tools, &a(&out)).map_err(|e| Fail::msg(format!("The MP4 cannot be read back: {e}")))?;
@@ -2044,7 +2072,7 @@ impl<'a> Runner<'a> {
                 self.begin("Extracting");
                 let p = self.run_tool("mkvextract", &tl.mkvextract, &tr_args, Flavor::Mkv, 0.0)?;
                 if !matches!(p.code(), Some(0) | Some(1)) {
-                    return Err(Fail::msg(p.error_line()));
+                    return Err(self.failed(&p));
                 }
                 for (t, _) in &pending {
                     if !self.tmp.join(t).exists() {
@@ -2059,7 +2087,7 @@ impl<'a> Runner<'a> {
                 self.begin("Extracting");
                 let p = self.run_tool("mkvextract", &tl.mkvextract, &args, Flavor::Mkv, 0.0)?;
                 if !matches!(p.code(), Some(0) | Some(1)) {
-                    return Err(Fail::msg(p.error_line()));
+                    return Err(self.failed(&p));
                 }
                 if !self.tmp.join(&name).exists() {
                     return Err(Fail::msg("mkvextract wrote no chapters"));
@@ -2078,7 +2106,7 @@ impl<'a> Runner<'a> {
                 self.begin("Extracting");
                 let p = self.run_tool("mkvextract", &tl.mkvextract, &args, Flavor::Mkv, 0.0)?;
                 if !matches!(p.code(), Some(0) | Some(1)) {
-                    return Err(Fail::msg(p.error_line()));
+                    return Err(self.failed(&p));
                 }
                 for (t, nm) in tmp_names.into_iter().zip(names) {
                     if self.tmp.join(&t).exists() {
@@ -2138,10 +2166,14 @@ pub fn run_job(
 ) -> State {
     let started = control.now();
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_inner(tools, job, o, taken, control, report)));
+    if matches!(res, Ok(Err(Fail::Memory(_)))) {
+        forget_fitted();
+        control.set_memory_failed();
+    }
     match res {
         Ok(Ok(out)) => State::Done { output: out.output, seconds: control.now().duration_since(started).as_secs() as u32, note: out.note },
         Ok(Err(Fail::Cancelled)) => State::Cancelled,
-        Ok(Err(Fail::Msg(m))) => State::Failed { error: m },
+        Ok(Err(Fail::Msg(m) | Fail::Memory(m))) => State::Failed { error: m },
         Err(_) => State::Failed { error: "Internal error".into() },
     }
 }
@@ -2163,14 +2195,14 @@ pub fn real_range(tools: &Tools, job: &Job, o: &Options, control: &Control) -> R
     }
     let tmp = make_tmp(&std::env::temp_dir()).map_err(|e| format!("Cannot make a temporary folder: {e}"))?;
     let mut report = |_: String, _: f32, _: Speed| {};
-    let mut r = Runner { tools, job, o, ctl: control, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
+    let mut r = Runner { tools, job, o, ctl: control, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.find_range(asked, video, None, o.vo().ten_bit)));
     remove_tmp(&tmp);
     match res {
         // pictures an edit list hides are before the file's zero
         Ok(Ok(range)) => Ok((range.start.max(0.0), range.end)),
         Ok(Err(Fail::Cancelled)) => Err("Cancelled".into()),
-        Ok(Err(Fail::Msg(m))) => Err(m),
+        Ok(Err(Fail::Msg(m) | Fail::Memory(m))) => Err(m),
         Err(_) => Err("Internal error".into()),
     }
 }
@@ -2203,10 +2235,10 @@ fn run_inner(tools: &Tools, job: &Job, o: &Options, taken: &[PathBuf], ctl: &Con
             drop(marker);
             remove_tmp(&tmp);
             ctl.set_temp(None);
-            return Err(if ctl.cancelled() { Fail::Cancelled } else { Fail::Msg(e) });
+            return Err(if ctl.cancelled() { Fail::Cancelled } else { e });
         }
     };
-    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, program: Program::Ffmpeg, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
+    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
     let res = match o.mode {
         Mode::Convert => r.convert(taken),
         Mode::Extract => r.extract(),
@@ -2218,15 +2250,15 @@ fn run_inner(tools: &Tools, job: &Job, o: &Options, taken: &[PathBuf], ctl: &Con
 }
 
 /// What reads the script for a job, once it still gives what was listed.
-fn open_script(tools: &Tools, job: &Job, tmp: &Path, ctl: &Control) -> Result<Host, String> {
-    let host = Host::open(tools, &job.media.path, Some(tmp))?;
-    let now = probe::script_media(&host, ctl)?;
+fn open_script(tools: &Tools, job: &Job, tmp: &Path, ctl: &Control) -> R<Host> {
+    let host = Host::open(tools, &job.media.path, Some(tmp)).map_err(Fail::Msg)?;
+    let now = probe::script_media(&host, ctl).map_err(|e| if host.short() { Fail::Memory(e) } else { Fail::Msg(e) })?;
     let own = |m: &Media| -> Vec<_> {
         let shape = |v: &VideoInfo| (v.width, v.height, v.fps);
         m.tracks.iter().filter(|t| t.file.is_none()).map(|t| (t.index, t.kind, t.video.as_ref().map(shape))).collect()
     };
     if own(&now) != own(&job.media) || (now.duration - job.media.duration).abs() >= 0.001 {
-        return Err(script::CHANGED.into());
+        return Err(Fail::Msg(script::CHANGED.into()));
     }
     Ok(host)
 }
@@ -2234,6 +2266,13 @@ fn open_script(tools: &Tools, job: &Job, tmp: &Path, ctl: &Control) -> Result<Ho
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_lists_of_ai_words_agree() {
+        let line = include_str!("../filters/guard.py").lines().find_map(|l| l.strip_prefix(r#"AI = r"\b("#)).unwrap();
+        assert_eq!(line.split_once(r")\b").unwrap().0.split('|').collect::<Vec<_>>(), AI_WORDS);
+        assert!(AI_WORDS.iter().all(|w| has_model(&[], Some(format!("core.{w}.Model()").as_bytes()))));
+    }
 
     /// What every argument that differs hangs on: with Keep there is no new rate and no stretch.
     #[test]
@@ -2284,6 +2323,15 @@ mod tests {
         }
         assert!(drops_trt(true, true, "Filters: filters: x") && drops_trt(true, true, "Filters: AI model: x"));
         assert!(!drops_trt(false, false, "Filters: AI model: x"));
+    }
+
+    #[test]
+    fn hdr_data_is_not_blamed_for_a_models_memory() {
+        let data = ["--dhdr10-info".to_string()];
+        let failed = |e| Err::<(), Fail>(e);
+        assert!(refused_data(&failed(Fail::msg("x")), &data, false));
+        assert!(!refused_data(&failed(Fail::Memory("x".into())), &data, false));
+        assert!(!refused_data(&failed(Fail::msg("x")), &[], false) && !refused_data(&failed(Fail::msg("x")), &data, true));
     }
 
     #[test]

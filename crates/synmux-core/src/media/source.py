@@ -1,7 +1,7 @@
 # Runs in the filter engine's Python and reads a user's .vpy as a source: `info` prints what it is as JSON, `at=S`
 # writes its pictures from S seconds on as y4m to stdout. A failure ends with one line that says why.
-# Exit code: 1 the reader of the pictures left, 2 the script failed. The last line says so too: a plugin can end the
-# process with any code.
+# Exit code: 1 the reader of the pictures left, 2 the script failed, 4 (Linux) its AI model has not the memory. The
+# last line says so too: a plugin can end the process with any code. guard.py is joined in front.
 import json
 import math
 import os
@@ -33,7 +33,7 @@ def described(e, path):
     return f"{type(e).__name__}: {text}{at}"
 
 
-def load(path, stamp):
+def load(path, stamp, alone):
     """The script's clip, as y4m can hold it, and its first picture's properties."""
     with open(path, "rb") as f:
         code = f.read()
@@ -41,11 +41,24 @@ def load(path, stamp):
     if stamp and stamp != f"{s.st_size}:{s.st_mtime_ns}":
         raise SystemExit("The script changed since it was added: add it again")
     folder = os.path.dirname(path)
+    if LINUX and says_ncnn(code.decode("utf-8-sig", "replace")):
+        raise SystemExit(NCNN_SCRIPT)
+    ai = LINUX and re.search(AI.encode(), code)
+    if ai:  # the script loads a model by itself
+        try:
+            guard(alone)
+        except RuntimeError as e:
+            raise SystemExit(str(e)) from e
+        room(START)
     sys.path.insert(0, folder)
     os.chdir(folder)
     exec(compile(code, path, "exec"), {"__name__": "__vapoursynth__", "__file__": path})
     import vapoursynth as vs
 
+    if LINUX and hasattr(vs.core, "ncnn"):  # the script loaded it: no picture is asked for
+        raise SystemExit(NCNN_SCRIPT)
+    if ai:
+        vs.core.max_cache_size = 1024  # MB
     out = vs.get_outputs().get(0)
     clip = getattr(out, "clip", out)
     if not isinstance(clip, vs.VideoNode):
@@ -117,7 +130,8 @@ def pictures(clip, props, at, out):
     full = " XCOLORRANGE=FULL" if full_range(props) else ""
     send(f"YUV4MPEG2 W{clip.width} H{clip.height} F{clip.fps.numerator}:{clip.fps.denominator} I{field} A{aspect} C{colorspace(clip.format)}{full}\n".encode())
     if start < len(clip):
-        for f in (clip[start:] if start else clip).frames(close=True):
+        few = {} if guarded is None else {"prefetch": 1, "backlog": 1}  # as filter.py asks a model for them
+        for f in (clip[start:] if start else clip).frames(close=True, **few):
             send(b"FRAME\n")
             for p in range(clip.format.num_planes):
                 send(np.ascontiguousarray(np.asarray(f[p])).data)
@@ -136,8 +150,9 @@ if __name__ == "__main__":
     path, stamp, what = sys.argv[1:4]
     sys.argv = [path]
     code, failure = 0, None
+    prefix, step = "Script", "AI model"
     try:
-        clip, props = load(path, stamp)
+        clip, props = load(path, stamp, what != "info")
         if what == "info":
             f = clip.format
             info = {"width": clip.width, "height": clip.height, "bits": f.bits_per_sample, "num": clip.fps.numerator, "den": clip.fps.denominator}
@@ -150,7 +165,10 @@ if __name__ == "__main__":
     except SystemExit as e:
         code, failure = 2, str(e.code) if isinstance(e.code, str) and e.code else "The script ended itself"
     except BaseException as e:
-        code, failure = 2, described(e, path)
+        if isinstance(e, NoFit) or guarded is not None and (isinstance(e, MemoryError) or any(s in str(e).lower() for s in ("bad_alloc", "failed to allocate"))):
+            code, failure = 4, f"{step}: {NO_MEMORY}"
+        else:
+            code, failure = 2, described(e, path)
     for stream in (sys.__stderr__, sys.stdout, sys.stderr):
         try:
             stream.flush()  # what the script printed goes before the line that says why

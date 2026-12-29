@@ -1,6 +1,6 @@
 // Updates of the command-line tools, in each tool's folder: each version is a new folder, used only after its
 // sha256 matched and it passed its self-test. The files put in the tools folder by
-// hand are never touched. On Linux only some of them are installed (`Tool::managed`); the rest are the system's.
+// hand are never touched. `Tool::managed` says which are installed here.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
@@ -8,12 +8,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::convert::encode::{self, Program};
-#[cfg(not(windows))]
+use crate::convert::encode;
 use crate::tools::engine;
 use crate::tools::engine::{
     busy, curl, delete_dir, free_space, hex64, hold, is_id, new_dir, now, real_dir, reparse, save_state, sha256_hex,
-    tail, unpack_vcrt, value, write_synced, Done, Error, Real, Steps, DAY, FREE_NEEDED, MIN, PASSED, VCRT_DLLS,
+    tail, unpack_vcrt, value, write_synced, Done, Error, Real, Steps, DAY, MIN, PASSED, VCRT_DLLS,
     VCRT_FILE, VCRT_URL,
 };
 use crate::media::model::{Color, Content, Mastering, RateMode, VideoCodec};
@@ -26,10 +25,13 @@ mod apple;
 mod checks;
 mod list;
 mod sites;
+#[cfg(target_os = "linux")]
+mod wine;
 
-#[cfg(not(windows))]
-use checks::graphics;
+pub(crate) use checks::graphics;
 pub use apple::apple_files;
+#[cfg(target_os = "linux")]
+pub(crate) use wine::SHA256 as WINE_SHA256;
 pub use list::{cpu, Cpu, Tool};
 use list::{DECODERS, ENCODERS, FILTERS};
 use sites::{
@@ -42,7 +44,12 @@ const ORIGINAL: &str = "original";
 const AGE: u64 = 3 * DAY;
 const LIST_MAX: u64 = 20_000_000;
 const MKV_MAX: u64 = 100_000_000;
+/// What installing one tool needs: its download, unpacked, beside the version in use.
+const TOOLS_FREE_NEEDED: u64 = 1 << 30;
 const VCRT_MAX: u64 = 8_000_000;
+/// Far more than qaac's programs take unpacked.
+#[cfg(not(windows))]
+const QAAC_MAX: u64 = 100_000_000;
 const MKV_URL: &str = "https://mkvtoolnix.download/windows/releases/";
 const MKV_LINUX_URL: &str = "https://mkvtoolnix.download/appimage/";
 const MKV_MAC_URL: &str = "https://mkvtoolnix.download/macos/releases/";
@@ -71,8 +78,10 @@ const BAD_INSTRUCTION: i32 = 0xC000_001D_u32 as i32;
 pub enum Kind {
     /// The daily check: only what is installed and due.
     Check,
-    /// A click: everything, except what failed its self-test.
+    /// A click: what is installed, except what failed its self-test.
     All,
+    /// A click that also installs the standard tools that are missing.
+    Install,
     /// A click on one tool: that one even so.
     One(Tool),
 }
@@ -80,6 +89,8 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     UpToDate,
+    /// None is here, and no build is old enough to be used.
+    TooNew,
     Updated { version: String },
     /// The newest version is one that failed its self-test.
     Skipped,
@@ -108,9 +119,11 @@ pub struct Item {
     pub asked: u64,
     /// qaac only: Apple's DLLs are not there for it.
     pub needs_files: bool,
+    /// qaac on Linux only: there is no Wine for it, neither ours nor the system's.
+    pub needs_wine: bool,
     /// The one in use is the system's own.
     pub system: bool,
-    /// Off Windows: the PC has the graphics it is for.
+    /// The PC has the graphics it is for.
     pub card: bool,
 }
 
@@ -355,10 +368,20 @@ fn add_dlls(from: &Path, bin: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Points each tool at its current update and keeps that folder from being removed. Off Windows, what is in neither
-/// place is the system's.
+/// Whether the system's programs stand in for the tools that are not in the folder: on macOS, and on Linux where there
+/// is no room to install them.
+fn uses_system(free: Option<u64>) -> bool {
+    cfg!(target_os = "macos") || !cfg!(windows) && free.is_some_and(|n| n < TOOLS_FREE_NEEDED)
+}
+
+/// Points each tool at its current update and keeps that folder from being removed. What is in neither place may be the
+/// system's (`uses_system`).
 #[doc(hidden)]
-pub fn overlay(mut tools: Tools) -> Tools {
+pub fn overlay(tools: Tools) -> Tools {
+    overlay_with(tools, &Real)
+}
+
+fn overlay_with(mut tools: Tools, steps: &dyn Steps) -> Tools {
     let root = updates_root(&tools);
     let own = originals(&tools);
     for tool in Tool::ALL.into_iter().filter(|t| t.managed()) {
@@ -374,7 +397,9 @@ pub fn overlay(mut tools: Tools) -> Tools {
             }
         }
     }
-    if !cfg!(windows) {
+    // the folder may not be there yet
+    let free = root.ancestors().find(|d| d.exists()).and_then(|d| steps.free_space(d));
+    if uses_system(free) {
         tools.or_system(&tools::tool_path());
     }
     tools
@@ -662,11 +687,11 @@ impl Op<'_> {
         Ok(String::from_utf8_lossy(&text?).into_owned())
     }
 
-    fn latest(&self, tool: Tool) -> Result<(Option<Candidate>, Option<Candidate>), Error> {
+    fn latest(&self, tool: Tool, first: bool) -> Result<(Option<Candidate>, Option<Candidate>), Error> {
         if tool != Tool::Mkvtoolnix {
             let (repo, count) = tool.source();
             let url = format!("https://api.github.com/repos/{repo}/releases?per_page={count}");
-            return Ok(github(tool, self.steps.cpu(), &self.read(&url)?, now())?);
+            return Ok(github(tool, self.steps.cpu(), &self.read(&url)?, now(), first)?);
         }
         let mac = cfg!(target_os = "macos");
         if !cfg!(windows) && !mac {
@@ -875,21 +900,30 @@ impl Op<'_> {
             self.save(&dir, &s)?;
             return Ok(Outcome::UpToDate);
         }
-        // the libraries for scripts, VCEEncC, QSVEncC and the HDR tools only by their own click
-        if used == Use::Nothing && (tool.is_dll() || tool.is_rigaya() || tool.is_hdr()) && !matches!(kind, Kind::One(_)) {
+        // "Update all" is for what is there
+        if used == Use::Nothing && kind == Kind::All {
             return Ok(Outcome::NotInstalled);
         }
-        // it needs Wine, and about 700 MB for it
-        if used == Use::Nothing && !cfg!(windows) && tool == Tool::Qaac && kind == Kind::All {
+        // the libraries for scripts only by their own click
+        if used == Use::Nothing && tool.is_dll() && !matches!(kind, Kind::One(_)) {
             return Ok(Outcome::NotInstalled);
         }
-        // Linux systems come without NVEncC: "Update all" does not ask for it where there is no driver
-        if used == Use::Nothing && !cfg!(windows) && tool == Tool::Nvencc && kind == Kind::All && !self.steps.nvenc() {
+        // optional: it needs Apple's files, and off Windows Wine
+        if used == Use::Nothing && tool == Tool::Qaac && kind == Kind::Install {
+            return Ok(Outcome::NotInstalled);
+        }
+        // "Install tools" does not ask for a card's encoder program where there is no such card or driver
+        if used == Use::Nothing && kind == Kind::Install && (tool == Tool::Nvencc && !self.steps.nvenc() || tool.is_rigaya() && !self.steps.graphics(tool)) {
             return Ok(Outcome::NotInstalled);
         }
         // nothing is asked of GitHub for a card that is not there
         if used == Use::Nothing && tool.is_rigaya() {
-            self.has_card(tool, &overlay(self.originals.clone()).ffmpeg)?;
+            self.has_card(tool)?;
+        }
+        // a click brings the Wine that an installed qaac lacks, also with nothing newer
+        #[cfg(target_os = "linux")]
+        if tool == Tool::Qaac && !check && used != Use::Nothing {
+            self.ensure_wine(&dir, true, stage)?;
         }
         stage("Checking", 0.0);
         let installed = number(&self.version(tool, &dir, &s, &used)?);
@@ -899,7 +933,7 @@ impl Op<'_> {
             self.save(&dir, &s)?;
             return Ok(Outcome::Own);
         }
-        let (found, older) = match self.latest(tool) {
+        let (found, older) = match self.latest(tool, used == Use::Nothing) {
             Ok(c) => c,
             Err(e) => {
                 if e != Error::Cancelled {
@@ -924,12 +958,21 @@ impl Op<'_> {
             Some(Misfit::Slower) => installed.is_none_or(|i| c.number >= i),
             None => installed.is_none_or(|i| c.number > i),
         });
-        let skipped = newer.as_ref().is_some_and(|c| c.sha256 == s.skip && !matches!(kind, Kind::One(_)));
+        // "Install tools" tries again for one that is missing, but for SVT-AV1, which some systems cannot run
+        let retry = kind == Kind::Install
+            && used == Use::Nothing
+            && tool != Tool::SvtAv1
+            && !tool.files(&overlay_with(self.originals.clone(), self.steps)).iter().all(|p| p.is_file());
+        let skipped = newer.as_ref().is_some_and(|c| c.sha256 == s.skip && !matches!(kind, Kind::One(_))) && !retry;
         // with none here yet, the previous series stands in for a newest one that fails
         let mut older = older.filter(|c| used == Use::Nothing && (c.sha256 != s.skip || matches!(kind, Kind::One(_))));
         let Some(mut c) = newer.and_then(|c| if skipped { older.take() } else { Some(c) }) else {
             self.save(&dir, &s)?;
-            return Ok(if skipped { Outcome::Skipped } else { Outcome::UpToDate });
+            return Ok(match () {
+                _ if skipped => Outcome::Skipped,
+                _ if used == Use::Nothing && !check => Outcome::TooNew,
+                _ => Outcome::UpToDate,
+            });
         };
         // after a cancel: still due, but what was found is known
         let cancelled = State { checked, cpu: asked_on, ..s.clone() };
@@ -1019,10 +1062,12 @@ impl Op<'_> {
             return Err(Why::Pc(NO_GPU.into()));
         }
         if tool.is_rigaya() && exists {
-            self.has_card(tool, &in_use.ffmpeg)?;
+            self.has_card(tool)?;
         }
-        if tool == Tool::Qaac {
-            need(&["wine", "unzip"]).map_err(|e| Why::Pc(e.to_string()))?;
+        // on Linux a click brings its own, below; the daily check fetches none
+        if tool == Tool::Qaac && (check || !cfg!(target_os = "linux")) && !tools::wine_ready(&in_use.qaac) {
+            let why = |e: Error| if cfg!(target_os = "linux") { "qaac needs Wine: install it in Settings".into() } else { e.to_string() };
+            need(&["wine"]).map_err(|e| Why::Pc(why(e)))?;
         }
         // Wine and the system's loader separate folders with them
         for (needs, mark) in [(Tool::Qaac, ';'), (Tool::Mkvtoolnix, ':')] {
@@ -1050,12 +1095,16 @@ impl Op<'_> {
         if tool == Tool::Bestsource && script::plain(&self.root).is_none() {
             return Err(Why::Pc(ACCENTS.into()));
         }
-        if free_space(&self.root).is_some_and(|n| n < FREE_NEEDED) {
-            return Err(Why::Pc("Updating the tools needs 3 GB of free disk space".into()));
+        if free_space(&self.root).is_some_and(|n| n < TOOLS_FREE_NEEDED) {
+            return Err(Why::Pc("Updating the tools needs 1 GB of free disk space".into()));
         }
         std::fs::create_dir_all(dir).map_err(|e| cannot("create the tool folder", e))?;
         if !real_dir(dir) {
             return Err(Why::Pc(format!("{} is a link: {} cannot be installed there", dir.display(), tool.name())));
+        }
+        #[cfg(target_os = "linux")]
+        if tool == Tool::Qaac && !check {
+            self.ensure_wine(dir, *used != Use::Nothing, stage)?;
         }
         let mut new = new_dir(dir, MARKER, "tool")?;
         let (folder, tmp) = (new.0.clone(), new.0.join("tmp"));
@@ -1111,30 +1160,29 @@ impl Op<'_> {
         if tool == Tool::Mkvtoolnix {
             self.unpack_dmg(&archive, &tmp, &bin, mounted)?;
         }
-        // tar opens neither
-        let unpacked = appimage || cfg!(target_os = "macos") && tool == Tool::Mkvtoolnix;
+        #[cfg(not(windows))]
+        if tool == Tool::Qaac {
+            unzip_x64(&archive, &bin, QAAC_MAX)?;
+        }
+        // tar opens none of these
+        let unpacked = appimage
+            || cfg!(target_os = "macos") && tool == Tool::Mkvtoolnix
+            || !cfg!(windows) && tool == Tool::Qaac;
         let from = Path::new("..").join("tmp").join(inner.unwrap_or("archive"));
-        let mut tar;
-        if !cfg!(windows) && tool == Tool::Qaac {
-            // a zip, which tar only opens on Windows
-            tar = tools::system_command("unzip");
-            tar.args(["-q", "-j"]).arg(from).arg("*/x64/*");
-        } else {
-            // on macOS the system's: a GNU tar earlier in the PATH opens no zip
-            tar = match cfg!(target_os = "macos") {
-                true => tools::command(Path::new("/usr/bin/tar")),
-                false => tools::system_command("tar"),
-            };
-            tar.arg("-xf").arg(from);
-            // macOS's tar takes no options after the names
-            if cfg!(target_os = "macos") {
-                tar.arg("--no-same-owner");
-            }
-            tar.args(tool.tar());
-            if !cfg!(windows) && !cfg!(target_os = "macos") {
-                // root would give the files to whoever packed them
-                tar.arg("--no-same-owner");
-            }
+        // on macOS the system's: a GNU tar earlier in the PATH opens no zip
+        let mut tar = match cfg!(target_os = "macos") {
+            true => tools::command(Path::new("/usr/bin/tar")),
+            false => tools::system_command("tar"),
+        };
+        tar.arg("-xf").arg(from);
+        // macOS's tar takes no options after the names
+        if cfg!(target_os = "macos") {
+            tar.arg("--no-same-owner");
+        }
+        tar.args(tool.tar());
+        if !cfg!(windows) && !cfg!(target_os = "macos") {
+            // root would give the files to whoever packed them
+            tar.arg("--no-same-owner");
         }
         let done = if unpacked { None } else { Some(self.run(tar, &bin, "Unpacking", UNPACK_TIME)?) };
         if let Some(done) = done.filter(|d| d.code != Some(0)) {
@@ -1143,7 +1191,7 @@ impl Op<'_> {
             let mut tar = tools::system_command("tar");
             tar.arg("--version");
             // elsewhere xz is a program, looked for before anything is downloaded
-            let pc = free_space(&self.root).is_some_and(|n| n < FREE_NEEDED)
+            let pc = free_space(&self.root).is_some_and(|n| n < TOOLS_FREE_NEEDED)
                 || cfg!(windows) && !self.run(tar, &bin, "Unpacking", MIN)?.stdout.contains("liblzma");
             return Err(if pc { Why::Pc(why) } else { Why::Bad(why) });
         }
@@ -1176,7 +1224,8 @@ impl Op<'_> {
             }
             self.has_gpu(&new_tools.nvencc)?;
         }
-        if !cfg!(windows) && tool == Tool::Qaac {
+        // ours came with its folder for Windows; the system's makes one
+        if !cfg!(windows) && tool == Tool::Qaac && tools::our_wine(&new_tools.qaac).is_none() {
             self.set_up_wine(dir, &new_tools.qaac, &tmp)?;
         }
         if !tool.is_dll() {
@@ -1295,9 +1344,11 @@ impl Op<'_> {
             let in_use = overlay(self.originals.clone());
             self.tmp().and_then(|tmp| needs_files(self.steps, &in_use.qaac, &tmp, self.ctl)).unwrap_or(false)
         };
+        let needs_wine = cfg!(target_os = "linux") && tool == Tool::Qaac && used != Use::Nothing
+            && !tools::wine_ready(&overlay(self.originals.clone()).qaac);
         // only looked for elsewhere when Synmux has none
         let system = match used {
-            Use::Nothing if !cfg!(windows) && !tool.is_dll() => Some(tool.files(&overlay(self.originals.clone()))).filter(|f| f.iter().all(|p| p.is_file())),
+            Use::Nothing if !cfg!(windows) && !tool.is_dll() => Some(tool.files(&overlay_with(self.originals.clone(), self.steps))).filter(|f| f.iter().all(|p| p.is_file())),
             _ => None,
         };
         let version = match &system {
@@ -1312,11 +1363,9 @@ impl Op<'_> {
             status,
             asked,
             needs_files,
+            needs_wine,
             system: system.is_some(),
-            #[cfg(windows)]
-            card: true,
-            #[cfg(not(windows))]
-            card: !(tool.is_rigaya() || tool == Tool::Nvencc) || graphics(tool),
+            card: !(tool.is_rigaya() || tool == Tool::Nvencc) || self.steps.graphics(tool),
         }
     }
 }
@@ -1403,6 +1452,36 @@ fn copy_bounded(from: &Path, to: &Path, max: u64) -> Result<(), Why> {
     let n = std::io::copy(&mut source.take(max + 1), &mut target).map_err(pc)?;
     if n == 0 || n > max {
         return Err(Why::Bad(format!("{} of the disk image has a wrong size", from.file_name().unwrap_or_default().to_string_lossy())));
+    }
+    Ok(())
+}
+
+/// qaac's programs out of its zip, into `bin`: the regular entries directly in an x64 folder, by their names alone,
+/// `max` bytes of them at most.
+#[cfg(not(windows))]
+fn unzip_x64(archive: &Path, bin: &Path, max: u64) -> Result<(), Why> {
+    use std::io::Read;
+    let bad = |e: &dyn std::fmt::Display| Why::Bad(format!("unpacking: {e}"));
+    let file = std::fs::File::open(archive).map_err(|e| cannot("unpack the download", e))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| bad(&e))?;
+    let mut left = max;
+    for i in 0..zip.len() {
+        let entry = zip.by_index(i).map_err(|e| bad(&e))?;
+        let path = entry.name().map_err(|e| bad(&e))?.into_owned();
+        let parts: Vec<&str> = path.split('/').collect();
+        // no empty part (an absolute name), no "." or "..", no other separator
+        let plain = parts.iter().all(|p| !p.is_empty() && *p != "." && *p != ".." && !p.contains('\\'));
+        let [.., "x64", name] = parts[..] else { continue };
+        if !plain || !entry.is_file() {
+            continue;
+        }
+        let to = bin.join(name);
+        let mut to = std::fs::OpenOptions::new().write(true).create_new(true).open(to).map_err(|e| cannot("unpack the download", e))?;
+        let copied = std::io::copy(&mut entry.take(left + 1), &mut to).map_err(|e| match e.kind() {
+            std::io::ErrorKind::StorageFull => Why::from(cannot("unpack the download", e)),
+            _ => bad(&e),
+        })?;
+        left = left.checked_sub(copied).ok_or_else(|| Why::Bad("the archive is too big".into()))?;
     }
     Ok(())
 }
@@ -1646,6 +1725,54 @@ mod tests {
     #[test]
     fn an_unsigned_file_is_not_signed() {
         assert!(!super::signed(&std::env::current_exe().unwrap()));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod zip_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn only_plain_files_of_x64_come_out_of_the_zip() {
+        let dir = std::env::temp_dir().join(format!("synmux-zip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let zip = |n: &str, names: &[&str]| {
+            let (at, bin) = (dir.join(format!("{n}.zip")), dir.join(n));
+            std::fs::create_dir_all(&bin).unwrap();
+            let mut w = zip::ZipWriter::new(std::fs::File::create(&at).unwrap());
+            let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            let deflated = stored.compression_method(zip::CompressionMethod::Deflated);
+            for (i, name) in names.iter().enumerate() {
+                w.start_file(*name, if i == 0 { deflated } else { stored }).unwrap();
+                w.write_all(b"12345").unwrap();
+            }
+            w.add_symlink("q/x64/link", "/etc/passwd", stored).unwrap();
+            w.finish().unwrap();
+            (at, bin)
+        };
+        let (at, bin) = zip("good", &["q/x64/qaac64.exe", "q/x86/qaac.exe", "q/readme", "q/x64/more/deep", "q/x64/../up", "/x64/absolute"]);
+        assert!(unzip_x64(&at, &bin, 5).is_ok());
+        let found: Vec<_> = std::fs::read_dir(&bin).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(found, ["qaac64.exe"]);
+        assert!(!dir.join("up").exists());
+        let (at, bin) = zip("big", &["q/x64/a", "q/x64/b"]);
+        assert!(matches!(unzip_x64(&at, &bin, 9), Err(Why::Bad(_))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    #[test]
+    fn the_systems_programs_stand_in_only_without_room() {
+        let mac = cfg!(target_os = "macos");
+        assert_eq!(uses_system(Some(0)), !cfg!(windows));
+        assert_eq!(uses_system(Some(TOOLS_FREE_NEEDED - 1)), !cfg!(windows));
+        assert_eq!(uses_system(Some(TOOLS_FREE_NEEDED)), mac);
+        assert_eq!(uses_system(None), mac);
     }
 }
 

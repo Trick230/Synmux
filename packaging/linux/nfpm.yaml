@@ -22,7 +22,6 @@ overrides:
   deb:
     depends: ["libc6 (>= 2.35)", libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libvulkan1, curl, tar, gzip, xz-utils, xdg-utils]
     recommends: [mesa-vulkan-drivers, libegl1, libgl1-mesa-dri, xdg-desktop-portal]
-    suggests: [wine, unzip]
   rpm:
     # by library, as Fedora and openSUSE name the packages differently
     depends:
@@ -38,6 +37,5 @@ overrides:
       - xz
       - xdg-utils
     recommends: [xdg-desktop-portal]
-    suggests: [wine, unzip]
   archlinux:
     depends: [glibc, gcc-libs, libxkbcommon, libxkbcommon-x11, fontconfig, vulkan-icd-loader, curl, tar, gzip, xz, xdg-utils]

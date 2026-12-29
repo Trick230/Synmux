@@ -1,18 +1,18 @@
 // The filter engine's state in the window: what is installed, and the one operation on it or on the command-line
 // tools, on its own thread.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{Context, Task};
-use synmux_core::media::model::Row;
-use synmux_core::tools::engine::{self, Engine, Error, Outcome};
+use synmux_core::media::model::{AudioCodec, Row, VideoCodec};
+use synmux_core::tools::engine::{self, Engine, Error, Outcome, Steps};
 use synmux_core::convert::run::{self, Control};
 use synmux_core::tools::pytorch;
 use synmux_core::tools::tensorrt;
 use synmux_core::tools::Tools;
-use synmux_core::tools::updates::{self, Kind, Report, Status};
+use synmux_core::tools::updates::{self, cpu, Kind, Report, Status};
 
 use super::{Asked, Dialog, Done, MainWindow, RunHandle, Slot};
 
@@ -66,6 +66,33 @@ fn installed(tools: &Tools) -> Option<Installed> {
     })
 }
 
+/// The newest iTunes installer in `dir`, the Downloads folder, where a browser puts it: a file, not a link.
+fn itunes_in(dir: &Path) -> Option<(PathBuf, String)> {
+    let installers = std::fs::read_dir(dir).ok()?.flatten().filter_map(|e| {
+        let name = e.file_name().into_string().ok()?;
+        if !name.starts_with("iTunes64Setup") || !name.ends_with(".exe") || !e.file_type().ok()?.is_file() {
+            return None;
+        }
+        let m = e.metadata().ok()?;
+        (m.len() > 50_000_000).then_some((m.modified().ok()?, m.len(), e.path()))
+    });
+    let (time, size, path) = installers.max()?;
+    let about = format!("{} ({} MB, {})", path.display(), size / 1_000_000, date(time));
+    Some((path, about))
+}
+
+/// The day of `time` in UTC, as 2026-12-29.
+fn date(time: SystemTime) -> String {
+    // Howard Hinnant's civil_from_days: years that start in March, in eras of 400
+    let days = time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400) + 719_468;
+    let (era, doe) = (days / 146_097, days % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{}-{month:02}-{:02}", yoe + era * 400 + u64::from(month <= 2), doy - (153 * mp + 2) / 5 + 1)
+}
+
 /// What an operation returned.
 enum Ran {
     Engine(Result<Outcome, Error>),
@@ -92,6 +119,10 @@ pub struct Filters {
     pub tools_note: Option<(String, bool)>,
     /// The iTunes installer last chosen.
     pub itunes: PathBuf,
+    /// It is the one found in Downloads, not one chosen in the dialog.
+    itunes_found: bool,
+    /// The installer in Downloads and what is said of it, while qaac needs Apple's files.
+    pub found: Option<(PathBuf, String)>,
     pub slot: Slot,
     pub closing: bool,
     poll: Option<Task<()>>,
@@ -123,6 +154,8 @@ impl Filters {
             note: None,
             tools_note: None,
             itunes: PathBuf::new(),
+            itunes_found: false,
+            found: None,
             slot,
             closing: false,
             poll: None,
@@ -202,6 +235,7 @@ fn tools_note(op: Op, end: Option<&Ran>) -> Option<(String, bool)> {
                     _ => None,
                 })
                 .collect();
+            let young: Vec<_> = r.tools.iter().filter(|(_, o)| *o == updates::Outcome::TooNew).map(|(t, _)| t.name()).collect();
             match failed {
                 Some((name, m)) if auto && m.starts_with("The new ") => (format!("The new {name} failed; the current one stays"), false),
                 Some(_) if auto => ("Could not check for updates".to_string(), false),
@@ -209,9 +243,16 @@ fn tools_note(op: Op, end: Option<&Ran>) -> Option<(String, bool)> {
                 Some((name, m)) => (format!("{name}: {}", line(m)), true),
                 None if op == Op::AppleFiles => ("qaac has Apple's files".to_string(), false),
                 None => match new.as_slice() {
-                    [] => ("Up to date".to_string(), false),
+                    [] => match young.as_slice() {
+                        [] => ("Up to date".to_string(), false),
+                        [name] if matches!(op, Op::Tools(Kind::One(_))) => {
+                            (format!("{name}: the newest build is less than 3 days old. Try again in a few days."), false)
+                        }
+                        _ => (format!("Not installed yet, builds under 3 days old: {}", young.join(", ")), false),
+                    },
                     [(name, version)] if matches!(op, Op::Tools(Kind::One(_))) => (format!("Installed {name} {version}"), false),
-                    _ => (format!("{} updated", new.len()), false),
+                    _ if young.is_empty() => (format!("{} updated", new.len()), false),
+                    _ => (format!("{} updated; not installed yet, builds under 3 days old: {}", new.len(), young.join(", ")), false),
                 },
             }
         }
@@ -311,10 +352,21 @@ impl MainWindow {
         self.listing += 1;
         let (number, tools) = (self.listing, self.tools.clone());
         cx.spawn(async move |this, cx| {
-            let items = cx.background_executor().spawn(async move { updates::list(&tools, &Control::new()) }).await;
+            let read = async move {
+                let items = updates::list(&tools, &Control::new());
+                let needs = items.iter().any(|i| i.needs_files);
+                let found = needs.then(|| itunes_in(&dirs::download_dir()?)).flatten();
+                (items, found)
+            };
+            let (items, found) = cx.background_executor().spawn(read).await;
             this.update(cx, |t, cx| {
                 // a later read may be on its way
                 if t.listing == number {
+                    // only running qaac tells that AAC cannot be made
+                    let lacking = items.iter().any(|i| i.needs_files || i.needs_wine);
+                    t.audio_formats = AudioCodec::installed(&t.tools);
+                    t.audio_formats.retain(|c| *c != AudioCodec::Aac || !lacking);
+                    t.filters.found = found;
                     t.tool_items = Some(items);
                     cx.notify();
                 }
@@ -415,13 +467,14 @@ impl MainWindow {
         cx.notify();
     }
 
-    pub(super) fn picked_itunes(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn picked_itunes(&mut self, path: PathBuf, found: bool, cx: &mut Context<Self>) {
         // a conversion or an update may have begun while the dialog was open
         if self.running || self.filters.live.is_some() {
             self.filters.tools_note = Some(("Synmux was busy: choose the installer again when it is done".to_string(), true));
             return cx.notify();
         }
         self.filters.itunes = path;
+        self.filters.itunes_found = found;
         self.start_filters(Op::AppleFiles, cx);
     }
 
@@ -483,7 +536,7 @@ impl MainWindow {
         let progress = Arc::new(Mutex::new(("Starting".to_string(), 0)));
         let end = End::default();
         let (tools, kept, at, result) = (self.tools.clone(), self.kept.clone(), progress.clone(), end.clone());
-        let itunes = self.filters.itunes.clone();
+        let (itunes, found) = (self.filters.itunes.clone(), self.filters.itunes_found);
         std::thread::spawn(move || {
             let _done = Done(finished);
             let tools = tools; // let go of before the end is told
@@ -494,6 +547,10 @@ impl MainWindow {
             let mut report = |stage, f: f32| *at.lock().unwrap() = (stage, (f * 100.) as u32);
             let r = match op {
                 Op::Tools(kind) => Ran::Tools(updates::update(&tools, kind, &control, &mut report)),
+                // Windows can tell whose a file is that no one chose
+                Op::AppleFiles if cfg!(windows) && found && !engine::Real.apple(&itunes) => Ran::Tools(Err(Error::Failed(
+                    "The iTunes installer in Downloads is not signed by Apple: download it again".into(),
+                ))),
                 Op::AppleFiles => Ran::Tools(updates::apple_files(&tools, &itunes, &control, &mut report)),
                 Op::TensorRt => Ran::Engine(tensorrt::install(&tools, &control, &mut report)),
                 Op::TensorRtRemove => Ran::Engine(tensorrt::remove(&tools)),
@@ -549,7 +606,9 @@ impl MainWindow {
             if self.tools.ffmpeg != before.ffmpeg || self.tools.nvencc != before.nvencc || self.tools.vceencc != before.vceencc || self.tools.qsvencc != before.qsvencc {
                 self.find_hardware(cx);
             }
-            self.missing = self.tools.missing();
+            self.missing = super::lacked(&self.tools);
+            self.software = VideoCodec::software(&self.tools, cpu());
+            self.audio_formats = AudioCodec::installed(&self.tools);
             self.blocked = !self.tools.missing_required().is_empty();
             // the window held the versions a clicked update replaced: they can go only now
             drop(before);
@@ -662,9 +721,35 @@ mod tests {
         assert_eq!(text(Kind::All, &two), ("2 updated".into(), false));
         assert_eq!(text(Kind::All, &ran(vec![(Tool::X264, O::Skipped)])).0, "Up to date");
         assert_eq!(text(Kind::One(Tool::X264), &ran(vec![(Tool::X264, new())])).0, "Installed x264 2");
+        let young = ran(vec![(Tool::X265, O::TooNew), (Tool::SvtAv1, O::TooNew)]);
+        assert_eq!(text(Kind::Install, &young), ("Not installed yet, builds under 3 days old: x265, SVT-AV1".into(), false));
+        let both = ran(vec![(Tool::X264, new()), (Tool::X265, O::TooNew)]);
+        assert_eq!(text(Kind::Install, &both), ("1 updated; not installed yet, builds under 3 days old: x265".into(), false));
         let failed = ran(vec![(Tool::X264, new()), (Tool::X265, O::Failed("Download\nfailed".into()))]);
         assert_eq!(text(Kind::All, &failed), ("x265: Download failed".into(), true));
         assert_eq!(text(Kind::Check, &failed), ("Could not check for updates".into(), false));
         assert_eq!(tools_note(Op::Tools(Kind::All), Some(&Ran::Tools(Err(Error::Cancelled)))), None);
+    }
+
+    #[test]
+    fn the_newest_installer_in_downloads_is_found() {
+        let dir = std::env::temp_dir().join(format!("synmux-itunes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("iTunes64Setup-folder.exe")).unwrap();
+        let put = |name: &str, size: u64, day: u64| {
+            let file = std::fs::File::create(dir.join(name)).unwrap();
+            file.set_len(size).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(day * 86_400)).unwrap();
+        };
+        put("iTunes64Setup.exe", 60_000_000, 100);
+        put("iTunes64Setup (1).exe", 60_000_000, 20_816);
+        put("iTunes64Setup-small.exe", 1000, 30_000);
+        put("other.exe", 60_000_000, 30_000);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("other.exe"), dir.join("iTunes64Setup-link.exe")).unwrap();
+        let (path, about) = itunes_in(&dir).unwrap();
+        assert_eq!(path, dir.join("iTunes64Setup (1).exe"));
+        assert!(about.ends_with("(60 MB, 2026-12-29)"), "{about}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

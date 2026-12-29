@@ -71,7 +71,13 @@ impl Drop for Folder {
 
 /// An empty tools folder but for ffmpeg; None without one.
 fn folder(name: &str) -> Option<(Folder, Tools)> {
-    let ffmpeg = Tools::find().ffmpeg;
+    let mut ffmpeg = Tools::find().ffmpeg;
+    if !ffmpeg.is_file() {
+        // the system's, which Synmux itself takes only where there is no room for its own
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut found = std::env::split_paths(&path).filter(|d| d.is_absolute()).map(|d| d.join("ffmpeg"));
+        ffmpeg = found.find(|f| f.is_file()).unwrap_or(ffmpeg);
+    }
     if !ffmpeg.is_file() {
         eprintln!("SKIP {name}: no ffmpeg");
         return None;
@@ -153,6 +159,31 @@ fn a_tool_is_installed_used_and_updated() {
 }
 
 #[test]
+fn a_build_too_new_to_use_is_told_and_not_installed() {
+    let Some((dir, tools)) = folder("young") else { return };
+    /// The releases as published just now.
+    struct Young(Site);
+    impl Steps for Young {
+        fn run(&self, cmd: Command, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
+            let to = cmd.get_args().skip_while(|a| *a != "-o").nth(1).map(PathBuf::from);
+            let asked = cmd.get_program() == "curl" && cmd.get_args().last().is_some_and(|u| u.to_string_lossy().contains("/releases?"));
+            let done = self.0.run(cmd, name, timeout, ctl)?;
+            if asked {
+                let to = to.unwrap();
+                let json = std::fs::read_to_string(&to).unwrap().replace("2026-01-01", "2999-01-01");
+                std::fs::write(to, json).unwrap();
+            }
+            Ok(done)
+        }
+    }
+    let site = Young(Site(vec![hdr10plus(&dir.0, "1.7.2")]));
+    let one = Kind::One(Tool::Hdr10plusTool);
+    let r = update_with(&site, &tools, one, &Control::new(), &mut |_, _| {}).unwrap().tools;
+    assert_eq!(r, [(Tool::Hdr10plusTool, Outcome::TooNew)]);
+    assert!(!overlay(tools.clone()).hdr10plus_tool.is_file());
+}
+
+#[test]
 fn a_build_for_a_newer_linux_says_so_and_is_not_tried_again_by_itself() {
     let Some((dir, tools)) = folder("glibc") else { return };
     let script = "echo \"$0: /lib/libm.so.6: version \\`GLIBC_9.99' not found (required by $0)\" >&2\nexit 1\n";
@@ -169,11 +200,61 @@ fn a_build_for_a_newer_linux_says_so_and_is_not_tried_again_by_itself() {
     other.data = archive(&dir.0, "./hdr10plus_tool", script);
     let r = update(&Site(vec![other]), &tools, Kind::One(Tool::Hdr10plusTool));
     assert!(matches!(&r[0].1, Outcome::Failed(m) if m.ends_with("it needs libva.so.2, which this system does not have")), "{r:?}");
-    let r = update(&site, &tools, Kind::All);
+    let r = update(&site, &tools, Kind::Install);
     let of = |t: Tool| &r.iter().find(|x| x.0 == t).unwrap().1;
     assert_eq!(*of(Tool::SvtAv1), Outcome::Skipped);
-    assert_eq!(*of(Tool::DoviTool), Outcome::NotInstalled);
+    assert!(matches!(of(Tool::DoviTool), Outcome::Failed(_)), "{r:?}");
     assert!(r.iter().all(|x| x.0.managed()) && r.len() == 13, "{r:?}");
+}
+
+#[test]
+fn install_tools_asks_for_the_encoder_of_each_card_there_is_and_for_the_hdr_tools() {
+    struct Cards(Site, bool, bool);
+    impl Steps for Cards {
+        fn run(&self, cmd: Command, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
+            self.0.run(cmd, name, timeout, ctl)
+        }
+        fn cpu(&self) -> Cpu {
+            Cpu::Avx2
+        }
+        fn nvenc(&self) -> bool {
+            false
+        }
+        fn graphics(&self, tool: Tool) -> bool {
+            match tool {
+                Tool::Vceencc => self.1,
+                Tool::Qsvencc => self.2,
+                _ => false,
+            }
+        }
+    }
+    let Some((_dir, tools)) = folder("cards") else { return };
+    for (amd, intel) in [(true, false), (false, true), (true, true), (false, false)] {
+        // nothing is there to answer: what is asked of GitHub fails, and the rest still has its turn
+        let site = Cards(Site(Vec::new()), amd, intel);
+        let r = update_with(&site, &tools, Kind::Install, &Control::new(), &mut |_, _| {}).unwrap().tools;
+        let asked = |t: Tool| matches!(r.iter().find(|x| x.0 == t).unwrap().1, Outcome::Failed(_));
+        assert_eq!((asked(Tool::Vceencc), asked(Tool::Qsvencc)), (amd, intel), "{r:?}");
+        assert!(asked(Tool::DoviTool) && asked(Tool::Hdr10plusTool), "{r:?}");
+    }
+}
+
+#[test]
+fn update_all_tries_a_missing_required_tool_again() {
+    let Some((dir, tools)) = folder("retry") else { return };
+    std::fs::remove_file(&tools.ffmpeg).unwrap();
+    let site = Site(vec![Release {
+        repo: "FFmpeg-Builds/FFmpeg-Builds",
+        tag: "autobuild".into(),
+        file: "ffmpeg-N-100-gabc-linux64-gpl.tar.xz".into(),
+        data: b"not an archive".to_vec(),
+    }]);
+    for _ in 0..2 {
+        let r = update(&site, &tools, Kind::Install);
+        let of = &r.iter().find(|x| x.0 == Tool::Ffmpeg).unwrap().1;
+        assert!(matches!(of, Outcome::Failed(m) if m.contains("unpacking")), "{r:?}");
+    }
+    assert!(!std::fs::read_to_string(dir.0.join("ffmpeg/state.txt")).unwrap().contains("skip=\n"));
 }
 
 #[test]
@@ -187,7 +268,22 @@ fn the_systems_own_tools_are_listed_and_not_updated() {
     std::fs::set_permissions(bin.join("x264"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::set_var("PATH", std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap());
-    let items = list_with(&Site(Vec::new()), &tools, &Control::new());
+    /// A disk with this much free space.
+    struct Space(Site, u64);
+    impl Steps for Space {
+        fn run(&self, cmd: Command, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
+            self.0.run(cmd, name, timeout, ctl)
+        }
+
+        fn free_space(&self, _: &Path) -> Option<u64> {
+            Some(self.1)
+        }
+    }
+    // with room for Synmux's own they are not looked at
+    let items = list_with(&Space(Site(Vec::new()), u64::MAX), &tools, &Control::new());
+    let x264 = items.iter().find(|i| i.tool == Tool::X264).unwrap();
+    assert!(!x264.present && !x264.system, "{x264:?}");
+    let items = list_with(&Space(Site(Vec::new()), 0), &tools, &Control::new());
     assert!(!items.iter().any(|i| i.tool == Tool::Bestsource));
     let x264 = items.iter().find(|i| i.tool == Tool::X264).unwrap();
     assert!(x264.present && x264.system && x264.version == "0.165.3222", "{x264:?}");
@@ -258,24 +354,351 @@ fn ffmpeg_and_mkvtoolnix_install() {
     }
 }
 
-/// With the real Wine and archive, as above: what a stopped set-up left is made again, and what is whole stays.
+/// Every tool "Update all" brings, from their own sites into $SYNMUX_TEST_INSTALL, an empty folder.
+#[test]
+#[ignore]
+fn a_new_folder_gets_the_tools() {
+    let dir = PathBuf::from(std::env::var_os("SYNMUX_TEST_INSTALL").expect("SYNMUX_TEST_INSTALL"));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "{} is not empty", dir.display());
+    let began = std::time::Instant::now();
+    let r = update_with(&Real, &Tools::at(&dir), Kind::Install, &Control::new(), &mut |_, _| {}).unwrap().tools;
+    let took = began.elapsed();
+    for (tool, outcome) in &r {
+        eprintln!("{tool:?}: {outcome:?}");
+    }
+    fn size(dir: &Path) -> u64 {
+        let entries = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap());
+        entries.map(|e| if e.file_type().unwrap().is_dir() { size(&e.path()) } else { e.metadata().unwrap().len() }).sum()
+    }
+    eprintln!("{} bytes in {took:?}", size(&dir));
+    let t = overlay(Tools::at(&dir));
+    let mut wanted = vec![&t.ffmpeg, &t.mkvmerge, &t.mkvextract, &t.x264, &t.x265, &t.opusenc, &t.dovi_tool, &t.hdr10plus_tool];
+    if cpu() == Cpu::Avx2 {
+        wanted.push(&t.svtav1);
+    }
+    for f in wanted {
+        assert!(f.starts_with(&dir) && f.is_file(), "{}", f.display());
+    }
+}
+
+/// What the fake wineboot does.
+const BOOT: &str = "mkdir -p \"$WINEPREFIX/drive_c\"";
+
+/// A fake wine: qaac in it says the version that its exe holds and, asked for a check, that it has no Apple files.
+fn wine_script(boot: &str) -> String {
+    format!(
+        "#!/bin/sh\nmkdir -p \"$WINEPREFIX\"\nif [ $1 = wineboot ]; then {boot}; exit; fi\n\
+         case $2 in --check) echo 'ERROR: CoreAudioToolbox.dll' >&2; exit 2 ;; *) echo qaac $(cat $1) ;; esac\n"
+    )
+}
+
+fn program(file: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(file, script).unwrap();
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A tar.xz laid out like the Wine build, with scripts for wine and wineserver.
+fn wine_archive(dir: &Path, programs: &[&str], boot: &str) -> Vec<u8> {
+    let (at, top) = (dir.join("pack"), "wine-11.23-amd64-wow64");
+    for d in ["bin", "lib/wine/i386-windows", "include", "share/man"] {
+        std::fs::create_dir_all(at.join(top).join(d)).unwrap();
+    }
+    for name in programs {
+        let script = if *name == "wine" { wine_script(boot) } else { "#!/bin/sh\n".into() };
+        program(&at.join(top).join("bin").join(name), &script);
+    }
+    let o = Command::new("tar").arg("-cJC").arg(&at).arg(top).stdin(Stdio::null()).output().unwrap();
+    assert!(o.status.success());
+    std::fs::remove_dir_all(&at).unwrap();
+    o.stdout
+}
+
+fn qaac(version: &str) -> Release {
+    use std::io::Write;
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    w.start_file(format!("qaac_{version}/x64/qaac64.exe"), stored).unwrap();
+    w.write_all(version.as_bytes()).unwrap();
+    let data = w.finish().unwrap().into_inner();
+    Release { repo: "nu774/qaac", tag: format!("v{version}"), file: format!("qaac_{version}.zip"), data }
+}
+
+/// The site with a Wine of this sha256; it counts the downloads of it.
+struct Winery {
+    site: Site,
+    sha256: String,
+    downloads: std::cell::Cell<u32>,
+}
+
+impl Winery {
+    fn new(version: &str, wine: Vec<u8>) -> Winery {
+        let sha256 = sha256_hex(&wine);
+        let file = "wine-11.23-amd64-wow64.tar.xz".to_string();
+        let wine = Release { repo: "Kron4ek/Wine-Builds", tag: "11.23".into(), file, data: wine };
+        Winery { site: Site(vec![qaac(version), wine]), sha256, downloads: Default::default() }
+    }
+}
+
+impl Steps for Winery {
+    fn run(&self, cmd: Command, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
+        if cmd.get_program() == "curl" && cmd.get_args().last().is_some_and(|u| u.to_string_lossy().contains("Kron4ek")) {
+            self.downloads.set(self.downloads.get() + 1);
+        }
+        self.site.run(cmd, name, timeout, ctl)
+    }
+
+    fn cpu(&self) -> Cpu {
+        Cpu::Avx2
+    }
+
+    fn wine_sha256(&self) -> String {
+        self.sha256.clone()
+    }
+}
+
+/// What is in qaac's folder besides the state.
+fn folders(dir: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(dir.join("qaac")).into_iter().flatten().flatten();
+    let mut names: Vec<_> = entries.filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn qaac_gets_a_wine_of_its_own() {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if std::env::split_paths(&path).any(|d| d.join("wine").is_file()) {
+        eprintln!("SKIP: the system's Wine would stand in");
+        return;
+    }
+    let Some((dir, tools)) = folder("own-wine") else { return };
+    let one = Kind::One(Tool::Qaac);
+    let run = |steps: &Winery, kind| update_with(steps, &tools, kind, &Control::new(), &mut |_, _| {});
+    let of = |steps: &Winery, kind| run(steps, kind).unwrap().tools.into_iter().find(|x| x.0 == Tool::Qaac).unwrap().1;
+    let item = |steps: &Winery| list_with(steps, &tools, &Control::new()).into_iter().find(|i| i.tool == Tool::Qaac).unwrap();
+    let whole = wine_archive(&dir.0, &["wine", "wineserver"], BOOT);
+    let mut wrong = Winery::new("3.09", whole.clone());
+    wrong.sha256 = "0".repeat(64);
+    let r = of(&wrong, one);
+    assert!(matches!(&r, Outcome::Failed(m) if m.contains("does not match its sha256")), "{r:?}");
+    let r = of(&Winery::new("3.09", wine_archive(&dir.0, &["wineserver"], BOOT)), one);
+    assert!(matches!(&r, Outcome::Failed(m) if m.contains("no bin/wine")), "{r:?}");
+    // cancelled while wineboot runs
+    let booting = dir.0.join("booting");
+    let boot = format!("{BOOT}; : > '{}'; exec sleep 30", booting.display());
+    let stopped = Winery::new("3.09", wine_archive(&dir.0, &["wine", "wineserver"], &boot));
+    let control = Control::new();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for _ in 0..2000 {
+                if booting.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            control.cancel();
+        });
+        let r = update_with(&stopped, &tools, one, &control, &mut |_, _| {});
+        assert!(matches!(r, Err(Error::Cancelled)));
+    });
+    assert!(booting.exists());
+    assert!(folders(&dir.0).is_empty(), "{:?}", folders(&dir.0));
+
+    // neither button for all of them installs it
+    let site = Winery::new("3.09", whole.clone());
+    for kind in [Kind::All, Kind::Install] {
+        assert_eq!(of(&site, kind), Outcome::NotInstalled);
+    }
+    assert_eq!(site.downloads.get(), 0);
+    assert_eq!(of(&site, one), Outcome::Updated { version: "3.09".into() });
+    let wine = dir.0.join("qaac/wine-11.23");
+    assert!(wine.join("prefix/drive_c").is_dir() && !wine.join("lib/wine/i386-windows").exists());
+    assert!(!wine.join("include").exists() && !wine.join("share/man").exists());
+    let used = overlay(tools.clone());
+    assert_eq!(synmux_core::tools::command(&used.qaac).get_program(), wine.join("bin/wine"));
+    let found = item(&site);
+    assert!(found.needs_files && !found.needs_wine && found.version == "3.09", "{found:?}");
+    assert_eq!((of(&site, one), site.downloads.get()), (Outcome::UpToDate, 1));
+    for (version, kind) in [("3.10", Kind::All), ("3.11", Kind::Install)] {
+        assert_eq!(of(&Winery::new(version, whole.clone()), kind), Outcome::Updated { version: version.into() });
+    }
+    // without it: said, and a click brings it back with nothing newer
+    std::fs::remove_dir_all(&wine).unwrap();
+    // the daily check, due and with a newer qaac, fetches none
+    let state = dir.0.join("qaac/state.txt");
+    let text = std::fs::read_to_string(&state).unwrap();
+    let current = text.lines().find_map(|l| l.strip_prefix("current=")).unwrap();
+    let old = "20260101-000000";
+    std::fs::rename(dir.0.join("qaac").join(current), dir.0.join("qaac").join(old)).unwrap();
+    let lines = text.lines().map(|l| match l.split_once('=') {
+        Some(("current", _)) => format!("current={old}\n"),
+        Some(("checked", _)) => "checked=0\n".into(),
+        _ => format!("{l}\n"),
+    });
+    std::fs::write(&state, lines.collect::<String>()).unwrap();
+    let newer = Winery::new("3.12", whole.clone());
+    let r = of(&newer, Kind::Check);
+    assert!(matches!(&r, Outcome::Failed(m) if m.contains("Wine")), "{r:?}");
+    assert_eq!(newer.downloads.get(), 0);
+    let site = Winery::new("3.11", whole.clone());
+    assert!(item(&site).needs_wine);
+    assert_eq!((of(&site, one), site.downloads.get()), (Outcome::UpToDate, 1));
+    assert!(wine.join("bin/wine").is_file() && !item(&site).needs_wine);
+
+    // one that lost bin/wine is made again
+    std::fs::remove_file(wine.join("bin/wine")).unwrap();
+    std::fs::write(wine.join("stray"), "").unwrap();
+    let before = folders(&dir.0);
+    let site = Winery::new("3.11", whole.clone());
+    assert_eq!((of(&site, one), site.downloads.get()), (Outcome::UpToDate, 1));
+    assert!(wine.join("bin/wine").is_file() && !wine.join("stray").exists());
+    assert_eq!(folders(&dir.0), before);
+
+    // a link of that name is left alone, and said before any download
+    std::fs::remove_dir_all(&wine).unwrap();
+    let outside = dir.0.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &wine).unwrap();
+    let site = Winery::new("3.11", whole);
+    let r = of(&site, one);
+    assert!(matches!(&r, Outcome::Failed(m) if m.contains("wine-11.23 is not a folder")), "{r:?}");
+    assert!(site.downloads.get() == 0 && wine.is_symlink() && outside.is_dir());
+}
+
+/// Runs itself again with a fake system's Wine first in the PATH, which the other tests share and keep.
+#[test]
+fn the_systems_wine_stands_in() {
+    const BIN: &str = "SYNMUX_TEST_SYSTEM_WINE";
+    let Some((dir, tools)) = folder("system-wine") else { return };
+    if std::env::var_os(BIN).is_none() {
+        let bin = dir.0.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        program(&bin.join("wine"), &wine_script(BOOT));
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&path))).unwrap();
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", "the_systems_wine_stands_in", "--nocapture"]).env("PATH", path).env(BIN, bin);
+        let o = c.output().unwrap();
+        let said = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&o.stderr));
+        return;
+    }
+    let one = Kind::One(Tool::Qaac);
+    let of = |steps: &Winery| update_with(steps, &tools, one, &Control::new(), &mut |_, _| {}).unwrap().tools;
+    let whole = wine_archive(&dir.0, &["wine", "wineserver"], BOOT);
+    // our Wine cannot be set up
+    let mut wrong = Winery::new("3.09", whole.clone());
+    wrong.sha256 = "0".repeat(64);
+    assert_eq!(of(&wrong), [(Tool::Qaac, Outcome::Updated { version: "3.09".into() })]);
+    assert_eq!(wrong.downloads.get(), 1);
+    assert!(dir.0.join("qaac/wine/synmux-ready").is_file() && !dir.0.join("qaac/wine-11.23").exists());
+    // installed, it can do with that one
+    let site = Winery::new("3.09", whole);
+    assert_eq!(of(&site), [(Tool::Qaac, Outcome::UpToDate)]);
+    assert_eq!(site.downloads.get(), 0);
+}
+
+#[test]
+fn update_all_leaves_a_missing_tool_alone() {
+    let Some((_dir, tools)) = folder("all") else { return };
+    // nothing is there to answer: what is asked of GitHub fails
+    for (kind, asked) in [(Kind::All, false), (Kind::Install, true)] {
+        let r = update(&Site(Vec::new()), &tools, kind);
+        let of = |t: Tool| &r.iter().find(|x| x.0 == t).unwrap().1;
+        assert_eq!(matches!(of(Tool::X264), Outcome::Failed(_)), asked, "{r:?}");
+        assert_eq!(*of(Tool::Qaac), Outcome::NotInstalled);
+    }
+}
+
+/// The real releases of qaac and Wine from $SYNMUX_TEST_ARCHIVES, laid out as above, into $SYNMUX_TEST_INSTALL, an
+/// empty folder. The PATH is to hold curl, tar and xz, and neither wine nor unzip.
+#[test]
+#[ignore]
+fn a_new_folder_gets_qaac_with_its_wine() {
+    let var = |n: &str| PathBuf::from(std::env::var_os(n).expect(n));
+    let (root, dir) = (var("SYNMUX_TEST_ARCHIVES"), var("SYNMUX_TEST_INSTALL"));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    assert!(!std::env::split_paths(&path).any(|d| d.join("wine").exists() || d.join("unzip").exists()));
+    std::fs::create_dir_all(dir.join("ffmpeg")).unwrap();
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{} is not empty", dir.display());
+    std::os::unix::fs::symlink("/usr/bin/ffmpeg", dir.join("ffmpeg/ffmpeg")).unwrap();
+    let release = |repo: &'static str, tag: &str, file: &str| {
+        let data = std::fs::read(root.join(repo).join(tag).join(file)).unwrap();
+        Release { repo, tag: tag.into(), file: file.into(), data }
+    };
+    let site = Site(vec![
+        release("nu774/qaac", "v3.09", "qaac_3.09.zip"),
+        release("Kron4ek/Wine-Builds", "11.23", "wine-11.23-amd64-wow64.tar.xz"),
+    ]);
+    let tools = Tools::at(&dir);
+    fn size(dir: &Path) -> u64 {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().map(|e| e.unwrap());
+        entries.map(|e| if e.file_type().unwrap().is_dir() { size(&e.path()) } else { e.metadata().unwrap().len() }).sum()
+    }
+    let one = Kind::One(Tool::Qaac);
+    let began = std::time::Instant::now();
+    assert_eq!(update(&site, &tools, one), [(Tool::Qaac, Outcome::Updated { version: "3.09".into() })]);
+    eprintln!("installed in {:?}", began.elapsed());
+    let wine = dir.join("qaac/wine-11.23");
+    eprintln!("wine {} bytes, its prefix {} of them; qaac's folder {} bytes", size(&wine), size(&wine.join("prefix")), size(&dir.join("qaac")));
+    // the folder was made under another name: it has to work under this one
+    let mut c = synmux_core::tools::command(&overlay(tools.clone()).qaac);
+    assert_eq!(c.get_program(), wine.join("bin/wine"));
+    let o = c.arg("--check").output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr);
+    eprintln!("--check: {:?}\n{said}", o.status.code());
+    let errors: Vec<_> = said.lines().filter(|l| l.starts_with("ERROR:")).collect();
+    assert!(o.status.code() == Some(2) && errors.len() == 1 && errors[0].contains("CoreAudioToolbox.dll"));
+    let item = list_with(&site, &tools, &Control::new()).into_iter().find(|i| i.tool == Tool::Qaac).unwrap();
+    assert!(item.needs_files && !item.needs_wine && item.version == "3.09", "{item:?}");
+    let before = folders(&dir);
+    eprintln!("{before:?}");
+    assert_eq!(before.len(), 3, "the version, QTfiles64 and Wine");
+    /// Fails at any download of an archive.
+    struct Once(Site);
+    impl Steps for Once {
+        fn run(&self, cmd: Command, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
+            let url = cmd.get_args().last().unwrap_or_default().to_string_lossy().into_owned();
+            assert!(cmd.get_program() != "curl" || !url.contains("/releases/download/"), "{url}");
+            self.0.run(cmd, name, timeout, ctl)
+        }
+    }
+    let began = std::time::Instant::now();
+    let r = update_with(&Once(site), &tools, one, &Control::new(), &mut |_, _| {}).unwrap().tools;
+    assert_eq!(r, [(Tool::Qaac, Outcome::UpToDate)]);
+    eprintln!("again in {:?}", began.elapsed());
+    assert_eq!(folders(&dir), before);
+}
+
+/// With the real Wine and archives, as above: what a stopped set-up left is removed, without following its links, and
+/// Wine is made whole.
 #[test]
 #[ignore]
 fn an_unfinished_wine_folder_is_made_again() {
     let root = PathBuf::from(std::env::var_os("SYNMUX_TEST_ARCHIVES").expect("SYNMUX_TEST_ARCHIVES"));
     let Some((dir, tools)) = folder("wine") else { return };
-    let data = std::fs::read(root.join("nu774/qaac/v3.09/qaac_3.09.zip")).unwrap();
-    let site = Site(vec![Release { repo: "nu774/qaac", tag: "v3.09".into(), file: "qaac_3.09.zip".into(), data }]);
-    let wine = dir.0.join("qaac/wine");
-    std::fs::create_dir_all(wine.join("drive_c")).unwrap();
-    std::fs::write(wine.join(".update-timestamp"), "1\n").unwrap();
+    let release = |repo: &'static str, tag: &str, file: &str| {
+        let data = std::fs::read(root.join(repo).join(tag).join(file)).unwrap();
+        Release { repo, tag: tag.into(), file: file.into(), data }
+    };
+    let site = Site(vec![
+        release("nu774/qaac", "v3.09", "qaac_3.09.zip"),
+        release("Kron4ek/Wine-Builds", "11.23", "wine-11.23-amd64-wow64.tar.xz"),
+    ]);
+    let aside = dir.0.join("qaac/20260101-000000");
+    let prefix = aside.join("tmp/wine/prefix");
+    std::fs::create_dir_all(prefix.join("drive_c")).unwrap();
+    std::fs::write(aside.join("synmux-tool.txt"), "").unwrap();
     let outside = dir.0.join("outside");
     std::fs::create_dir(&outside).unwrap();
     std::fs::write(outside.join("kept"), "").unwrap();
-    std::os::unix::fs::symlink(&outside, wine.join("z:")).unwrap();
+    std::os::unix::fs::symlink(&outside, prefix.join("z:")).unwrap();
     let r = update(&site, &tools, Kind::One(Tool::Qaac));
     assert_eq!(r, [(Tool::Qaac, Outcome::Updated { version: "3.09".into() })]);
-    assert!(wine.join("synmux-ready").is_file() && !wine.join("z:").exists() && outside.join("kept").is_file());
+    let wine = dir.0.join("qaac/wine-11.23");
+    assert!(wine.join("prefix/drive_c").is_dir() && !aside.exists() && outside.join("kept").is_file());
 }
 
 /// The real iTunes installer in $SYNMUX_TEST_ITUNES gives a real qaac what it needs.

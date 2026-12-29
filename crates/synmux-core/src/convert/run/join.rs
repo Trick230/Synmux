@@ -16,7 +16,7 @@ pub fn join(tools: &Tools, parts: &[Media], out: &Path, control: &Control, repor
     match res {
         Ok(Ok(out)) => State::Done { output: out.output, seconds: started.elapsed().as_secs() as u32, note: out.note },
         Ok(Err(Fail::Cancelled)) => State::Cancelled,
-        Ok(Err(Fail::Msg(m))) => State::Failed { error: m },
+        Ok(Err(Fail::Msg(m) | Fail::Memory(m))) => State::Failed { error: m },
         Err(_) => State::Failed { error: "Internal error".into() },
     }
 }
@@ -62,7 +62,7 @@ fn join_inner(tools: &Tools, parts: &[Media], out: &Path, ctl: &Control, report:
     let media = Media { duration: parts.iter().map(|m| m.duration).sum(), start: 0.0, ..parts[0].clone() };
     let job = Job { media, keep_chapters: true, keep_attachments: true, trim: None, edits: Default::default() };
     let o = Options::default();
-    let mut r = Runner { tools, job: &job, o: &o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0, 6.0, 3.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
+    let mut r = Runner { tools, job: &job, o: &o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0, 6.0, 3.0]), span: WHOLE, host: None, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
     let res = r.join_parts(parts).and_then(|result| {
         r.check()?;
         let placed = place(&result, &out).map_err(|e| Fail::msg(format!("Cannot write {}: {e}", out.display())))?;
@@ -450,7 +450,7 @@ impl Runner<'_> {
         let ff = self.tools.ffmpeg.clone();
         let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, 0.0)?;
         if !p.ok() {
-            return Err(Fail::msg(p.error_line()));
+            return Err(self.failed(&p));
         }
         let list = std::fs::File::open(self.tmp.join(LIST)).map_err(|e| Fail::msg(format!("Cannot count the pictures: {e}")))?;
         let lines = std::io::BufRead::lines(BufReader::new(list)).map_while(Result::ok);
@@ -473,7 +473,7 @@ impl Runner<'_> {
         let ff = self.tools.ffmpeg.clone();
         let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, 0.0)?;
         if !p.ok() {
-            return Err(Fail::msg(p.error_line()));
+            return Err(self.failed(&p));
         }
         let said = lock(&p.tail).iter().find(|l| !l.contains(SEEK_NOISE)).cloned();
         let list = self.tmp.join(LIST);

@@ -103,6 +103,35 @@ pub fn place(from: &Path, desired: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free name"))
 }
 
+/// Whether filter.py guards the PC's memory: a model takes one try, and one that does not fit stops the job.
+pub(super) const LINUX: bool = cfg!(target_os = "linux");
+
+/// What filter.py says when a model does not fit the PC's memory.
+pub(super) const NO_ROOM: &str = "Filters: AI model: Not enough free memory for this model";
+
+/// Linux: what is said when a signal not sent from here ended a process with a model. SIGKILL (9) is the kernel's,
+/// for want of memory.
+pub(super) fn signalled(signal: i32) -> String {
+    if signal == 9 {
+        NO_ROOM.into()
+    } else {
+        format!("Filters: AI model: The model's engine crashed (signal {signal})")
+    }
+}
+
+/// How source.py's line about its AI model starts.
+pub(super) const SOURCE_AI: &str = "Script: AI model: ";
+
+/// Linux: why the reader of a script source stopped, when its own AI model is why: the script names a plugin (`ai`),
+/// and a signal ended the reader, or it ended with 4 and its last line says so.
+pub(super) fn source_short(code: Option<i32>, signal: Option<i32>, ai: bool, last: impl FnOnce() -> String) -> Option<String> {
+    match signal {
+        _ if !ai => None,
+        Some(s) => Some(signalled(s).replacen("Filters: ", "Script: ", 1)),
+        None => (code == Some(4)).then(last).filter(|l| l.starts_with(SOURCE_AI)),
+    }
+}
+
 /// filter.py's name in the job's temp folder.
 pub(super) const SCRIPT: &str = "filter.py";
 
@@ -167,8 +196,8 @@ pub(super) fn remove_tmp(p: &Path) {
 static CHECKED: Mutex<Vec<((PathBuf, PathBuf), filter::Model)>> = Mutex::new(Vec::new());
 
 /// A model file, its stamp, the engine and the size of the picture it is given; with a model held while it is tried,
-/// that one's file, stamp, size and tile.
-type FitFor = (PathBuf, String, PathBuf, (u32, u32), Option<(PathBuf, String, (u32, u32), u32)>);
+/// that one's file, stamp, size and tile; for each whether it runs on the card.
+type FitFor = (PathBuf, String, PathBuf, (u32, u32), bool, Option<(PathBuf, String, (u32, u32), u32, bool)>);
 /// The tiles the last fits chose, and what each was for.
 static FITTED: Mutex<Vec<(FitFor, (u32, bool))>> = Mutex::new(Vec::new());
 
@@ -237,24 +266,60 @@ pub(super) fn check_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path, co
     if let Some((_, m)) = lock(&CHECKED).iter().find(|c| c.0 == key && c.1.stamp == stamp) {
         return Ok(m.clone());
     }
-    let mut cmd = engine::engine_command(&e.dir, &e.python);
-    cmd.arg(tmp.join(SCRIPT)).arg(format!("check={}", path.display()));
     let want = path.with_extension("check");
-    if path.parent() == Some(converted) && want.is_file() {
-        cmd.arg(format!("want={}", want.display()));
+    let card = LINUX && e.ncnn;
+    let check = |on_card: bool| {
+        let mut cmd = engine::engine_command(&e.dir, &e.python);
+        cmd.arg(tmp.join(SCRIPT)).arg(format!("check={}", path.display()));
+        if path.parent() == Some(converted) && want.is_file() {
+            cmd.arg(format!("want={}", want.display()));
+        }
+        if on_card {
+            cmd.arg("on=card");
+        }
+        let answer = tmp.join("check.txt");
+        run_task(ctl, cmd, &answer, PROBE_LIMIT).map_err(|e| match e {
+            // run_task speaks of a script
+            Fail::Msg(m) if m.contains("took longer than") => too_slow(&std::fs::read_to_string(&answer).unwrap_or_default()),
+            e => e,
+        })
+    };
+    let mut done = check(card)?;
+    if card && again_without_card(done.0, &done.1) {
+        done = check(false)?;
     }
-    let (code, out, said) = run_task(ctl, cmd, &tmp.join("check.txt"), PROBE_LIMIT).map_err(|e| match e {
-        // run_task speaks of a script
-        Fail::Msg(m) if m.contains("took longer than") => Fail::msg(format!("The model took longer than {} s to load", PROBE_LIMIT.as_secs())),
-        e => e,
-    })?;
+    let (code, out, said) = done;
     match (code, filter::parse_model(&out, &stamp), said) {
         (Some(0), Some(m), _) => {
             remember(&mut lock(&CHECKED), key, m.clone());
             Ok(m)
         }
         (Some(2), _, Some(line)) => Err(Fail::Msg(line)),
+        (Some(4), _, Some(line)) if LINUX => Err(Fail::Memory(line)),
+        (Some(c @ ..0), ..) if LINUX => Err(Fail::Memory(signalled(-c))),
         _ => Err(Fail::msg(format!("Filters: crashed with exit code {}", code.unwrap_or(-1)))),
+    }
+}
+
+/// Whether the check with the card (exit `code`, what it wrote) is run again without it: the card could not load the
+/// model (`card-refused`) or drew it wrong, or the process crashed after it began with the card (`to-card`) and before
+/// its first picture there (`on-card`).
+fn again_without_card(code: Option<i32>, out: &str) -> bool {
+    let wrote = |mark: &str| out.lines().any(|l| l == mark);
+    match code {
+        Some(2) => wrote("on-card") || wrote("card-refused"),
+        Some(-6 | -11) => wrote("to-card") && !wrote("on-card"),
+        _ => false,
+    }
+}
+
+/// Why a check that wrote `wrote` was stopped. On the card too little memory may only make it crawl.
+fn too_slow(wrote: &str) -> Fail {
+    let slow = format!("The model took longer than {} s to load", PROBE_LIMIT.as_secs());
+    if wrote.lines().any(|l| l == "to-card") {
+        Fail::Memory(format!("Filters: AI model: {slow}"))
+    } else {
+        Fail::msg(slow)
     }
 }
 
@@ -266,11 +331,18 @@ fn saves_nothing(tile: u32, size: (u32, u32)) -> bool {
 /// The tile for a model on a `size` picture and whether it fits: its `own` when it has one, else the first that fits of the
 /// whole picture, pieces of at most 1024, 768, 512 and 256, else the last one tried. `held`: another model is loaded with it,
 /// so its `own` is tried too. `run` tries one and gives the exit code (4: does not fit) and the last line.
-fn fitting_tile(own: u32, held: bool, size: (u32, u32), mut run: impl FnMut(u32) -> R<(Option<i32>, Option<String>)>) -> R<(u32, bool)> {
-    if own != 0 && !held {
+/// `linux`: one try, of its `own` or of pieces of at most 256.
+fn fitting_tile(own: u32, held: bool, size: (u32, u32), linux: bool, mut run: impl FnMut(u32) -> R<(Option<i32>, Option<String>)>) -> R<(u32, bool)> {
+    if own != 0 && !held && !linux {
         return Ok((own, true));
     }
-    let tiles = if own != 0 { vec![own] } else { vec![0, 1024, 768, 512, 256] };
+    let tiles = if own != 0 {
+        vec![own]
+    } else if linux {
+        vec![if saves_nothing(256, size) { 0 } else { 256 }]
+    } else {
+        vec![0, 1024, 768, 512, 256]
+    };
     let mut last = 0;
     for tile in tiles {
         // pieces that are no smaller than the picture save nothing
@@ -282,6 +354,7 @@ fn fitting_tile(own: u32, held: bool, size: (u32, u32), mut run: impl FnMut(u32)
             (Some(0), _) => return Ok((tile, true)),
             (Some(4), _) => {}
             (Some(2), Some(line)) => return Err(Fail::Msg(line)),
+            (Some(c @ ..0), _) if linux => return Err(Fail::Memory(signalled(-c))),
             (code, _) => return Err(Fail::msg(format!("Filters: crashed with exit code {}", code.unwrap_or(-1)))),
         }
     }
@@ -314,13 +387,20 @@ fn too_big(sizes: &[(u32, u32)], models: &[filter::Model]) -> bool {
 
 /// filter.py calls either model "AI model".
 fn named<T>(row: Row, done: R<T>) -> R<T> {
+    let second = |m: String| match m.strip_prefix("Filters: AI model: ") {
+        Some(said) => format!("Filters: AI model 2: {said}"),
+        None => m,
+    };
     done.map_err(|e| match e {
-        Fail::Msg(m) if row == Row::Model2 => Fail::Msg(match m.strip_prefix("Filters: AI model: ") {
-            Some(said) => format!("Filters: AI model 2: {said}"),
-            None => m,
-        }),
+        Fail::Msg(m) if row == Row::Model2 => Fail::Msg(second(m)),
+        Fail::Memory(m) if row == Row::Model2 => Fail::Memory(second(m)),
         e => e,
     })
+}
+
+/// Every model is tried again the next time: there was too little memory for one.
+pub(super) fn forget_fitted() {
+    lock(&FITTED).clear();
 }
 
 /// The tile `find` chooses, kept for the same model, engine and size when `keep`.
@@ -329,7 +409,8 @@ fn fitted(key: FitFor, keep: bool, find: impl FnOnce() -> R<(u32, bool)>) -> R<(
         return Ok(*tile);
     }
     let tile = find()?;
-    if keep {
+    // on Linux it is the free memory that did not do, which changes
+    if keep && (tile.1 || !LINUX) {
         remember(&mut lock(&FITTED), key, tile);
     }
     Ok(tile)
@@ -345,25 +426,30 @@ fn fit_sizes(v: &VideoInfo, fps: (u32, u32), f: &Filters, crop: Option<[u32; 4]>
 /// `kept`: the preview's process, ended before a try: the model it holds takes from the card's memory.
 #[allow(clippy::too_many_arguments)]
 fn fit_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path, m: &filter::Model, size: (u32, u32), held: Option<(&Path, &filter::Model, (u32, u32))>, kept: Option<&Kept>) -> R<(u32, bool)> {
-    let with = held.map(|(p, h, s)| (p.to_path_buf(), h.stamp.clone(), s, h.tile));
-    fitted((path.to_path_buf(), m.stamp.clone(), e.dir.clone(), size, with), !ctl.is_aside(), || {
+    let with = held.map(|(p, h, s)| (p.to_path_buf(), h.stamp.clone(), s, h.tile, h.on_card));
+    fitted((path.to_path_buf(), m.stamp.clone(), e.dir.clone(), size, m.on_card, with), !ctl.is_aside(), || {
         if let Some(k) = kept.filter(|_| m.tile == 0 || held.is_some()) {
             k.end();
         }
-        fitting_tile(m.tile, held.is_some(), size, |tile| {
+        fitting_tile(m.tile, held.is_some(), size, LINUX, |tile| {
             if ctl.cancelled() {
                 return Err(Fail::Cancelled);
             }
             let mut cmd = engine::engine_command(&e.dir, &e.python);
             cmd.arg(tmp.join(SCRIPT)).arg(format!("check={}", path.display()));
-            cmd.arg(format!("fit={}x{}", size.0, size.1)).arg(format!("model_run={}:{}:{tile}", m.factor, u8::from(m.half)));
+            cmd.arg(format!("fit={}x{}", size.0, size.1)).arg(format!("model_run={}", filter::run_text(m, tile)));
             if let Some((p, h, s)) = held {
                 cmd.arg(format!("held={}", p.display())).arg(format!("held_fit={}x{}", s.0, s.1));
-                cmd.arg(format!("held_run={}:{}:{}", h.factor, u8::from(h.half), h.tile));
+                cmd.arg(format!("held_run={}", filter::run_text(h, h.tile)));
             }
             match run_task(ctl, cmd, &tmp.join("fit.txt"), PROBE_LIMIT) {
-                // slow is not an error
-                Err(Fail::Msg(m)) if m.contains("took longer than") => Ok((Some(0), None)),
+                // slow is not an error, but on Linux it stops the job: a PC short of memory crawls
+                Err(Fail::Msg(m)) if m.contains("took longer than") => match LINUX {
+                    true => Err(Fail::Memory(format!("Filters: AI model: The model took longer than {} s for one piece", PROBE_LIMIT.as_secs()))),
+                    false => Ok((Some(0), None)),
+                },
+                // not a lack of memory: its own line, not the one for a model that does not fit
+                Ok((Some(4), _, Some(line))) if LINUX && line.ends_with("The graphics card cannot be used") => Err(Fail::Memory(line)),
                 done => done.map(|(code, _, said)| (code, said)),
             }
         })
@@ -394,12 +480,19 @@ impl<'a> Runner<'a> {
                 for (m, (row, _)) in models.iter().zip(&run).filter(|(m, _)| m.pictures > 1) {
                     self.notes.push(format!("{}: reads {} pictures for each one", row.label(), m.pictures));
                 }
+                for (_, (row, _)) in models.iter().zip(&run).filter(|(m, _)| LINUX && !m.on_card) {
+                    self.notes.push(format!("{}: runs on the processor, slowly", row.label()));
+                }
                 let sizes = fit_sizes(v, fps, &f, crop, e.gpu, &models)?;
                 if too_big(&sizes, &models) {
                     return Err(Fail::msg("The picture after the AI model would be over 16384 pixels a side. Put Resize before the model or choose one that enlarges less."));
                 }
                 let (row, path) = run[0];
-                let (alone, _) = named(row, fit_model(e, &self.tmp, self.ctl, path, &models[0], sizes[0], None, kept))?;
+                let (alone, alone_fits) = named(row, fit_model(e, &self.tmp, self.ctl, path, &models[0], sizes[0], None, kept))?;
+                let no_room = || Err(Fail::Memory(NO_ROOM.into()));
+                if LINUX && !alone_fits {
+                    return named(row, no_room());
+                }
                 let (mut tiles, mut fits) = (vec![alone], true);
                 if let Some(&(row, second)) = run.get(1) {
                     let pair = fitting_pair(models[0].tile, alone, sizes[0], |tile| {
@@ -408,9 +501,13 @@ impl<'a> Runner<'a> {
                     })?;
                     (tiles, fits) = (vec![pair.0 .0, pair.0 .1], pair.1);
                 }
+                if LINUX && !fits {
+                    return named(Row::Model2, no_room());
+                }
                 for (i, tile) in tiles.into_iter().enumerate() {
                     if fits && tile != models[i].tile {
-                        self.notes.push(format!("{}: cut into pieces of at most {tile} pixels a side to fit the graphics card's memory", run[i].0.label()));
+                        let why = if LINUX { "to limit the memory used" } else { "to fit the graphics card's memory" };
+                        self.notes.push(format!("{}: cut into pieces of at most {tile} pixels a side {why}", run[i].0.label()));
                     }
                     models[i].tile = tile;
                 }
@@ -445,6 +542,11 @@ impl<'a> Runner<'a> {
             cmd.arg(self.tmp.join(SCRIPT)).args(&key.3);
             cmd.arg(format!("script={}", self.tmp.join(OWN_SCRIPT).display())).arg(format!("script_name={}", path.display()));
             let (code, out, said) = run_task(self.ctl, cmd, &self.tmp.join("probe.txt"), PROBE_LIMIT)?;
+            // too little memory for a model the script loads, or a crash with one: not run again on the processor
+            let died = code.filter(|c| LINUX && *c < 0 && has_model(&key.3, Some(&text)));
+            if LINUX && code == Some(4) || died.is_some() {
+                return Err(Fail::Memory(died.map_or_else(|| said.unwrap_or_else(|| NO_ROOM.into()), |c| signalled(-c))));
+            }
             if prepared::own_failure(code) && !self.processor && on_card(&key.3, Some(&text)) {
                 self.check()?;
                 self.processor = true;
@@ -468,6 +570,20 @@ impl<'a> Runner<'a> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_script_readers_exit_says_when_its_model_is_why() {
+        let short = |code, signal, ai| source_short(code, signal, ai, || "Script: AI model: last".into());
+        assert_eq!(short(Some(4), None, true).as_deref(), Some("Script: AI model: last"));
+        assert_eq!(short(Some(4), None, false), None);
+        assert_eq!(source_short(Some(4), None, true, || "Script: sent".into()), None);
+        for code in [0, 1, 2, 3] {
+            assert_eq!(short(Some(code), None, true), None);
+        }
+        assert_eq!(short(None, Some(9), true).as_deref(), Some("Script: AI model: Not enough free memory for this model"));
+        assert_eq!(short(None, Some(6), true).as_deref(), Some("Script: AI model: The model's engine crashed (signal 6)"));
+        assert_eq!(short(None, Some(9), false), None);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_move_over_an_own_empty_file_never_takes_another() {
@@ -486,6 +602,54 @@ mod tests {
     }
 
     #[test]
+    fn a_lack_of_memory_stays_one() {
+        // the kernel ended the try
+        let killed = fitting_tile(0, false, (1920, 1080), true, |_| Ok((Some(-9), None)));
+        assert!(matches!(killed, Err(Fail::Memory(m)) if m == NO_ROOM));
+        let crashed = fitting_tile(0, false, (1920, 1080), true, |_| Ok((Some(-6), None)));
+        assert!(matches!(crashed, Err(Fail::Memory(m)) if m == "Filters: AI model: The model's engine crashed (signal 6)"));
+        let second = named::<()>(Row::Model2, Err(Fail::Memory(NO_ROOM.into())));
+        assert!(matches!(second, Err(Fail::Memory(m)) if m.starts_with("Filters: AI model 2: ")));
+    }
+
+    #[test]
+    fn the_check_leaves_the_card_only_for_a_wrong_picture_or_a_crash_before_it() {
+        let (none, before, after) = ("", "to-card\n", "to-card\non-card\n");
+        for (code, wrote, again) in [
+            (Some(0), after, false), (Some(1), after, false), (Some(2), after, true), (Some(2), before, false),
+            (Some(2), none, false), (Some(2), "to-card\ncard-refused\n", true), (Some(3), after, false),
+            (Some(4), before, false), (Some(4), after, false), (Some(-6), before, true), (Some(-11), before, true),
+            (Some(-6), none, false), (Some(-11), none, false), (Some(-6), after, false), (Some(-11), after, false),
+            (Some(-9), before, false), (Some(-7), before, false), (None, before, false),
+        ] {
+            assert_eq!(again_without_card(code, wrote), again, "{code:?} {wrote:?}");
+        }
+        assert!(matches!(too_slow(none), Fail::Msg(m) if m == "The model took longer than 120 s to load"));
+        assert!(matches!(too_slow(before), Fail::Memory(m) if m.starts_with("Filters: AI model: The model took longer")));
+    }
+
+    #[test]
+    fn a_script_that_loads_a_model_has_one() {
+        let args = |a: &str| [a.to_string()];
+        assert!(has_model(&args("model=m.onnx"), None));
+        assert!(has_model(&args("model2=m.onnx"), None));
+        assert!(has_model(&args("script=a.vpy"), Some(b"clip = core.ort.Model([clip], 'm')")));
+        assert!(has_model(&args("script=a.vpy"), Some(b"core.ncnn.Model([clip], 'm')")));
+        assert!(!has_model(&args("model_stamp=1:1"), Some(b"import sort_of")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_task_the_kernel_killed_says_so() {
+        let dir = make_tmp(&std::env::temp_dir()).unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "kill -9 $$"]);
+        let (code, ..) = run_task(&Control::new(), cmd, &dir.join("answer.txt"), Duration::from_secs(10)).unwrap();
+        assert_eq!(code, Some(-9));
+        remove_tmp(&dir);
+    }
+
+    #[test]
     fn the_model_is_tried_on_what_an_early_resize_gives_it() {
         let v = VideoInfo { width: 1920, height: 1080, ..Default::default() };
         let m = filter::parse_model("2 1 0", "1:1").unwrap();
@@ -499,13 +663,13 @@ mod tests {
     /// The tiles tried and what came of them, when each try ends with the next of `codes`.
     fn tried(own: u32, size: (u32, u32), codes: &[i32]) -> (Vec<u32>, Result<u32, String>) {
         let mut tiles = Vec::new();
-        let chosen = fitting_tile(own, false, size, |tile| {
+        let chosen = fitting_tile(own, false, size, false, |tile| {
             let code = codes[tiles.len()];
             tiles.push(tile);
             Ok((Some(code), Some("why".into())))
         });
         let chosen = chosen.map(|c| c.0).map_err(|e| match e {
-            Fail::Msg(m) => m,
+            Fail::Msg(m) | Fail::Memory(m) => m,
             Fail::Cancelled => "cancelled".into(),
         });
         (tiles, chosen)
@@ -529,6 +693,28 @@ mod tests {
         assert_eq!(tried(64, hd, &[]), (vec![], Ok(64)));
     }
 
+    #[test]
+    fn on_linux_one_tile_is_tried() {
+        let tried = |own, held, size, code| {
+            let mut tiles = Vec::new();
+            let chosen = fitting_tile(own, held, size, true, |tile| {
+                tiles.push(tile);
+                Ok((Some(code), Some("why".into())))
+            });
+            (tiles, chosen.ok())
+        };
+        let hd = (1920, 1080);
+        assert_eq!(tried(0, false, hd, 0), (vec![256], Some((256, true))));
+        assert_eq!(tried(0, false, (256, 200), 0), (vec![0], Some((0, true))));
+        // a model's own tile is tried, held or not
+        assert_eq!(tried(512, false, hd, 0), (vec![512], Some((512, true))));
+        assert_eq!(tried(64, true, hd, 0), (vec![64], Some((64, true))));
+        // a refusal
+        assert_eq!(tried(0, false, hd, 4), (vec![256], Some((256, false))));
+        assert_eq!(tried(512, false, hd, 4), (vec![512], Some((512, false))));
+        assert_eq!(tried(0, false, hd, 2), (vec![256], None));
+    }
+
     /// The first's tiles the second was tried with, and the pair chosen, when the first fits it at `room` or less.
     fn paired(own: u32, alone: u32, room: Option<u32>) -> (Vec<u32>, Option<((u32, u32), bool)>) {
         let mut tiles = Vec::new();
@@ -549,7 +735,7 @@ mod tests {
         // a first model with its own tile
         assert_eq!(paired(64, 64, None), (vec![64], Some(((64, 256), false))));
         // a second one with its own tile
-        let chosen = fitting_pair(0, 0, (1920, 1080), |first| fitting_tile(128, true, (1920, 1080), |tile| {
+        let chosen = fitting_pair(0, 0, (1920, 1080), |first| fitting_tile(128, true, (1920, 1080), false, |tile| {
             assert_eq!((tile, [0, 512, 256].contains(&first)), (128, true));
             Ok((Some(4), None))
         }));
@@ -569,7 +755,7 @@ mod tests {
     #[test]
     fn a_cancel_stops_the_tries() {
         let mut runs = 0;
-        let chosen = fitting_tile(0, false, (1920, 1080), |_| {
+        let chosen = fitting_tile(0, false, (1920, 1080), false, |_| {
             runs += 1;
             Err(Fail::Cancelled)
         });
@@ -578,7 +764,7 @@ mod tests {
 
     #[test]
     fn a_fit_is_kept_for_its_size_only() {
-        let key = |w| (PathBuf::from("m.onnx"), "1:1".to_string(), PathBuf::from("engine"), (w, 1080), None);
+        let key = |w| (PathBuf::from("m.onnx"), "1:1".to_string(), PathBuf::from("engine"), (w, 1080), false, None);
         let asked = |w, tile| fitted(key(w), true, || Ok((tile, true))).ok().map(|f| f.0);
         assert_eq!(asked(1920, 512), Some(512));
         assert_eq!(asked(1920, 0), Some(512));
@@ -595,6 +781,10 @@ mod tests {
         }
         assert_eq!(asked(500, 5), Some(5));
         assert_eq!(asked(100, 9), Some(9));
+        // the same model on the card is fitted again
+        let mut card = key(100);
+        card.4 = true;
+        assert_eq!(fitted(card, true, || Ok((64, true))).ok().map(|f| f.0), Some(64));
     }
 }
 

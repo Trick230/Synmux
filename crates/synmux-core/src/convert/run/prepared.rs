@@ -188,7 +188,7 @@ impl<'a> Runner<'a> {
                     used.push(p);
                     continue;
                 }
-                Err(Fail::Cancelled) => return Err(Fail::Cancelled),
+                Err(e @ (Fail::Cancelled | Fail::Memory(_))) => return Err(e),
                 Ok(Err(why)) | Err(Fail::Msg(why)) => why,
             };
             self.check()?;
@@ -319,7 +319,7 @@ impl<'a> Runner<'a> {
         let mut p = self.start("ffmpeg", &ff, &s.sample_args((dur > 0.0).then_some(dur / 2.0), 1), Flavor::Ffmpeg, Stdio::null(), Some(file.into()))?;
         self.wait(&mut [&mut p], 0, 0.0)?;
         if !p.ok() {
-            return Err(Fail::msg(p.error_line()));
+            return Err(self.failed(&p));
         }
         let mut args = args.to_vec();
         args.extend([format!("picture={}", picture.display()), format!("result={}", result.display())]);

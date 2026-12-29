@@ -4,7 +4,7 @@ use super::*;
 use std::borrow::Cow;
 use std::fs::File;
 use crate::media::model::Row;
-use crate::tools::engine::{busy, free_space, hold};
+use crate::tools::engine::{busy, free_space, hold, Lock};
 use crate::tools::pytorch;
 use crate::tools::tensorrt::sha256_file;
 
@@ -62,7 +62,7 @@ fn there(onnx: &Path) -> bool {
 
 /// The lock of the converted models' folder, waited for. A preview during a pause does not wait: the paused run may
 /// be the one that holds it.
-fn folder_lock(dir: &Path, ctl: &Control) -> R<File> {
+fn folder_lock(dir: &Path, ctl: &Control) -> R<Lock> {
     loop {
         if ctl.cancelled() {
             return Err(Fail::Cancelled);
@@ -194,7 +194,7 @@ fn convert(torch: &pytorch::PyTorch, e: &Engine, ctl: &Control, path: &Path, siz
         let limit = memory_limit(physical_memory()) as usize;
         let (code, out, said, full) = match run_task_limited(ctl, cmd, &answer, LIMIT, limit, &mut || {}) {
             Ok(done) => done,
-            Err(Fail::Cancelled) => return Err(Fail::Cancelled),
+            Err(e @ (Fail::Cancelled | Fail::Memory(_))) => return Err(e),
             Err(Fail::Msg(why)) => {
                 let _ = writeln!(std::io::stderr(), "{file}: {why}");
                 return Err(Fail::Msg(refusal(None, &file)));

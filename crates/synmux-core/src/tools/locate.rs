@@ -139,7 +139,7 @@ impl Tools {
 
     /// First existing of $SYNMUX_TOOLS, <exe dir>/tools, then runtime/tools of any ancestor of the exe; off Windows,
     /// a program that is installed or in an AppImage has the user's own folder in place of the last. Updated tools are used in place of the originals;
-    /// off Windows, what is in none of these is looked for in the PATH.
+    /// on macOS, and on Linux without room to install them, what is in none of these is looked for in the PATH.
     pub fn find() -> Tools {
         crate::tools::updates::overlay(Tools::originals())
     }
@@ -170,13 +170,13 @@ impl Tools {
 
     /// Names (file names) of the tools that are not there.
     pub fn missing(&self) -> Vec<String> {
-        // on Linux qaac is optional, few have NVEncC and none the 5fish SVT-AV1: those that are asked
-        // for say so themselves
-        let windows = [&self.svtav1, &self.nvencc, &self.qaac].into_iter().filter(|_| cfg!(windows));
+        // qaac is optional, a card's encoder program is of no use without the card, and on Linux none has the
+        // 5fish SVT-AV1: those that are asked for say so themselves
+        let windows = [&self.svtav1].into_iter().filter(|_| cfg!(windows));
         [&self.ffmpeg, &self.mkvmerge, &self.mkvextract, &self.x264, &self.x265]
             .into_iter()
             .chain(windows)
-            .chain([&self.opusenc])
+            .chain([&self.opusenc, &self.dovi_tool, &self.hdr10plus_tool])
             .filter(|p| !p.exists())
             .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
             .collect()
@@ -277,6 +277,41 @@ pub(crate) fn library_path(c: &mut Command, dir: &Path) -> bool {
     std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(set)).map(|all| c.env(name, all)).is_ok()
 }
 
+/// The folder, in qaac's, of the Wine that Synmux fetches on Linux. A newer pin has to deal with the old one's folder:
+/// nothing else looks for it.
+pub(crate) const WINE_DIR: &str = "wine-11.23";
+
+/// That Wine, when it is there for this qaac. Its folder is made whole or not at all, its prefix inside.
+pub(crate) fn our_wine(qaac: &Path) -> Option<PathBuf> {
+    let qaac = std::path::absolute(qaac).unwrap_or_else(|_| qaac.to_path_buf());
+    let at = apple_dir(&qaac).with_file_name(WINE_DIR);
+    (cfg!(target_os = "linux") && at.join("bin").join("wine").is_file()).then_some(at)
+}
+
+/// Whether there is a Wine to run this qaac in: ours or the system's. Windows needs none.
+pub(crate) fn wine_ready(qaac: &Path) -> bool {
+    cfg!(windows) || our_wine(qaac).is_some() || crate::tools::updates::need(&["wine"]).is_ok()
+}
+
+/// What Wine is run with, its folder for Windows being `prefix`.
+#[cfg(not(windows))]
+pub(crate) fn wine_env(c: &mut Command, prefix: &Path) {
+    c.env("WINEPREFIX", prefix)
+        .env("WINEDEBUG", "-all")
+        // no offers to download Mono and Gecko, no entries in the menus
+        .env("WINEDLLOVERRIDES", "mscoree,mshtml,winemenubuilder.exe=")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        // another Wine's own programs and libraries
+        .env_remove("WINELOADER")
+        .env_remove("WINESERVER")
+        .env_remove("WINEDLLPATH")
+        // win32 would make a folder that cannot run qaac64
+        .env_remove("WINEARCH")
+        // Wine 9 does not start with it set
+        .env_remove("TMPDIR");
+}
+
 /// qaac, a Windows program, in Wine; it finds Apple's DLLs through WINEPATH.
 #[cfg(not(windows))]
 fn in_wine(exe: &Path) -> Command {
@@ -284,20 +319,14 @@ fn in_wine(exe: &Path) -> Command {
     let apple = apple_dir(&exe);
     let mut path = std::ffi::OsString::from("Z:");
     path.push(&apple);
-    let mut c = Command::new("wine");
-    c.arg(&exe)
-        .env("WINEPATH", path)
-        // one of its own: the user's Wine is not touched
-        .env("WINEPREFIX", apple.with_file_name("wine"))
-        .env("WINEDEBUG", "-all")
-        // no offers to download Mono and Gecko, no entries in the menus
-        .env("WINEDLLOVERRIDES", "mscoree,mshtml,winemenubuilder.exe=")
-        .env_remove("DISPLAY")
-        .env_remove("WAYLAND_DISPLAY")
-        // win32 would make a folder that cannot run qaac64
-        .env_remove("WINEARCH")
-        // Wine 9 does not start with it set
-        .env_remove("TMPDIR");
+    // the system's gets a folder of its own: the user's Wine is not touched
+    let (program, prefix) = match our_wine(&exe) {
+        Some(ours) => (ours.join("bin").join("wine"), ours.join("prefix")),
+        None => (PathBuf::from("wine"), apple.with_file_name("wine")),
+    };
+    let mut c = Command::new(program);
+    c.arg(&exe).env("WINEPATH", path);
+    wine_env(&mut c, &prefix);
     c
 }
 
@@ -406,7 +435,7 @@ mod tests {
         t.or_system(&std::env::join_paths([Path::new("relative"), &dir.join("a"), &dir.join("b")]).unwrap());
         assert_eq!((&t.ffmpeg, &t.x264, &t.vceencc), (&own, &x264, &vce));
         assert_eq!(t.x265, dir.join("tools/x265/x265"));
-        assert_eq!(t.missing(), ["mkvmerge", "mkvextract", "x265", "opusenc"]);
+        assert_eq!(t.missing(), ["mkvmerge", "mkvextract", "x265", "opusenc", "dovi_tool", "hdr10plus_tool"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

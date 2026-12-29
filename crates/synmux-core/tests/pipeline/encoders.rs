@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use synmux_core::media::model::*;
 use synmux_core::media::probe;
+use synmux_core::tools::updates::{cpu, Cpu};
 use synmux_core::convert::run::{encoder_works, hardware_encoders, nvenc_encoders, Control};
 
 use crate::support::*;
@@ -99,7 +100,7 @@ fn tags_case(name: &str, v: VideoCodec, need: &str, start: &str, has: &str) {
     let value = |n: &str| tag.split_once(&format!("<Name>{n}</Name>")).and_then(|(_, r)| r.split_once("<String>")?.1.split_once("</String>")).map(|(v, _)| v.to_string()).unwrap_or_else(|| panic!("no {n}: {tag}"));
     let (encoder, settings) = (value("ENCODER"), value("ENCODER_SETTINGS"));
     eprintln!("ENCODER: {encoder}\nENCODER_SETTINGS: {settings}");
-    assert!(encoder.starts_with(start) && encoder.contains(":[Windows][") && encoder.ends_with("[64 bit] 10bit"), "{encoder}");
+    assert!(encoder.starts_with(start) && (encoder.contains(":[Windows][") || encoder.contains(":[Linux][")) && encoder.ends_with("[64 bit] 10bit"), "{encoder}");
     assert!(settings.contains(has) && !settings.contains('\\') && !settings.contains(".ivf"), "{settings}");
     no_temp(&out_dir);
 }
@@ -130,33 +131,6 @@ fn mp4_of_nvenc_hevc_and_h264() {
         assert_eq!(m.tracks[0].codec, codec);
         assert_eq!(frames_of(&c, &out), frames_of(&c, &src), "{codec}");
         no_temp(&out_dir);
-    }
-}
-
-const FFMPEG_HW: [VideoCodec; 6] =
-    [VideoCodec::AmfAv1, VideoCodec::AmfHevc, VideoCodec::AmfH264, VideoCodec::QsvAv1, VideoCodec::QsvHevc, VideoCodec::QsvH264];
-
-/// A software encoder in the extra arguments wins over the hardware one, so the whole path runs without the hardware.
-#[test]
-#[cfg_attr(target_os = "macos", ignore = "its FFmpeg has no AMD or Intel encoders")]
-fn amf_and_qsv_paths_with_a_software_encoder_in_their_place() {
-    let Some(c) = ctx("ffmpeg_hw", &[]) else { return };
-    let src = make(&c, "src.mkv", &Spec { vcodec: "hdr265", ten_bit: true, ..Default::default() });
-    let j = job(&c, &src);
-    let m0 = j.media.tracks[0].video.as_ref().unwrap().color.mastering.clone().expect("source mastering data");
-    for cont in [Container::Mkv, Container::Mp4] {
-        for (i, v) in FFMPEG_HW.into_iter().enumerate() {
-            let (extra, codec) = match v {
-                VideoCodec::AmfHevc | VideoCodec::QsvHevc => ("-c:v libx265 -preset ultrafast -x265-params log-level=none", "hevc"),
-                VideoCodec::AmfH264 | VideoCodec::QsvH264 => ("-c:v libx264 -preset ultrafast", "h264"),
-                _ => ("-c:v libsvtav1 -preset 12", "av1"),
-            };
-            let name = format!("{v:?} {cont:?}");
-            let out_dir = c.dir.join(format!("{}-{i}", cont == Container::Mp4));
-            let mut o = opts(v, v.ten_bit_ok(), AudioCodec::Copy, cont, &out_dir);
-            o.vo_mut().extra = extra.into();
-            converted(&c, &j, &src, &o, codec, Some(&m0), &name);
-        }
     }
 }
 
@@ -192,10 +166,12 @@ fn main() {
     writeln!(log, "{}", args.join(" ")).unwrap();
     let mode = std::fs::read_to_string(dir.join("mode.txt")).unwrap();
     let value = |name: &str| &args[args.iter().position(|a| a == name).unwrap() + 1];
-    if mode == "work" {
+    if mode == "work" || mode == "pad" {
         let ffmpeg = std::fs::read_to_string(dir.join("ffmpeg.txt")).unwrap();
+        // "pad": like some AMD cards in AV1, which leave added rows in the picture
+        let (pad, encoder, preset) = if mode == "pad" { ("pad=iw:ih+8,format=yuv420p", "libsvtav1", "12") } else { ("null", "libx264", "ultrafast") };
         let s = std::process::Command::new(ffmpeg)
-            .args(["-v", "error", "-y", "-f", "yuv4mpegpipe", "-i", value("-i").as_str(), "-c:v", "libx264", "-preset", "ultrafast", value("-o").as_str()])
+            .args(["-v", "error", "-y", "-f", "yuv4mpegpipe", "-i", value("-i").as_str(), "-vf", pad, "-c:v", encoder, "-preset", preset, value("-o").as_str()])
             .status()
             .unwrap();
         std::process::exit(s.code().unwrap_or(1));
@@ -212,10 +188,10 @@ fn main() {
 "#;
 
 #[test]
-fn a_stand_in_vceencc_is_used_tried_and_stopped() {
+fn a_stand_in_vceencc_is_used_and_stopped() {
     let Some(mut c) = ctx("vceencc_stand_in", &[]) else { return };
     let dir = c.dir.join("vce");
-    let exe = built(&c, &dir, "VCEEncC64.exe", FAKE_VCEENCC);
+    let exe = built(&c, &dir, if cfg!(windows) { "VCEEncC64.exe" } else { "vceencc" }, FAKE_VCEENCC);
 
     let src = make(&c, "src.mkv", &Spec::default());
     let j = job(&c, &src);
@@ -224,7 +200,8 @@ fn a_stand_in_vceencc_is_used_tried_and_stopped() {
         std::fs::write(dir.join("mode.txt"), mode).unwrap();
         let _ = std::fs::remove_file(dir.join("calls.txt"));
         let out_dir = c.dir.join(format!("{mode}{extra}"));
-        let mut o = opts(VideoCodec::AmfH264, false, AudioCodec::Copy, Container::Mkv, &out_dir);
+        let codec = if mode == "pad" { VideoCodec::AmfAv1 } else { VideoCodec::AmfH264 };
+        let mut o = opts(codec, false, AudioCodec::Copy, Container::Mkv, &out_dir);
         o.vo_mut().extra = extra.into();
         let st = run(c, &j, &o, &[]);
         if out_dir.exists() {
@@ -233,31 +210,33 @@ fn a_stand_in_vceencc_is_used_tried_and_stopped() {
         (st, std::fs::read_to_string(dir.join("calls.txt")).unwrap_or_default())
     };
 
-    // it passes the trial and encodes
+    // no trial before it: the encode, then its version, for the name written into the MKV
     let (st, calls) = go(&c, "work", "");
-    let (out, _) = done(st);
+    let (out, note) = done(st);
     assert_eq!(frames_of(&c, &out), frames_of(&c, &src));
+    assert!(!note.contains("enlarged the picture"), "{note}");
     let calls: Vec<&str> = calls.lines().collect();
-    // then its version, for the name written into the MKV
-    assert_eq!(calls.len(), 3, "{calls:?}");
-    assert!(calls[0].contains("-i trial.y4m") && calls[1].contains("-i - ") && calls[2] == "--version", "{calls:?}");
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[0].contains("-i - ") && calls[1] == "--version", "{calls:?}");
 
-    // it fails the trial: FFmpeg's encoder, which finds no card here
+    let (_, note) = done(go(&c, "pad", "").0);
+    assert!(note.contains("The AMD encoder enlarged the picture to "), "{note}");
+
+    // it cannot: its own error, and nothing takes its place
     let (st, calls) = go(&c, "fail", "");
     assert_eq!(calls.lines().count(), 1, "{calls}");
-    match st {
-        State::Done { .. } => eprintln!("SKIP the switch: this machine has the hardware"),
-        st => assert_eq!(failed(st), "No AMD graphics card or driver that can encode was found"),
-    }
+    let error = failed(st);
+    assert!(error.contains("Failed to allocate the surfaces."), "{error}");
 
-    // two-dash arguments: no trial; it says its error and never exits
+    // it says its error and never exits
     let started = std::time::Instant::now();
     let error = failed(go(&c, "hang", "--pa").0);
     assert!(!error.contains('\x1b') && error.contains("Failed to allocate the surfaces.") && !error.contains("Finished with error"), "{error}");
     assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
 
     c.t.vceencc = c.dir.join("none.exe");
-    assert_eq!(failed(go(&c, "gone", "--pa").0), "VCEEncC not found");
+    let want = if cfg!(target_os = "macos") { "No AMD graphics card or driver that can encode was found" } else { "VCEEncC not found: install it in Settings" };
+    assert_eq!(failed(go(&c, "gone", "").0), want);
 }
 
 #[test]
@@ -281,44 +260,33 @@ fn only_working_encoders_are_found() {
 }
 
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "its FFmpeg has no AMD or Intel encoders")]
-fn an_enlarged_amd_picture_is_told() {
-    let Some(c) = ctx("ffmpeg_hw_enlarged", &[]) else { return };
-    let j = job(&c, &make(&c, "src.mkv", &Spec::default()));
-    for (pad, told) in [("8", true), ("0", false)] {
-        let out_dir = c.dir.join(pad);
-        let mut o = opts(VideoCodec::AmfAv1, false, AudioCodec::Copy, Container::Mkv, &out_dir);
-        o.vo_mut().extra = format!("-c:v libsvtav1 -preset 12 -vf pad=iw:ih+{pad},format=yuv420p");
-        let (_, note) = done(run(&c, &j, &o, &[]));
-        assert_eq!(note.contains("The AMD encoder enlarged the picture to "), told, "{note}");
-    }
-}
-
-#[test]
-fn amf_and_qsv_without_their_hardware_fail_with_a_plain_sentence() {
-    let Some(c) = ctx("ffmpeg_hw_missing", &[]) else { return };
+#[cfg_attr(target_os = "macos", ignore = "Settings has no AMD or Intel programs there")]
+fn a_missing_encoder_fails_by_its_name_and_none_takes_its_place() {
+    let Some(mut c) = ctx("encoder_missing", &[]) else { return };
     let src = make(&c, "src.mkv", &Spec::default());
     let j = job(&c, &src);
-    for (i, v) in FFMPEG_HW.into_iter().enumerate() {
+    // every encoder's program is gone; ffmpeg is there
+    let none = c.dir.join("none");
+    for exe in [&mut c.t.x264, &mut c.t.x265, &mut c.t.svtav1, &mut c.t.nvencc, &mut c.t.vceencc, &mut c.t.qsvencc] {
+        *exe = none.join(exe.file_name().unwrap());
+    }
+    for (i, v) in VideoCodec::ALL.into_iter().filter(|v| *v != VideoCodec::Copy && !v.apple()).enumerate() {
+        let name = |exe: &Path| format!("{} not found", exe.file_name().unwrap().to_string_lossy());
+        let want = match v {
+            VideoCodec::X264 => name(&c.t.x264),
+            VideoCodec::X265 => name(&c.t.x265),
+            VideoCodec::SvtAv1 if cpu() != Cpu::Avx2 => "SVT-AV1 needs a processor with AVX2".into(),
+            VideoCodec::SvtAv1 => name(&c.t.svtav1),
+            v if v.nvenc() => name(&c.t.nvencc),
+            VideoCodec::AmfAv1 | VideoCodec::AmfHevc | VideoCodec::AmfH264 => "VCEEncC not found: install it in Settings".into(),
+            _ => "QSVEncC not found: install it in Settings".into(),
+        };
         for auto in [false, true] {
             let out_dir = c.dir.join(format!("{auto}-{i}"));
             let mut o = opts(v, v.ten_bit_ok(), AudioCodec::Copy, Container::Mkv, &out_dir);
             o.auto_quality = auto;
-            let st = run(&c, &j, &o, &[]);
-            if let State::Done { .. } = st {
-                eprintln!("SKIP {v:?}: this machine has the hardware");
-                continue;
-            }
-            let want = if matches!(v, VideoCodec::AmfAv1 | VideoCodec::AmfHevc | VideoCodec::AmfH264) {
-                "No AMD graphics card or driver that can encode was found"
-            } else {
-                "No Intel graphics chip or driver that can encode was found"
-            };
-            assert_eq!(failed(st), want, "{v:?} auto={auto}");
-            if out_dir.exists() {
-                assert!(!out_dir.join("src.mkv").exists(), "{v:?}");
-                no_temp(&out_dir);
-            }
+            assert_eq!(failed(run(&c, &j, &o, &[])), want, "{v:?} auto={auto}");
+            assert!(!out_dir.join("src.mkv").exists(), "{v:?}");
         }
     }
 }
@@ -390,7 +358,7 @@ fn apple_encoders_on_this_mac() {
     }
 }
 
-/// The same as for AMD and Intel: the whole path, with a software encoder doing the work.
+/// The whole path, with a software encoder in the extra arguments doing the work.
 #[test]
 #[cfg_attr(not(target_os = "macos"), ignore = "only a Mac takes Apple's encoders")]
 fn apple_paths_with_a_software_encoder_in_their_place() {

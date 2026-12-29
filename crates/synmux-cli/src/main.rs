@@ -199,7 +199,7 @@ fn run(a: Args, screen: &mut Screen) -> Result<i32, String> {
     let tools = Tools::find();
     let missing = tools.missing_required();
     if !missing.is_empty() {
-        return Err(format!("missing tools: {}", missing.join(", ")));
+        return Err(format!("missing tools: {}; open Synmux and click \"Install tools\"", missing.join(", ")));
     }
     if a.join {
         return join(&tools, &a, screen);
@@ -281,7 +281,7 @@ fn say_done(screen: &mut Screen, quiet: bool, of: &str, seconds: u64, note: &str
     out(output.display());
 }
 
-/// Converts what the watch finds, one source at a time, until a cancel. The exit code.
+/// Converts what the watch finds, one source at a time, until a cancel or a model's memory failure. The exit code.
 fn watch_folder(tools: &Tools, mut watch: Watch, options: &Options, quiet: bool, screen: &mut Screen) -> i32 {
     let control = CONTROL.get_or_init(Control::new);
     let (dir, output) = watch.folders();
@@ -290,7 +290,7 @@ fn watch_folder(tools: &Tools, mut watch: Watch, options: &Options, quiet: bool,
     let (mut done, mut failed, mut noted) = (0, 0, 0);
     let mut said = String::new(); // the last state
     let mut counted = false;
-    while !control.cancelled() {
+    'watching: while !control.cancelled() {
         let began = Instant::now();
         let listing = watch::list(&dir, &output);
         let now = Instant::now();
@@ -373,6 +373,9 @@ fn watch_folder(tools: &Tools, mut watch: Watch, options: &Options, quiet: bool,
             if let Some(how) = how {
                 watch.ended(&r, how);
             }
+            if control.memory_failed() {
+                break 'watching;
+            }
         }
         // while idle a cancel is waited for, so that the totals are said
         RUNNING.store(true, Ordering::SeqCst);
@@ -382,12 +385,16 @@ fn watch_folder(tools: &Tools, mut watch: Watch, options: &Options, quiet: bool,
         }
         RUNNING.store(false, Ordering::SeqCst);
     }
-    let mut last = format!("Cancelled: {done} done, {failed} failed");
+    let (why, code) = match control.memory_failed() && !control.cancelled() {
+        true => ("Stopped, the AI model failed", 1),
+        false => ("Cancelled", 130),
+    };
+    let mut last = format!("{why}: {done} done, {failed} failed");
     if noted > 0 {
         last += &format!(", {noted} with notes");
     }
     screen.say(last);
-    130
+    code
 }
 
 /// Joins the files, in the order given. Err: nothing was started; else the exit code.
@@ -491,6 +498,12 @@ fn convert(tools: &Tools, sources: &[Source], options: &Options, a: &Args, scree
                 screen.say(format_args!("{of}Failed: {error}"));
             }
             _ => break,
+        }
+        if control.memory_failed() {
+            if !control.cancelled() {
+                screen.say("Stopped: the AI model failed");
+            }
+            break;
         }
     }
     let cancelled = control.cancelled();

@@ -18,11 +18,12 @@ use synmux_core::batch::pairs::{self, How, Pair, Problem, Unused};
 use synmux_core::batch::{queue, saved, settings};
 use synmux_core::batch::saved::Saver;
 use synmux_core::media::files;
-use synmux_core::media::model::{AudioPick, Job, Kind, Mode, Options, Row, State, Track, VideoCodec};
+use synmux_core::media::model::{AudioCodec, AudioPick, Job, Kind, Mode, Options, Row, State, Track, VideoCodec};
 use synmux_core::media::probe;
 use synmux_core::convert::run::{self, Control, Kept, NotReady, Temp};
 use synmux_core::convert::trim;
 use synmux_core::tools::Tools;
+use synmux_core::tools::updates::{cpu, Cpu};
 
 use crate::app::theme::{self, Theme};
 use crate::app::widgets::{self, TextBox, TextBoxEvent};
@@ -196,12 +197,21 @@ enum ProfileRow {
     Delete(String),
 }
 
+/// `Tools::missing` without SVT-AV1 where this processor, without AVX2, cannot use it.
+fn lacked(tools: &Tools) -> Vec<String> {
+    let unfit = tools.svtav1.file_name().filter(|_| cpu() != Cpu::Avx2);
+    tools.missing().into_iter().filter(|name| !unfit.is_some_and(|u| u == name.as_str())).collect()
+}
+
 struct MainWindow {
     tools: Tools,
     missing: Vec<String>,
     /// ffmpeg, mkvmerge or mkvextract is absent: Start stays off.
     blocked: bool,
     hardware: Vec<VideoCodec>, // the hardware encoders that work here
+    hardware_found: bool,      // they have been looked for
+    software: Vec<VideoCodec>, // the software encoders that are installed
+    audio_formats: Vec<AudioCodec>, // the audio formats whose encoder is installed
     finding: Option<Task<()>>, // the look for them; a newer one replaces it
     shown: Options,        // what the tabs show: the main source's, or what the next sources get
     opts_for: Option<u64>, // the source they were brought from
@@ -560,10 +570,13 @@ impl MainWindow {
             preview_opening: false,
             preview_slot,
             kept: Kept::default(),
-            missing: tools.missing(),
+            missing: lacked(&tools),
+            software: VideoCodec::software(&tools, cpu()),
+            audio_formats: AudioCodec::installed(&tools),
             blocked: !tools.missing_required().is_empty(),
             tools,
             hardware: vec![],
+            hardware_found: false,
             finding: None,
             shown: options,
             opts_for: None,
@@ -641,9 +654,15 @@ impl MainWindow {
     fn find_hardware(&mut self, cx: &mut Context<Self>) {
         let tools = self.tools.clone();
         self.finding = Some(cx.spawn(async move |this, cx| {
-            let found = cx.background_executor().spawn(async move { run::hardware_encoders(&tools, &Control::new()) }).await;
+            let found = cx.background_executor().spawn(async move {
+                let mut found = run::hardware_encoders(&tools, &Control::new());
+                // the driver alone tells of these: NVEncC runs them
+                found.retain(|c| !c.nvenc() || tools.nvencc.is_file());
+                found
+            }).await;
             this.update(cx, |t, cx| {
                 t.hardware = found;
+                t.hardware_found = true;
                 cx.notify();
             })
             .ok();
@@ -1248,7 +1267,7 @@ impl MainWindow {
                         self.open_join(paths, window, cx)
                     }
                     Dialog::Model(row) => self.picked_model(&asked, row, path, cx),
-                    Dialog::ITunes => self.picked_itunes(path, cx),
+                    Dialog::ITunes => self.picked_itunes(path, false, cx),
                     Dialog::Attach(id) => {
                         let paths = path.to_string_lossy().split('|').map(PathBuf::from).collect();
                         self.add_attachments(id, others, paths);
@@ -1312,7 +1331,7 @@ impl MainWindow {
                     }
                     Dialog::ITunes => {
                         if let Some(p) = picked.into_iter().next() {
-                            t.picked_itunes(p, cx);
+                            t.picked_itunes(p, false, cx);
                         }
                     }
                     Dialog::Output => {
@@ -2283,6 +2302,9 @@ impl MainWindow {
             self.running = false;
             self.watching = None;
             self.join_ended(cx);
+            if self.run_control().is_some_and(|c| c.memory_failed()) {
+                self.message = "The queue stopped: the AI model failed, see the file's error".into();
+            }
             // first: no update starts once the PC is to be let go
             self.run_ended(stopped, cx);
             self.auto_check(cx);
@@ -2364,6 +2386,8 @@ pub fn run(hidden: bool) {
         widgets::bind_keys(cx);
         #[cfg(target_os = "macos")]
         crate::app::mac::install(cx);
+        #[cfg(target_os = "linux")]
+        crate::app::desktop::start(cx);
         // quitting saves and stops the run, as at logoff
         #[cfg(not(windows))]
         cx.spawn(async move |cx| {
@@ -2386,10 +2410,15 @@ pub fn run(hidden: bool) {
                 show: !hidden,
                 titlebar: Some(TitlebarOptions { title: Some("Synmux".into()), ..Default::default() }),
                 app_id: Some(APP_ID.into()),
+                // no 30 fps in power saver
+                #[cfg(target_os = "linux")]
+                low_power_frame_interval: None,
                 ..Default::default()
             },
             move |window, cx| {
                 Theme::install(window, cx);
+                #[cfg(target_os = "linux")]
+                crate::app::frame::opening(window, bounds.size);
                 // SYNMUX_HIDDEN: gpui refuses bounds outside the display, so the window is made
                 // unseen, then shown away from every screen, without focus
                 #[cfg(all(windows, feature = "drive"))]

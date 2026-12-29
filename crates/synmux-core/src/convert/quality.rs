@@ -19,7 +19,7 @@ pub fn range(codec: VideoCodec, content: Content) -> (i32, i32) {
         VideoCodec::X265 => (11, 15),
         VideoCodec::SvtAv1 => (12, 22),
         VideoCodec::NvencH264 => (21, 28),
-        c if c.ffmpeg_hw() => (16, 28), // unmeasured: wide, the search decides
+        c if c.amd_or_intel() || c.apple() => (16, 28), // unmeasured: wide, the search decides
         _ => (20, 27),
     };
     (lo, match content {
@@ -71,27 +71,6 @@ pub fn uses_ffmpeg(extra: &str, options: &[&str]) -> bool {
     split_args(extra).iter().any(|a| options.contains(&a.split(':').next().unwrap_or(a)))
 }
 
-/// Whose options the extra arguments of an AMD or Intel encode are: VCEEncC's and QSVEncC's have two dashes.
-#[derive(Debug, PartialEq)]
-pub enum Style {
-    Rigaya,
-    Ffmpeg,
-    Neither,
-}
-
-pub fn extra_style(extra: &str) -> Style {
-    let args = split_args(extra);
-    // `-1` is a value
-    let has = |dashes: &str| args.iter().any(|a| a.strip_prefix(dashes).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_alphabetic())));
-    if has("--") {
-        Style::Rigaya
-    } else if has("-") {
-        Style::Ffmpeg
-    } else {
-        Style::Neither
-    }
-}
-
 /// Whether VCEEncC's or QSVEncC's rate mode is among the extra arguments.
 pub fn rigaya_rate(extra: &str) -> bool {
     uses(extra, &["--cqp", "--icq", "--la-icq", "--cbr", "--vbr", "--qvbr", "--avbr", "--la", "--cbrhq", "--vbrhq", "--la-hrd", "--vcm"], &[])
@@ -99,12 +78,14 @@ pub fn rigaya_rate(extra: &str) -> bool {
 
 /// Whether the extra arguments set the rate themselves.
 pub fn own_rate(codec: VideoCodec, extra: &str) -> bool {
-    if codec.ffmpeg_hw() {
+    if codec.apple() {
         return uses_ffmpeg(
             extra,
             &["-rc", "-qp_i", "-qp_p", "-qp_b", "-qvbr_quality_level", "-global_quality", "-q", "-qscale", "-b", "-maxrate", "-look_ahead"],
-        ) || rigaya_rate(extra)
-            || uses(extra, &["--dynamic-rc", "--qvbr-quality", "--qvbr-q", "--max-bitrate"], &[]);
+        );
+    }
+    if codec.amd_or_intel() {
+        return rigaya_rate(extra) || uses(extra, &["--dynamic-rc", "--qvbr-quality", "--qvbr-q", "--max-bitrate"], &[]);
     }
     const RATE: &[&str] = &[
         "--crf", "--qp", "--bitrate", "--lossless", "--rc", "--tbr", "--cqp", "--cbr", "--vbr", "--qvbr", "--vbr-quality", "--cbrhq", "--vbrhq",
@@ -135,7 +116,7 @@ pub fn scale_name(codec: VideoCodec) -> &'static str {
         c if c.nvenc() => "QVBR",
         VideoCodec::AmfAv1 | VideoCodec::AmfHevc | VideoCodec::AmfH264 => "QP",
         c if c.apple() => "quality",
-        c if c.ffmpeg_hw() => "ICQ",
+        c if c.amd_or_intel() => "ICQ",
         _ => "CRF",
     }
 }
@@ -218,7 +199,7 @@ mod tests {
         for (codec, name) in [(V::NvencHevc, "QVBR"), (V::NvencH264, "QVBR"), (V::AmfHevc, "QP"), (V::QsvAv1, "ICQ"), (V::VtHevc, "quality"), (V::X265, "CRF")] {
             assert_eq!(scale_name(codec), name);
         }
-        for codec in [V::AmfAv1, V::AmfHevc, V::AmfH264, V::QsvAv1, V::QsvHevc, V::QsvH264, V::VtH264, V::VtHevc] {
+        for codec in [V::VtH264, V::VtHevc] {
             for s in ["-rc cbr", "-qp_i 20", "-qp_p 20", "-qp_b 20", "-qvbr_quality_level 20", "-global_quality 20", "-q 20", "-q:v 20", "-qscale:v 20", "-b 2M", "-b:v 2M", "-maxrate 3M", "-look_ahead 1", "-rc:v vbr_peak", "-qp_i:v 20", "-b:v:0 5M"] {
                 assert!(own_rate(codec, s), "{s}");
             }
@@ -244,21 +225,6 @@ mod tests {
             for s in ["--pa", "--vbaq", "--extbrc", "--la-depth 40", "--quality best"] {
                 assert!(!own_rate(codec, s), "{s}");
             }
-        }
-    }
-
-    #[test]
-    fn whose_the_extra_arguments_are() {
-        for (extra, style) in [
-            ("-g 48", Style::Ffmpeg),
-            ("-bf -1", Style::Ffmpeg),
-            ("--pa", Style::Rigaya),
-            ("-g 48 --pa", Style::Rigaya),
-            ("--vpp-deband -1:-1", Style::Rigaya),
-            ("-1:-1", Style::Neither),
-            ("", Style::Neither),
-        ] {
-            assert_eq!(extra_style(extra), style, "{extra}");
         }
     }
 

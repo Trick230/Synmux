@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::tools::updates::Cpu;
+use crate::tools::{wine_ready, Tools};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Video,
@@ -251,36 +254,39 @@ impl VideoCodec {
         matches!(self, VideoCodec::VtH264 | VideoCodec::VtHevc)
     }
 
-    /// Encoded by ffmpeg on the hardware: AMD AMF, Intel QSV or Apple VideoToolbox.
-    pub fn ffmpeg_hw(self) -> bool {
+    /// Encoded by VCEEncC (AMD) or QSVEncC (Intel).
+    pub fn amd_or_intel(self) -> bool {
         matches!(
             self,
             VideoCodec::AmfAv1 | VideoCodec::AmfHevc | VideoCodec::AmfH264 | VideoCodec::QsvAv1 | VideoCodec::QsvHevc | VideoCodec::QsvH264
-        ) || self.apple()
+        )
     }
 
-    /// ffmpeg's name for the AMD, Intel and Apple encoders.
+    /// ffmpeg's name for Apple's encoders.
     pub fn ffmpeg_name(self) -> Option<&'static str> {
         Some(match self {
-            VideoCodec::AmfAv1 => "av1_amf",
-            VideoCodec::AmfHevc => "hevc_amf",
-            VideoCodec::AmfH264 => "h264_amf",
-            VideoCodec::QsvAv1 => "av1_qsv",
-            VideoCodec::QsvHevc => "hevc_qsv",
-            VideoCodec::QsvH264 => "h264_qsv",
             VideoCodec::VtH264 => "h264_videotoolbox",
             VideoCodec::VtHevc => "hevc_videotoolbox",
             _ => return None,
         })
     }
 
-    /// The encoders to offer: hardware ones only where `found` has them. The chosen one always stays.
+    /// The software encoders whose program is there; SVT-AV1 has none for a processor without AVX2.
+    pub fn software(tools: &Tools, cpu: Cpu) -> Vec<VideoCodec> {
+        [(VideoCodec::X264, &tools.x264), (VideoCodec::X265, &tools.x265), (VideoCodec::SvtAv1, &tools.svtav1)]
+            .into_iter()
+            .filter(|(c, exe)| exe.exists() && (*c != VideoCodec::SvtAv1 || cpu == Cpu::Avx2))
+            .map(|(c, _)| c)
+            .collect()
+    }
+
+    /// The encoders to offer: Copy and those in `found`. The chosen one always stays.
     pub fn offered(found: &[VideoCodec], chosen: VideoCodec) -> Vec<VideoCodec> {
-        VideoCodec::ALL.into_iter().filter(|c| !c.hardware() || *c == chosen || found.contains(c)).collect()
+        VideoCodec::ALL.into_iter().filter(|c| *c == VideoCodec::Copy || *c == chosen || found.contains(c)).collect()
     }
 
     pub fn hardware(self) -> bool {
-        self.nvenc() || self.ffmpeg_hw()
+        self.nvenc() || self.amd_or_intel() || self.apple()
     }
 
     /// The H.264 hardware encoders take 8 bits only.
@@ -381,6 +387,24 @@ impl VideoCodec {
 
 impl AudioCodec {
     pub const ALL: [AudioCodec; 4] = [AudioCodec::Copy, AudioCodec::Opus, AudioCodec::Aac, AudioCodec::Flac];
+
+    /// The formats whose encoder is there; qaac needs Wine off Windows. Apple's files are not looked for: only
+    /// running qaac tells.
+    pub fn installed(tools: &Tools) -> Vec<AudioCodec> {
+        [
+            (AudioCodec::Opus, tools.opusenc.exists()),
+            (AudioCodec::Aac, tools.qaac.exists() && wine_ready(&tools.qaac)),
+            (AudioCodec::Flac, tools.ffmpeg.exists()),
+        ]
+        .into_iter()
+        .filter_map(|(c, there)| there.then_some(c))
+        .collect()
+    }
+
+    /// The formats to offer: Copy and those in `found`. The chosen one always stays.
+    pub fn offered(found: &[AudioCodec], chosen: AudioCodec) -> Vec<AudioCodec> {
+        AudioCodec::ALL.into_iter().filter(|c| *c == AudioCodec::Copy || *c == chosen || found.contains(c)).collect()
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -1213,17 +1237,21 @@ mod tests {
     fn the_hardware_encoders_ranges_presets_and_depths() {
         let known = |c: &VideoCodec| !c.hardware();
         assert!(VideoCodec::offered(&[], VideoCodec::Copy).iter().all(known));
-        assert_eq!(VideoCodec::offered(&[], VideoCodec::Copy).len(), 4);
+        assert_eq!(VideoCodec::offered(&[], VideoCodec::Copy), [VideoCodec::Copy]);
+        assert_eq!(VideoCodec::offered(&[VideoCodec::X265], VideoCodec::SvtAv1), [VideoCodec::Copy, VideoCodec::X265, VideoCodec::SvtAv1]);
+        assert_eq!(AudioCodec::offered(&[], AudioCodec::Copy), [AudioCodec::Copy]);
+        assert_eq!(AudioCodec::offered(&[AudioCodec::Flac], AudioCodec::Aac), [AudioCodec::Copy, AudioCodec::Aac, AudioCodec::Flac]);
+        let software = [VideoCodec::X264, VideoCodec::X265, VideoCodec::SvtAv1];
         assert!(VideoCodec::offered(&[], VideoCodec::NvencAv1).contains(&VideoCodec::NvencAv1));
-        let nvidia = VideoCodec::offered(&[VideoCodec::NvencH264, VideoCodec::NvencHevc], VideoCodec::Copy);
+        let nvidia = VideoCodec::offered(&[&software[..], &[VideoCodec::NvencH264, VideoCodec::NvencHevc]].concat(), VideoCodec::Copy);
         assert!(nvidia.len() == 6 && !nvidia.contains(&VideoCodec::NvencAv1));
         assert_eq!(VideoCodec::offered(&[], VideoCodec::QsvHevc).last(), Some(&VideoCodec::QsvHevc));
-        let two = VideoCodec::offered(&[VideoCodec::AmfHevc, VideoCodec::AmfH264], VideoCodec::X264);
+        let two = VideoCodec::offered(&[&software[..], &[VideoCodec::AmfHevc, VideoCodec::AmfH264]].concat(), VideoCodec::X264);
         assert_eq!(two[4..], [VideoCodec::AmfH264, VideoCodec::AmfHevc]);
         for c in VideoCodec::ALL {
-            assert_eq!(c.ffmpeg_name().is_some(), c.ffmpeg_hw());
+            assert_eq!(c.ffmpeg_name().is_some(), c.apple());
             let d = c.defaults();
-            assert_eq!(c.hardware(), c.nvenc() || c.ffmpeg_hw());
+            assert_eq!(c.hardware(), c.nvenc() || c.amd_or_intel() || c.apple());
             assert!(c.ten_bit_ok() || !d.ten_bit, "{c:?}");
             if c.hardware() {
                 assert_eq!(c.quality_range(), (1, if c == VideoCodec::NvencAv1 { 63 } else { 51 }), "{c:?}");

@@ -377,6 +377,7 @@ struct Guard {
     held: Vec<std::os::windows::io::OwnedHandle>, // the suspended processes
     current: Option<(u64, Control)>, // of a run: the job it is at, and its source
     stop_after: bool,         // of a run: no other job is taken
+    no_memory: bool,          // a job ended with Fail::Memory: no other one is taken
     aside: bool,              // nothing it finds is kept for later
     temp: Option<Temp>,       // of a job
 }
@@ -406,6 +407,7 @@ impl Control {
                 held: Vec::new(),
                 current: None,
                 stop_after: false,
+                no_memory: false,
                 aside: false,
                 temp: None,
             }),
@@ -447,10 +449,11 @@ impl Control {
     }
 
     /// The Control of a run's next job, of source `id`: cancelled or paused already when the run is, and its clock is
-    /// the run's. None: the run stops after the job before. The run's lock is held: a cancel cannot fall between two jobs.
+    /// the run's. None: the run stops after the job before, asked to or after a Fail::Memory. The run's lock is held: a cancel
+    /// cannot fall between two jobs.
     pub fn job(&self, id: u64) -> Option<Control> {
         let mut g = self.lock();
-        if g.stop_after {
+        if g.stop_after || g.no_memory {
             return None;
         }
         let job = Control::new();
@@ -480,8 +483,20 @@ impl Control {
         self.lock().temp = temp;
     }
 
+    /// No other job is taken: asked to, or a job ended with a Fail::Memory.
     pub fn stop_after(&self) -> bool {
-        self.lock().stop_after
+        let g = self.lock();
+        g.stop_after || g.no_memory
+    }
+
+    /// A job ended with a Fail::Memory: the AI model ran out of memory, crashed or took too long.
+    pub fn memory_failed(&self) -> bool {
+        self.lock().no_memory
+    }
+
+    /// Stops the run after a Fail::Memory; nothing takes it back.
+    pub fn set_memory_failed(&self) {
+        self.lock().no_memory = true;
     }
 
     /// Turns "stop after this job" on or off, if the run is still at source `id`'s.
@@ -648,6 +663,9 @@ impl Control {
 pub(crate) enum Fail {
     Cancelled,
     Msg(String),
+    /// A failure after which the AI model must not be tried again by itself (too little memory, its engine
+    /// crashed): no retry may catch it.
+    Memory(String),
 }
 
 impl Fail {
@@ -903,8 +921,9 @@ fn telling<'a>(lines: impl DoubleEndedIterator<Item = &'a str> + Clone) -> Optio
         let s = l.to_lowercase();
         keys.iter().any(|k| s.contains(k))
     };
-    let mut told = lines.clone().rev().filter(|l| !has(l, CLOSING));
-    told.find(|l| has(l, KEY) || has(l, &["is not supported by"])).or_else(|| lines.rev().find(|l| has(l, KEY)))
+    // VCEEncC without AMD's own driver goes on with VA-API: not what went wrong
+    let mut told = lines.clone().rev().filter(|l| !has(l, CLOSING) && !has(l, &["falling back to va-api"]));
+    told.find(|l| has(l, KEY) || has(l, &["is not supported by"]) || has(l, &["does not support"]) && has(l, &["encoding"])).or_else(|| lines.rev().find(|l| has(l, KEY)))
 }
 
 /// The closing line of a failed VCEEncC or QSVEncC (ffmpeg has one like it: ask only for those two).
@@ -963,7 +982,7 @@ impl Proc {
         if let Some(m) = bad_cpu(&self.name, self.code()) {
             return Some(if self.offers_update { format!("x265 {UPDATE_CPU}") } else { m });
         }
-        const AMF: &[&str] = &["DLL amfrt64.dll failed to open", "hardware device context (AMF)", "Failed to load amfrt64.dll.", "Failed to initialize VCE factory"];
+        const AMF: &[&str] = &["Failed to load amfrt64.dll.", "Failed to initialize VCE factory"];
         const QSV: &[&str] = &["Error creating a MFX session", "Failed to init session", "failed to initialize session"];
         lock(&self.tail).iter().find_map(|l| {
             if AMF.iter().any(|k| l.contains(k)) {
@@ -1008,6 +1027,7 @@ impl Proc {
             Some(0) if said("Script: sent") => None,
             Some(1) if said("Script: left") => None,
             Some(2) => Some(self.last_line()),
+            Some(4) if cfg!(target_os = "linux") && self.last_line().starts_with(SOURCE_AI) => Some(self.last_line()),
             Some(c) => Some(format!("Script: crashed with exit code {c}")),
             None => Some("Script: stopped".into()),
         }
@@ -1049,7 +1069,9 @@ impl Proc {
             None => true,
         };
         if self.status.is_none() {
-            let rigaya = self.name.starts_with("VCEEncC") || self.name.starts_with("QSVEncC");
+            // "VCEEncC64" on Windows, "vceencc" on Linux
+            let name = self.name.to_lowercase();
+            let rigaya = name.starts_with("vceencc") || name.starts_with("qsvencc");
             if rigaya && hung(&mut self.closing, lock(&self.tail).iter().any(|l| closing_error(l)), self.ctl.now()) {
                 self.ctl.kill_wait(&mut self.child);
             }
@@ -1097,8 +1119,19 @@ impl Drop for Proc {
     }
 }
 
+/// Linux: the signal that ended the process.
+pub(super) fn signal(status: ExitStatus) -> Option<i32> {
+    #[cfg(target_os = "linux")]
+    return std::os::unix::process::ExitStatusExt::signal(&status);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = status;
+        None
+    }
+}
+
 /// Runs a task of filter.py that takes no pictures to its end: exit code, standard output (through the file
-/// `answer`) and the last line of standard error. What it started ends with it.
+/// `answer`) and the last line of standard error. What it started ends with it. Linux: a signal's code is minus it.
 pub(super) fn run_task(ctl: &Control, cmd: Command, answer: &Path, limit: Duration) -> R<(Option<i32>, String, Option<String>)> {
     run_task_with(ctl, cmd, answer, limit, &mut || {})
 }
@@ -1159,7 +1192,8 @@ pub(super) fn run_task_limited(ctl: &Control, mut cmd: Command, answer: &Path, l
         return Err(Fail::Cancelled);
     }
     let said = lock(&tail).back().map(|l| l.chars().take(240).collect());
-    Ok((status.code(), std::fs::read_to_string(answer).unwrap_or_default(), said, full))
+    let code = status.code().or(signal(status).map(|s| -s));
+    Ok((code, std::fs::read_to_string(answer).unwrap_or_default(), said, full))
 }
 
 /// Runs what reads a script to its end, in a kill scope of its own, keeping what it wrote.
@@ -1195,7 +1229,7 @@ pub(super) fn capture_within(ctl: &Control, mut cmd: Command, limit: Duration, r
     let mut child = match ctl.spawn(cmd, "Script") {
         Ok(c) => c,
         Err(Fail::Cancelled) => return Err(cancelled()),
-        Err(Fail::Msg(m)) => return Err(m),
+        Err(Fail::Msg(m) | Fail::Memory(m)) => return Err(m),
     };
     #[cfg(windows)]
     let scope = match winjob::Job::new().and_then(|j| j.assign(&child).map(|()| j)) {
@@ -1242,12 +1276,24 @@ pub(super) fn capture_within(ctl: &Control, mut cmd: Command, limit: Duration, r
     if ctl.cancelled() {
         return Err(cancelled());
     }
-    Ok(probe::Captured { stdout, stderr, code: status.code().unwrap_or(-1) })
+    Ok(probe::Captured { stdout, stderr, code: status.code().unwrap_or(-1), signal: signal(status) })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lack_of_memory_stops_the_run_for_good() {
+        let run = Control::new();
+        run.job(1).unwrap();
+        run.set_memory_failed();
+        assert!(run.memory_failed() && run.stop_after() && run.job(2).is_none());
+        // on and off again
+        run.toggle_stop_after(1);
+        run.toggle_stop_after(1);
+        assert!(run.stop_after() && run.job(2).is_none());
+    }
 
     #[test]
     fn a_program_the_processor_cannot_run_is_told_by_its_exit_code() {
@@ -1273,6 +1319,9 @@ mod tests {
         assert_eq!(telling(["vce: failed to init", "Finished with error in VCEEncC."].into_iter()), Some("vce: failed to init"));
         assert_eq!(telling(["mfx: failed to init", "QSVEncC.exe finished with error!"].into_iter()), Some("mfx: failed to init"));
         assert_eq!(telling(["fine", "x265 [error]: bad", "done"].into_iter()), Some("x265 [error]: bad"));
+        let av1 = "GPU #0 (AMD Radeon Graphics) does not support AV1 encoding.";
+        let vaapi = ["Failed to load libamfrt64.so.1.", "AMF initialization failed; falling back to VA-API.", av1, "Finished with error in VCEEncC."];
+        assert_eq!(telling(vaapi.into_iter()), Some(av1));
         assert_eq!(telling(["fine"].into_iter()), None);
     }
 
