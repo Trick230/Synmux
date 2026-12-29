@@ -859,13 +859,23 @@ pub(crate) fn new_dir(root: &Path, marker: &str, noun: &str) -> Result<NewDir, E
     }
 }
 
+/// A held lock. It is unlocked, not only closed: a program being started has a copy of the open file until its own
+/// code runs, and that copy would keep the lock.
+pub(crate) struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// The lock held for a whole operation; None when another one has it.
-pub(crate) fn busy(root: &Path) -> Result<Option<File>, Error> {
+pub(crate) fn busy(root: &Path) -> Result<Option<Lock>, Error> {
     let failed = |e: std::io::Error| Error::Failed(format!("Cannot write in {}: {e}", root.display()));
     std::fs::create_dir_all(root).map_err(failed)?;
     let f = OpenOptions::new().create(true).write(true).truncate(false).open(root.join("busy")).map_err(failed)?;
     match f.try_lock() {
-        Ok(()) => Ok(Some(f)),
+        Ok(()) => Ok(Some(Lock(f))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(failed(e)),
     }
@@ -1828,6 +1838,35 @@ mod tests {
     const A: &str = "20260101-000000";
     const B: &str = "20260102-000000";
     const C: &str = "20260103-000000";
+
+    /// A program being started has a copy of every open file until its own code runs.
+    #[cfg(not(windows))]
+    #[test]
+    fn the_lock_ends_while_a_program_is_being_started() {
+        use std::os::unix::process::CommandExt;
+        let root = dir("lock");
+        let held = busy(&root).unwrap().unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        let starting = std::thread::spawn(move || {
+            let mut c = Command::new("true");
+            // SAFETY: only a sleep, which takes no lock.
+            unsafe {
+                c.pre_exec(|| {
+                    libc::usleep(900_000);
+                    Ok(())
+                });
+            }
+            tell.send(()).unwrap();
+            c.status().unwrap();
+        });
+        told.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        drop(held);
+        let free = busy(&root).unwrap().is_some();
+        starting.join().unwrap();
+        assert!(free);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn python_is_the_numerically_highest_with_the_exact_zip() {

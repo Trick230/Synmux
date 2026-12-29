@@ -4,7 +4,7 @@ use super::*;
 use std::borrow::Cow;
 use std::fs::File;
 use crate::media::model::Row;
-use crate::tools::engine::{busy, free_space, hold};
+use crate::tools::engine::{busy, free_space, hold, Lock};
 use crate::tools::pytorch;
 use crate::tools::tensorrt::sha256_file;
 
@@ -62,7 +62,7 @@ fn there(onnx: &Path) -> bool {
 
 /// The lock of the converted models' folder, waited for. A preview during a pause does not wait: the paused run may
 /// be the one that holds it.
-fn folder_lock(dir: &Path, ctl: &Control) -> R<File> {
+fn folder_lock(dir: &Path, ctl: &Control) -> R<Lock> {
     loop {
         if ctl.cancelled() {
             return Err(Fail::Cancelled);
