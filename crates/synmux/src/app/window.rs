@@ -1271,7 +1271,7 @@ impl MainWindow {
                         self.open_join(paths, window, cx)
                     }
                     Dialog::Model(row) => self.picked_model(&asked, row, path, cx),
-                    Dialog::ITunes => self.picked_itunes(path, cx),
+                    Dialog::ITunes => self.picked_itunes(path, false, cx),
                     Dialog::Attach(id) => {
                         let paths = path.to_string_lossy().split('|').map(PathBuf::from).collect();
                         self.add_attachments(id, others, paths);
@@ -1335,7 +1335,7 @@ impl MainWindow {
                     }
                     Dialog::ITunes => {
                         if let Some(p) = picked.into_iter().next() {
-                            t.picked_itunes(p, cx);
+                            t.picked_itunes(p, false, cx);
                         }
                     }
                     Dialog::Output => {

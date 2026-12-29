@@ -21,10 +21,14 @@ windows-sys = { workspace = true, features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 sha2 = "0.11"
+# qaac's zip, which tar does not open here
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true
 sha2 = "0.11"
+# qaac's zip, which tar does not open here
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [features]
 # turned on by the window's feature of the same name: SYNMUX_CPU stands in for the processor

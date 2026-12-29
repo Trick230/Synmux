@@ -12,7 +12,7 @@ ffmpeg=$(find "$place" -name ffmpeg -type f | head -1)
 printf 'video=x264\naudio=copy\n' > settings.txt
 
 # shellcheck disable=SC2016
-flatpak run --command=sh "$id" -c 'for p in curl tar gzip xz unzip; do command -v $p || echo "no $p"; done'
+flatpak run --command=sh "$id" -c 'for p in curl tar gzip xz; do command -v $p || echo "no $p"; done'
 "$ffmpeg" -v error -f lavfi -i testsrc2=s=320x240:d=2 -f lavfi -i sine=d=2 -c:v ffv1 -c:a flac clip.mkv
 flatpak run --command=synmux-cli --env=SYNMUX_SETTINGS="$PWD/settings.txt" "$id" -q -o "$PWD/out" "$PWD/clip.mkv"
 "$ffmpeg" -hide_banner -i "$(find out -name '*.mkv')" -f null - 2>&1 | grep -E 'Video: h264|frame= *50' | sort -u

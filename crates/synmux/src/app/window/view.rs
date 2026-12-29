@@ -1054,17 +1054,24 @@ impl MainWindow {
                 };
                 let (status, color) = match item.needs_files {
                     true => ("Needs Apple's files".to_string(), c.warn),
+                    false if item.needs_wine => ("Needs Wine".to_string(), c.warn),
                     // the line above the list says it for all that are up to date
                     false if item.status == Status::Current => (String::new(), color),
                     false => (status_text(&item.status, item.asked, now), color),
                 };
                 row.child(cell(110., version))
                     .child(cell(210., status).text_color(color))
-                    .when(item.status != Status::Current, |d| d.child(button("update", "Update", update)))
+                    .when(item.status != Status::Current || item.needs_wine, |d| d.child(button("update", "Update", update)))
                     .when(item.needs_files, |d| {
                         let choose = act(this, |t, window, cx| t.browse(Dialog::ITunes, window, cx));
                         let d = d.child(Btn::new("qaac-get", "Get iTunes").on_click(act(this, |_, _, cx| cx.open_url(ITUNES))));
                         let d = d.child(Btn::new("qaac-itunes", "Choose installer...").enabled(free).on_click(choose));
+                        let d = d.when_some(self.filters.found.clone(), |d, (path, about)| {
+                            let take = act(this, move |t, _, cx| t.picked_itunes(path.clone(), true, cx));
+                            let d = d.child(Btn::new("qaac-found", "Use the one in Downloads").enabled(free).on_click(take));
+                            // Windows checks its signature at the click; elsewhere the user judges by this
+                            d.when(!cfg!(windows), |d| d.child(div().text_color(c.dim).child(about)))
+                        });
                         d.child(Btn::new("qaac-folder", "Open folder").on_click(act(this, |t, _, _| {
                             // qaac looks beside its exe before the PATH
                             let beside = t.tools.qaac.with_file_name("QTfiles64");
@@ -2681,7 +2688,7 @@ impl Render for MainWindow {
                             if t.filters.clicked() && t.filters.op().is_some_and(|op| op.tools()) {
                                 t.filters.cancel();
                             } else {
-                                t.start_filters(Op::Tools(Updates::All), cx);
+                                t.start_filters(Op::Tools(Updates::Install), cx);
                             }
                         }))
                 }

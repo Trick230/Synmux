@@ -18,6 +18,8 @@ rfd = { version = "=0.18.0", default-features = false }
 serde_json.workspace = true
 # the preview's pictures, as gpui takes them (already in Cargo.lock, through gpui)
 image = { version = "0.25", default-features = false }
+# the Downloads folder (already in Cargo.lock)
+dirs = "6"
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"

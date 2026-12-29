@@ -511,8 +511,9 @@ Opus uses opusenc, AAC uses qaac (on Linux [in Wine](#tool-updates)) and FLAC us
 copied, unless Channels or Volume change its sound or a FLAC has another bit depth than the one asked for.
 Copy never touches the audio.
 
-The format lists hold Copy and the formats whose encoder is installed (qaac also needs Wine off Windows; that
-Apple's files are there is not checked). A chosen one that is not there stays in the list, marked "missing".
+The format lists hold Copy and the formats whose encoder is installed (qaac also needs Wine off Windows). Once
+Settings has read the tools, AAC is left out while qaac lacks Apple's files or Wine. A chosen format that is not there
+stays in the list, marked "missing".
 
 | Format | Rate modes | Default |
 | --- | --- | --- |
@@ -1101,8 +1102,7 @@ see [Tool updates](#tool-updates).
 
 **Tools** in Settings (the gear) keeps the command-line tools current. It has
 **Update automatically** (on by default, setting `auto_update=1`) and **Update all**, which updates
-every tool now and installs the missing ones (except VCEEncC, QSVEncC, dovi_tool,
-hdr10plus_tool, AviSynth+ and BestSource). Beside them a
+every installed tool now and installs none. Beside them a
 summary says whether everything is up to date, how many updates are available or skipped, or how
 many tools were not checked yet. After an update, its result takes the place of the summary.
 A dot shows on the gear when an update is available, in the warning colour when x265 is for another
@@ -1126,10 +1126,14 @@ libopus release, for Windows and Linux. Its version is that of its libopus.
 
 On Linux, x264, x265, SVT-AV1 and AviSynth+ come from synmux-tools too: the same projects' releases, built and tested there because they publish nothing for Linux, or only
 for the newest systems. One x265 serves every processor. MKVToolNix is the project's own AppImage, unpacked: it needs
-no FUSE. BestSource comes with the filter engine. qaac is the Windows program, run in Wine: its **Install** needs `wine` and `unzip`
-from the package manager, and gives it a Wine folder of its own (`tools/qaac/wine`, about 700 MB). Synmux uses its own
+no FUSE. BestSource comes with the filter engine. qaac is the Windows program, run in Wine. On Linux its **Install**
+also fetches a portable Wine, the 11.23 build of [Kron4ek/Wine-Builds](https://github.com/Kron4ek/Wine-Builds) (about
+100 MB, checked against a SHA-256 that Synmux holds), into `tools/qaac/wine-11.23` with a Wine folder of its own
+(about 750 MB together). It needs no `wine` or `unzip` from the package manager and does not update itself: a newer
+Wine comes with a newer Synmux. If it cannot be set up, a `wine` that is installed is used. A qaac that already runs in
+the system's Wine keeps doing so. On macOS qaac needs `wine` installed. Synmux uses its own
 tools. Only with less than 1 GB free on the drive of the tools folder, too little to install them, is a tool the
-system has (except SVT-AV1) used until **Install Synmux's** is clicked, or **Update all**. On macOS the system's are
+system has (except SVT-AV1) used until **Install Synmux's** is clicked. On macOS the system's are
 used whatever the free space.
 
 **Processor**
@@ -1186,18 +1190,23 @@ used whatever the free space.
 **Missing tools**
 
 - While FFmpeg or MKVToolNix is missing, or an encoder is and no file is in the list, the main page shows
-  **Install tools** in place of **Start**: it does what **Update all** does.
+  **Install tools** in place of **Start**: it does what **Update all** does, and installs the missing tools
+  (except qaac, VCEEncC, QSVEncC, dovi_tool, hdr10plus_tool, AviSynth+ and BestSource).
 - A missing tool shows **Install**. qaac also needs Apple's DLLs, which Synmux does not bring: its line
   says **Needs Apple's files**. **Get iTunes** downloads Apple's installer in the browser, **Choose installer...**
   takes the files out of it without installing it (it needs 1 GB of free space for a moment), and **Open folder**
-  opens `tools/qaac/QTfiles64`, where they go (see [README](../README.md#apples-files-for-aac)).
+  opens `tools/qaac/QTfiles64`, where they go (see [README](../README.md#apples-files-for-aac)). When Downloads
+  holds an `iTunes64Setup*.exe` over 50 MB, **Use the one in Downloads** takes the newest one; nothing is read from it
+  before the click, and it is never run. On Windows it must be signed by Apple; elsewhere nothing checks that, so
+  the line shows its path, size and date.
+- On Linux, a qaac with no Wine to run in says **Needs Wine**, and its **Update** fetches it.
 - VCEEncC and QSVEncC show **Install** only with the graphics they are for; without them, their line
   says what is needed. Only their own **Install** adds them. After that they are updated like the rest.
 - AviSynth+ and BestSource are optional: only their own **Install** adds them, AviSynth+ first. After that
   they are updated like the rest.
-- dovi_tool and hdr10plus_tool are optional in the same way: only their own **Install** adds them. So is qaac on Linux.
+- dovi_tool and hdr10plus_tool are optional in the same way: only their own **Install** adds them. So is qaac.
 - An `opusenc.exe` you put in the `opus` folder by hand is used like any other file of your own.
-- Install and updates need 1 GB free on the drive of the tools folder.
+- Install and updates need 1 GB free on the drive of the tools folder; setting up Wine on Linux needs 1.5 GB.
 
 **Network**
 
@@ -1307,8 +1316,8 @@ tool or GPU is missing is skipped.
 `packaging/linux/build.sh` makes the Linux packages in `build/package/linux/out`: `.deb`, `.rpm`, pacman, AppImage,
 `tar.gz` and the `PKGBUILD` for the AUR. The Flatpak in `packaging/flatpak` packs the same programs. The workflow
 `linux.yml` runs both and tests every package in clean containers; it publishes nothing. In the AppImage, `--cli` as
-the first argument runs `synmux-cli`. The Flatpak has no **When done** choices to sleep or shut down, and no AAC, as
-its sandbox has neither the system's services nor Wine.
+the first argument runs `synmux-cli`. The Flatpak has no **When done** choices to sleep or shut down, as its sandbox
+has not the system's services. AAC has not been tested in the Flatpak.
 
 The `drive` cargo feature, off in normal builds, plays a script of input into the window for
 automated interface checks; `crates/synmux/src/app/drive.rs` lists its steps.

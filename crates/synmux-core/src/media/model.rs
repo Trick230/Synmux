@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::tools::updates::{need, Cpu};
-use crate::tools::Tools;
+use crate::tools::updates::Cpu;
+use crate::tools::{wine_ready, Tools};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -399,7 +399,7 @@ impl AudioCodec {
     pub fn installed(tools: &Tools) -> Vec<AudioCodec> {
         [
             (AudioCodec::Opus, tools.opusenc.exists()),
-            (AudioCodec::Aac, tools.qaac.exists() && need(&["wine"]).is_ok()),
+            (AudioCodec::Aac, tools.qaac.exists() && wine_ready(&tools.qaac)),
             (AudioCodec::Flac, tools.ffmpeg.exists()),
         ]
         .into_iter()

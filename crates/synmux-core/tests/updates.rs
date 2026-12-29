@@ -949,7 +949,7 @@ fn a_removed_program_is_not_downloaded_again() {
     t.one(&f, tool);
     std::fs::remove_file(overlay(t.tools.clone()).x264).unwrap();
     assert_eq!(t.used(tool), original(tool));
-    let r = t.up(&f, Kind::All).unwrap();
+    let r = t.up(&f, Kind::Install).unwrap();
     assert_eq!(r.tools[tool as usize].1, Outcome::Skipped);
     assert_eq!(f.count("download"), 8);
     assert_eq!(t.item(&f, tool).status, Status::Skipped("0.165.101".into()));
@@ -1682,11 +1682,11 @@ fn a_missing_svt_av1_falls_back_to_the_previous_series() {
     assert_eq!((t.state(tool, "skip"), f.count("download")), (newest.clone(), 2));
     // the newest is skipped: "Update all" goes straight to the older one
     f.offline.borrow_mut().extend(TOOLS.iter().map(|x| x.0).filter(|x| *x != tool));
-    let why = failed(t.up(&f, Kind::All).unwrap().tools.remove(tool as usize).1);
+    let why = failed(t.up(&f, Kind::Install).unwrap().tools.remove(tool as usize).1);
     assert!(!why.contains("Svt[error]"), "{why}");
     assert_eq!((t.state(tool, "skip"), f.count("download")), (newest.clone(), 3));
     f.bad.borrow_mut().clear();
-    assert_eq!(t.up(&f, Kind::All).unwrap().tools.remove(tool as usize).1, updated(tool, "2.3.2"));
+    assert_eq!(t.up(&f, Kind::Install).unwrap().tools.remove(tool as usize).1, updated(tool, "2.3.2"));
     assert_eq!((t.state(tool, "skip"), f.count("download")), (newest, 4));
 
     // one that works is never replaced by an older series
@@ -1993,7 +1993,7 @@ fn the_libraries_are_installed_only_by_their_own_click() {
     let t = Folder::new("dll");
     let f = Fake::new();
     let libraries = [Tool::Avisynth, Tool::Bestsource];
-    for kind in [Kind::Check, Kind::All] {
+    for kind in [Kind::Check, Kind::All, Kind::Install] {
         let r = t.up(&f, kind).unwrap();
         assert!(r.tools[PROGRAMS..].iter().all(|x| x.1 == Outcome::NotInstalled), "{r:?}");
     }
@@ -2071,7 +2071,7 @@ fn vceencc_and_qsvencc_wait_for_a_click_and_a_card() {
     let rigaya = [(Tool::Vceencc, "AMD graphics card"), (Tool::Qsvencc, "Intel graphics")];
     // asking GitHub for them would fail
     f.offline.borrow_mut().extend(rigaya.map(|x| x.0));
-    for kind in [Kind::Check, Kind::All] {
+    for kind in [Kind::Check, Kind::All, Kind::Install] {
         let r = t.up(&f, kind).unwrap();
         for (tool, _) in rigaya {
             assert_eq!(r.tools[tool as usize].1, Outcome::NotInstalled);
@@ -2613,7 +2613,7 @@ fn real_update() {
     for round in ["first", "second"] {
         let started = Instant::now();
         let mut progress = |s: String, p: f32| println!("{:>7.1}s {p:.2} {s}", started.elapsed().as_secs_f32());
-        let r = update(&tools, Kind::All, &Control::new(), &mut progress).unwrap();
+        let r = update(&tools, Kind::Install, &Control::new(), &mut progress).unwrap();
         println!("{round}: {:.1} s, updates {} MB\n{r:#?}", started.elapsed().as_secs_f32(), size());
         assert!(!r.tools.iter().any(|x| matches!(x.1, Outcome::Failed(_))));
         let mut all = added();

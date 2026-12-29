@@ -86,9 +86,9 @@ An encoder that is missing only disables its own choice. ffprobe is not needed. 
 
 qaac encodes with Apple's libraries. Synmux does not include or download them, since they are Apple's software.
 
-1. In Settings (the gear), click **Install** on qaac. On Linux it runs in Wine: install `wine` and `unzip` with the package manager first.
+1. In Settings (the gear), click **Install** on qaac, which is optional. On Linux it runs in Wine, and Synmux fetches a portable one with it (about 750 MB unpacked); on macOS, install Wine first.
 2. Click **Get iTunes** there, which downloads the installer from [apple.com](https://www.apple.com/itunes/download/win64) in the browser. The Microsoft Store version [does not work with qaac](https://github.com/nu774/qaac/wiki/Installation).
-3. Click **Choose installer...** and pick the downloaded `iTunes64Setup.exe`. Synmux takes the files qaac needs out of it; iTunes is not installed, and the installer can be deleted afterwards.
+3. Click **Choose installer...** and pick the downloaded `iTunes64Setup.exe`. Synmux takes the files qaac needs out of it; iTunes is not installed, and the installer can be deleted afterwards. When the installer is in Downloads, **Use the one in Downloads** saves picking it.
 
 To put them there by hand instead, **Open folder** opens `tools/qaac/QTfiles64`. It needs `ASL.dll`, `CoreAudioToolbox.dll`, `CoreFoundation.dll`, `icudt62.dll`, `libdispatch.dll`, `libicuin.dll`, `libicuuc.dll` and `objc.dll`, which an installed iTunes has in its folder (usually `C:\Program Files\iTunes`).
 

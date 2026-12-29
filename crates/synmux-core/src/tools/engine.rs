@@ -355,6 +355,12 @@ pub trait Steps {
         VCRT_SHA256.into()
     }
 
+    /// Of the Wine that Synmux fetches for qaac.
+    #[cfg(target_os = "linux")]
+    fn wine_sha256(&self) -> String {
+        crate::tools::updates::WINE_SHA256.into()
+    }
+
     /// Whether Windows itself has the Visual C++ DLLs the tools need.
     fn has_vcrt(&self) -> bool {
         vcrt_in(&system_dir())
@@ -368,6 +374,11 @@ pub trait Steps {
     /// The same, by NVIDIA.
     fn nvidia(&self, file: &Path) -> bool {
         self.signed(file) && organization(file).as_deref() == Some("NVIDIA Corporation")
+    }
+
+    /// The same, by Apple.
+    fn apple(&self, file: &Path) -> bool {
+        self.signed(file) && organization(file).as_deref() == Some("Apple Inc.")
     }
 
     /// Like `run`, calling `tick` while it waits.
@@ -813,8 +824,10 @@ impl Drop for NewDir {
             return;
         }
         // children just killed let go of their files a moment later
+        let del = self.0.with_extension("del");
         for _ in 0..20 {
-            if delete_dir(&self.0) || !self.0.exists() {
+            // once renamed, what could not be removed is under the other name
+            if delete_dir(&self.0) || !self.0.exists() && (delete_dir(&del) || !del.exists()) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));

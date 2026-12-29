@@ -173,5 +173,5 @@ fn tools_are_found_from_the_exe_location() {
     let t = Tools::find();
     assert!(t.ffmpeg.is_absolute() || t.ffmpeg.exists() || !t.missing().is_empty());
     let all = Tools::at(Path::new("X:/none"));
-    assert_eq!(all.missing().len(), if cfg!(windows) { 9 } else { 6 });
+    assert_eq!(all.missing().len(), if cfg!(windows) { 8 } else { 6 });
 }
