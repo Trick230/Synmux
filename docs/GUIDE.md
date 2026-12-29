@@ -816,12 +816,17 @@ malicious file.
 
 #### AI models on Linux
 
-- The window does not offer the AI model row yet. A script of your own can run an `.onnx` model with `ai_model`:
-  see [Your own script](#your-own-script).
-- Models run on the processor, slowly: only practical for short clips. The filter engine also has a plugin for
-  graphics cards with Vulkan (ncnn), but it is switched off until it has been tried on real cards.
+- Models run on a graphics card with Vulkan, through ncnn: a dedicated card if there is one, else the integrated
+  one. Only `.onnx` files.
+- Before a model is used, its picture on the card is compared with the processor's. A model that ncnn cannot load or
+  draws wrong runs on the processor, as all do without such a card: slowly, with a note.
+- Tested only in short runs on one integrated AMD card (Ryzen 7 7730U). There a light x2 model alone ran at about 1.6 fps
+  from 720p and 0.8 fps from 1080p, and heavier ones at 0.5 and 0.3 fps from 720p: practical only for short clips.
+- Denoise and anti-aliasing run on the processor with a model on the card, and [HDR to SDR](#hdr-to-sdr)
+  with any model chosen in **AI model**.
 - Pictures are cut into overlapping pieces of at most 256 pixels a side, or the model's own fixed square.
-- A model needs 4 GB of free memory to start. Its process ends by itself when less than 1.5 GB is left.
+- A model needs 4 GB of free memory to start. Its process ends by itself when less than 1.5 GB is left. On the card it
+  also needs 1 GB of the card's memory free (1.25 GB on a dedicated card), and ends above 85 % of it, where the driver tells how much is in use.
 - One model process runs at a time for each user, also with two Synmux windows. Another waits up to 30 seconds
   and then fails with a message.
 - When memory runs out or the model crashes, the job stops, is not tried again, and the queue or watch stops too.
@@ -897,7 +902,7 @@ The script finds these names ready:
 | `ai_model(clip, path, factor, half, tile, matrix)` | Runs an ONNX model; **Save as script...** fills it in, with `'model2'` last for a second model |
 | `matrix` | The video's colour matrix, for `ai_model` |
 
-`factor` is how many times the model enlarges; `half` is half precision (no effect on Linux); `tile` is the largest
+`factor` is how many times the model enlarges; `half` is half precision (on Linux only on the card); `tile` is the largest
 side of a piece, 0 for the whole picture (on Linux still at most 256). For example:
 `clip = ai_model(clip, "/path/model.onnx", 2, False, 0, matrix)`.
 
@@ -918,7 +923,9 @@ clip.set_output()
 
 **Limits**
 
-- On Linux `ai_model` runs on the processor: see [AI models on Linux](#ai-models-on-linux).
+- On Linux `ai_model` runs on the processor, or on the graphics card with `on='card'` last: see
+  [AI models on Linux](#ai-models-on-linux). In a script the card's picture is not compared with the processor's,
+  and without a usable card the model runs on the processor with no note.
 - Every source is decoded to 4:2:0 before the filters, so the colour of 4:2:2 sources is reduced
   first. In interlaced video whose height is not divisible by 4 this can blur colour between the fields.
 
@@ -949,10 +956,12 @@ clip.set_output()
 | Filters: AI model: The model does not give the middle one of the pictures it reads | It would move the video in time: the model is refused |
 | AI model: reads N pictures for each one | The model also looks at the pictures around the one it gives |
 | Filters: AI model: The graphics card draws this model wrong | The card's picture is not PyTorch's: the converted model is not used. On macOS, Core ML's picture is not the processor's: the model is not used |
-| Filters: AI model: The graphics card cannot run this model | DirectML cannot load or run the converted model |
+| Filters: AI model: The graphics card cannot run this model | The card cannot load or run the converted model |
 | Filters: AI model: The converted model is damaged. Delete the models folder beside the tools folder | A kept file is not whole |
-| AI model: runs on the processor, slowly | On Linux the model runs on the processor. Only short clips are practical. The job goes on |
+| AI model: runs on the processor, slowly | On Linux there is no card with Vulkan that can run this model, or the filter engine needs an **Update** in Settings: the processor runs it. Only short clips are practical. The job goes on |
 | Filters: AI model: Not enough free memory for this model | On Linux, close other programs or use a lighter model. The queue stops |
+| Filters: AI model: The graphics card cannot be used | On Linux, the card was there when the model was chosen but not when it ran. The queue stops |
+| Filters: AI model: The graphics card failed: REASON | On Linux, the driver reported an error while the model ran. The queue stops |
 | Filters: AI model: The model's engine crashed (signal N) | On Linux, the model's process was ended by a signal. The queue stops |
 | Filters: AI model: The model took longer than N s for one piece | On Linux, one piece took longer than N seconds. The queue stops and nothing is tried again |
 | Another AI model is already running in Synmux | On Linux, another model's process holds the lock. Wait for it to finish, then start again. The job fails |
@@ -1002,7 +1011,7 @@ QTGMC. A script of your own is started again for each picture. This is not real-
 
 **Filter engine** in Settings (the gear) installs an isolated Python 3.14 with
 VapourSynth, filter plugins and the ONNX plugin for AI models into `<tools folder>/filters`; on Linux also the ncnn
-plugin, not used yet, at a fixed version and SHA-256. Nothing is installed in or changed on the system. Only the
+plugin, which runs them on the graphics card, at a fixed version and SHA-256. Nothing is installed in or changed on the system. Only the
 video filters that need VapourSynth use it; see [Video filters](#video-filters).
 
 **Requirements**

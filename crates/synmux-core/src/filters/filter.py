@@ -15,7 +15,6 @@ MOST = 15  # pictures an AI model may read for one: the preview runs 8 on each s
 SCENE = 0.1  # the mean change of the luma, of 1, that starts a scene
 NOT_IMAGE = "Not an image model (3 colour channels in and out, any picture size)"
 WRONG = "The graphics card draws this model wrong"
-CARD = False  # Linux: AI models on the graphics card; off until that was tried on real cards
 CARD_START = 1 << 30  # the least of the card's memory that must be free to load a model
 ncnn_loaded = False  # card() loaded the plugin that runs them there
 cards = []  # what vulkan_card() found
@@ -174,7 +173,7 @@ def card(whole=False):
 def vulkan_card():
     """Linux: the graphics card that AI models run on, after loading the plugin that runs them there; None for none."""
     global ncnn_loaded
-    if not (LINUX and CARD):
+    if not LINUX:
         return None
     guard()
     room(START)
@@ -1073,8 +1072,8 @@ def graph(src, opt):
     gpu = opt("gpu") == "1"
     vulkan = set(filter(None, opt("vulkan", "").split(",")))
     cpu = set(filter(None, opt("cpu", "").split(",")))
-    if LINUX and CARD and vulkan and shares_card(opt):  # with a model on the card no other filter uses it
-        vulkan = set()
+    if LINUX and (gpu or vulkan) and shares_card(opt):  # with a model on the card no other filter uses it
+        gpu, vulkan = False, set()
     blank = core.std.BlankClip(width=src.w, height=src.h, format=src.fmt, length=LENGTH, fpsnum=src.num, fpsden=src.den, keep=True)
     clip = blank.std.ModifyFrame(blank, src.frame)
     guess = 1 if src.h > 576 else 6
@@ -1201,7 +1200,7 @@ clip = fine_dehalo(clip, brightstr={int(opt("dehalo")) / 100})"""))
 
     if opt("aa"):
         way = "EEDI3(backend=EEDI3.Backend.VULKAN if gpu else EEDI3.Backend.CPU)" if opt("aa") == "eedi3" else 'NNEDI3(gpu=gpu or "nnedi3" in vulkan)'
-        if LINUX and CARD and shares_card(opt):  # gpu=1 would take them to Vulkan too
+        if LINUX and shares_card(opt):  # gpu=1 would take them to Vulkan too
             way = "EEDI3(backend=EEDI3.Backend.CPU)" if opt("aa") == "eedi3" else "NNEDI3(gpu=False)"
         pieces.append(("anti-aliasing", f"""from vsaa import EEDI3, NNEDI3
 from vsmasktools import Prewitt

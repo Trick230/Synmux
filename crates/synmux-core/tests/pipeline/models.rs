@@ -1098,7 +1098,6 @@ d = lambda kind, storage=1, packed=1: dict(type=kind, vendor_id=4098, device_id=
 assert f.choose([d(3), d(1), d(0), d(0)]) == dict(index=2, type=0, vendor_id=4098, device_id=0, half=True)
 assert f.choose([d(3), d(1, 1, 0)]) == dict(index=1, type=1, vendor_id=4098, device_id=1, half=False)
 assert f.choose([d(3), d(2)]) is None and f.choose([]) is None
-assert not f.CARD and f.vulkan_card() is None
 drm = sys.argv[2]
 def put(n, **files):
     os.makedirs(f'{{drm}}/card{{n}}/device', exist_ok=True)
@@ -1152,12 +1151,8 @@ assert f.shares_card(opt(script=drm + '.vpy'))
 # with a model on the card NNEDI3 and EEDI3 stay off Vulkan, gpu=1 or not
 for way, plain in [('nnedi3', 'NNEDI3(gpu=False)'), ('eedi3', 'EEDI3(backend=EEDI3.Backend.CPU)')]:
     rows = opt(aa=way, aa_strength='50', model='m', model_run='2:0:0:card')
-    for on in (False, True):
-        f.CARD = on
-        assert (f"way = {{plain}}\n" in dict((n, t) for n, t in f.chain(rows))['anti-aliasing']) == on
-    f.CARD = True
+    assert f"way = {{plain}}\n" in dict(f.chain(rows))['anti-aliasing']
     assert 'if gpu' in dict(f.chain(opt(aa='eedi3', aa_strength='50')))['anti-aliasing']
-f.CARD = False
 "#
     );
     let drm = c.dir.join("drm");
@@ -1304,7 +1299,6 @@ sys.exit(0 if names and all('llvmpipe' in name for name in names) else 7)
         r#"{IMPORT}import threading, numpy, vapoursynth as vs
 core = vs.core
 core.max_cache_size = 1024  # MB, as main() sets it
-f.CARD = True
 f.choose = lambda devices: dict(index=0, type=devices[0]['type'], vendor_id=devices[0]['vendor_id'], device_id=devices[0]['device_id'], half=False)
 f.limited = lambda path, w, h, tile: tile  # or the whole would be cut too
 model = sys.argv[2]
@@ -1351,7 +1345,7 @@ assert numpy.abs(whole - plain).max() <= 0.02 and numpy.abs(pieces - plain).max(
     const CHOOSE: (&str, &str) = ("for kind in (0, 1):", "for kind in (0, 1, 3):");
     const LOAD: &str = "        return core.ncnn.Model(";
     let check = |patch: Option<(&str, String)>| {
-        let mut pairs = vec![("CARD = False".to_string(), "CARD = True".to_string()), (CHOOSE.0.into(), CHOOSE.1.into())];
+        let mut pairs = vec![(CHOOSE.0.to_string(), CHOOSE.1.to_string())];
         pairs.extend(patch.map(|(old, new)| (old.to_string(), new)));
         let pairs: Vec<String> = pairs.iter().map(|(a, b)| format!("[{a:?}, {b:?}]")).collect();
         let (code, out, err) = run(PATCHED_ALL, &[&format!("[{}]", pairs.join(", ")), &format!("check={}", model.display()), "on=card"]);

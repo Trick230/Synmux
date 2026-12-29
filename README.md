@@ -39,7 +39,7 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 - **Convert, extract or join.** Encode and mux into one file, write each kept track to its own file, or put matching parts into one MKV [without re-encoding](docs/GUIDE.md#joining-files).
 - **Hardware encoding.** H.264, HEVC and AV1 on NVIDIA, AMD and Intel graphics, and H.264 and HEVC on Apple silicon, listed only when your computer has them. The AMD, Intel and Apple ones are not tested on real hardware yet.
 - **HDR kept.** HDR10 metadata goes to x265, SVT-AV1 and the HEVC and AV1 hardware encoders. HDR10+ and Dolby Vision of an HEVC source are kept in 10-bit HEVC or AV1, or dropped with a note saying why. Or turn HDR into SDR.
-- **Video filters.** Deinterlace, crop, denoise, AI models (on Linux only from a script of your own, on the processor), resize, deband and more, all off by default, or a VapourSynth script of your own. Subtitles can be [burned in](docs/GUIDE.md#burned-in-subtitles).
+- **Video filters.** Deinterlace, crop, denoise, AI models, resize, deband and more, all off by default, or a VapourSynth script of your own. Subtitles can be [burned in](docs/GUIDE.md#burned-in-subtitles).
 - **Trim and frame rate.** Keep only [a part of the video](docs/GUIDE.md#trim), convert to a fixed rate, or change the speed with sound, subtitles and chapters following it.
 - **Checked results.** Tracks and frame count are verified after muxing, so a damaged source is not reported as done. Nothing is overwritten: a taken name becomes `name (2).mkv`.
 - **Tools kept current.** FFmpeg, MKVToolNix and the encoders are updated from their sources, each new version tested before use. Your own files are never changed.
@@ -160,7 +160,7 @@ The settings are kept in `settings.txt` beside the program, and the named profil
 
 ## Limitations
 
-- On Linux, conversions have been tested, but not with a graphics card, and the filters only on the processor. AI models run there only on the processor, slowly, and only from a script of your own; the window does not offer them yet. AAC runs the Windows qaac in Wine.
+- On Linux, conversions have been tested, but not with a hardware encoder, and the filters other than AI models only on the processor. [AI models](docs/GUIDE.md#ai-models-on-linux) run through Vulkan there, tested only in short runs on one integrated AMD card. AAC runs the Windows qaac in Wine.
 - On macOS, AI models run through Core ML and are not tested on a real Mac's hardware yet.
 - At presets 6 and above, SVT-AV1 4.3 can report a rate control error: the quality may differ, and Synmux adds a note.
 - Every source is decoded to 4:2:0 before the filters, so 4:2:2 colour is reduced first; in interlaced video whose height is not divisible by 4 this can blur colour between fields.
