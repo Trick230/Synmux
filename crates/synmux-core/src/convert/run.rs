@@ -67,7 +67,7 @@ use tone::Tone;
 /// Why a job (and a Start) with filters cannot run without the engine.
 pub const NO_ENGINE: &str = "The filters need VapourSynth: install it in Settings";
 /// Why an AI model cannot run: the engine was installed without its plugin.
-pub const NO_ORT: &str = if cfg!(any(windows, target_os = "macos")) { "Update the filter engine in Settings" } else { "AI models can only be used on Windows and macOS for now" };
+pub const NO_ORT: &str = "Update the filter engine in Settings";
 const TOO_BIG: &str = "The enlarged picture is too big for this encoder. Choose a smaller Resize after the AI model or another encoder.";
 const DOVI_5: &str = "Dolby Vision profile 5 cannot be re-encoded without wrong colours";
 const FPS_ASSUMED: &str = "Frame rate unknown, 25 fps assumed";

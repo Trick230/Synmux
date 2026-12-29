@@ -781,7 +781,7 @@ enough. Removing the first leaves the second as the only model, in its own place
 **Only use models you trust.** The model runs in a separate process, which does not protect you from a
 malicious file.
 
-- Windows, and macOS on Apple silicon.
+- Windows, macOS on Apple silicon, and Linux with the limits [below](#ai-models-on-linux).
 - Needs the [filter engine](#filter-engine) with its ONNX plugin (an engine installed before it: **Update**
   it in Settings).
 - On Windows it needs a DirectX 12 graphics card. There is no processor fallback. Of several cards, the one
@@ -798,7 +798,7 @@ malicious file.
   at a change of scene the nearest picture of the same scene is given again. Only `.onnx` files: the
   conversion of `.pth` files does not know these architectures.
 - When a picture does not fit the graphics card's memory, Synmux cuts it into overlapping pieces, as
-  large as fit (at most 1024, 768, 512 or 256 pixels a side). Small ones are slower.
+  large as fit (at most 1024, 768, 512 or 256 pixels a side; on Linux always at most 256). Small ones are slower.
 - A picture that is exactly the one before it is not enlarged again, which helps with screen recordings and
   a variable frame rate. After lossy compression held drawings are rarely exactly equal.
   A model that reads several pictures runs for every picture.
@@ -813,6 +813,24 @@ malicious file.
 - Most models are made for SDR video; an HDR source gets a note.
 - Slow. One measured example, the model alone on the RTX 4060 with DirectML: a light x2 model ran at about 7 fps from
   1080p to 4K.
+
+#### AI models on Linux
+
+- The window does not offer the AI model row yet. A script of your own can run an `.onnx` model with `ai_model`:
+  see [Your own script](#your-own-script).
+- Models run on the processor, slowly: only practical for short clips. The filter engine also has a plugin for
+  graphics cards with Vulkan (ncnn), but it is switched off until it has been tried on real cards.
+- Pictures are cut into overlapping pieces of at most 256 pixels a side, or the model's own fixed square.
+- A model needs 4 GB of free memory to start. Its process ends by itself when less than 1.5 GB is left.
+- One model process runs at a time for each user, also with two Synmux windows. Another waits up to 30 seconds
+  and then fails with a message.
+- When memory runs out or the model crashes, the job stops, is not tried again, and the queue or watch stops too.
+  So it does when the try of one piece before a conversion takes too long; with a script there is no such try.
+- A `.vpy` source that loads an AI model by itself (it names ort, onnx, mlrt, ncnn, vsscale, vsmlrt, DPIR or
+  ArtCNN) gets the same memory limits and the wait, but not the limit on the pieces: a large picture may not fit.
+  The same goes for a filter script that calls `core.ort` itself instead of `ai_model`. A model loaded by another
+  module that the script imports may not be recognised.
+- Scripts cannot load the ncnn plugin themselves.
 
 #### PyTorch models
 
@@ -879,6 +897,10 @@ The script finds these names ready:
 | `ai_model(clip, path, factor, half, tile, matrix)` | Runs an ONNX model; **Save as script...** fills it in, with `'model2'` last for a second model |
 | `matrix` | The video's colour matrix, for `ai_model` |
 
+`factor` is how many times the model enlarges; `half` is half precision (no effect on Linux); `tile` is the largest
+side of a piece, 0 for the whole picture (on Linux still at most 256). For example:
+`clip = ai_model(clip, "/path/model.onnx", 2, False, 0, matrix)`.
+
 The result is output 0 (`clip.set_output()`), or the `clip` variable without one. For example:
 
 ```python
@@ -896,7 +918,7 @@ clip.set_output()
 
 **Limits**
 
-- `ai_model` works on Windows and macOS only.
+- On Linux `ai_model` runs on the processor: see [AI models on Linux](#ai-models-on-linux).
 - Every source is decoded to 4:2:0 before the filters, so the colour of 4:2:2 sources is reduced
   first. In interlaced video whose height is not divisible by 4 this can blur colour between the fields.
 
@@ -914,7 +936,7 @@ clip.set_output()
 | The model is gone: NAME | The chosen model is not there any more. Choose another or remove it |
 | Update the filter engine in Settings | The engine was installed without the ONNX plugin |
 | Install PyTorch models in Settings to use NAME | A `.pth`, `.pt` or `.safetensors` model needs [PyTorch models](#pytorch-models) |
-| PyTorch models can only be used on Windows for now | On macOS, choose an `.onnx` model |
+| PyTorch models can only be used on Windows for now | On macOS and Linux, use an `.onnx` model |
 | NAME carries code or is damaged and was not opened | The file is not only weights, or cannot be read |
 | NAME is a TorchScript file, which is not supported | Use a file with the weights only |
 | NAME is not a model Synmux knows. If its author has an .onnx file of it, choose that one | Not a picture model that spandrel recognises. Those that read several pictures are among them |
@@ -929,6 +951,12 @@ clip.set_output()
 | Filters: AI model: The graphics card draws this model wrong | The card's picture is not PyTorch's: the converted model is not used. On macOS, Core ML's picture is not the processor's: the model is not used |
 | Filters: AI model: The graphics card cannot run this model | DirectML cannot load or run the converted model |
 | Filters: AI model: The converted model is damaged. Delete the models folder beside the tools folder | A kept file is not whole |
+| AI model: runs on the processor, slowly | On Linux the model runs on the processor. Only short clips are practical. The job goes on |
+| Filters: AI model: Not enough free memory for this model | On Linux, close other programs or use a lighter model. The queue stops |
+| Filters: AI model: The model's engine crashed (signal N) | On Linux, the model's process was ended by a signal. The queue stops |
+| Filters: AI model: The model took longer than N s for one piece | On Linux, one piece took longer than N seconds. The queue stops and nothing is tried again |
+| Another AI model is already running in Synmux | On Linux, another model's process holds the lock. Wait for it to finish, then start again. The job fails |
+| Scripts can use the graphics card for AI models only through ai_model() | On Linux, a script loaded the ncnn plugin itself, which is refused. Use `ai_model()` in the script |
 | The graphics card failed in the filters. The processor was used. | The filters failed on the card and were run again on the processor. The job goes on, only slower |
 | TensorRT could not be used with this model: REASON. DirectML was used. | See [AI model](#ai-model). The job goes on, only slower |
 | The picture after the AI model would be over 16384 pixels a side. Put Resize before the model or choose one that enlarges less. | A model would give a picture that large. The job or preview fails |
@@ -973,8 +1001,9 @@ QTGMC. A script of your own is started again for each picture. This is not real-
 ## Filter engine
 
 **Filter engine** in Settings (the gear) installs an isolated Python 3.14 with
-VapourSynth, filter plugins and, on Windows and macOS, the ONNX plugin for AI models into `<tools folder>/filters`. Nothing is installed in or changed on
-the system. Only the video filters that need VapourSynth use it; see [Video filters](#video-filters).
+VapourSynth, filter plugins and the ONNX plugin for AI models into `<tools folder>/filters`; on Linux also the ncnn
+plugin, not used yet, at a fixed version and SHA-256. Nothing is installed in or changed on the system. Only the
+video filters that need VapourSynth use it; see [Video filters](#video-filters).
 
 **Requirements**
 

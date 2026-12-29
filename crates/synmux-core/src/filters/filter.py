@@ -504,7 +504,7 @@ def enlarge(rgb, path, half, tile, row="model", luma=None, on=None):
         guard()
         room(START)
     if not hasattr(core, "ort"):
-        raise RuntimeError("Update the filter engine in Settings" if sys.platform in ("win32", "darwin") else "AI models can only be used on Windows and macOS for now")
+        raise RuntimeError("Update the filter engine in Settings")
     if not os.path.isfile(path):
         raise RuntimeError("The model file is missing")
     card_there = vulkan_card() if on == "card" and for_card(path) else None
