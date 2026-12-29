@@ -843,7 +843,9 @@ fn ai_memory_stops_a_conversion_at_once() {
         let o = filter_opts(&d, x2(&c));
         // the second time the pieces are tried again
         for _ in 0..2 {
-            assert_eq!(failed(run(&c, &job(&c, &src), &o, &[])), why);
+            let ctl = Control::new();
+            assert_eq!(failed(run_job(&c.t, &job(&c, &src), &o, &[], &ctl, &mut |_, _, _| {})), why);
+            assert!(ctl.memory_failed());
             let (tries, filtered) = runs_of(&log);
             assert_eq!(filtered.len(), 1, "{filtered:?}");
             assert!(tries.iter().any(|l| l.contains(" fit=")), "{tries:?}");

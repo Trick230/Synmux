@@ -2283,6 +2283,9 @@ impl MainWindow {
             self.running = false;
             self.watching = None;
             self.join_ended(cx);
+            if self.run_control().is_some_and(|c| c.memory_failed()) {
+                self.message = "The queue stopped: the AI model failed, see the file's error".into();
+            }
             // first: no update starts once the PC is to be let go
             self.run_ended(stopped, cx);
             self.auto_check(cx);

@@ -135,6 +135,9 @@ during a run changes what comes next.
 A join has only **Cancel**. **Retry failed**, at the top of the list when a file has failed, queues
 every failed file: with no run it starts just those, and during a run they join it.
 
+On Linux the queue or watch also stops when an AI model runs out of memory, crashes or takes too long
+on one piece. The other files stay waiting, and nothing is tried again until you start it.
+
 **When done**: **Queue**, beside **Start** and also there during a run, offers **When done:
 nothing**, **sleep** or **shut down**. It is off at every launch and is never saved. While it is not
 nothing, a line under the top row says so, with **Do nothing** to drop it.
@@ -142,7 +145,8 @@ On Linux it needs systemd, and **shut down** is offered only on Plasma, on XFCE,
 that come from it, where other programs can stop it.
 
 - It happens only when the queue ends by itself with at least one file converted or attempted. Failed
-  files do not stop it. After **Cancel**, **Stop after this one**, a join or a watched folder it does not.
+  files do not stop it. After **Cancel**, **Stop after this one**, a stop because of
+  the AI model, a join or a watched folder it does not.
 - Nothing is counted down if files are left to do and the list cannot keep them: a second Synmux, a saved
   list that is unreadable or from a newer version, or a source whose path is not Unicode.
 - The list is saved, then a 60 second countdown starts. **Cancel** or Escape stops it, and so does
@@ -342,10 +346,10 @@ are converted too. It is not turned on again at the next start.
 ./synmux-cli.exe -p "Anime AV1" -o D:\Done --watch D:\In
 ```
 
-It takes no files or other folders and no `--dry-run`; `--skip-existing` is implied. Lines are numbered
-`[1]`, `[2]`..., with no totals in advance. Ctrl+C ends it with exit code 130, also when sources failed;
-2 means it was not started. `--quiet` also leaves out what the watch is doing, but not that a folder
-cannot be read.
+It takes no files or other folders and no `--dry-run`; `--skip-existing` is implied. Lines are
+numbered `[1]`, `[2]`..., with no totals in advance. Ctrl+C ends it with exit code 130, also when
+sources failed; 2 means it was not started, and 1 that an AI model stopped it (Linux). `--quiet`
+also leaves out what the watch is doing, but not that a folder cannot be read.
 
 **What is converted**
 

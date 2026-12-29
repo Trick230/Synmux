@@ -377,6 +377,7 @@ struct Guard {
     held: Vec<std::os::windows::io::OwnedHandle>, // the suspended processes
     current: Option<(u64, Control)>, // of a run: the job it is at, and its source
     stop_after: bool,         // of a run: no other job is taken
+    no_memory: bool,          // a job ended with Fail::Memory: no other one is taken
     aside: bool,              // nothing it finds is kept for later
     temp: Option<Temp>,       // of a job
 }
@@ -406,6 +407,7 @@ impl Control {
                 held: Vec::new(),
                 current: None,
                 stop_after: false,
+                no_memory: false,
                 aside: false,
                 temp: None,
             }),
@@ -447,10 +449,11 @@ impl Control {
     }
 
     /// The Control of a run's next job, of source `id`: cancelled or paused already when the run is, and its clock is
-    /// the run's. None: the run stops after the job before. The run's lock is held: a cancel cannot fall between two jobs.
+    /// the run's. None: the run stops after the job before, asked to or after a Fail::Memory. The run's lock is held: a cancel
+    /// cannot fall between two jobs.
     pub fn job(&self, id: u64) -> Option<Control> {
         let mut g = self.lock();
-        if g.stop_after {
+        if g.stop_after || g.no_memory {
             return None;
         }
         let job = Control::new();
@@ -480,8 +483,20 @@ impl Control {
         self.lock().temp = temp;
     }
 
+    /// No other job is taken: asked to, or a job ended with a Fail::Memory.
     pub fn stop_after(&self) -> bool {
-        self.lock().stop_after
+        let g = self.lock();
+        g.stop_after || g.no_memory
+    }
+
+    /// A job ended with a Fail::Memory: the AI model ran out of memory, crashed or took too long.
+    pub fn memory_failed(&self) -> bool {
+        self.lock().no_memory
+    }
+
+    /// Stops the run after a Fail::Memory; nothing takes it back.
+    pub fn set_memory_failed(&self) {
+        self.lock().no_memory = true;
     }
 
     /// Turns "stop after this job" on or off, if the run is still at source `id`'s.
@@ -1263,6 +1278,18 @@ pub(super) fn capture_within(ctl: &Control, mut cmd: Command, limit: Duration, r
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lack_of_memory_stops_the_run_for_good() {
+        let run = Control::new();
+        run.job(1).unwrap();
+        run.set_memory_failed();
+        assert!(run.memory_failed() && run.stop_after() && run.job(2).is_none());
+        // on and off again
+        run.toggle_stop_after(1);
+        run.toggle_stop_after(1);
+        assert!(run.stop_after() && run.job(2).is_none());
+    }
 
     #[test]
     fn a_program_the_processor_cannot_run_is_told_by_its_exit_code() {

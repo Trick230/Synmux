@@ -159,8 +159,10 @@ fn missing_tool_and_source_are_reported() {
     let mut t = c.t.clone();
     t.x264 = c.dir.join("nope").join("x264.exe");
     let d = c.dir.join("out");
-    let st = run_job(&t, &j, &opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mkv, &d), &[], &Control::new(), &mut |_, _, _| {});
+    let ctl = Control::new();
+    let st = run_job(&t, &j, &opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mkv, &d), &[], &ctl, &mut |_, _, _| {});
     assert!(failed(st).contains("x264.exe not found"));
+    assert!(!ctl.memory_failed());
     let mut j2 = j.clone();
     j2.media.path = c.dir.join("gone.mkv");
     assert_eq!(failed(run(&c, &j2, &opts(VideoCodec::Copy, false, AudioCodec::Copy, Container::Mkv, &d), &[])), "Source file not found");

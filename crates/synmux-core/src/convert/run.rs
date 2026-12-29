@@ -2164,6 +2164,7 @@ pub fn run_job(
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_inner(tools, job, o, taken, control, report)));
     if matches!(res, Ok(Err(Fail::Memory(_)))) {
         forget_fitted();
+        control.set_memory_failed();
     }
     match res {
         Ok(Ok(out)) => State::Done { output: out.output, seconds: control.now().duration_since(started).as_secs() as u32, note: out.note },
