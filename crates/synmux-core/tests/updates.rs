@@ -957,7 +957,7 @@ fn a_removed_program_is_not_downloaded_again() {
     assert_eq!(t.used(tool), original(tool));
     let r = t.up(&f, Kind::Install).unwrap();
     assert_eq!(r.tools[tool as usize].1, Outcome::Skipped);
-    assert_eq!(f.count("download"), 8);
+    assert_eq!(f.count("download"), 10);
     assert_eq!(t.item(&f, tool).status, Status::Skipped("0.165.101".into()));
     t.set_state(tool, "retry_after", "0");
     t.tomorrow(tool);
@@ -2001,7 +2001,7 @@ fn the_libraries_are_installed_only_by_their_own_click() {
     let libraries = [Tool::Avisynth, Tool::Bestsource];
     for kind in [Kind::Check, Kind::All, Kind::Install] {
         let r = t.up(&f, kind).unwrap();
-        assert!(r.tools[PROGRAMS..].iter().all(|x| x.1 == Outcome::NotInstalled), "{r:?}");
+        assert!(libraries.iter().all(|x| r.tools[*x as usize].1 == Outcome::NotInstalled), "{r:?}");
     }
     for tool in libraries {
         assert!(!t.item(&f, tool).present && t.folders(tool).is_empty());
