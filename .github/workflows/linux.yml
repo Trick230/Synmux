@@ -67,6 +67,7 @@ jobs:
           path: root.tar
           retention-days: 1
       - run: SYNMUX_TOOLS=$RUNNER_TEMP/tools cargo test --release --locked --lib
+      - run: SYNMUX_TOOLS=$RUNNER_TEMP/tools cargo test --release --locked --test updates_linux -- --show-output
 
   test:
     needs: build
