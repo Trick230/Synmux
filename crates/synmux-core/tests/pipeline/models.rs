@@ -50,6 +50,16 @@ fn checked_model(c: &Ctx, src: &Path, model: &Path) -> String {
     said.trim().to_string()
 }
 
+/// An answer of the check, "factor half tile", as Linux gives it on the processor: no half precision, one picture
+/// for each one, `cpu`.
+fn on_processor(answer: &str) -> String {
+    match answer.split(' ').collect::<Vec<_>>()[..] {
+        [factor, _, tile] if cfg!(target_os = "linux") => format!("{factor} 0 {tile} 1 cpu"),
+        [factor, _, tile, count] if cfg!(target_os = "linux") => format!("{factor} 0 {tile} {count} cpu"),
+        _ => answer.to_string(),
+    }
+}
+
 #[test]
 fn ai_check_says_what_a_model_is() {
     let Some(c) = ai_ctx("ai_check") else { return };
@@ -73,12 +83,23 @@ fn ai_check_says_what_a_model_is() {
     ];
     for (name, data, expected) in cases {
         let said = checked_model(&c, &src, &model_file(&c, name, &data));
-        // Core ML may compute in full precision; the processor, all that Linux has, does
-        let full = cfg!(not(windows)) && name == "nan.onnx" && said == "1 1 0";
-        let half = said == expected && !(cfg!(target_os = "linux") && name == "nan.onnx");
+        let expected = on_processor(expected);
+        let expected = expected.as_str();
+        // Core ML may compute in full precision
+        let full = cfg!(target_os = "macos") && name == "nan.onnx" && said == "1 1 0";
+        let half = said == expected;
         assert!(half || full, "{name}: {said}");
     }
     assert_eq!(checked_model(&c, &src, &c.dir.join("none.onnx")), "Filters: AI model: The model file is missing");
+    // a converted model is compared with the answer beside it: black in, black or white out
+    let model = model_file(&c, "want.onnx", &enlarging(2, 2, 3));
+    for (value, expected) in [(0.0f32, on_processor("2 1 0")), (1.0, "Filters: AI model: The graphics card draws this model wrong".to_string())] {
+        let (picture, answer) = (vec![0u8; 3 * 128 * 192 * 4], value.to_le_bytes().repeat(3 * 256 * 384));
+        let want = model_file(&c, "want.check", &[picture, answer].concat());
+        let (code, out, err) = filter_py(&c, &src, &[format!("check={}", model.display()), format!("want={}", want.display())]);
+        let said = if code == 0 { String::from_utf8_lossy(&out).into_owned() } else { err.lines().last().unwrap_or("").to_string() };
+        assert_eq!(said.trim(), expected);
+    }
 }
 
 #[test]
@@ -190,7 +211,7 @@ fn ai_model_that_reads_several_pictures_gives_the_middle_one() {
         (17, true, 8, image),
     ] {
         let said = checked_model(&c, &src, &model_file(&c, "several.onnx", &several_model(count, apart, given)));
-        assert_eq!(said, expected, "{count} {apart} {given}");
+        assert_eq!(said, on_processor(expected), "{count} {apart} {given}");
     }
     // the pictures of a model that reads one, in the same places
     let of = |data: &[u8], run: &str| {
@@ -223,7 +244,7 @@ fn ai_fit_tries_a_picture_and_tiles_match_the_whole() {
     // the memory query answers in the engine's Python: a try would otherwise only count errors
     let code = "import importlib.util as u, sys\ns = u.spec_from_file_location('f', sys.argv[1]); f = u.module_from_spec(s); s.loader.exec_module(f)\ntry: own = 1 << 30 if sys.platform == 'darwin' else f.card(True)[0] if sys.platform == 'win32' else 0\nexcept RuntimeError: own = 0\nprint('small' if own < 1 << 30 else f.memory_full() is not None)";
     let e = Engine::find(&c.t).unwrap();
-    let o = synmux_core::tools::engine::engine_command(&e.dir, &e.python).args(["-B", "-c", code]).arg(filter_file(&c)).output().unwrap();
+    let o = synmux_core::tools::engine::engine_command(&e.dir, &e.python).envs(NO_CARD.iter().copied()).args(["-B", "-c", code]).arg(filter_file(&c)).output().unwrap();
     match String::from_utf8_lossy(&o.stdout).trim() {
         "small" => eprintln!("SKIP ai_fit memory query: not asked on Linux, or no card with 1 GB of its own"),
         said => assert_eq!(said, "True", "{}", String::from_utf8_lossy(&o.stderr)),
@@ -684,7 +705,7 @@ fn order_written_script_resizes_before_the_model() {
 fn python(c: &Ctx, code: &str, args: &[&str], input: Option<&Path>) -> (i32, Vec<u8>, String) {
     let e = Engine::find(&c.t).unwrap();
     let file = filter_file(c);
-    let o = synmux_core::tools::engine::engine_command(&e.dir, &e.python).args(["-B", "-c", code]).arg(file).args(args).stdin(input.map_or_else(std::process::Stdio::null, |p| std::fs::File::open(p).unwrap().into())).output().unwrap();
+    let o = synmux_core::tools::engine::engine_command(&e.dir, &e.python).envs(NO_CARD.iter().copied()).args(["-B", "-c", code]).arg(file).args(args).stdin(input.map_or_else(std::process::Stdio::null, |p| std::fs::File::open(p).unwrap().into())).output().unwrap();
     let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
     (o.status.code().unwrap_or(-1), o.stdout, err.lines().last().unwrap_or("").to_string())
 }
@@ -734,6 +755,9 @@ fn ai_guard_refuses_a_second_model() {
     let (code, _, said) = python(&c, PATCHED, &["LOCK_WAIT = 30", "LOCK_WAIT = 3", &check], None);
     assert_eq!((code, said.as_str()), (2, "Filters: AI model: Another AI model is already running in Synmux"));
     assert!(start.elapsed().as_secs() < 6, "{:?}", start.elapsed());
+    // a check for the card: nothing drawn there, so no second one without the card
+    let (code, out, _) = python(&c, PATCHED, &["LOCK_WAIT = 30", "LOCK_WAIT = 0", &check, "on=card"], None);
+    assert_eq!((code, String::from_utf8_lossy(&out).into_owned()), (2, String::new()));
     // a script that loads a model by itself
     let script = c.dir.join("own.vpy");
     std::fs::write(&script, "clip = core.ort.Model([clip], 'm.onnx')\nclip.set_output()\n").unwrap();
@@ -929,16 +953,16 @@ fn ai_memory_said_by_the_plugin_ends_with_4() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn ai_memory_at_the_half_precision_try_is_final() {
+fn ai_processor_has_no_half_precision_try() {
     let Some(mut c) = ai_ctx("ai_memory_half") else { return };
     let src = filter_clip(&c, PREVIEW_CLIP, &[]);
     // no ' in it: the wrapper quotes with that
     let new = r#"exec("if half: raise RuntimeError(\"ortapi-> std::bad_alloc\")"); out = core.ort.Model("#;
     let log = short_of_memory(&mut c, "*' check='*", "out = core.ort.Model(", new);
     let d = c.dir.join("out");
-    assert_eq!(failed(run(&c, &job(&c, &src), &filter_opts(&d, x2(&c)), &[])), NO_ROOM);
+    done(run(&c, &job(&c, &src), &filter_opts(&d, x2(&c)), &[]));
     let (tries, filtered) = runs_of(&log);
-    assert_eq!((tries.len(), filtered.len()), (1, 0), "{tries:?} {filtered:?}");
+    assert_eq!((tries.len(), filtered.len()), (2, 1), "{tries:?} {filtered:?}");
     no_temp(&d);
 }
 
@@ -1058,4 +1082,299 @@ fn ai_guard_leaves_a_script_source_without_a_model_alone() {
     let lock = model_lock();
     lock.lock().unwrap();
     done(source_job(&c, &vpy, &c.dir.join("out"), &Control::new()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ai_card_functions_choose_count_and_refuse() {
+    let Some(c) = ai_ctx("ai_card_functions") else { return };
+    let good = model_file(&c, "x2.onnx", &enlarging(2, 2, 3));
+    let grey = model_file(&c, "grey.onnx", &enlarging(2, 2, 1));
+    let big = model_file(&c, "big.onnx", &onnx(&[resize_node("x")], &[pb_floats("s", &[1.0, 1.0, 2.0, 2.0])], (3, [512, 512]), (3, [0, 0])));
+    let several = model_file(&c, "three.onnx", &several_model(3, true, 1));
+    let code = format!(
+        r#"{IMPORT}import os
+d = lambda kind, storage=1, packed=1: dict(type=kind, vendor_id=4098, device_id=kind, support_fp16_storage=storage, support_fp16_packed=packed)
+assert f.choose([d(3), d(1), d(0), d(0)]) == dict(index=2, type=0, vendor_id=4098, device_id=0, half=True)
+assert f.choose([d(3), d(1, 1, 0)]) == dict(index=1, type=1, vendor_id=4098, device_id=1, half=False)
+assert f.choose([d(3), d(2)]) is None and f.choose([]) is None
+assert not f.CARD and f.vulkan_card() is None
+drm = sys.argv[2]
+def put(n, **files):
+    os.makedirs(f'{{drm}}/card{{n}}/device', exist_ok=True)
+    for name, value in files.items():
+        with open(f'{{drm}}/card{{n}}/device/{{name}}', 'w') as out:
+            out.write(f'{{value}}\n')
+GB = 1 << 30
+card = dict(type=0, vendor_id=4098, device_id=5)
+put(0, vendor='0x1002', device='0x0005', mem_info_vram_used=GB, mem_info_vram_total=4 * GB, mem_info_gtt_used=0, mem_info_gtt_total=GB // 2)
+put(1, vendor='0x10de', device='0x0005')
+used, total = f.counters(card, drm)
+assert used.endswith('card0/device/mem_info_vram_used') and f.card_room(card, drm) == [used, total]
+integrated = dict(card, type=1)
+try:
+    f.card_room(integrated, drm)
+    raise AssertionError('half a GB of room')
+except f.NoFit:
+    pass
+put(0, mem_info_gtt_total=GB)
+assert f.counters(integrated, drm)[1].endswith('mem_info_gtt_total') and f.card_room(integrated, drm)
+# a dedicated card: 80 % of what is free counts
+put(0, mem_info_vram_used=3 * GB - GB // 8)
+try:
+    f.card_room(card, drm)
+    raise AssertionError('80 % of the free memory')
+except f.NoFit:
+    pass
+f.watched = [used, total]
+assert not f.card_full()
+put(0, mem_info_vram_used=4 * GB * 9 // 10)
+assert f.card_full()
+put(2, vendor='0x1002', device='0x0005', mem_info_vram_used=0, mem_info_vram_total=GB)
+assert f.counters(card, drm) is None and f.card_room(card, drm) is None
+assert [f.for_card(p) for p in sys.argv[3:]] == [True, False, False, True]
+assert f.limited(sys.argv[3], 1920, 1080, 0) == 256
+f.input_dims = lambda path: [1, 3, *sizes]
+for sizes, taken in [((None, None), True), ((64, 64), True), ((128, 128), True), ((256, 256), True), ((32, 32), False),
+                     ((2048, 2048), False), ((1080, 1920), False), ((None, 128), False), ((128, None), False)]:
+    assert f.for_card(sys.argv[3]) == taken, sizes
+assert all(map(f.says_ncnn, ['core.ncnn.Model([clip], p)', 'vs.core . ncnn.Version()', 'x = NCNN']))
+assert not any(map(f.says_ncnn, ["p = r'D:/ncnn/NCNN.onnx'", '# core.ncnn', '"""core.ncnn"""', 'ncnn = 1', 'core.ort.Model(', '(']))
+opt = lambda **o: (lambda key, default=None: o.get(key, default))
+assert f.shares_card(opt(model='m', model_run='2:1:0:card', denoise='bm3d', vulkan='bm3d'))
+assert not f.shares_card(opt(model='m', model_run='2:1:0', denoise='bm3d', vulkan='bm3d'))
+with open(drm + '.vpy', 'w') as out:
+    out.write('# ai_model\nclip = clip\n')
+assert not f.shares_card(opt(script=drm + '.vpy'))
+with open(drm + '.vpy', 'a') as out:
+    out.write('clip = ai_model(clip)\n')
+assert f.shares_card(opt(script=drm + '.vpy'))
+# with a model on the card NNEDI3 and EEDI3 stay off Vulkan, gpu=1 or not
+for way, plain in [('nnedi3', 'NNEDI3(gpu=False)'), ('eedi3', 'EEDI3(backend=EEDI3.Backend.CPU)')]:
+    rows = opt(aa=way, aa_strength='50', model='m', model_run='2:0:0:card')
+    for on in (False, True):
+        f.CARD = on
+        assert (f"way = {{plain}}\n" in dict((n, t) for n, t in f.chain(rows))['anti-aliasing']) == on
+    f.CARD = True
+    assert 'if gpu' in dict(f.chain(opt(aa='eedi3', aa_strength='50')))['anti-aliasing']
+f.CARD = False
+"#
+    );
+    let drm = c.dir.join("drm");
+    let args = [&drm, &good, &grey, &big, &several].map(|p| p.to_str().unwrap().to_string());
+    let (code, out, said) = python(&c, &code, &args.iter().map(String::as_str).collect::<Vec<_>>(), None);
+    assert_eq!(code, 0, "{said} {}", String::from_utf8_lossy(&out));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ai_card_failures_on_stderr_end_the_process() {
+    let Some(c) = ai_ctx("ai_card_stderr") else { return };
+    // as the plugin's library says it: from C, on fd 2
+    let code = format!(
+        "{IMPORT}import ctypes\nf.listen(); f.step = 'AI model'\nc = ctypes.CDLL(None)\nc.fputs(b'vkQueueSubmit failed -4\\n', ctypes.c_void_p.in_dll(c, 'stderr'))\ntime.sleep(10)"
+    );
+    let (code, _, said) = python(&c, &code, &[], None);
+    assert_eq!((code, said.as_str()), (4, "Filters: AI model: The graphics card failed: vkQueueSubmit failed"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ai_card_asked_for_and_not_there_is_not_the_processor() {
+    let Some(c) = ai_ctx("ai_no_card") else { return };
+    let src = y4m_clip(&c);
+    let model = model_file(&c, "x2.onnx", &enlarging(2, 2, 3));
+    // a row: no line but this, and exit 4; in the encode and in the fit
+    let said = (4, "Filters: AI model: The graphics card cannot be used");
+    let row = [format!("model={}", model.display()), "model_run=2:0:0:card".to_string()];
+    let fit = [format!("check={}", model.display()), "fit=192x64".to_string(), "model_run=2:0:0:card".to_string()];
+    for args in [&row[..], &fit[..]] {
+        let (code, _, err) = filter_py(&c, &src, args);
+        assert_eq!((code, err.lines().last().unwrap()), said, "{err}");
+    }
+    // a user's script may run on the processor
+    let script = model_file(&c, "own.vpy", format!("clip = ai_model(clip, {:?}, 2, False, 0, matrix, on='card')\nclip.set_output()\n", model.to_str().unwrap()).as_bytes());
+    let (code, _, err) = filter_py(&c, &src, &[format!("script={}", script.display())]);
+    assert_eq!(code, 0, "{err}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ai_guard_that_cannot_read_the_counters_says_why() {
+    let Some(c) = ai_ctx("ai_guard_counters") else { return };
+    let code = format!("{IMPORT}f.step = 'AI model'; f.watched = ['/nonexistent/used', '/nonexistent/total']; f.guard(); time.sleep(10)");
+    let (code, _, said) = python(&c, &code, &[], None);
+    assert_eq!(code, 4, "{said}");
+    assert!(said.lines().last().unwrap().starts_with("Filters: AI model: Cannot read the free memory: "), "{said}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ai_script_that_loads_the_cards_plugin_is_refused() {
+    let Some(c) = ai_ctx("ai_script_ncnn") else { return };
+    let src = y4m_clip(&c);
+    let said = "Scripts can use the graphics card for AI models only through ai_model()";
+    // by name, and by a way the text does not show
+    for (name, text) in [
+        ("named.vpy", "x = core.ncnn\nclip.set_output()\n"),
+        ("loaded.vpy", "import os\ncore.std.LoadPlugin(os.path.join(os.path.dirname(vs.__file__), 'ncnn', 'libvsncnn.so'))\nclip.set_output()\n"),
+    ] {
+        let file = model_file(&c, name, text.as_bytes());
+        let (code, _, err) = filter_py(&c, &src, &[format!("script={}", file.display())]);
+        assert_eq!((code, err.lines().last().unwrap()), (2, format!("Filters: script: {said}").as_str()), "{name}: {err}");
+    }
+    let file = model_file(&c, "source.vpy", b"import os\nimport vapoursynth as vs\nvs.core.std.LoadPlugin(os.path.join(os.path.dirname(vs.__file__), 'ncnn', 'libvsncnn.so'))\nvs.core.std.BlankClip(format=vs.YUV420P8, length=2).set_output()\n");
+    let failure = synmux_core::media::probe::probe(&c.t, &file).unwrap_err().to_string();
+    assert!(failure.ends_with(said), "{failure}");
+}
+
+/// Runs filter.py as it is, with each text of `argv[2]` (a JSON list of pairs) replaced by its own.
+#[cfg(target_os = "linux")]
+const PATCHED_ALL: &str = "import json, sys\npath, pairs = sys.argv[1:3]\ntext = open(path, encoding='utf-8').read()\nfor old, new in json.loads(pairs):\n    assert text.count(old) == 1, old\n    text = text.replace(old, new)\nsys.argv = [path, *sys.argv[3:]]\nexec(compile(text, path, 'exec'), {'__name__': '__main__'})";
+
+/// A 3x3 mean of each channel, then twice the size: pieces that do not overlap would show a seam.
+#[cfg(target_os = "linux")]
+fn blurring_model() -> Vec<u8> {
+    let raw: Vec<u8> = (0..81).flat_map(|i| (if (i / 27) == (i / 9 % 3) { 1.0f32 / 9.0 } else { 0.0 }).to_le_bytes()).collect();
+    let weights = [pb_int(1, 3), pb_int(1, 3), pb_int(1, 3), pb_int(1, 3), pb_int(2, 1), pb(8, "k"), pb(9, raw)].concat();
+    let ints = |name: &str, values: &[u64]| {
+        let values: Vec<u8> = values.iter().flat_map(|v| pb_int(8, *v)).collect();
+        pb(5, [pb(1, name), values, pb_int(20, 7)].concat())
+    };
+    let attributes = [ints("kernel_shape", &[3, 3]), ints("pads", &[1, 1, 1, 1])].concat();
+    let nodes = [pb_node("Conv", &["x", "k"], "z", &attributes), resize_node("z")];
+    onnx(&nodes, &[weights, pb_floats("s", &[1.0, 1.0, 2.0, 2.0])], (3, [0, 0]), (3, [0, 0]))
+}
+
+/// The card's plugin on llvmpipe, Vulkan on the processor, and on nothing else: the loader is given that driver only,
+/// and nothing is loaded on a device unless every one there is llvmpipe.
+#[cfg(target_os = "linux")]
+#[test]
+fn ai_card_model_on_software_vulkan_gives_what_the_processor_gives() {
+    const DRIVER: &str = "/usr/lib/x86_64-linux-gnu/GL/vulkan/icd.d/lvp_icd.x86_64.json";
+    let Some(c) = ai_ctx("ai_llvmpipe") else { return };
+    if !Path::new(DRIVER).is_file() || std::env::var_os("NCNN_VULKAN_DRIVER").is_some() || !Engine::find(&c.t).unwrap().ncnn {
+        eprintln!("SKIP ai_llvmpipe: no {DRIVER}, NCNN_VULKAN_DRIVER is set, or the engine has no ncnn");
+        return;
+    }
+    let model = model_file(&c, "blur.onnx", &blurring_model());
+    let src = y4m_clip(&c);
+    let run = |code: &str, args: &[&str]| {
+        let e = Engine::find(&c.t).unwrap();
+        let o = synmux_core::tools::engine::engine_command(&e.dir, &e.python)
+            .env("VK_DRIVER_FILES", DRIVER)
+            .env("VK_ICD_FILENAMES", DRIVER)
+            .env_remove("VK_ADD_DRIVER_FILES")
+            .args(["-B", "-c", code])
+            .arg(filter_file(&c))
+            .args(args)
+            .stdin(std::fs::File::open(&src).unwrap())
+            .output()
+            .unwrap();
+        (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    // the devices first; the exit code 7: not to be used
+    let devices = r#"import ctypes, os, sys
+try:
+    ctypes.CDLL('libvulkan.so.1')
+except OSError:
+    sys.exit(7)
+import vapoursynth as vs
+core = vs.core
+core.std.LoadPlugin(os.path.join(os.path.dirname(vs.__file__), 'ncnn', 'libvsncnn.so'))
+names = []
+for n in range(16):
+    try:
+        name = core.ncnn.DeviceProperties(n)['device_name']
+    except vs.Error:
+        break
+    names.append(name.decode() if isinstance(name, bytes) else name)
+print(names)
+sys.exit(0 if names and all('llvmpipe' in name for name in names) else 7)
+"#;
+    let (code, out, err) = run(devices, &[]);
+    if code == 7 {
+        eprintln!("SKIP ai_llvmpipe: {out}");
+        return;
+    }
+    assert_eq!(code, 0, "{err}");
+    eprintln!("ai_llvmpipe devices: {}", out.trim());
+
+    let compare = format!(
+        r#"{IMPORT}import threading, numpy, vapoursynth as vs
+core = vs.core
+core.max_cache_size = 1024  # MB, as main() sets it
+f.CARD = True
+f.choose = lambda devices: dict(index=0, type=devices[0]['type'], vendor_id=devices[0]['vendor_id'], device_id=devices[0]['device_id'], half=False)
+f.limited = lambda path, w, h, tile: tile  # or the whole would be cut too
+model = sys.argv[2]
+assert f.for_card(model)
+blank = core.std.BlankClip(width=640, height=384, format=vs.RGBS, length=1)
+picture = blank.std.ModifyFrame(blank, f.texture)
+def made(tile, on):
+    out = f.enlarge(picture, model, False, tile, on=on)[0]
+    with out.get_frame(0) as frame:
+        return numpy.stack([numpy.asarray(frame[p]) for p in range(3)])
+# how much another thread, the watchdog's place, gets to run while the model loads
+ticks, stop = [], threading.Event()
+def tick():
+    while not stop.is_set():
+        ticks.append(time.monotonic())
+        time.sleep(0.002)
+f.vulkan_card()
+threading.Thread(target=tick, daemon=True).start()
+load = f.on_the_card
+def timed(*args):
+    start = time.monotonic()
+    out = load(*args)
+    end = time.monotonic()
+    during = sum(start < t < end for t in ticks)
+    if not stop.is_set():
+        print(f'load {{(end - start) * 1000:.0f}} ms, {{during}} ticks')
+        assert during > 1
+    return out
+f.on_the_card = timed
+whole = made(0, 'card')
+stop.set()
+assert f.card_used
+plain = made(0, None)
+pieces = made(256, 'card')
+print('whole', numpy.abs(whole - plain).max(), 'pieces', numpy.abs(pieces - plain).max(), 'seams', numpy.abs(pieces - whole).max())
+assert numpy.abs(whole - plain).max() <= 0.02 and numpy.abs(pieces - plain).max() <= 0.02
+"#
+    );
+    let (code, out, err) = run(&compare, &[model.to_str().unwrap()]);
+    eprintln!("ai_llvmpipe: {out}");
+    assert_eq!(code, 0, "{out}{err}");
+
+    // the check, with the card patched in; then with each thing that can go wrong there
+    const CHOOSE: (&str, &str) = ("for kind in (0, 1):", "for kind in (0, 1, 3):");
+    const LOAD: &str = "        return core.ncnn.Model(";
+    let check = |patch: Option<(&str, String)>| {
+        let mut pairs = vec![("CARD = False".to_string(), "CARD = True".to_string()), (CHOOSE.0.into(), CHOOSE.1.into())];
+        pairs.extend(patch.map(|(old, new)| (old.to_string(), new)));
+        let pairs: Vec<String> = pairs.iter().map(|(a, b)| format!("[{a:?}, {b:?}]")).collect();
+        let (code, out, err) = run(PATCHED_ALL, &[&format!("[{}]", pairs.join(", ")), &format!("check={}", model.display()), "on=card"]);
+        (code, out, err.lines().last().unwrap_or("").to_string())
+    };
+    let (code, out, said) = check(None);
+    assert!(code == 0 && out.starts_with("to-card\non-card\n") && out.lines().last().unwrap().ends_with(" card"), "{code} {out} {said}");
+    for failure in ["raise RuntimeError('operator(): inference failed')", "if half: raise RuntimeError('operator(): cmd reset failed')"] {
+        let (code, _, said) = check(Some((LOAD, format!("        {failure}\n{LOAD}"))));
+        assert_eq!((code, said.as_str()), (4, "Filters: AI model: Not enough free memory for this model"), "{failure}");
+    }
+    // the watchdog ends the process while the model loads: nothing after it is reached
+    const SAME: &str = "core.ncnn.Model(clips, model, device_id=card['index'], num_streams=1, batch_tiles=1, **how)";
+    let (code, _, said) = check(Some((LOAD, format!("        globals().update(FLOOR=1 << 62)\n        made = {SAME}\n        print('loaded', file=ERR, flush=True)\n        return made\n{LOAD}"))));
+    assert_eq!((code, said.as_str()), (4, "Filters: AI model: Not enough free memory for this model"));
+    let (code, out, said) = check(Some((LOAD, format!("        return {SAME}.std.Expr('x 0.5 +')\n{LOAD}"))));
+    assert_eq!((code, said.as_str()), (2, "Filters: AI model: The graphics card draws this model wrong"), "{out}");
+    assert!(out.starts_with("to-card\non-card\n"), "{out}");
+    // a model the card cannot load: the check asks for one without the card
+    let (code, out, said) = check(Some((LOAD, format!("        raise RuntimeError('cannot convert')\n{LOAD}"))));
+    assert_eq!((code, out.as_str(), said.as_str()), (2, "to-card\ncard-refused\n", "Filters: AI model: The graphics card cannot run this model"));
+    // the processor's picture to compare with fails: its own error, not the card's
+    const PROCESSOR: &str = "out = core.ort.Model(";
+    let (code, _, said) = check(Some((PROCESSOR, format!("raise RuntimeError('broken here')\n        {PROCESSOR}"))));
+    assert_eq!((code, said.as_str()), (2, "Filters: AI model: broken here"));
 }

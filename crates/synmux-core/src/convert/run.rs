@@ -155,7 +155,7 @@ pub(crate) fn script_short(ai: bool, code: Option<i32>, signal: Option<i32>, las
 }
 
 /// The words of AI in guard.py.
-const AI_WORDS: [&str; 7] = ["ort", "onnx", "mlrt", "vsscale", "vsmlrt", "DPIR", "ArtCNN"];
+const AI_WORDS: [&str; 8] = ["ort", "onnx", "mlrt", "ncnn", "vsscale", "vsmlrt", "DPIR", "ArtCNN"];
 
 /// Whether filter.py runs an AI model with these arguments; `script_text`: the user's script, which may load one itself.
 pub(crate) fn has_model(args: &[String], script_text: Option<&[u8]>) -> bool {

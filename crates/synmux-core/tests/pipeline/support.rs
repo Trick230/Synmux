@@ -26,6 +26,17 @@ pub fn root() -> PathBuf {
 
 /// Takes the lock, makes a fresh folder under build/test, and returns None (after saying so) when a tool is missing.
 pub fn ctx(name: &str, need: &[&str]) -> Option<Ctx> {
+    // no test reaches this PC's graphics card: set once, before any thread of this process starts a child
+    #[cfg(target_os = "linux")]
+    {
+        static NO_VULKAN: std::sync::Once = std::sync::Once::new();
+        NO_VULKAN.call_once(|| {
+            for (name, value) in NO_CARD {
+                std::env::set_var(name, value);
+            }
+            std::env::remove_var("NCNN_VULKAN_DRIVER");
+        });
+    }
     let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let t = Tools::find();
     // `missing` leaves these out on Linux
@@ -405,10 +416,18 @@ pub fn filter_file(c: &Ctx) -> PathBuf {
     file
 }
 
+/// No engine that a test starts finds a graphics card on Linux: the Vulkan loader gets a driver file that is not there.
+pub const NO_CARD: &[(&str, &str)] = if cfg!(target_os = "linux") {
+    &[("VK_DRIVER_FILES", "/nonexistent/none.json"), ("VK_ICD_FILENAMES", "/nonexistent/none.json")]
+} else {
+    &[]
+};
+
 /// filter.py run by the engine's Python on a y4m file: exit code, standard output and standard error.
 pub fn filter_py(c: &Ctx, src: &Path, args: &[String]) -> (i32, Vec<u8>, String) {
     let e = Engine::find(&c.t).unwrap();
     let o = synmux_core::tools::engine::engine_command(&e.dir, &e.python)
+        .envs(NO_CARD.iter().copied())
         .arg(filter_file(c))
         .args(args)
         .stdin(std::fs::File::open(src).unwrap())

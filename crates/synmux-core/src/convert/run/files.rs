@@ -196,8 +196,8 @@ pub(super) fn remove_tmp(p: &Path) {
 static CHECKED: Mutex<Vec<((PathBuf, PathBuf), filter::Model)>> = Mutex::new(Vec::new());
 
 /// A model file, its stamp, the engine and the size of the picture it is given; with a model held while it is tried,
-/// that one's file, stamp, size and tile.
-type FitFor = (PathBuf, String, PathBuf, (u32, u32), Option<(PathBuf, String, (u32, u32), u32)>);
+/// that one's file, stamp, size and tile; for each whether it runs on the card.
+type FitFor = (PathBuf, String, PathBuf, (u32, u32), bool, Option<(PathBuf, String, (u32, u32), u32, bool)>);
 /// The tiles the last fits chose, and what each was for.
 static FITTED: Mutex<Vec<(FitFor, (u32, bool))>> = Mutex::new(Vec::new());
 
@@ -266,17 +266,29 @@ pub(super) fn check_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path, co
     if let Some((_, m)) = lock(&CHECKED).iter().find(|c| c.0 == key && c.1.stamp == stamp) {
         return Ok(m.clone());
     }
-    let mut cmd = engine::engine_command(&e.dir, &e.python);
-    cmd.arg(tmp.join(SCRIPT)).arg(format!("check={}", path.display()));
     let want = path.with_extension("check");
-    if path.parent() == Some(converted) && want.is_file() {
-        cmd.arg(format!("want={}", want.display()));
+    let card = LINUX && e.ncnn;
+    let check = |on_card: bool| {
+        let mut cmd = engine::engine_command(&e.dir, &e.python);
+        cmd.arg(tmp.join(SCRIPT)).arg(format!("check={}", path.display()));
+        if path.parent() == Some(converted) && want.is_file() {
+            cmd.arg(format!("want={}", want.display()));
+        }
+        if on_card {
+            cmd.arg("on=card");
+        }
+        let answer = tmp.join("check.txt");
+        run_task(ctl, cmd, &answer, PROBE_LIMIT).map_err(|e| match e {
+            // run_task speaks of a script
+            Fail::Msg(m) if m.contains("took longer than") => too_slow(&std::fs::read_to_string(&answer).unwrap_or_default()),
+            e => e,
+        })
+    };
+    let mut done = check(card)?;
+    if card && again_without_card(done.0, &done.1) {
+        done = check(false)?;
     }
-    let (code, out, said) = run_task(ctl, cmd, &tmp.join("check.txt"), PROBE_LIMIT).map_err(|e| match e {
-        // run_task speaks of a script
-        Fail::Msg(m) if m.contains("took longer than") => Fail::msg(format!("The model took longer than {} s to load", PROBE_LIMIT.as_secs())),
-        e => e,
-    })?;
+    let (code, out, said) = done;
     match (code, filter::parse_model(&out, &stamp), said) {
         (Some(0), Some(m), _) => {
             remember(&mut lock(&CHECKED), key, m.clone());
@@ -286,6 +298,28 @@ pub(super) fn check_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path, co
         (Some(4), _, Some(line)) if LINUX => Err(Fail::Memory(line)),
         (Some(c @ ..0), ..) if LINUX => Err(Fail::Memory(signalled(-c))),
         _ => Err(Fail::msg(format!("Filters: crashed with exit code {}", code.unwrap_or(-1)))),
+    }
+}
+
+/// Whether the check with the card (exit `code`, what it wrote) is run again without it: the card could not load the
+/// model (`card-refused`) or drew it wrong, or the process crashed after it began with the card (`to-card`) and before
+/// its first picture there (`on-card`).
+fn again_without_card(code: Option<i32>, out: &str) -> bool {
+    let wrote = |mark: &str| out.lines().any(|l| l == mark);
+    match code {
+        Some(2) => wrote("on-card") || wrote("card-refused"),
+        Some(-6 | -11) => wrote("to-card") && !wrote("on-card"),
+        _ => false,
+    }
+}
+
+/// Why a check that wrote `wrote` was stopped. On the card too little memory may only make it crawl.
+fn too_slow(wrote: &str) -> Fail {
+    let slow = format!("The model took longer than {} s to load", PROBE_LIMIT.as_secs());
+    if wrote.lines().any(|l| l == "to-card") {
+        Fail::Memory(format!("Filters: AI model: {slow}"))
+    } else {
+        Fail::msg(slow)
     }
 }
 
@@ -392,8 +426,8 @@ fn fit_sizes(v: &VideoInfo, fps: (u32, u32), f: &Filters, crop: Option<[u32; 4]>
 /// `kept`: the preview's process, ended before a try: the model it holds takes from the card's memory.
 #[allow(clippy::too_many_arguments)]
 fn fit_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path, m: &filter::Model, size: (u32, u32), held: Option<(&Path, &filter::Model, (u32, u32))>, kept: Option<&Kept>) -> R<(u32, bool)> {
-    let with = held.map(|(p, h, s)| (p.to_path_buf(), h.stamp.clone(), s, h.tile));
-    fitted((path.to_path_buf(), m.stamp.clone(), e.dir.clone(), size, with), !ctl.is_aside(), || {
+    let with = held.map(|(p, h, s)| (p.to_path_buf(), h.stamp.clone(), s, h.tile, h.on_card));
+    fitted((path.to_path_buf(), m.stamp.clone(), e.dir.clone(), size, m.on_card, with), !ctl.is_aside(), || {
         if let Some(k) = kept.filter(|_| m.tile == 0 || held.is_some()) {
             k.end();
         }
@@ -403,10 +437,10 @@ fn fit_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path, m: &filter::Mod
             }
             let mut cmd = engine::engine_command(&e.dir, &e.python);
             cmd.arg(tmp.join(SCRIPT)).arg(format!("check={}", path.display()));
-            cmd.arg(format!("fit={}x{}", size.0, size.1)).arg(format!("model_run={}:{}:{tile}", m.factor, u8::from(m.half)));
+            cmd.arg(format!("fit={}x{}", size.0, size.1)).arg(format!("model_run={}", filter::run_text(m, tile)));
             if let Some((p, h, s)) = held {
                 cmd.arg(format!("held={}", p.display())).arg(format!("held_fit={}x{}", s.0, s.1));
-                cmd.arg(format!("held_run={}:{}:{}", h.factor, u8::from(h.half), h.tile));
+                cmd.arg(format!("held_run={}", filter::run_text(h, h.tile)));
             }
             match run_task(ctl, cmd, &tmp.join("fit.txt"), PROBE_LIMIT) {
                 // slow is not an error, but on Linux it stops the job: a PC short of memory crawls
@@ -414,6 +448,8 @@ fn fit_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path, m: &filter::Mod
                     true => Err(Fail::Memory(format!("Filters: AI model: The model took longer than {} s for one piece", PROBE_LIMIT.as_secs()))),
                     false => Ok((Some(0), None)),
                 },
+                // not a lack of memory: its own line, not the one for a model that does not fit
+                Ok((Some(4), _, Some(line))) if LINUX && line.ends_with("The graphics card cannot be used") => Err(Fail::Memory(line)),
                 done => done.map(|(code, _, said)| (code, said)),
             }
         })
@@ -443,6 +479,9 @@ impl<'a> Runner<'a> {
                 }
                 for (m, (row, _)) in models.iter().zip(&run).filter(|(m, _)| m.pictures > 1) {
                     self.notes.push(format!("{}: reads {} pictures for each one", row.label(), m.pictures));
+                }
+                for (_, (row, _)) in models.iter().zip(&run).filter(|(m, _)| LINUX && !m.on_card) {
+                    self.notes.push(format!("{}: runs on the processor, slowly", row.label()));
                 }
                 let sizes = fit_sizes(v, fps, &f, crop, e.gpu, &models)?;
                 if too_big(&sizes, &models) {
@@ -574,11 +613,28 @@ mod tests {
     }
 
     #[test]
+    fn the_check_leaves_the_card_only_for_a_wrong_picture_or_a_crash_before_it() {
+        let (none, before, after) = ("", "to-card\n", "to-card\non-card\n");
+        for (code, wrote, again) in [
+            (Some(0), after, false), (Some(1), after, false), (Some(2), after, true), (Some(2), before, false),
+            (Some(2), none, false), (Some(2), "to-card\ncard-refused\n", true), (Some(3), after, false),
+            (Some(4), before, false), (Some(4), after, false), (Some(-6), before, true), (Some(-11), before, true),
+            (Some(-6), none, false), (Some(-11), none, false), (Some(-6), after, false), (Some(-11), after, false),
+            (Some(-9), before, false), (Some(-7), before, false), (None, before, false),
+        ] {
+            assert_eq!(again_without_card(code, wrote), again, "{code:?} {wrote:?}");
+        }
+        assert!(matches!(too_slow(none), Fail::Msg(m) if m == "The model took longer than 120 s to load"));
+        assert!(matches!(too_slow(before), Fail::Memory(m) if m.starts_with("Filters: AI model: The model took longer")));
+    }
+
+    #[test]
     fn a_script_that_loads_a_model_has_one() {
         let args = |a: &str| [a.to_string()];
         assert!(has_model(&args("model=m.onnx"), None));
         assert!(has_model(&args("model2=m.onnx"), None));
         assert!(has_model(&args("script=a.vpy"), Some(b"clip = core.ort.Model([clip], 'm')")));
+        assert!(has_model(&args("script=a.vpy"), Some(b"core.ncnn.Model([clip], 'm')")));
         assert!(!has_model(&args("model_stamp=1:1"), Some(b"import sort_of")));
     }
 
@@ -708,7 +764,7 @@ mod tests {
 
     #[test]
     fn a_fit_is_kept_for_its_size_only() {
-        let key = |w| (PathBuf::from("m.onnx"), "1:1".to_string(), PathBuf::from("engine"), (w, 1080), None);
+        let key = |w| (PathBuf::from("m.onnx"), "1:1".to_string(), PathBuf::from("engine"), (w, 1080), false, None);
         let asked = |w, tile| fitted(key(w), true, || Ok((tile, true))).ok().map(|f| f.0);
         assert_eq!(asked(1920, 512), Some(512));
         assert_eq!(asked(1920, 0), Some(512));
@@ -725,6 +781,10 @@ mod tests {
         }
         assert_eq!(asked(500, 5), Some(5));
         assert_eq!(asked(100, 9), Some(9));
+        // the same model on the card is fitted again
+        let mut card = key(100);
+        card.4 = true;
+        assert_eq!(fitted(card, true, || Ok((64, true))).ok().map(|f| f.0), Some(64));
     }
 }
 

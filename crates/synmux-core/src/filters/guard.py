@@ -10,7 +10,9 @@ NO_MEMORY = "Not enough free memory for this model" if LINUX else "Not enough gr
 FLOOR = 3 << 29  # bytes of memory that a model leaves free on Linux
 START = 4 << 30  # the least there must be to load one
 LOCK_WAIT = 30  # seconds for another process's model to leave
-AI = r"\b(ort|onnx|mlrt|vsscale|vsmlrt|DPIR|ArtCNN)\b"  # what a script that loads a model by itself says
+AI = r"\b(ort|onnx|mlrt|ncnn|vsscale|vsmlrt|DPIR|ArtCNN)\b"  # what a script that loads a model by itself says
+NCNN_SCRIPT = "Scripts can use the graphics card for AI models only through ai_model()"
+watched = None  # the files with the used and the total memory of the graphics card in use
 prefix = "Filters"
 step = "start"
 guarded = None  # the lock's file, once guard() ran
@@ -70,6 +72,32 @@ def locked():
     return held
 
 
+def says_ncnn(text):
+    """Whether a script's code names the graphics card's plugin; comments and strings, so paths, do not count."""
+    import io
+    import tokenize
+    try:
+        tokens = tokenize.generate_tokens(io.StringIO(text).readline)
+        words = [t.string for t in tokens if t.type in (tokenize.NAME, tokenize.OP)]
+    except (tokenize.TokenError, SyntaxError):  # the script cannot run
+        return False
+    return "NCNN" in words or any(words[i:i + 3] == ["core", ".", "ncnn"] for i in range(len(words)))
+
+
+def card_full():
+    """Whether over 85 % of the memory of the graphics card in use is taken."""
+    if watched is None:
+        return False
+    used, total = (sysfs(path) for path in watched)
+    return used * 100 > total * 85
+
+
+def sysfs(path):
+    """The number in one of the system's files."""
+    with open(path) as f:
+        return int(f.read(), 0)
+
+
 def guard(alone=True):
     """Linux, once per process and before a model is loaded: the kernel is to take this process first, one process at a
     time has a model, and it ends before the memory does, which the graphics card shares. `alone`
@@ -95,9 +123,11 @@ def guard(alone=True):
 
     def watch():
         try:
-            while available() >= floor:
+            while available() >= floor and not card_full():
                 time.sleep(0.02)
             print(f"\n{prefix}: {step}: {NO_MEMORY}", file=ERR, flush=True)
+        except (OSError, ValueError) as e:
+            print(f"\n{prefix}: {step}: Cannot read the free memory: {e}", file=ERR, flush=True)
         finally:
             os._exit(4)
 

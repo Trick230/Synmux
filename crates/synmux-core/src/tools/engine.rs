@@ -47,6 +47,10 @@ const REQUIREMENTS: &[&str] = &[
     "vapoursynth-vszip>=24,<25",
 ];
 
+/// The plugin that runs AI models on the card, Linux only, and the one file of it that is accepted.
+const NCNN: &str = "vapoursynth-mlrt-ncnn==17.1.2";
+const NCNN_SHA256: &str = "a87d642169c9ff60e80bff54c178991943e3ec4403dca111558dc38702969e44";
+
 /// REQUIREMENTS without what this system cannot use. fmtconv has no Linux wheel (vsjetpack asks it only for BM3D on RGB);
 /// the AI models' plugin runs on DirectX in Windows, on Core ML in macOS and, as installed here, on the processor in Linux;
 /// CUDA is 270 MB of downloads.
@@ -55,12 +59,14 @@ fn requirements(os: &str, nvidia: bool) -> Vec<&'static str> {
     let (windows, macos) = (os == "windows", os == "macos");
     let nvidia = nvidia && !macos;
     let kept = REQUIREMENTS.iter().filter(|r| windows || **r != "vapoursynth-fmtconv");
+    // AI models on the card
+    let ncnn = (os == "linux").then_some(NCNN);
     if windows || nvidia {
-        return kept.copied().collect();
+        return kept.copied().chain(ncnn).collect();
     }
     let kept = kept.filter(|r| **r != "vapoursynth-vszipcu");
     let dfttest = if macos { "dfttest2[gcc]" } else { "dfttest2[cpu]" };
-    kept.map(|r| if *r == "dfttest2[cpu,cufft]" { dfttest } else { r }).collect()
+    kept.map(|r| if *r == "dfttest2[cpu,cufft]" { dfttest } else { r }).chain(ncnn).collect()
 }
 
 const PY_MINOR: u32 = 14;
@@ -99,7 +105,7 @@ const BUILD_END: &str = if cfg!(target_os = "macos") {
 const PYPI: &str = "https://pypi.org/simple";
 const API: &str = "https://www.python.org/api/v2/downloads";
 /// Raise it when the self-test changes: a lock that failed the old one is tried again.
-const SELFTEST_REV: u32 = 4;
+const SELFTEST_REV: u32 = 5;
 const MARKER: &str = "synmux-engine.txt";
 pub(crate) const PASSED: &str = "passed";
 const RESULT: &str = "SYNMUX-RESULT ";
@@ -117,7 +123,8 @@ const INSTALL_TIME: Duration = Duration::from_secs(30 * 60);
 const TEST_TIME: Duration = Duration::from_secs(2 * 60);
 
 /// Run by python (modes names, full, gpu, vulkan, cuda; ends with one result line) and by vspipe (mode vspipe).
-const SELFTEST: &str = r#"import sys
+const SELFTEST: &str = r#"import os
+import sys
 
 VSPIPE = __name__ == "__vapoursynth__"
 CPU = "akarin awarp bm3d bs bwdif deblock descale dfttest2_cpu dmetrics edgemasks fmtc hysteresis mvu noise resize2 sangnom std vivtc vszip znedi3 zsmooth".split()
@@ -255,7 +262,14 @@ def run(mode, path, out):
         step = "render"
         with open(out, "wb") as f:
             clip.output(f, y4m=True)
-    return f"ok version={version} gpu_missing={','.join(n for n in GPU if n not in have)} ort={int('ort' in have)}"
+    # outside the folder VapourSynth loads by itself; no device is asked for here
+    ncnn = os.path.join(os.path.dirname(vs.__file__), "ncnn", "libvsncnn.so")
+    found = sys.platform == "linux" and os.path.isfile(ncnn)
+    if found:
+        step = "ncnn"
+        core.std.LoadPlugin(ncnn)
+        core.ncnn.Version()
+    return f"ok version={version} gpu_missing={','.join(n for n in GPU if n not in have)} ort={int('ort' in have)} ncnn={int(found)}"
 
 
 if VSPIPE:
@@ -526,6 +540,8 @@ pub struct Engine {
     pub cpu: String,
     /// The plugin that runs AI models is there.
     pub ort: bool,
+    /// The one that runs them on the graphics card, on Linux.
+    pub ncnn: bool,
     _marker: Arc<File>,
 }
 
@@ -564,6 +580,7 @@ impl Engine {
             vulkan: value(&passed, "vulkan").unwrap_or_default().to_string(),
             cpu: value(&passed, "cpu").unwrap_or_default().to_string(),
             ort: value(&passed, "ort") == Some("1"),
+            ncnn: value(&passed, "ncnn") == Some("1"),
             dir,
             _marker: Arc::new(marker),
         })
@@ -936,6 +953,9 @@ fn lock_from_report(json: &str, wanted: &[&str]) -> Result<String, String> {
             return Err(format!("{name}: a direct reference is not accepted"));
         }
         let sha = info["archive_info"]["hashes"]["sha256"].as_str().filter(|s| hex64(s)).ok_or_else(|| format!("{name}: no sha256"))?;
+        if NCNN.starts_with(&format!("{name}==")) && !sha.eq_ignore_ascii_case(NCNN_SHA256) {
+            return Err(format!("{name}: not the expected file"));
+        }
         lines.push(format!("{name}=={version} --hash=sha256:{}\n", sha.to_ascii_lowercase()));
         names.push(name);
     }
@@ -1242,6 +1262,9 @@ impl Op<'_> {
         if cfg!(target_os = "macos") {
             name_dylib(&vspipe_exe(&dir).with_file_name("plugins")).map_err(failed)?;
         }
+        if cfg!(target_os = "linux") {
+            put_ncnn_aside(vspipe_exe(&dir).parent().unwrap()).map_err(failed)?;
+        }
         self.add_vcrt(&dir)?;
 
         self.stage("Testing the engine", 0.85)?;
@@ -1294,7 +1317,8 @@ impl Op<'_> {
         let version = value(&rest.replace(' ', "\n"), "version").unwrap_or_default().to_string();
         let gpu_missing = value(&rest.replace(' ', "\n"), "gpu_missing").unwrap_or_default().to_string();
         let ort = value(&rest.replace(' ', "\n"), "ort").unwrap_or_default().to_string();
-        let passed = format!("version={version}\ngpu={}\ngpu_missing={gpu_missing}\n{faster}ort={ort}\n", u8::from(gpu));
+        let ncnn = value(&rest.replace(' ', "\n"), "ncnn").unwrap_or_default().to_string();
+        let passed = format!("version={version}\ngpu={}\ngpu_missing={gpu_missing}\n{faster}ort={ort}\nncnn={ncnn}\n", u8::from(gpu));
         Ok((version, passed))
     }
 
@@ -1504,6 +1528,13 @@ fn delete_pdb(dir: &Path) {
 fn name_dylib(plugins: &Path) -> std::io::Result<()> {
     let so = plugins.join("libdfttest2_gcc.so");
     if so.is_file() { std::fs::rename(&so, so.with_extension("dylib")) } else { Ok(()) }
+}
+
+/// filter.py loads it when a model is to run on the card: it must not be in the folder VapourSynth loads by itself.
+/// Its libraries are still found from the new folder.
+fn put_ncnn_aside(vapoursynth: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(vapoursynth.join("ncnn"))?;
+    std::fs::rename(vapoursynth.join("plugins/libvsncnn.so"), vapoursynth.join("ncnn/libvsncnn.so"))
 }
 
 const NOT_AVAILABLE: &str = "The filter engine is not available on this system";
@@ -1815,13 +1846,14 @@ mod tests {
     fn linux_leaves_out_what_it_cannot_use() {
         assert_eq!(requirements("windows", false), REQUIREMENTS);
         let nvidia = requirements("linux", true);
-        assert!(nvidia.contains(&"dfttest2[cpu,cufft]") && nvidia.contains(&"vapoursynth-mlrt-ort") && nvidia.len() == REQUIREMENTS.len() - 1);
+        assert!(nvidia.contains(&"dfttest2[cpu,cufft]") && nvidia.contains(&"vapoursynth-mlrt-ort") && nvidia.len() == REQUIREMENTS.len());
         let other = requirements("linux", false);
-        assert!(other.contains(&"dfttest2[cpu]") && !other.contains(&"vapoursynth-vszipcu") && other.len() == REQUIREMENTS.len() - 2);
+        assert!(nvidia.contains(&NCNN) && other.contains(&NCNN) && !requirements("windows", true).contains(&NCNN));
+        assert!(other.contains(&"dfttest2[cpu]") && !other.contains(&"vapoursynth-vszipcu") && other.len() == REQUIREMENTS.len() - 1);
         let mac = requirements("macos", false);
         assert_eq!(requirements("macos", true), mac);
         let gone = ["vapoursynth-fmtconv", "vapoursynth-vszipcu", "dfttest2[cpu,cufft]"];
-        assert!(mac.contains(&"dfttest2[gcc]") && mac.contains(&"vapoursynth-mlrt-ort") && !mac.iter().any(|r| gone.contains(r)) && mac.len() == REQUIREMENTS.len() - 2);
+        assert!(mac.contains(&"dfttest2[gcc]") && mac.contains(&"vapoursynth-mlrt-ort") && !mac.iter().any(|r| gone.contains(r) || *r == NCNN) && mac.len() == REQUIREMENTS.len() - 2);
     }
 
     #[test]

@@ -18,6 +18,8 @@ static N: AtomicU32 = AtomicU32::new(0);
 const FFMPEG: &str = if cfg!(windows) { "ffmpeg/ffmpeg.exe" } else { "ffmpeg/ffmpeg" };
 const SITE: &str = if cfg!(windows) { "py/Lib/site-packages/vapoursynth" } else { "py/lib/python3.14/site-packages/vapoursynth" };
 
+const NCNN_SHA256: &str = "a87d642169c9ff60e80bff54c178991943e3ec4403dca111558dc38702969e44";
+
 const PIP: &[u8] = b"fake pip";
 const ZIP: &[u8] = b"fake python";
 const VCRT: &[u8] = b"fake vcrt";
@@ -231,7 +233,7 @@ impl Steps for Fake {
                         assert!(has("--ignore-installed"));
                         assert_eq!(after("--uploaded-prior-to"), "P3D");
                         let v = self.version.get();
-                        let items: Vec<String> = NAMES
+                        let mut items: Vec<String> = NAMES
                             .iter()
                             .map(|n| {
                                 format!(
@@ -240,6 +242,11 @@ impl Steps for Fake {
                                 )
                             })
                             .collect();
+                        if cfg!(target_os = "linux") {
+                            items.push(format!(
+                                r#"{{"download_info":{{"url":"https://files.pythonhosted.org/ncnn.whl","archive_info":{{"hashes":{{"sha256":"{NCNN_SHA256}"}}}}}},"is_direct":false,"metadata":{{"name":"vapoursynth-mlrt-ncnn","version":"17.1.2"}}}}"#
+                            ));
+                        }
                         std::fs::write(after("--report"), format!(r#"{{"install":[{}]}}"#, items.join(","))).unwrap();
                     } else {
                         self.log("install");
@@ -249,6 +256,10 @@ impl Steps for Fake {
                         std::fs::create_dir_all(&site).unwrap();
                         std::fs::write(site.join(if cfg!(windows) { "vspipe.exe" } else { "vspipe" }), "x").unwrap();
                         std::fs::write(site.join("a.pdb"), "x").unwrap();
+                        if cfg!(target_os = "linux") {
+                            std::fs::create_dir_all(site.join("plugins")).unwrap();
+                            std::fs::write(site.join("plugins/libvsncnn.so"), "x").unwrap();
+                        }
                         if self.cancel_at_install.get() {
                             ctl.cancel();
                             return Err(Error::Cancelled);
@@ -892,6 +903,12 @@ fn size(dir: &Path) -> u64 {
 #[test]
 #[ignore = "downloads the real engine: about 440 MB on Windows, 200 MB on Linux"]
 fn real_install() {
+    // the self-test reaches no graphics card of this PC
+    if cfg!(target_os = "linux") {
+        std::env::set_var("VK_DRIVER_FILES", "/nonexistent/none.json");
+        std::env::set_var("VK_ICD_FILENAMES", "/nonexistent/none.json");
+        std::env::remove_var("NCNN_VULKAN_DRIVER");
+    }
     let real = Tools::find();
     assert!(real.ffmpeg.is_file(), "ffmpeg not found");
     // a tools folder to install into and leave there, for the tests that run the engine

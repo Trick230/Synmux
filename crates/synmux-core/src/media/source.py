@@ -41,6 +41,8 @@ def load(path, stamp, alone):
     if stamp and stamp != f"{s.st_size}:{s.st_mtime_ns}":
         raise SystemExit("The script changed since it was added: add it again")
     folder = os.path.dirname(path)
+    if LINUX and says_ncnn(code.decode("utf-8-sig", "replace")):
+        raise SystemExit(NCNN_SCRIPT)
     ai = LINUX and re.search(AI.encode(), code)
     if ai:  # the script loads a model by itself
         try:
@@ -53,6 +55,8 @@ def load(path, stamp, alone):
     exec(compile(code, path, "exec"), {"__name__": "__vapoursynth__", "__file__": path})
     import vapoursynth as vs
 
+    if LINUX and hasattr(vs.core, "ncnn"):  # the script loaded it: no picture is asked for
+        raise SystemExit(NCNN_SCRIPT)
     if ai:
         vs.core.max_cache_size = 1024  # MB
     out = vs.get_outputs().get(0)

@@ -15,12 +15,25 @@ MOST = 15  # pictures an AI model may read for one: the preview runs 8 on each s
 SCENE = 0.1  # the mean change of the luma, of 1, that starts a scene
 NOT_IMAGE = "Not an image model (3 colour channels in and out, any picture size)"
 WRONG = "The graphics card draws this model wrong"
+CARD = False  # Linux: AI models on the graphics card; off until that was tried on real cards
+CARD_START = 1 << 30  # the least of the card's memory that must be free to load a model
+ncnn_loaded = False  # card() loaded the plugin that runs them there
+cards = []  # what vulkan_card() found
+card_used = False  # a model is on the card: from then on every failure is the card's, unless it is a verdict
+checking = False  # check_model() tries a model on the card
+scripted = False  # a user's script runs: its ai_model(on="card") may run on the processor
+NO_CARD_THERE = "The graphics card cannot be used"
+listening = None  # listen(): fd 2 as it was, and the thread that passes its lines on
 assumed = False  # a script changed the size without saying what shape its pixels are
 modelled = False  # an AI model is in the graph: it takes few pictures at a time
 enlarged = False  # an AI model made the picture bigger
 trt = {}  # (ONNX path, row): the prepared model that TensorRT runs in its place, and the CUDA device
 windows = False  # pictures come in windows (keep), whose numbers may come back with other pictures
 on_processor = False  # AI models run on the processor, to compare with Core ML
+
+
+class Verdict(RuntimeError):
+    """What the check found wrong with a model: no failure of the graphics card."""
 
 
 class BadInput(Exception):
@@ -156,6 +169,150 @@ def card(whole=False):
     if best is None:
         raise RuntimeError("No DirectX 12 graphics card")
     return best if whole else best[1]
+
+
+def vulkan_card():
+    """Linux: the graphics card that AI models run on, after loading the plugin that runs them there; None for none."""
+    global ncnn_loaded
+    if not (LINUX and CARD):
+        return None
+    guard()
+    room(START)
+    if not cards:
+        found = None
+        try:
+            import vapoursynth as vs
+            from vapoursynth import core
+            core.std.LoadPlugin(os.path.join(os.path.dirname(vs.__file__), "ncnn", "libvsncnn.so"))
+            ncnn_loaded = True
+            devices = []
+            for n in range(16):
+                try:
+                    devices.append(core.ncnn.DeviceProperties(n))
+                except vs.Error:  # past the last one
+                    break
+            found = choose(devices)
+        except Exception:  # no plugin, or no Vulkan: the processor
+            pass
+        cards.append(found)
+    return cards[0]
+
+
+def choose(devices):
+    """Of the plugin's answers about each device: the first dedicated card, else the first integrated one, else None."""
+    for kind in (0, 1):
+        for n, d in enumerate(devices):
+            if d["type"] == kind:
+                half = bool(d["support_fp16_storage"] and d["support_fp16_packed"])
+                return {"index": n, "type": kind, "vendor_id": d["vendor_id"], "device_id": d["device_id"], "half": half}
+    return None
+
+
+def counters(card, drm="/sys/class/drm"):
+    """The files with the card's used and total memory (an integrated one's: what it takes of the PC's), or None unless
+    one device alone is this card."""
+    import re
+    kind, found = "gtt" if card["type"] == 1 else "vram", []
+    try:
+        names = os.listdir(drm)
+    except OSError:
+        return None
+    for name in names:
+        if not re.fullmatch("card[0-9]+", name):
+            continue
+        folder = os.path.join(drm, name, "device")
+        files = [os.path.join(folder, f"mem_info_{kind}_{what}") for what in ("used", "total")]
+        try:
+            if (sysfs(os.path.join(folder, "vendor")), sysfs(os.path.join(folder, "device"))) != (card["vendor_id"], card["device_id"]):
+                continue
+            for path in files:
+                sysfs(path)
+        except (OSError, ValueError):
+            continue
+        found.append(files)
+    return found[0] if len(found) == 1 else None
+
+
+def card_room(card, drm="/sys/class/drm"):
+    """Raises NoFit unless the card has the memory to load a model; its counters(). Without them the PC's memory is all
+    that is looked at."""
+    files = counters(card, drm)
+    if files:
+        used, total = map(sysfs, files)
+        free = total - used
+        if (free * 4 // 5 if card["type"] == 0 else free) < CARD_START:
+            raise NoFit(NO_MEMORY)
+    return files
+
+
+def for_card(path):
+    """Whether the card's plugin can be given the model: it checks no size, and draws garbage from a wrong one. It takes
+    free sides, or a square of its own of 64 to 256."""
+    if not os.path.isfile(path) or not os.path.getsize(path):
+        return False
+    dims = input_dims(path)
+    count, apart = pictures(path)
+    if apart:  # as stacked() gives it
+        dims = [dims[0], 3 * count, dims[3], dims[4]]
+    if len(dims) != 4 or dims[1] != 3 * count:
+        return False
+    h, w = dims[2:]
+    return h == w and (h is None or 64 <= h <= 256)
+
+
+def listen():
+    """Takes over fd 2 and passes its lines on: the plugin's library says only there that the card failed, and goes on
+    with whatever is in its memory."""
+    global listening
+    if listening:
+        return
+    import re
+    read, write = os.pipe()
+    out = os.dup(2)
+    os.dup2(write, 2)
+    os.close(write)
+
+    def say(data):
+        try:
+            while data:
+                data = data[os.write(out, data):]
+        except OSError:  # nobody reads any more
+            pass
+
+    def pass_on():
+        line = b""
+        while data := os.read(read, 65536):
+            say(data)
+            *lines, line = (line + data).split(b"\n")
+            for text in [*lines, line]:
+                failed = re.search(rb"vk\w+ failed", text)
+                if failed:
+                    say(f"\n{prefix}: {step}: The graphics card failed: {failed[0].decode()}\n".encode())
+                    os._exit(4)
+
+    thread = threading.Thread(target=pass_on, daemon=True)
+    thread.start()
+    listening = out, thread
+
+
+def on_the_card(card, clips, model, half, how):
+    """core.ncnn.Model on `card`."""
+    global card_used, watched
+    from vapoursynth import core
+    watched = card_room(card)
+    listen()
+    if checking and not card_used:  # a marker: from here a crash may be the card's
+        OUT.write(b"to-card\n")
+        OUT.flush()
+    card_used = True
+    try:
+        return core.ncnn.Model(clips, model, device_id=card["index"], num_streams=1, batch_tiles=1, fp16=half and card["half"], **how)
+    except Exception as e:
+        if not checking or out_of_memory(e):
+            raise
+        OUT.write(b"card-refused\n")  # a marker: the check is run again without the card
+        OUT.flush()
+        raise Verdict("The graphics card cannot run this model") from e
 
 
 def sweep(folder=None):
@@ -337,9 +494,9 @@ def provider():
     return {"provider": "DML", "device_id": card()}
 
 
-def enlarge(rgb, path, half, tile, row="model", luma=None):
+def enlarge(rgb, path, half, tile, row="model", luma=None, on=None):
     """The model's output for an RGBS clip, and the size the clip was padded to (mirrored) before it. `luma`: where a
-    model that reads several pictures sees the changes of scene."""
+    model that reads several pictures sees the changes of scene. `on`: "card" for the graphics card, where it can."""
     from vapoursynth import core
     global modelled
     modelled = True
@@ -350,6 +507,9 @@ def enlarge(rgb, path, half, tile, row="model", luma=None):
         raise RuntimeError("Update the filter engine in Settings" if sys.platform in ("win32", "darwin") else "AI models can only be used on Windows and macOS for now")
     if not os.path.isfile(path):
         raise RuntimeError("The model file is missing")
+    card_there = vulkan_card() if on == "card" and for_card(path) else None
+    if on == "card" and not card_there and not scripted:  # a row asks for it: never the processor without a word
+        raise NoFit(NO_CARD_THERE)
     tile = limited(path, rgb.width, rgb.height, tile)
     w, h, sides, overlap = layout(path, rgb.width, rgb.height, tile)
     if (w, h) != (rgb.width, rgb.height):
@@ -365,7 +525,10 @@ def enlarge(rgb, path, half, tile, row="model", luma=None):
         model, how = stacked(path, count, *sides), {"path_is_serialization": 1}
     else:
         model, how = path, {}
-    out = core.ort.Model(clips, model, fp16=half, **how, **provider(), **tiles)
+    if card_there:
+        out = on_the_card(card_there, clips, model, half, how | tiles)
+    else:
+        out = core.ort.Model(clips, model, fp16=half and not LINUX, **how, **provider(), **tiles)
     if LINUX:  # 3 pictures of the output, and what VapourSynth's cache may still grow
         cache = (core.max_cache_size << 20) - getattr(core, "used_cache_size", 0)
         room(FLOOR + 3 * 12 * out.width * out.height + max(cache, 0))
@@ -404,10 +567,10 @@ def unrepeated(clip, out):
     return out.std.FrameEval(pick, prop_src=stats, clip_src=[out])
 
 
-def ai_model(clip, path, factor, half, tile, matrix, row="model"):
+def ai_model(clip, path, factor, half, tile, matrix, row="model", on=None):
     """`clip` (YUV420P16) enlarged `factor` times by the ONNX model at `path`. `half`: in half precision; `tile`: the side
     of the squares the picture is cut into, or the most a piece's side may be, 0 for the whole picture; `matrix`: the clip's;
-    `row`: "model2" for the second model."""
+    `row`: "model2" for the second model; `on`: "card" for the graphics card."""
     global enlarged
     enlarged |= factor > 1
     import vapoursynth as vs
@@ -419,7 +582,7 @@ def ai_model(clip, path, factor, half, tile, matrix, row="model"):
     if several:  # the pictures around are kept, or what comes before the model makes them again
         need = 1024 + 3 * count * (rgb.width * rgb.height * 12 >> 20)
         vs.core.max_cache_size = max(vs.core.max_cache_size, min(need, 4096))  # MB
-    out, w, h = enlarge(rgb, path, half, tile, row, clip.std.ShufflePlanes(0, vs.GRAY) if several else None)
+    out, w, h = enlarge(rgb, path, half, tile, row, clip.std.ShufflePlanes(0, vs.GRAY) if several else None, on)
     if (out.width, out.height) != (w * factor, h * factor):
         raise RuntimeError(f"The model does not enlarge {factor} times")
     out = out.std.Crop(right=out.width - clip.width * factor, bottom=out.height - clip.height * factor)
@@ -563,7 +726,7 @@ def texture(n, f):
     return out
 
 
-def compare(want, path, factor, tile):
+def compare(want, path, factor, tile, on=None):
     """Raises unless the card gives, within 0.02, PyTorch's answer for the picture in `want`: a 3x128x192 picture,
     then its 3x(128*factor)x(192*factor) answer, float32."""
     import numpy
@@ -572,7 +735,7 @@ def compare(want, path, factor, tile):
     data = numpy.fromfile(want, "<f4")
     size = 3 * 128 * 192
     if data.size != size * (1 + factor * factor):
-        raise RuntimeError("The converted model is damaged. Delete the models folder beside the tools folder")
+        raise Verdict("The converted model is damaged. Delete the models folder beside the tools folder")
 
     def fill(n, f):
         out = f.copy()
@@ -581,15 +744,15 @@ def compare(want, path, factor, tile):
         return out
 
     blank = core.std.BlankClip(width=192, height=128, format=vs.RGBS, length=1)
-    out = enlarge(blank.std.ModifyFrame(blank, fill), path, False, tile)[0]
+    out = enlarge(blank.std.ModifyFrame(blank, fill), path, False, tile, on=on)[0]
     with out.get_frame(0) as f:
         got = numpy.stack([numpy.asarray(f[p]) for p in range(3)])
     # written so that NaN fails
     if got.shape != (3, 128 * factor, 192 * factor) or not numpy.abs(got.ravel() - data[size:]).max() <= 0.02:
-        raise RuntimeError(WRONG)
+        raise Verdict(WRONG)
 
 
-def check_middle(path, count, factor, tile):
+def check_middle(path, count, factor, tile, on=None):
     """Raises unless a model that reads `count` pictures gives the middle one: another would move the video in time.
     Each picture is dark with a bright bar in a place of its own."""
     import numpy
@@ -601,18 +764,18 @@ def check_middle(path, count, factor, tile):
         sides = [core.std.BlankClip(width=w, height=64, format=vs.RGBS, length=1, color=[c] * 3)
                  for w, c in ((n * wide, 0.25), (wide, 0.75), (192 - (n + 1) * wide, 0.25)) if w]
         bars.append(core.std.StackHorizontal(sides))
-    with enlarge(core.std.Splice(bars), path, False, tile)[0].get_frame(count // 2) as f:
+    with enlarge(core.std.Splice(bars), path, False, tile, on=on)[0].get_frame(count // 2) as f:
         made = numpy.mean([numpy.asarray(f[p]) for p in range(3)], axis=0)[:64 * factor, :192 * factor]
     bright = [made[:, n * wide * factor:(n + 1) * wide * factor].mean() for n in range(count)]
     if int(numpy.argmax(bright)) != count // 2:
-        raise RuntimeError("The model does not give the middle one of the pictures it reads")
+        raise Verdict("The model does not give the middle one of the pictures it reads")
 
 
-def check_model(path, want=None):
+def check_model(path, want=None, on=None):
     """Tries the model on one picture: how many times it enlarges, whether half precision will do, its tile and how many
     pictures it reads for each one.
-    `want`: the .check file of a converted model, see compare()."""
-    global step, on_processor
+    `want`: the .check file of a converted model, see compare(). `on`: "card" to try it on the graphics card."""
+    global step, on_processor, checking
     step = "AI model"
     import numpy
     import vapoursynth as vs
@@ -629,26 +792,33 @@ def check_model(path, want=None):
     blank = core.std.BlankClip(width=192, height=64, format=vs.RGBS, length=1)
     picture = blank.std.ModifyFrame(blank, texture)
 
-    def run(half, tile):
-        out, w, h = enlarge(picture, path, half, tile)
+    there = bool(on == "card" and for_card(path) and vulkan_card())
+    on = "card" if there else None
+    checking = there
+
+    def run(half, tile, on=on):
+        out, w, h = enlarge(picture, path, half, tile, on=on)
+        if on:  # the marker: after it a crash is not tried again on the processor
+            OUT.write(b"on-card\n")
+            OUT.flush()
         factor = out.width // w
         if out.format.id != vs.RGBS or factor < 1 or (out.width, out.height) != (w * factor, h * factor):
-            raise RuntimeError(NOT_IMAGE)
+            raise Verdict(NOT_IMAGE)
         with out.get_frame(0) as f:
             return factor, numpy.stack([numpy.asarray(f[p]) for p in range(3)])
 
-    tile = 0
+    tile = input_side(path) if there else 0  # the card's plugin does not look at the size a model declares
     try:
-        factor, full = run(False, 0)
+        factor, full = run(False, tile)
     except Exception as e:
-        tile = 0 if out_of_memory(e) else input_side(path)
+        tile = 0 if there or out_of_memory(e) else input_side(path)
         if not tile:
             raise
         factor, full = run(False, tile)
     if want:
-        compare(want, path, factor, tile)
+        compare(want, path, factor, tile, on)
     if not numpy.isfinite(full).all():
-        raise RuntimeError(NOT_IMAGE)
+        raise Verdict(NOT_IMAGE)
     if sys.platform == "darwin":  # Core ML may draw a model wrong without an error
         on_processor = True
         try:
@@ -657,15 +827,26 @@ def check_model(path, want=None):
             on_processor = False
         # written so that NaN fails
         if not numpy.abs(full - plain).max() <= 0.02:
-            raise RuntimeError(WRONG)
+            raise Verdict(WRONG)
+    if there:  # as the card may too
+        try:
+            plain = run(False, tile, None)[1]
+        except Exception as e:  # the processor's own failure, unless it is the memory
+            if out_of_memory(e):
+                raise
+            raise Verdict(str(e)) from e
+        if not numpy.abs(full - plain).max() <= 0.02:
+            raise Verdict(WRONG)
     count = pictures(path)[0]
     if count > 1:
-        check_middle(path, count, factor, tile)
+        check_middle(path, count, factor, tile, on)
+    if LINUX and not there:  # the processor has no half precision there
+        return factor, False, tile, count
     try:
         halved = run(True, tile)[1]
         half = bool(numpy.isfinite(halved).all() and numpy.abs(halved - full).mean() < 0.01)
     except Exception as e:
-        if out_of_memory(e):
+        if there or out_of_memory(e):
             raise
         half = False
     return factor, half, tile, count
@@ -684,11 +865,12 @@ def fit(path, size, run, held=None):
 
     def tried(path, size, run):
         w, h = map(int, size.split("x"))
-        _, half, tile = map(int, run.split(":"))
+        _, half, tile, *place = run.split(":")
+        half, tile = int(half), int(tile)
         tile = limited(path, w, h, tile)
         if tile:  # one piece takes as much memory as all of them in turn
             w, h = (tile, tile) if input_side(path) == tile else piece((w + 63) // 64 * 64, (h + 63) // 64 * 64, tile, 32 if tile >= 512 else 16)
-        return path, w, h, half == 1
+        return path, w, h, half == 1, place[0] if place else None
 
     models = [tried(*m) for m in (held, (path, size, run)) if m]
     full = memory_full()
@@ -710,8 +892,11 @@ def fit(path, size, run, held=None):
         threading.Thread(target=watch, daemon=True).start()
     try:
         loaded = []  # alive until the last one gave its picture
-        for path, w, h, half in models:
-            loaded.append(enlarge(core.std.BlankClip(width=w, height=h, format=vs.RGBS, length=1), path, half, 0)[0])
+        for path, w, h, half, on in models:
+            clip = core.std.BlankClip(width=w, height=h, format=vs.RGBS, length=1)
+            if on:  # something to work on
+                clip = clip.std.ModifyFrame(clip, texture)
+            loaded.append(enlarge(clip, path, half, 0, on=on)[0])
             with loaded[-1].get_frame(0):
                 look()
     except Exception as e:
@@ -859,6 +1044,8 @@ def model_error(text):
         return NO_MEMORY
     if LINUX and any(s in low for s in ("bad_alloc", "failed to allocate")):  # as ONNX Runtime says it on the processor
         return NO_MEMORY
+    if LINUX and any(s in low for s in ("operator(): inference failed", "operator(): cmd reset failed")):  # the card's plugin
+        return NO_MEMORY
     if "887a0004" in low:
         return "No DirectX 12 graphics card"
     if "parse" in low:
@@ -886,6 +1073,8 @@ def graph(src, opt):
     gpu = opt("gpu") == "1"
     vulkan = set(filter(None, opt("vulkan", "").split(",")))
     cpu = set(filter(None, opt("cpu", "").split(",")))
+    if LINUX and CARD and vulkan and shares_card(opt):  # with a model on the card no other filter uses it
+        vulkan = set()
     blank = core.std.BlankClip(width=src.w, height=src.h, format=src.fmt, length=LENGTH, fpsnum=src.num, fpsden=src.den, keep=True)
     clip = blank.std.ModifyFrame(blank, src.frame)
     guess = 1 if src.h > 576 else 6
@@ -965,6 +1154,16 @@ def graph(src, opt):
     return way(format=src.fmt, dither_type="error_diffusion"), aspect, color | {"Range": 0} if opt("script") else None
 
 
+def shares_card(opt):
+    """Whether a model is to run on the card, or a script may ask for one."""
+    if any(opt(row) and opt(row + "_run", "").endswith(":card") for row in ("model", "model2")):
+        return True
+    if not opt("script"):
+        return False
+    with open(opt("script"), encoding="utf-8-sig") as f:
+        return any("ai_model" in line for line in f if not line.lstrip().startswith("#"))
+
+
 def chain(opt):
     """The rows after the crop, as (step, Python text) pieces that change `clip`."""
     pieces = []
@@ -1002,6 +1201,8 @@ clip = fine_dehalo(clip, brightstr={int(opt("dehalo")) / 100})"""))
 
     if opt("aa"):
         way = "EEDI3(backend=EEDI3.Backend.VULKAN if gpu else EEDI3.Backend.CPU)" if opt("aa") == "eedi3" else 'NNEDI3(gpu=gpu or "nnedi3" in vulkan)'
+        if LINUX and CARD and shares_card(opt):  # gpu=1 would take them to Vulkan too
+            way = "EEDI3(backend=EEDI3.Backend.CPU)" if opt("aa") == "eedi3" else "NNEDI3(gpu=False)"
         pieces.append(("anti-aliasing", f"""from vsaa import EEDI3, NNEDI3
 from vsmasktools import Prewitt
 from vstools import get_y, join
@@ -1014,8 +1215,11 @@ clip = join(core.std.MaskedMerge(luma, done, edges.std.Binarize(60 << 8)), clip)
 
     for row, name in (("model", "AI model"), ("model2", "AI model 2")):
         if opt(row):  # par * 1: a written script says the pixel aspect, which a change of size would lose
-            factor, half, tile = map(int, opt(row + "_run").split(":"))
+            factor, half, tile, *place = opt(row + "_run").split(":")
+            factor, half, tile = int(factor), int(half), int(tile)
             which = "" if row == "model" else f", {row!r}"
+            if place:
+                which += f", on={place[0]!r}"
             pieces.append((name, f"""clip = ai_model(clip, {opt(row)!r}, {factor}, {bool(half)}, {tile}, matrix{which})
 par = par * 1
 full_height *= {factor}"""))
@@ -1072,14 +1276,17 @@ def write(path, opt):
 
 def script(path, name, space):
     """Runs the user's script, compiled under `name`; its video and pixel aspect."""
-    global assumed, modelled, step
+    global assumed, modelled, step, scripted
     import re
     import vapoursynth as vs
     clip, par = space["clip"], space["par"]
     folder = os.path.dirname(os.path.abspath(name))
+    scripted = True
     space |= {"__name__": "__vapoursynth__", "__file__": name}
     with open(path, encoding="utf-8-sig") as f:
         text = f.read()
+    if LINUX and says_ncnn(text):
+        raise RuntimeError(NCNN_SCRIPT)
     # a model the script loads by itself is guarded too; the size of its pieces cannot be limited here
     if LINUX and re.search(AI, text):
         modelled, step = True, "AI model"
@@ -1106,6 +1313,9 @@ def script(path, name, space):
             said = f"{type(e).__name__} {e}"
         raise RuntimeError(f"line {line}: {said}" if line else said) from e
 
+    # before any picture: the script loaded the card's plugin itself
+    if LINUX and not ncnn_loaded and hasattr(vs.core, "ncnn"):
+        raise RuntimeError(NCNN_SCRIPT)
     out = vs.get_outputs().get(0)
     if out is None:
         done = space.get("clip")
@@ -1187,7 +1397,7 @@ def checked(src, opt, offset=0):
             ratio = clip.fps / src.num * src.den
             clip.get_frame(-(-src.first * ratio.numerator // ratio.denominator) + offset)
         except Exception as e:
-            if isinstance(e, NoFit) or step.startswith("AI model") or "ortapi->" in str(e):
+            if isinstance(e, NoFit) or card_used or step.startswith("AI model") or "ortapi->" in str(e):
                 raise  # the model's own failure
             way = "CUDA" if opt("gpu") == "1" else "the processor"
             print(f"Filters: Vulkan failed, using {way}: {' '.join(str(e).split())}", file=ERR, flush=True)
@@ -1272,8 +1482,11 @@ def main():
         if opt("fit"):
             fit(opt("check"), opt("fit"), opt("model_run"), opt("held") and (opt("held"), opt("held_fit"), opt("held_run")))
             return
-        factor, half, tile, count = check_model(opt("check"), opt("want"))
-        OUT.write(f"{factor} {half:d} {tile}{f' {count}' if count > 1 else ''}\n".encode())
+        factor, half, tile, count = check_model(opt("check"), opt("want"), opt("on"))
+        if LINUX:
+            OUT.write(f"{factor} {half:d} {tile} {count} {'card' if card_used else 'cpu'}\n".encode())
+        else:
+            OUT.write(f"{factor} {half:d} {tile}{f' {count}' if count > 1 else ''}\n".encode())
         OUT.flush()
         return
     if opt("keep"):
@@ -1358,12 +1571,17 @@ if __name__ == "__main__":  # multiprocessing in a script imports this file agai
             # a converted model that PyTorch ran: the card is what cannot
             if any(a.startswith("want=") for a in sys.argv) and text not in (NO_MEMORY, "No DirectX 12 graphics card", "The model file cannot be read"):
                 text = "The graphics card cannot run this model"
+        if card_used and code != 3 and not isinstance(e, Verdict):
+            code = 4
         failure = f"\nFilters: {step}: {text}"
     for stream in (sys.__stdout__, sys.__stderr__, sys.stdout, sys.stderr):
         try:
             stream.flush()  # what a script printed goes before the line that says why
         except Exception:
             pass
+    if listening:  # what is still in the pipe goes before the line that says why
+        os.dup2(listening[0], 2)
+        listening[1].join(5)
     if failure:
         print(failure, file=ERR)
     ERR.flush()
