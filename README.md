@@ -67,6 +67,8 @@ cargo build --release --locked
 
 Synmux looks for the tools in the first of these: `$SYNMUX_TOOLS`, a `tools` folder next to the exe, or `runtime/tools` in any parent folder of the exe. On Linux, a Synmux that is installed or in an AppImage uses `~/.local/share/synmux/tools` instead of the last. Tools installed from Settings go there too, beside your own files; the folder names are in the [guide](docs/GUIDE.md#tools-layout).
 
+On macOS, Synmux also finds Homebrew's tools. Its FFmpeg should be `ffmpeg-full`: the plain `ffmpeg` lacks filters that previews, HDR to SDR and burned-in subtitles need.
+
 An encoder that is missing only disables its own choice. ffprobe is not needed. AAC also needs [Apple's files](#apples-files-for-aac).
 
 ### Apple's files for AAC

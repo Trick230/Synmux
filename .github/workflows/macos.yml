@@ -33,8 +33,8 @@ jobs:
       - run: cargo build --release --locked
       - run: cargo test --release --locked --no-run
       # one unit test reads a real file with them
-      # x264 for the package's tests, librsvg for its icon
-      - run: brew install ffmpeg mkvtoolnix x264 librsvg
+      # x264 for the package's tests, librsvg for its icon; the app's previews need ffmpeg-full, which is not in the PATH
+      - run: brew install ffmpeg ffmpeg-full mkvtoolnix x264 librsvg
       - run: cargo test --release --locked --lib
       # the real MKVToolNix, SVT-AV1, dovi_tool and hdr10plus_tool, tested with Homebrew's ffmpeg
       - run: cargo test --release --locked --lib installs_from_the_network -- --ignored --nocapture
@@ -52,7 +52,7 @@ jobs:
             ffmpeg -hide_banner -f lavfi -i testsrc2=s=1280x720:r=24 -frames:v 48 -vf format=nv12 -c:v $codec -q:v 58 -f null - || true
           done
           mkdir -p "$SYNMUX_TOOLS/ffmpeg"
-          ln -s "$(brew --prefix)/bin/ffmpeg" "$SYNMUX_TOOLS/ffmpeg/ffmpeg"
+          ln -s "$(brew --prefix)/opt/ffmpeg-full/bin/ffmpeg" "$SYNMUX_TOOLS/ffmpeg/ffmpeg"
           ln -s "$RUNNER_TEMP/tools/mkvtoolnix" "$SYNMUX_TOOLS/mkvtoolnix"
           cargo test --release --locked --test pipeline apple_ -- --nocapture
       - name: Whole conversions

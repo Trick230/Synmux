@@ -61,14 +61,16 @@ pub(crate) fn installed(exe_dir: &Path) -> bool {
 }
 
 /// The PATH in which the system's tools are looked for. A program started from the Finder has only the system's, so
-/// macOS has Homebrew's folders at its end.
+/// macOS has Homebrew's folders at its end. Homebrew's plain ffmpeg has no zscale and no libass, and it keeps the one that
+/// has, ffmpeg-full, out of the PATH: that one comes first.
 pub(crate) fn tool_path() -> std::ffi::OsString {
     let path = std::env::var_os("PATH").unwrap_or_default();
     if !cfg!(target_os = "macos") {
         return path;
     }
     let brew = ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from);
-    std::env::join_paths(std::env::split_paths(&path).chain(brew)).unwrap_or(path)
+    let full = ["/opt/homebrew/opt/ffmpeg-full/bin", "/usr/local/opt/ffmpeg-full/bin"].map(PathBuf::from);
+    std::env::join_paths(full.into_iter().chain(std::env::split_paths(&path)).chain(brew)).unwrap_or(path)
 }
 
 /// Where the tools of a program that cannot have them beside it go: installed, run from a mounted or unpacked AppImage,
