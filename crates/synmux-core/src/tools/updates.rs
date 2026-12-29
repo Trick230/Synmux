@@ -1707,6 +1707,12 @@ pub fn list(tools: &Tools, control: &Control) -> Vec<Item> {
     list_with(&Real, tools, control)
 }
 
+/// The same for `which` alone.
+pub fn list_of(tools: &Tools, which: &[Tool], control: &Control) -> Vec<Item> {
+    let op = op(&Real, tools, control);
+    which.iter().map(|t| op.item(*t)).collect()
+}
+
 #[doc(hidden)]
 pub fn list_with(steps: &dyn Steps, tools: &Tools, control: &Control) -> Vec<Item> {
     let op = op(steps, tools, control);

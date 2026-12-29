@@ -99,8 +99,12 @@ enum Ran {
     Tools(Result<Report, Error>),
 }
 
-/// The result of an operation and the engine installed after it; None until then, or after a panic.
-type End = Arc<Mutex<Option<(Ran, Option<Installed>)>>>;
+/// The result of an operation, the engine installed after it and what the rows of its tools show; None until then, or
+/// after a panic.
+type End = Arc<Mutex<Option<(Ran, Option<Installed>, Rows)>>>;
+
+/// Tools read again, and the iTunes installer in Downloads if one of them needs it.
+type Rows = (Vec<updates::Item>, Option<(PathBuf, String)>);
 
 struct Live {
     op: Op,
@@ -551,7 +555,22 @@ impl MainWindow {
                 _ => Ran::Engine(engine::update(&tools, kind, &control, &mut report)),
             };
             let now = installed(&tools);
-            *result.lock().unwrap() = Some((r, now));
+            // the rows of these change with the note: reading all the tools takes longer
+            let changed: Vec<_> = match (&r, op) {
+                (Ran::Tools(Ok(r)), _) if r.busy => Vec::new(),
+                (Ran::Tools(Ok(_)), Op::AppleFiles) => vec![updates::Tool::Qaac],
+                // also when nothing was newer: it was checked, and qaac may have got its Wine
+                (Ran::Tools(Ok(_)), Op::Tools(Kind::One(t))) => vec![t],
+                (Ran::Tools(Ok(r)), _) => r.tools.iter().filter(|(_, o)| matches!(o, updates::Outcome::Updated { .. })).map(|(t, _)| *t).collect(),
+                _ => Vec::new(),
+            };
+            let mut items = updates::list_of(&tools, &changed, &control);
+            // a read that was cancelled may be wrong
+            if control.cancelled() {
+                items.clear();
+            }
+            let found = items.iter().any(|i| i.needs_files).then(|| itunes_in(&dirs::download_dir()?)).flatten();
+            *result.lock().unwrap() = Some((r, now, (items, found)));
         });
         if op.tools() {
             self.filters.tools_note = None;
@@ -628,8 +647,16 @@ impl MainWindow {
                 self.check_model_file(cx);
             }
         }
-        if let Some((_, now)) = end {
+        if let Some((_, now, (items, found))) = end {
             self.filters.installed = now;
+            if items.iter().any(|i| i.needs_files) {
+                self.filters.found = found;
+            }
+            for new in items {
+                if let Some(item) = self.tool_items.iter_mut().flatten().find(|i| i.tool == new.tool) {
+                    *item = new;
+                }
+            }
         }
         // off the settings page a failure would go unseen
         let said = match op {
