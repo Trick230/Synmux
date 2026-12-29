@@ -147,17 +147,20 @@ fn asset(tool: Tool, cpu: Cpu, name: &str) -> Option<&str> {
     }
 }
 
-/// The greatest version among a repository's releases that can be used and, for SVT-AV1, the greatest one of an
-/// older series (the first two numbers). `first`: the tool is not installed.
-pub(super) fn github(tool: Tool, cpu: Cpu, json: &str, now: u64, first: bool) -> Result<(Option<Candidate>, Option<Candidate>), String> {
+/// The versions among a repository's releases to use, in the order to try: the greatest (of any age on a click,
+/// else 3 days old) and, when that one is young, the greatest 3 days old. Apart, for SVT-AV1, the greatest one
+/// 3 days old of an older series (the first two numbers).
+pub(super) fn github(tool: Tool, cpu: Cpu, json: &str, now: u64, clicked: bool) -> Result<(Vec<Candidate>, Option<Candidate>), String> {
     let v: Value = serde_json::from_str(json).map_err(|e| format!("Unexpected answer from GitHub: {e}"))?;
     let list = v.as_array().ok_or("Unexpected answer from GitHub")?;
     let repo = tool.source().0;
-    let old = |v: &Value| old_enough(v.as_str().and_then(date), now);
+    // None: an undated one, never used
+    let old = |v: &Value| v.as_str().and_then(date).map(|t| old_enough(Some(t), now));
     let release = |r: &Value| {
-        if r["draft"].as_bool() != Some(false) || r["prerelease"].as_bool() != Some(false) || !old(&r["published_at"]) {
+        if r["draft"].as_bool() != Some(false) || r["prerelease"].as_bool() != Some(false) {
             return None;
         }
+        let published = old(&r["published_at"])?;
         let tag = r["tag_name"].as_str().filter(|t| plain(t))?;
         let wanted = r["assets"].as_array()?.iter().filter_map(|a| {
             let name = a["name"].as_str()?;
@@ -170,9 +173,12 @@ pub(super) fn github(tool: Tool, cpu: Cpu, json: &str, now: u64, first: bool) ->
             wanted.retain(|w| !ffms2(w.1));
         }
         let [(a, name, in_name)] = wanted[..] else { return None };
-        if !plain(name) || !old(&a["updated_at"]) {
+        if !plain(name) {
             return None;
         }
+        // not judged on a click: a slow clock must not hide a release
+        let aged = old(&a["updated_at"])? && published;
+        (clicked || aged).then_some(())?;
         let version = if in_name.is_empty() { tag.strip_prefix('v').unwrap_or(tag) } else { in_name };
         // told as it is read from the program
         let version = if tool == Tool::Opus { &libopus(version)? } else { version };
@@ -181,13 +187,14 @@ pub(super) fn github(tool: Tool, cpu: Cpu, json: &str, now: u64, first: bool) ->
         let want = format!("https://github.com/{repo}/releases/download/{tag}/{name}");
         let max = a["size"].as_u64().filter(|n| (1..=ASSET_MAX).contains(n))?;
         (url.replace("%2B", "+") == want).then_some(())?;
-        Some(Candidate {
+        let found = Candidate {
             number: number(version)?,
             version: version.to_string(),
             sha256: sha.to_ascii_lowercase(),
             url: url.to_string(),
             max,
-        })
+        };
+        Some((aged, found))
     };
     // the names may have changed: that must show
     let named = |a: &Value| a["name"].as_str().is_some_and(|n| asset(tool, cpu, n).is_some());
@@ -195,17 +202,19 @@ pub(super) fn github(tool: Tool, cpu: Cpu, json: &str, now: u64, first: bool) ->
         return Err("No usable release found on GitHub".into());
     }
     let mut usable: Vec<_> = list.iter().filter_map(release).collect();
-    // a tool of ours so new that no build has aged: the wait would leave the user without it
-    if usable.is_empty() && first && tool.built().is_some() {
-        return github(tool, cpu, json, u64::MAX, false);
+    usable.sort_by(|a, b| a.1.number.cmp(&b.1.number));
+    let mut found = Vec::new();
+    let mut older = None;
+    if let Some((aged, newest)) = usable.pop() {
+        let mut rest = usable.into_iter().rev().filter(|c| c.0).map(|c| c.1);
+        let second = if aged { None } else { rest.next() };
+        if let Some(n) = second.as_ref().or(aged.then_some(&newest)).filter(|_| tool == Tool::SvtAv1) {
+            older = rest.find(|c| c.number.iter().take(2).lt(n.number.iter().take(2)));
+        }
+        found.push(newest);
+        found.extend(second);
     }
-    usable.sort_by(|a, b| a.number.cmp(&b.number));
-    let newest = usable.pop();
-    let older = newest
-        .as_ref()
-        .filter(|_| tool == Tool::SvtAv1)
-        .and_then(|n| usable.into_iter().rfind(|c| c.number.iter().take(2).lt(n.number.iter().take(2))));
-    Ok((newest, older))
+    Ok((found, older))
 }
 
 /// The versions MKVToolNix's listing has folders for, the greatest first.
@@ -366,7 +375,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_first_install_of_our_own_build_does_not_wait() {
+    fn a_click_takes_a_young_build() {
         let now = unix(2026, 6, 10, 0, 0, 0).unwrap();
         let (old, young) = ("2026-06-01T00:00:00Z", "2026-06-09T00:00:00Z");
         let release = |repo: &str, tag: &str, name: String, at: &str| {
@@ -377,13 +386,15 @@ mod tests {
         };
         let x264 = |v: &str, at| release("Trick230/synmux-tools", v, format!("x264-{v}-linux-x64.tar.xz"), at);
         let dovi = |v: &str, at| release("quietvoid/dovi_tool", v, format!("dovi_tool-{v}-x86_64-unknown-linux-musl.tar.gz"), at);
-        let found = |tool, list: Vec<Value>, first| {
-            github(tool, Cpu::Avx2, &Value::from(list).to_string(), now, first).unwrap().0.map(|c| c.version)
+        let found = |tool, list: Vec<Value>, clicked| {
+            let found = github(tool, Cpu::Avx2, &Value::from(list).to_string(), now, clicked).unwrap().0;
+            found.into_iter().map(|c| c.version).collect::<Vec<_>>()
         };
-        assert_eq!(found(Tool::X264, vec![x264("2", young)], true).as_deref(), Some("2"));
-        assert_eq!(found(Tool::X264, vec![x264("2", young)], false), None);
-        assert_eq!(found(Tool::X264, vec![x264("1", old), x264("2", young)], true).as_deref(), Some("1"));
-        assert_eq!(found(Tool::DoviTool, vec![dovi("2.3.5", young)], true), None);
+        assert_eq!(found(Tool::X264, vec![x264("2", young)], true), ["2"]);
+        assert!(found(Tool::X264, vec![x264("2", young)], false).is_empty());
+        assert_eq!(found(Tool::X264, vec![x264("1", old), x264("2", young)], true), ["2", "1"]);
+        assert_eq!(found(Tool::X264, vec![x264("1", old), x264("2", young)], false), ["1"]);
+        assert_eq!(found(Tool::DoviTool, vec![dovi("2.3.5", young)], true), ["2.3.5"]);
     }
 
     #[cfg(target_os = "linux")]

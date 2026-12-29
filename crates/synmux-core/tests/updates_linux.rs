@@ -159,7 +159,7 @@ fn a_tool_is_installed_used_and_updated() {
 }
 
 #[test]
-fn a_build_too_new_to_use_is_told_and_not_installed() {
+fn a_click_installs_a_build_published_just_now() {
     let Some((dir, tools)) = folder("young") else { return };
     /// The releases as published just now.
     struct Young(Site);
@@ -179,8 +179,60 @@ fn a_build_too_new_to_use_is_told_and_not_installed() {
     let site = Young(Site(vec![hdr10plus(&dir.0, "1.7.2")]));
     let one = Kind::One(Tool::Hdr10plusTool);
     let r = update_with(&site, &tools, one, &Control::new(), &mut |_, _| {}).unwrap().tools;
-    assert_eq!(r, [(Tool::Hdr10plusTool, Outcome::TooNew)]);
-    assert!(!overlay(tools.clone()).hdr10plus_tool.is_file());
+    assert_eq!(r, [(Tool::Hdr10plusTool, Outcome::Updated { version: "1.7.2".into() })]);
+    assert!(overlay(tools.clone()).hdr10plus_tool.is_file());
+}
+
+#[test]
+fn a_young_appimage_without_its_hash_or_its_right_file_gives_way() {
+    let Some((_dir, tools)) = folder("appimage") else { return };
+    /// MKVToolNix's site: 99.0 just published, 98.0 old; no download matches its sha1.
+    struct Mkv {
+        hashed: Vec<&'static str>,
+        downloads: std::cell::RefCell<Vec<String>>,
+    }
+    impl Steps for Mkv {
+        fn run(&self, cmd: Command, name: &str, timeout: Duration, ctl: &Control) -> Result<Done, Error> {
+            if cmd.get_program() != "curl" {
+                return Real.run(cmd, name, timeout, ctl);
+            }
+            let to = PathBuf::from(cmd.get_args().skip_while(|a| *a != "-o").nth(1).unwrap());
+            let url = cmd.get_args().last().unwrap().to_string_lossy().into_owned();
+            let done = |code| Ok(Done { code: Some(code), stdout: String::new(), stderr: String::new() });
+            let text = if url.ends_with("/appimage/") {
+                [("99.0", "2999-01-01"), ("98.0", "2020-01-01")]
+                    .map(|(v, day)| format!("<tr><td><a href=\"./MKVToolNix_GUI-{v}-x86_64.AppImage\">x</a></td><td><time datetime=\"{day}T00:00:00Z\">"))
+                    .concat()
+            } else if url.ends_with(".zsync") {
+                if !self.hashed.iter().any(|v| url.contains(&format!("-{v}-"))) {
+                    return done(22);
+                }
+                format!("SHA-1: {}\n\n", "0".repeat(40))
+            } else {
+                self.downloads.borrow_mut().push(url);
+                "other".into()
+            };
+            std::fs::write(to, text).unwrap();
+            done(0)
+        }
+        fn cpu(&self) -> Cpu {
+            Cpu::Avx2
+        }
+    }
+    let of = |hashed: &[&'static str]| {
+        let site = Mkv { hashed: hashed.to_vec(), downloads: Default::default() };
+        let r = update_with(&site, &tools, Kind::One(Tool::Mkvtoolnix), &Control::new(), &mut |_, _| {}).unwrap().tools;
+        let asked = site.downloads.borrow().iter().map(|u| u.split('-').nth(1).unwrap().to_string()).collect::<Vec<_>>();
+        (r[0].1.clone(), asked)
+    };
+    let (outcome, asked) = of(&["98.0"]);
+    assert!(matches!(&outcome, Outcome::Failed(m) if m.contains("sha1")), "{outcome:?}");
+    assert_eq!(asked, ["98.0"]);
+    assert_eq!(of(&["99.0", "98.0"]).1, ["99.0", "98.0"]);
+    // an aged one without its hash is an error
+    let (outcome, asked) = of(&[]);
+    assert!(matches!(&outcome, Outcome::Failed(m) if m.contains("Download")), "{outcome:?}");
+    assert!(asked.is_empty());
 }
 
 #[test]

@@ -188,6 +188,10 @@ struct Fake {
     no_demuxer: RefCell<Vec<String>>,
     offline: RefCell<Vec<Tool>>,
     tampered: Cell<bool>,
+    /// versions whose download is not the one published
+    wrong_hash: RefCell<Vec<String>>,
+    /// MKVToolNix versions that sha256sums.txt has no line for
+    no_mkv_sha: RefCell<Vec<String>>,
     /// the download cannot be read, as when an antivirus holds it
     unreadable: Cell<bool>,
     missing_exe: Cell<bool>,
@@ -205,6 +209,11 @@ struct Fake {
     svt_error: RefCell<Vec<String>>,
     /// the new version's test takes too long
     slow: Cell<bool>,
+    /// versions whose download is a 404
+    not_found: RefCell<Vec<String>>,
+    /// versions whose encoding takes too long, and those during whose encoding the user cancels
+    stuck: RefCell<Vec<String>>,
+    cancel_on: RefCell<Vec<String>>,
     /// tar fails; with what its --version prints
     tar_fails: Cell<Option<&'static str>>,
     gpu: Cell<bool>,
@@ -233,6 +242,8 @@ impl Fake {
             no_demuxer: RefCell::default(),
             offline: RefCell::default(),
             tampered: Cell::new(false),
+            wrong_hash: RefCell::default(),
+            no_mkv_sha: RefCell::default(),
             unreadable: Cell::new(false),
             missing_exe: Cell::new(false),
             link: Cell::new(false),
@@ -244,6 +255,9 @@ impl Fake {
             drop_in: RefCell::default(),
             svt_error: RefCell::default(),
             slow: Cell::new(false),
+            not_found: RefCell::default(),
+            stuck: RefCell::default(),
+            cancel_on: RefCell::default(),
             tar_fails: Cell::new(None),
             gpu: Cell::new(true),
             nvenc: Cell::new(true),
@@ -300,7 +314,11 @@ impl Fake {
             let text = if tool != Tool::Mkvtoolnix {
                 serde_json::Value::from(list.iter().map(|r| r.json(tool)).collect::<Vec<_>>()).to_string()
             } else if url.ends_with("sha256sums.txt") {
-                list.iter().map(|r| format!("{}  {}\n", sha256_hex(&r.archive(tool)), r.name(tool))).collect()
+                let none = self.no_mkv_sha.borrow();
+                list.iter()
+                    .filter(|r| !none.contains(&r.version))
+                    .map(|r| format!("{}  {}\n", sha256_hex(&r.archive(tool)), r.name(tool)))
+                    .collect()
             } else if url.ends_with("/releases/") {
                 list.iter().map(|r| format!("<a href=\"./{}/\">{0}/</a>\n<time datetime=\"{}\">", r.version, iso(r.age))).collect()
             } else {
@@ -330,11 +348,16 @@ impl Fake {
             };
             if let Some(r) = list.iter().find(is) {
                 self.log("download");
+                if self.not_found.borrow().contains(&r.version) {
+                    let stderr = "curl: (22) The requested URL returned error: 404".into();
+                    return Ok(Done { code: Some(22), stdout: String::new(), stderr });
+                }
                 if self.unreadable.get() {
                     std::fs::create_dir(to).unwrap();
                     return done(0, "");
                 }
-                std::fs::write(to, if self.tampered.get() { b"other".to_vec() } else { r.archive(tool) }).unwrap();
+                let wrong = self.tampered.get() || self.wrong_hash.borrow().contains(&r.version);
+                std::fs::write(to, if wrong { b"other".to_vec() } else { r.archive(tool) }).unwrap();
                 if let Some(path) = self.drop_in.borrow().as_ref() {
                     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
                     std::fs::write(path, "user").unwrap();
@@ -550,8 +573,15 @@ impl Steps for Fake {
         }
     }
 
-    fn run_input(&self, cmd: Command, input: &Path, _: &str, _: Duration, _: &Control) -> Result<Done, Error> {
+    fn run_input(&self, cmd: Command, input: &Path, _: &str, _: Duration, ctl: &Control) -> Result<Done, Error> {
         let (name, args) = args_of(&cmd);
+        if self.stuck.borrow().contains(&content(&cmd)) {
+            return Err(Error::Failed(format!("{name} took longer than 5 min")));
+        }
+        if self.cancel_on.borrow().contains(&content(&cmd)) {
+            ctl.cancel();
+            return Err(Error::Cancelled);
+        }
         let no_files = name == "qaac64" && !apple_files(&cmd);
         if name == "qaac64" {
             self.log("encode qaac");
@@ -826,8 +856,9 @@ fn releases_that_cannot_be_used() {
     let cases = [
         Release { prerelease: true, ..good.clone() },
         Release { draft: true, ..good.clone() },
-        Release { age: 1, ..good.clone() },
-        Release { asset_age: 1, ..good.clone() },
+        Release { age: 1, prerelease: true, ..good.clone() },
+        Release { age: 1, draft: true, ..good.clone() },
+        Release { age: 1, digest: false, ..good.clone() },
         Release { digest: false, ..good.clone() },
         Release { url: Some("https://example.com/x264.7z".into()), ..good.clone() },
         Release { tag: Some("0.165.101/..".into()), ..good.clone() },
@@ -841,7 +872,7 @@ fn releases_that_cannot_be_used() {
         f.set(tool, vec![case]);
         assert_eq!(t.one(&f, tool), Outcome::UpToDate, "case {i}");
     }
-    f.set(Tool::Mkvtoolnix, vec![release("1.0\"x"), Release { asset_age: 1, ..release("104.0") }]);
+    f.set(Tool::Mkvtoolnix, vec![release("1.0\"x"), release("102.0")]);
     assert_eq!(t.one(&f, Tool::Mkvtoolnix), Outcome::UpToDate);
     // no release with a wanted name, or none at all
     let renamed = Release { name: Some("x264-0.165.101-x64-gcc.7z".into()), ..good.clone() };
@@ -853,11 +884,164 @@ fn releases_that_cannot_be_used() {
     }
     assert_eq!(f.count("download"), 0);
     // the greatest of those that can
-    f.set(tool, vec![release("0.165.101"), release("0.165.103"), Release { age: 1, ..release("0.165.104") }, release("0.165.102")]);
+    f.set(tool, vec![release("0.165.101"), release("0.165.103"), Release { prerelease: true, ..release("0.165.104") }, release("0.165.102")]);
     assert_eq!(t.one(&f, tool), updated(tool, "0.165.103"));
     f.set(tool, vec![release("0.165.102")]);
     assert_eq!(t.one(&f, tool), Outcome::UpToDate);
     t.untouched();
+}
+
+/// Published yesterday.
+fn young(version: &str) -> Release {
+    Release { age: 1, asset_age: 1, ..release(version) }
+}
+
+#[test]
+fn a_click_takes_a_young_version_and_the_check_does_not() {
+    let tool = Tool::X264;
+    for kind in [Kind::All, Kind::Install, Kind::One(tool)] {
+        let t = Folder::new("young-click");
+        let f = Fake::new();
+        f.set(tool, vec![young("0.165.102")]);
+        assert_eq!(t.check(&f, tool), Outcome::UpToDate, "{kind:?}");
+        let r = t.up(&f, kind).unwrap();
+        assert_eq!(r.tools.iter().find(|x| x.0 == tool).unwrap().1, updated(tool, "0.165.102"), "{kind:?}");
+        // not back to the aged one
+        f.set(tool, vec![release("0.165.101"), young("0.165.102")]);
+        t.installed_ago(tool, 8);
+        t.tomorrow(tool);
+        assert_eq!(t.check(&f, tool), Outcome::UpToDate, "{kind:?}");
+        assert_eq!(t.used(tool), "0.165.102");
+    }
+}
+
+#[test]
+fn a_young_version_that_fails_leaves_the_aged_one() {
+    let tool = Tool::X264;
+    let listed = || vec![young("0.165.102"), release("0.165.101")];
+    let sha = |v: &str| sha256_hex(&release(v).archive(tool));
+    // none installed, or an older one
+    for own in [false, true] {
+        let mut t = Folder::new("young-bad");
+        let f = Fake::new();
+        if !own {
+            t.remove(tool);
+        }
+        f.set(tool, listed());
+        f.bad.borrow_mut().push("0.165.102".into());
+        assert_eq!(t.one(&f, tool), updated(tool, "0.165.101"), "own {own}");
+        assert_eq!((t.used(tool).as_str(), t.state(tool, "skip")), ("0.165.101", sha("0.165.102")));
+        t.untouched();
+    }
+    // the aged one installed: it stays
+    let t = Folder::new("young-stays");
+    let f = Fake::new();
+    f.set(tool, vec![release("0.165.101")]);
+    assert_eq!(t.one(&f, tool), updated(tool, "0.165.101"));
+    f.set(tool, listed());
+    f.bad.borrow_mut().push("0.165.102".into());
+    assert!(failed(t.one(&f, tool)).contains("self-test"));
+    let downloads = f.count("download");
+    f.offline.borrow_mut().extend(TOOLS.iter().map(|x| x.0).filter(|x| *x != tool));
+    assert_eq!(t.up(&f, Kind::All).unwrap().tools[tool as usize].1, Outcome::Skipped);
+    assert_eq!((f.count("download"), t.used(tool).as_str()), (downloads, "0.165.101"));
+    assert_eq!(t.item(&f, tool).status, Status::Skipped("0.165.102".into()));
+    // both fail: neither is downloaded again by "Update all"
+    let t = Folder::new("young-both");
+    let f = Fake::new();
+    f.set(tool, listed());
+    f.bad.borrow_mut().extend(["0.165.102".into(), "0.165.101".into()]);
+    failed(t.one(&f, tool));
+    assert_eq!(t.state(tool, "skip"), format!("{},{}", sha("0.165.102"), sha("0.165.101")));
+    f.offline.borrow_mut().extend(TOOLS.iter().map(|x| x.0).filter(|x| *x != tool));
+    assert_eq!(t.up(&f, Kind::All).unwrap().tools[tool as usize].1, Outcome::Skipped);
+    assert_eq!(f.count("download"), 2);
+    // a young archive that is not the one published
+    let t = Folder::new("young-hash");
+    let f = Fake::new();
+    f.set(tool, listed());
+    f.wrong_hash.borrow_mut().push("0.165.102".into());
+    assert_eq!(t.one(&f, tool), updated(tool, "0.165.101"));
+    assert_eq!((t.state(tool, "skip"), t.state(tool, "retry_after")), (String::new(), "0".into()));
+}
+
+#[test]
+fn young_svt_av1_and_the_aged_one_give_way_to_the_previous_series() {
+    let tool = Tool::SvtAv1;
+    let mut t = Folder::new("young-svt");
+    let f = Fake::new();
+    t.remove(tool);
+    f.set(tool, vec![young("4.3.2"), release("4.3.1"), release("2.3.2")]);
+    f.svt_error.borrow_mut().extend(["4.3.2".into(), "4.3.1".into()]);
+    assert_eq!(t.one(&f, tool), updated(tool, "2.3.2"));
+    assert_eq!((t.used(tool).as_str(), f.count("download")), ("2.3.2", 3));
+    let sha = |v: &str| sha256_hex(&release(v).archive(tool));
+    assert_eq!(t.state(tool, "skip"), format!("{},{}", sha("4.3.2"), sha("4.3.1")));
+}
+
+#[test]
+fn a_young_mkvtoolnix_without_its_hash_is_passed_over() {
+    let t = Folder::new("young-mkv");
+    let f = Fake::new();
+    let tool = Tool::Mkvtoolnix;
+    f.set(tool, vec![young("104.0"), release("103.0")]);
+    f.no_mkv_sha.borrow_mut().push("104.0".into());
+    assert_eq!(t.one(&f, tool), updated(tool, "103.0"));
+    f.set(tool, vec![release("105.0")]);
+    f.no_mkv_sha.borrow_mut().push("105.0".into());
+    assert!(failed(t.one(&f, tool)).contains("lists no sha256"));
+}
+
+#[test]
+fn a_click_takes_a_young_mkvtoolnix_and_the_check_does_not() {
+    let t = Folder::new("young-mkv-click");
+    let f = Fake::new();
+    let tool = Tool::Mkvtoolnix;
+    f.set(tool, vec![young("104.0")]);
+    assert_eq!(t.check(&f, tool), Outcome::UpToDate);
+    assert_eq!(t.one(&f, tool), updated(tool, "104.0"));
+}
+
+#[test]
+fn a_young_download_that_is_not_there_or_hangs_gives_way_to_the_aged_one() {
+    let tool = Tool::X264;
+    for hangs in [false, true] {
+        let mut t = Folder::new("young-unsure");
+        let f = Fake::new();
+        t.remove(tool);
+        f.set(tool, vec![young("0.165.102"), release("0.165.101")]);
+        let which = if hangs { &f.stuck } else { &f.not_found };
+        which.borrow_mut().push("0.165.102".into());
+        assert_eq!(t.one(&f, tool), updated(tool, "0.165.101"), "hangs {hangs}");
+        assert_eq!((t.used(tool).as_str(), t.state(tool, "skip")), ("0.165.101", String::new()));
+        assert_eq!((f.count("download"), t.folders(tool).len()), (2, 1));
+    }
+}
+
+#[test]
+fn a_cancel_at_the_aged_one_keeps_the_failed_young_one() {
+    let t = Folder::new("young-cancel");
+    let f = Fake::new();
+    let tool = Tool::X264;
+    f.set(tool, vec![young("0.165.102"), release("0.165.101")]);
+    f.bad.borrow_mut().push("0.165.102".into());
+    f.cancel_on.borrow_mut().push("0.165.101".into());
+    assert_eq!(t.up(&f, Kind::One(tool)), Err(Error::Cancelled));
+    assert_eq!(f.count("download"), 2);
+    assert_eq!(t.state(tool, "skip"), sha256_hex(&release("0.165.102").archive(tool)));
+    t.untouched();
+}
+
+#[test]
+fn the_check_takes_nothing_with_a_young_date() {
+    let tool = Tool::X264;
+    for (age, asset_age) in [(1, 10), (10, 1)] {
+        let t = Folder::new("young-date");
+        let f = Fake::new();
+        f.set(tool, vec![Release { age, asset_age, ..release("0.165.102") }]);
+        assert_eq!(t.check(&f, tool), Outcome::UpToDate, "{age} {asset_age}");
+        assert_eq!(t.used(tool), original(tool));
+    }
 }
 
 #[test]

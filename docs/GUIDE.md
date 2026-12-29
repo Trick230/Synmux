@@ -1167,8 +1167,9 @@ from their own projects.
 - At most once a day (except for an x265 that cannot run here), when the app opens or a run ends, and
   never during a conversion.
 - FFmpeg is updated at most every 30 days, the others every 7.
-- A version is used only 3 days after it was published, also when you click. One exception: a tool that
-  Synmux's own project builds, when it is not installed and none of its builds is that old yet.
+- The automatic check uses a version only 3 days after it was published. A click takes the newest at once;
+  if it cannot be downloaded whole or does not pass its self-test, the newest that is 3 days old is tried, when
+  that is newer than the one installed.
 
 **Installing**
 

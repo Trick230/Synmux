@@ -89,8 +89,6 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     UpToDate,
-    /// None is here, and no build is old enough to be used.
-    TooNew,
     Updated { version: String },
     /// The newest version is one that failed its self-test.
     Skipped,
@@ -176,6 +174,20 @@ fn stamp(tool: Tool, originals: &Tools) -> String {
 fn same_stamp(a: &str, b: &str) -> bool {
     let parts = |s: &str| s.split_once(':').and_then(|(len, time)| Some((len.to_string(), time.parse::<u128>().ok()?)));
     a == b || matches!((parts(a), parts(b)), (Some(a), Some(b)) if a.0 == b.0 && a.1.abs_diff(b.1) <= 2_000_000_000)
+}
+
+/// How many failed hashes `State::skip` keeps.
+const SKIP_MAX: usize = 8;
+
+/// `skip` is the hashes that failed, comma separated, the newest last.
+fn skips(skip: &str, sha: &str) -> bool {
+    skip.split(',').any(|h| h == sha)
+}
+
+fn add_skip(skip: &mut String, sha: &str) {
+    let mut all: Vec<&str> = skip.split(',').filter(|h| !h.is_empty() && *h != sha).collect();
+    all.push(sha);
+    *skip = all[all.len().saturating_sub(SKIP_MAX)..].join(",");
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -464,7 +476,7 @@ fn status(tool: Tool, s: &State, used: &Use, version: &str, cannot_run: bool) ->
         let status = match (number(version), number(&s.latest)) {
             _ if s.latest.is_empty() => Status::Current,
             (used, latest) if used.is_none() || latest > used => {
-                if !s.skip.is_empty() && s.latest_sha256 == s.skip {
+                if !s.skip.is_empty() && skips(&s.skip, &s.latest_sha256) {
                     Status::Skipped(tool.label(&s.latest))
                 } else {
                     Status::Newer(tool.label(&s.latest))
@@ -490,6 +502,9 @@ enum Why {
     Cancelled,
     /// the version's fault: not tried again by itself
     Bad(String),
+    /// perhaps the version's fault (not all uploaded, or it hangs): a young one gives way, but it is not recorded as
+    /// failed
+    Unsure(String),
     /// the PC's
     Pc(String),
 }
@@ -687,52 +702,90 @@ impl Op<'_> {
         Ok(String::from_utf8_lossy(&text?).into_owned())
     }
 
-    fn latest(&self, tool: Tool, first: bool) -> Result<(Option<Candidate>, Option<Candidate>), Error> {
+    /// What `github` returns, for every tool.
+    fn latest(&self, tool: Tool, clicked: bool) -> Result<(Vec<Candidate>, Option<Candidate>), Error> {
         if tool != Tool::Mkvtoolnix {
             let (repo, count) = tool.source();
             let url = format!("https://api.github.com/repos/{repo}/releases?per_page={count}");
-            return Ok(github(tool, self.steps.cpu(), &self.read(&url)?, now(), first)?);
+            return Ok(github(tool, self.steps.cpu(), &self.read(&url)?, now(), clicked)?);
         }
         let mac = cfg!(target_os = "macos");
         if !cfg!(windows) && !mac {
-            return Ok((self.latest_appimage()?, None));
+            return Ok((self.latest_appimage(clicked)?, None));
         }
         let releases = if mac { MKV_MAC_URL } else { MKV_URL };
         let versions = mkv_versions(&self.read(releases)?);
         if versions.is_empty() {
             return Err(Error::Failed("No usable release found on mkvtoolnix.download".into()));
         }
+        let mut found = Vec::new();
         for (number, version) in versions.into_iter().take(3) {
             let folder = format!("{releases}{version}/");
             let file = match mac {
                 true => format!("MKVToolNix-{version}-1-arm64.dmg"),
                 false => format!("mkvtoolnix-64-bit-{version}.7z"),
             };
-            if !old_enough(mkv_date(&self.read(&folder)?, &file), now()) {
+            let listing = match self.read(&folder) {
+                Ok(listing) => listing,
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(e) if found.is_empty() => return Err(e),
+                Err(_) => break,
+            };
+            let Some(date) = mkv_date(&listing, &file) else { continue };
+            // past a young one only one 3 days old is looked for
+            let young = !old_enough(Some(date), now());
+            if young && (!clicked || !found.is_empty()) {
                 continue;
             }
-            let sha256 = mkv_sha(&self.read(&format!("{folder}sha256sums.txt"))?, &file)
-                .ok_or_else(|| Error::Failed(format!("MKVToolNix lists no sha256 for {file}")))?;
-            return Ok((Some(Candidate { url: format!("{folder}{file}"), version, number, sha256, max: MKV_MAX }), None));
+            let sha256 = self.read(&format!("{folder}sha256sums.txt")).and_then(|sums| {
+                mkv_sha(&sums, &file).ok_or_else(|| Error::Failed(format!("MKVToolNix lists no sha256 for {file}")))
+            });
+            match sha256 {
+                Ok(sha256) => found.push(Candidate { url: format!("{folder}{file}"), version, number, sha256, max: MKV_MAX }),
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                // its upload may not be complete
+                Err(_) if young => continue,
+                Err(e) if found.is_empty() => return Err(e),
+                Err(_) => {}
+            }
+            if !young {
+                break;
+            }
         }
-        Ok((None, None))
+        Ok((found, None))
     }
 
     /// MKVToolNix's own Linux build.
-    fn latest_appimage(&self) -> Result<Option<Candidate>, Error> {
+    fn latest_appimage(&self, clicked: bool) -> Result<Vec<Candidate>, Error> {
         let page = self.read(MKV_LINUX_URL)?;
         let versions = mkv_appimages(&page);
         if versions.is_empty() {
             return Err(Error::Failed("No usable release found on mkvtoolnix.download".into()));
         }
         let file = |version: &str| format!("MKVToolNix_GUI-{version}-x86_64.AppImage");
-        let Some((number, version)) = versions.into_iter().find(|(_, v)| old_enough(mkv_date(&page, &file(v)), now())) else {
-            return Ok(None);
-        };
-        let url = format!("{MKV_LINUX_URL}{}", file(&version));
-        let sha1 = zsync_sha1(&self.read(&format!("{url}.zsync"))?)
-            .ok_or_else(|| Error::Failed(format!("MKVToolNix lists no hash for {}", file(&version))))?;
-        Ok(Some(Candidate { url, version, number, sha256: format!("sha1 {sha1}"), max: MKV_MAX }))
+        let mut found = Vec::new();
+        for (number, version) in versions {
+            let Some(date) = mkv_date(&page, &file(&version)) else { continue };
+            let young = !old_enough(Some(date), now());
+            if young && (!clicked || !found.is_empty()) {
+                continue;
+            }
+            let url = format!("{MKV_LINUX_URL}{}", file(&version));
+            let sha1 = self.read(&format!("{url}.zsync")).and_then(|z| {
+                zsync_sha1(&z).ok_or_else(|| Error::Failed(format!("MKVToolNix lists no hash for {}", file(&version))))
+            });
+            match sha1 {
+                Ok(sha1) => found.push(Candidate { url, version, number, sha256: format!("sha1 {sha1}"), max: MKV_MAX }),
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(_) if young => continue,
+                Err(e) if found.is_empty() => return Err(e),
+                Err(_) => {}
+            }
+            if !young {
+                break;
+            }
+        }
+        Ok(found)
     }
 
     /// Takes mkvmerge, mkvextract and their libraries out of `archive`, an AppImage: it unpacks itself.
@@ -817,7 +870,7 @@ impl Op<'_> {
         let before = s.clone();
         // an installed program that vanished (an antivirus): that archive is not fetched again by itself
         if is_id(&s.current) && !has(dir, tool, &s.current) && !s.current_sha256.is_empty() {
-            s.skip = std::mem::take(&mut s.current_sha256);
+            add_skip(&mut s.skip, &std::mem::take(&mut s.current_sha256));
             s.current.clear();
             s.retry_after = now() + tool.spec().gap * DAY;
         }
@@ -933,7 +986,7 @@ impl Op<'_> {
             self.save(&dir, &s)?;
             return Ok(Outcome::Own);
         }
-        let (found, older) = match self.latest(tool, used == Use::Nothing) {
+        let (found, older) = match self.latest(tool, !check) {
             Ok(c) => c,
             Err(e) => {
                 if e != Error::Cancelled {
@@ -951,31 +1004,46 @@ impl Op<'_> {
         if tool == Tool::X265 && cfg!(windows) {
             s.cpu = cpu.name().into();
         }
-        (s.latest, s.latest_sha256) = found.as_ref().map(|c| (c.version.clone(), c.sha256.clone())).unwrap_or_default();
+        (s.latest, s.latest_sha256) = found.first().map(|c| (c.version.clone(), c.sha256.clone())).unwrap_or_default();
         // one that cannot run is replaced by any version, a slower one by its own version too
-        let newer = found.filter(|c| match misfit {
+        let newer = |c: &Candidate| match misfit {
             Some(Misfit::CannotRun) => true,
-            Some(Misfit::Slower) => installed.is_none_or(|i| c.number >= i),
-            None => installed.is_none_or(|i| c.number > i),
-        });
+            Some(Misfit::Slower) => installed.as_ref().is_none_or(|i| c.number >= *i),
+            None => installed.as_ref().is_none_or(|i| c.number > *i),
+        };
         // "Install tools" tries again for one that is missing, but for SVT-AV1, which some systems cannot run
         let retry = kind == Kind::Install
             && used == Use::Nothing
             && tool != Tool::SvtAv1
             && !tool.files(&overlay_with(self.originals.clone(), self.steps)).iter().all(|p| p.is_file());
-        let skipped = newer.as_ref().is_some_and(|c| c.sha256 == s.skip && !matches!(kind, Kind::One(_))) && !retry;
+        let one = matches!(kind, Kind::One(_));
+        // the one 3 days old behind a young one, and the previous series, which is not recorded when it fails
+        let second = found.get(1).map(|c| c.sha256.clone());
+        let spare = older.as_ref().map(|c| c.sha256.clone());
         // with none here yet, the previous series stands in for a newest one that fails
-        let mut older = older.filter(|c| used == Use::Nothing && (c.sha256 != s.skip || matches!(kind, Kind::One(_))));
-        let Some(mut c) = newer.and_then(|c| if skipped { older.take() } else { Some(c) }) else {
+        let older = older.filter(|c| used == Use::Nothing && (!skips(&s.skip, &c.sha256) || one));
+        let mut queue: Vec<Candidate> = found.into_iter().filter(newer).collect();
+        let mut skipped = false;
+        queue.retain(|c| {
+            let out = skips(&s.skip, &c.sha256) && !one && !retry;
+            skipped |= out;
+            !out
+        });
+        queue.extend(older);
+        let mut queue = queue.into_iter().peekable();
+        let Some(mut c) = queue.next() else {
             self.save(&dir, &s)?;
-            return Ok(match () {
-                _ if skipped => Outcome::Skipped,
-                _ if used == Use::Nothing && !check => Outcome::TooNew,
-                _ => Outcome::UpToDate,
-            });
+            return match () {
+                _ if skipped => Ok(Outcome::Skipped),
+                _ if used == Use::Nothing && !check => {
+                    let site = if tool == Tool::Mkvtoolnix { "mkvtoolnix.download" } else { "GitHub" };
+                    Err(Error::Failed(format!("No usable release found on {site}")))
+                }
+                _ => Ok(Outcome::UpToDate),
+            };
         };
         // after a cancel: still due, but what was found is known
-        let cancelled = State { checked, cpu: asked_on, ..s.clone() };
+        let mut cancelled = State { checked, cpu: asked_on, ..s.clone() };
         let mut failure = None;
         loop {
             match self.install(tool, &dir, &mut s, &used, &c, cannot_run, check, stage) {
@@ -996,14 +1064,26 @@ impl Op<'_> {
                     self.save(&dir, &s)?;
                     return Err(Error::Failed(why));
                 }
+                Err(Why::Unsure(why)) => {
+                    // only a young one gives way, to the one 3 days old
+                    let next = queue.next_if(|n| c.sha256 == s.latest_sha256 && second.as_ref() == Some(&n.sha256));
+                    let Some(next) = next else {
+                        self.save(&dir, &s)?;
+                        return Err(Error::Failed(why));
+                    };
+                    failure = Some(why);
+                    c = next;
+                }
                 Err(Why::Bad(why)) => {
-                    // the newest's, also when the older one fails
-                    s.skip = s.latest_sha256.clone();
+                    if spare.as_ref() != Some(&c.sha256) {
+                        add_skip(&mut s.skip, &c.sha256);
+                        cancelled.skip = s.skip.clone();
+                    }
                     s.retry_after = now() + 7 * DAY;
                     self.save(&dir, &s)?;
                     let why = format!("The new {} failed: {why}", tool.name());
-                    let Some(next) = older.take() else { return Err(Error::Failed(failure.unwrap_or(why))) };
-                    failure = Some(why);
+                    let Some(next) = queue.next() else { return Err(Error::Failed(failure.unwrap_or(why))) };
+                    failure.get_or_insert(why);
                     c = next;
                 }
             }
@@ -1125,7 +1205,11 @@ impl Op<'_> {
             Some(Err(e)) => return Err(e.into()),
         };
         let archive = tmp.join("archive");
-        self.fetch(&c.url, &tmp, &archive, c.max, DOWNLOAD_TIME)?;
+        self.fetch(&c.url, &tmp, &archive, c.max, DOWNLOAD_TIME).map_err(|e| match e {
+            // curl's exit code for an HTTP error
+            Error::Failed(m) if m.contains("curl: (22)") => Why::Unsure(m),
+            e => e.into(),
+        })?;
         let data = std::fs::read(&archive).map_err(|e| {
             // removed or blocked by an antivirus: not downloaded again every day
             s.retry_after = now() + 7 * DAY;
@@ -1135,10 +1219,10 @@ impl Op<'_> {
             let mut sum = tools::system_command("sha1sum");
             sum.arg("archive");
             if self.ok(sum, &tmp, "sha1sum", MIN)?.stdout.split_whitespace().next() != Some(sha1) {
-                return Err(Why::Pc(format!("{}: the download does not match its sha1", tool.name())));
+                return Err(Why::Unsure(format!("{}: the download does not match its sha1", tool.name())));
             }
         } else if sha256_hex(&data) != c.sha256 {
-            return Err(Why::Pc(format!("{}: the download does not match its sha256", tool.name())));
+            return Err(Why::Unsure(format!("{}: the download does not match its sha256", tool.name())));
         }
         drop(data);
         // whatever fails from here on, the same download is not repeated every day
@@ -1236,10 +1320,14 @@ impl Op<'_> {
                     return Err(Why::Bad(why));
                 }
                 // nothing read, and nothing from the current one either: the PC's fault
-                let pc = version.is_none()
-                    && (started.elapsed() >= MIN || (exists && self.probe(tool, &tool.exe(&in_use))?.is_none()));
+                let slow = version.is_none() && started.elapsed() >= MIN;
+                let pc = version.is_none() && !slow && exists && self.probe(tool, &tool.exe(&in_use))?.is_none();
                 let why = format!("its version reads {}, not {}", version.unwrap_or_else(|| "nothing".into()), c.version);
-                return Err(if pc { Why::Pc(why) } else { Why::Bad(why) });
+                return Err(match () {
+                    _ if slow => Why::Unsure(why),
+                    _ if pc => Why::Pc(why),
+                    _ => Why::Bad(why),
+                });
             }
         }
         // asked of a new one only: the one in use may be the user's own
@@ -1253,7 +1341,7 @@ impl Op<'_> {
         match tested {
             Ok(()) => {}
             Err(Error::Cancelled) => return Err(Why::Cancelled),
-            Err(Error::Failed(why)) if timed_out(&why) => return Err(Why::Pc(why)),
+            Err(Error::Failed(why)) if timed_out(&why) => return Err(Why::Unsure(why)),
             // the system's ffmpeg, too old or without what the test needs
             Err(Error::Failed(why)) if !cfg!(windows) && tool != Tool::Ffmpeg && why.starts_with("ffmpeg failed") => {
                 return Err(Why::Pc(format!("{} cannot be tested with this ffmpeg: {why}", tool.name())));
@@ -1304,9 +1392,7 @@ impl Op<'_> {
         next.current = folder.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
         next.current_sha256 = c.sha256.clone();
         next.retry_after = 0;
-        if next.skip == c.sha256 {
-            next.skip.clear();
-        }
+        next.skip = next.skip.split(',').filter(|h| *h != c.sha256).collect::<Vec<_>>().join(",");
         self.save(dir, &next)?;
         *s = next;
         new.1 = true;
