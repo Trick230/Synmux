@@ -1,7 +1,7 @@
 # Runs in the filter engine's Python, between the decoder and the encoder: y4m on stdin, the filters asked for as
 # key=value arguments, y4m on stdout, progress on stderr like ffmpeg's -progress. A failure ends with one line
-# that says why. Exit code: 1 the encoder left, 2 a filter failed, 3 the input is bad, 4 (only with fit=) the
-# picture does not fit the graphics card's memory, 5 (only with tensorrt=prepare) TensorRT cannot use the model.
+# that says why. Exit code: 1 the encoder left, 2 a filter failed, 3 the input is bad, 4 the picture does not fit the
+# graphics card's memory (only with fit=) or, on Linux, a model the PC's, 5 (only with tensorrt=prepare) TensorRT cannot use the model.
 # With keep=1 it stays, for the preview: keep() says what then goes in and out.
 import os
 import sys
@@ -14,7 +14,11 @@ LENGTH = 120120000  # the real length is only known when the input ends; 2^6*3*5
 MOST = 15  # pictures an AI model may read for one: the preview runs 8 on each side of the one it shows, fewer than two models of over 9 look at
 SCENE = 0.1  # the mean change of the luma, of 1, that starts a scene
 NOT_IMAGE = "Not an image model (3 colour channels in and out, any picture size)"
-NO_MEMORY = "Not enough graphics card memory for this model"
+LINUX = sys.platform.startswith("linux")
+NO_MEMORY = "Not enough free memory for this model" if LINUX else "Not enough graphics card memory for this model"
+FLOOR = 3 << 29  # bytes of memory that a model leaves free on Linux
+START = 4 << 30  # the least there must be to load one
+LOCK_WAIT = 30  # seconds for another process's model to leave
 WRONG = "The graphics card draws this model wrong"
 step = "start"
 assumed = False  # a script changed the size without saying what shape its pixels are
@@ -23,6 +27,8 @@ enlarged = False  # an AI model made the picture bigger
 trt = {}  # (ONNX path, row): the prepared model that TensorRT runs in its place, and the CUDA device
 windows = False  # pictures come in windows (keep), whose numbers may come back with other pictures
 on_processor = False  # AI models run on the processor, to compare with Core ML
+guarded = None  # the lock's file, once guard() ran
+refused = None  # why it did not get it
 
 
 class BadInput(Exception):
@@ -241,7 +247,8 @@ def pressure():
 
 def memory_full():
     """A function that says whether over 90 % of card()'s memory budget is used; None when DXGI cannot tell, and for a
-    card with under 1 GB of its own. A Mac's memory is all shared: there, what pressure() says."""
+    card with under 1 GB of its own. A Mac's memory is all shared: there, what pressure() says. None on Linux, where
+    guard() watches."""
     if sys.platform == "darwin":
         return pressure()
     import ctypes
@@ -267,6 +274,80 @@ def memory_full():
         return ask(0, 0, ctypes.byref(m)) >= 0 and m.budget > 0 and m.used * 10 > m.budget * 9
 
     return full
+
+
+def available():
+    """Linux: the bytes of memory that can still be had."""
+    with open("/proc/meminfo", "rb") as f:
+        for line in f:
+            if line.startswith(b"MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    raise OSError("no MemAvailable")
+
+
+def room(need):
+    """Linux: raises NoFit unless `need` bytes of memory can be had."""
+    if available() < need:
+        raise NoFit(NO_MEMORY)
+
+
+def guard():
+    """Linux, once per process and before a model is loaded: the kernel is to take this process first, one process at a
+    time has a model, and it ends before the memory does, which the graphics card shares."""
+    global guarded, refused
+    if guarded is not None:
+        return
+    if refused:
+        raise RuntimeError(refused)
+    import fcntl
+    try:
+        with open("/proc/self/oom_score_adj", "w") as f:
+            f.write("1000")
+    except OSError:
+        pass
+    folder = os.environ.get("XDG_RUNTIME_DIR", "")
+    path = os.path.join(folder, "synmux-ai.lock") if os.path.isdir(folder) else f"/tmp/synmux-ai-{os.getuid()}.lock"
+    try:
+        held = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        until = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= until:
+                    refused = "Another AI model is already running in Synmux"
+                    raise RuntimeError(refused)
+                time.sleep(0.1)
+    except OSError as e:
+        raise RuntimeError(f"Cannot lock {path}: {e.strerror}") from e
+    try:
+        available()
+    except OSError as e:
+        refused = "Cannot read the free memory (/proc/meminfo)"
+        raise RuntimeError(refused) from e
+
+    def watch():
+        try:
+            while available() >= FLOOR:
+                time.sleep(0.02)
+            print(f"\nFilters: {step}: {NO_MEMORY}", file=ERR, flush=True)
+        finally:
+            os._exit(4)
+
+    threading.Thread(target=watch, daemon=True).start()
+    guarded = held
+
+
+def limited(path, w, h, tile):
+    """`tile` for a `w`x`h` picture. On Linux a model takes pieces of at most 256, or of its own square: the whole of a
+    large picture may not fit."""
+    if not LINUX or (max(w, h) <= 256 if tile == 0 else tile <= 256):
+        return tile
+    if not os.path.isfile(path) or not os.path.getsize(path):  # nothing to read: the load says why
+        return tile
+    own = input_side(path)  # a model may declare a square and take any size
+    return tile if own and (tile == own or tile == 0 and w == h == own) else 256
 
 
 def piece(w, h, tile, overlap):
@@ -341,10 +422,14 @@ def enlarge(rgb, path, half, tile, row="model", luma=None):
     from vapoursynth import core
     global modelled
     modelled = True
+    if LINUX:
+        guard()
+        room(START)
     if not hasattr(core, "ort"):
         raise RuntimeError("Update the filter engine in Settings" if sys.platform in ("win32", "darwin") else "AI models can only be used on Windows and macOS for now")
     if not os.path.isfile(path):
         raise RuntimeError("The model file is missing")
+    tile = limited(path, rgb.width, rgb.height, tile)
     w, h, sides, overlap = layout(path, rgb.width, rgb.height, tile)
     if (w, h) != (rgb.width, rgb.height):
         rgb = rgb.resize.Point(w, h, src_width=w, src_height=h)
@@ -356,8 +441,14 @@ def enlarge(rgb, path, half, tile, row="model", luma=None):
         libraries(engine)
         return core.trt.Model(clips, engine, num_streams=1, device_id=device, **tiles), w, h
     if apart:
-        return core.ort.Model(clips, stacked(path, count, *sides), fp16=half, path_is_serialization=1, **provider(), **tiles), w, h
-    return core.ort.Model(clips, path, fp16=half, **provider(), **tiles), w, h
+        model, how = stacked(path, count, *sides), {"path_is_serialization": 1}
+    else:
+        model, how = path, {}
+    out = core.ort.Model(clips, model, fp16=half, **how, **provider(), **tiles)
+    if LINUX:  # 3 pictures of the output, and what VapourSynth's cache may still grow
+        cache = (core.max_cache_size << 20) - getattr(core, "used_cache_size", 0)
+        room(FLOOR + 3 * 12 * out.width * out.height + max(cache, 0))
+    return out, w, h
 
 
 def libraries(engine):
@@ -611,6 +702,8 @@ def check_model(path, want=None):
         raise RuntimeError("The model file cannot be read")
     if os.path.getsize(path) > 1 << 30:
         raise RuntimeError("The model file is over 1 GB")
+    if LINUX:  # one picture at a time: enlarge() counts what the cache may still take
+        core.max_cache_size = min(core.max_cache_size, 1024)  # MB
 
     blank = core.std.BlankClip(width=192, height=64, format=vs.RGBS, length=1)
     picture = blank.std.ModifyFrame(blank, texture)
@@ -626,6 +719,8 @@ def check_model(path, want=None):
     tile = 0
     try:
         factor, full = run(False, 0)
+    except NoFit:
+        raise
     except Exception:
         tile = input_side(path)
         if not tile:
@@ -650,6 +745,8 @@ def check_model(path, want=None):
     try:
         halved = run(True, tile)[1]
         half = bool(numpy.isfinite(halved).all() and numpy.abs(halved - full).mean() < 0.01)
+    except NoFit:
+        raise
     except Exception:
         half = False
     return factor, half, tile, count
@@ -663,10 +760,13 @@ def fit(path, size, run, held=None):
     step = "AI model"
     import vapoursynth as vs
     from vapoursynth import core
+    if LINUX:  # as in check_model()
+        core.max_cache_size = min(core.max_cache_size, 1024)  # MB
 
     def tried(path, size, run):
         w, h = map(int, size.split("x"))
         _, half, tile = map(int, run.split(":"))
+        tile = limited(path, w, h, tile)
         if tile:  # one piece takes as much memory as all of them in turn
             w, h = (tile, tile) if input_side(path) == tile else piece((w + 63) // 64 * 64, (h + 63) // 64 * 64, tile, 32 if tile >= 512 else 16)
         return path, w, h, half == 1
@@ -1046,18 +1146,27 @@ def write(path, opt):
 
 def script(path, name, space):
     """Runs the user's script, compiled under `name`; its video and pixel aspect."""
-    global assumed
+    global assumed, modelled, step
+    import re
     import vapoursynth as vs
     clip, par = space["clip"], space["par"]
     folder = os.path.dirname(os.path.abspath(name))
     space |= {"__name__": "__vapoursynth__", "__file__": name}
     with open(path, encoding="utf-8-sig") as f:
         text = f.read()
+    # a model the script loads by itself is guarded too; the size of its pieces cannot be limited here
+    if LINUX and re.search(r"\b(ort|onnx|mlrt|vsscale)\b", text):
+        modelled, step = True, "AI model"
+        guard()
+        room(START)
+        step = "script"
     os.chdir(folder)
     sys.path.insert(0, folder)
     try:
         exec(compile(text, name, "exec"), space)
     except BaseException as e:  # leaving or interrupting is a failure too
+        if isinstance(e, NoFit):
+            raise
         line, said = None, str(e) or type(e).__name__
         if isinstance(e, SyntaxError) and e.filename == name:
             line, said = e.lineno, e.msg
@@ -1152,7 +1261,7 @@ def checked(src, opt, offset=0):
             ratio = clip.fps / src.num * src.den
             clip.get_frame(-(-src.first * ratio.numerator // ratio.denominator) + offset)
         except Exception as e:
-            if step.startswith("AI model") or "ortapi->" in str(e):
+            if isinstance(e, NoFit) or step.startswith("AI model") or "ortapi->" in str(e):
                 raise  # the model's own failure
             way = "CUDA" if opt("gpu") == "1" else "the processor"
             print(f"Filters: Vulkan failed, using {way}: {' '.join(str(e).split())}", file=ERR, flush=True)
@@ -1266,7 +1375,7 @@ def main():
     first = -(-src.first * ratio.numerator // ratio.denominator)  # the output picture at the input's first one
     keyed = bool(opt("script"))
     rest = clip[first:] if first else clip
-    prefetch, backlog = (4, 4) if modelled else (int(opt("ahead", 16)), 32)
+    prefetch, backlog = ((1, 1) if LINUX else (4, 4)) if modelled else (int(opt("ahead", 16)), 32)
     for f in rest.frames(prefetch=prefetch, backlog=backlog, close=True):
         at = first + n
         # a script may not have asked for the input this far

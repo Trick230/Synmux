@@ -247,7 +247,16 @@ fn ai_fit_tries_a_picture_and_tiles_match_the_whole() {
         assert_eq!(code, 0, "{err}");
         out
     };
-    let whole = of(0);
+    // on Linux without the limit, or the whole picture would be cut too
+    let whole = if cfg!(target_os = "linux") {
+        let limit = "if not LINUX or (max(w, h) <= 256 if tile == 0 else tile <= 256):";
+        let run = format!("model={}", model.display());
+        let (code, out, err) = python(&c, PATCHED, &[limit, "if True:", &run, "model_run=2:1:0"], Some(&src));
+        assert_eq!(code, 0, "{err}");
+        out
+    } else {
+        of(0)
+    };
     for tile in [1024, 768, 512, 256] {
         let tiled = of(tile);
         let (tiled, whole) = (y4m(&tiled), y4m(&whole));
@@ -258,7 +267,12 @@ fn ai_fit_tries_a_picture_and_tiles_match_the_whole() {
     // a model that fits takes the whole picture
     let d = c.dir.join("out");
     let (_, said) = done(run(&c, &job(&c, &video), &filter_opts(&d, Filters { model: Some(model), ..Default::default() }), &[]));
-    assert!(!said.contains("cut into"), "{said}");
+    // on Linux a large picture is always cut
+    if cfg!(target_os = "linux") {
+        assert!(said.contains("cut into pieces of at most 256 pixels a side to limit the memory used"), "{said}");
+    } else {
+        assert!(!said.contains("cut into"), "{said}");
+    }
     no_temp(&d);
 }
 
@@ -663,4 +677,100 @@ fn order_written_script_resizes_before_the_model() {
     assert!(y4m(&by_rows).0.starts_with("YUV4MPEG2 W512 H360 "), "{}", y4m(&by_rows).0);
     assert_eq!(y4m(&by_rows).0, y4m(&by_script).0);
     assert!(y4m(&by_rows).1 == y4m(&by_script).1, "the written script differs from the rows");
+}
+
+/// Runs `code` with filter.py's path, then `args`, in the engine's Python, `input` on its standard input: the exit code,
+/// the output and the last line.
+fn python(c: &Ctx, code: &str, args: &[&str], input: Option<&Path>) -> (i32, Vec<u8>, String) {
+    let e = Engine::find(&c.t).unwrap();
+    let file = root().join("crates").join("synmux-core").join("src").join("filters").join("filter.py");
+    let o = synmux_core::tools::engine::engine_command(&e.dir, &e.python).args(["-B", "-c", code]).arg(file).args(args).stdin(input.map_or_else(std::process::Stdio::null, |p| std::fs::File::open(p).unwrap().into())).output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+    (o.status.code().unwrap_or(-1), o.stdout, err.lines().last().unwrap_or("").to_string())
+}
+
+/// filter.py as the module `f`.
+#[cfg(target_os = "linux")]
+const IMPORT: &str = "import importlib.util as u, sys, time\ns = u.spec_from_file_location('f', sys.argv[1]); f = u.module_from_spec(s); s.loader.exec_module(f); f.ERR = sys.stderr\n";
+
+/// filter.py run as it is, with its text `argv[2]` replaced by `argv[3]`.
+const PATCHED: &str = "import sys\npath, old, new = sys.argv[1:4]\ntext = open(path, encoding='utf-8').read()\nassert text.count(old) == 1\nsys.argv = [path, *sys.argv[4:]]\nexec(compile(text.replace(old, new), path, 'exec'), {'__name__': '__main__'})";
+
+#[cfg(target_os = "linux")]
+const NO_ROOM: &str = "Filters: AI model: Not enough free memory for this model";
+
+/// The file whose lock lets one process at a time have a model.
+#[cfg(target_os = "linux")]
+fn model_lock() -> std::fs::File {
+    let folder = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_dir());
+    // SAFETY: no arguments, never fails.
+    let path = folder.map_or_else(|| PathBuf::from(format!("/tmp/synmux-ai-{}.lock", unsafe { libc::getuid() })), |f| f.join("synmux-ai.lock"));
+    std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ai_guard_ends_the_process_before_the_memory_does() {
+    let Some(c) = ai_ctx("ai_guard_memory") else { return };
+    // the watchdog, with a floor above what is free
+    let code = format!("{IMPORT}f.FLOOR = 1 << 60; f.step = 'AI model'; f.guard(); time.sleep(10)");
+    let (code, _, said) = python(&c, &code, &[], None);
+    assert_eq!((code, said.as_str()), (4, NO_ROOM));
+    // too little to start with: it is not loaded, or this file would be found damaged
+    let check = format!("check={}", model_file(&c, "bad.onnx", b"not a model").display());
+    let (code, _, said) = python(&c, PATCHED, &["START = 4 << 30", "START = 1 << 60", &check], None);
+    assert_eq!((code, said.as_str()), (4, NO_ROOM));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ai_guard_refuses_a_second_model() {
+    let Some(c) = ai_ctx("ai_guard_lock") else { return };
+    let lock = model_lock();
+    lock.lock().unwrap();
+    // a model with its own tile is tried twice: the second refusal does not wait
+    let check = format!("check={}", model_file(&c, "fixed.onnx", &fixed_model()).display());
+    let start = std::time::Instant::now();
+    let (code, _, said) = python(&c, PATCHED, &["LOCK_WAIT = 30", "LOCK_WAIT = 3", &check], None);
+    assert_eq!((code, said.as_str()), (2, "Filters: AI model: Another AI model is already running in Synmux"));
+    assert!(start.elapsed().as_secs() < 6, "{:?}", start.elapsed());
+    // a script that loads a model by itself
+    let script = c.dir.join("own.vpy");
+    std::fs::write(&script, "clip = core.ort.Model([clip], 'm.onnx')\nclip.set_output()\n").unwrap();
+    let args = ["probe=320x240@24:1:8".to_string(), format!("script={}", script.display())];
+    let (code, _, said) = python(&c, PATCHED, &["LOCK_WAIT = 30", "LOCK_WAIT = 3", &args[0], &args[1]], None);
+    assert_eq!((code, said.as_str()), (2, "Filters: AI model: Another AI model is already running in Synmux"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ai_guard_cuts_the_whole_picture_into_pieces() {
+    let Some(c) = ai_ctx("ai_guard_pieces") else { return };
+    let code = format!(
+        "{IMPORT}import vapoursynth as vs\nfrom vapoursynth import core\ncore.max_cache_size = 1024\nreal, seen = f.layout, []\n\
+         f.layout = lambda *a: seen.append(real(*a)) or seen[-1]\n\
+         for w, h in ((1280, 704), (256, 200)):\n    f.enlarge(core.std.BlankClip(width=w, height=h, format=vs.RGBS, length=1), sys.argv[2], False, 0)\n\
+         print([(s[2], s[3]) for s in seen]); seen.clear()\n\
+         for tile in (0, 1024):\n    f.enlarge(core.std.BlankClip(width=1280, height=704, format=vs.RGBS, length=1), sys.argv[3], False, tile)\n\
+         print([(s[2], s[3]) for s in seen])"
+    );
+    let model = model_file(&c, "x2.onnx", &enlarging(2, 2, 3));
+    // one that declares a square and takes any size
+    let square = model_file(&c, "square.onnx", &onnx(&[resize_node("x")], &[pb_floats("s", &[1.0, 1.0, 2.0, 2.0])], (3, [128, 128]), (3, [256, 256])));
+    let (code, out, said) = python(&c, &code, &[&model.to_string_lossy(), &square.to_string_lossy()], None);
+    let expected = "[([256, 256], [16, 16]), ([256, 256], [0, 0])]\n[([256, 256], [16, 16]), ([256, 256], [16, 16])]";
+    assert_eq!((code, String::from_utf8_lossy(&out).trim()), (0, expected), "{said}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ai_guard_is_not_held_by_an_idle_preview() {
+    let Some(c) = ai_ctx("ai_guard_preview") else { return };
+    let src = filter_clip(&c, PREVIEW_CLIP, &[]);
+    let f = Filters { model: Some(model_file(&c, "x2.onnx", &enlarging(2, 2, 3))), ..Default::default() };
+    let kept = Kept::default();
+    with(&c, &request(&c, &src, f, 5), &kept, &Control::new()).unwrap();
+    let lock = model_lock();
+    assert!(lock.try_lock().is_ok(), "a preview's process still has the model");
+    drop(kept);
 }

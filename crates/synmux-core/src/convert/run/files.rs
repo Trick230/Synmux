@@ -103,6 +103,9 @@ pub fn place(from: &Path, desired: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free name"))
 }
 
+/// Whether filter.py guards the PC's memory: a model takes one try, and one that does not fit stops the job.
+pub(super) const LINUX: bool = cfg!(target_os = "linux");
+
 /// filter.py's name in the job's temp folder.
 pub(super) const SCRIPT: &str = "filter.py";
 
@@ -254,6 +257,7 @@ pub(super) fn check_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path, co
             Ok(m)
         }
         (Some(2), _, Some(line)) => Err(Fail::Msg(line)),
+        (Some(4), _, Some(line)) if LINUX => Err(Fail::Msg(line)),
         _ => Err(Fail::msg(format!("Filters: crashed with exit code {}", code.unwrap_or(-1)))),
     }
 }
@@ -266,11 +270,18 @@ fn saves_nothing(tile: u32, size: (u32, u32)) -> bool {
 /// The tile for a model on a `size` picture and whether it fits: its `own` when it has one, else the first that fits of the
 /// whole picture, pieces of at most 1024, 768, 512 and 256, else the last one tried. `held`: another model is loaded with it,
 /// so its `own` is tried too. `run` tries one and gives the exit code (4: does not fit) and the last line.
-fn fitting_tile(own: u32, held: bool, size: (u32, u32), mut run: impl FnMut(u32) -> R<(Option<i32>, Option<String>)>) -> R<(u32, bool)> {
-    if own != 0 && !held {
+/// `linux`: one try, of its `own` or of pieces of at most 256.
+fn fitting_tile(own: u32, held: bool, size: (u32, u32), linux: bool, mut run: impl FnMut(u32) -> R<(Option<i32>, Option<String>)>) -> R<(u32, bool)> {
+    if own != 0 && !held && !linux {
         return Ok((own, true));
     }
-    let tiles = if own != 0 { vec![own] } else { vec![0, 1024, 768, 512, 256] };
+    let tiles = if own != 0 {
+        vec![own]
+    } else if linux {
+        vec![if saves_nothing(256, size) { 0 } else { 256 }]
+    } else {
+        vec![0, 1024, 768, 512, 256]
+    };
     let mut last = 0;
     for tile in tiles {
         // pieces that are no smaller than the picture save nothing
@@ -329,7 +340,8 @@ fn fitted(key: FitFor, keep: bool, find: impl FnOnce() -> R<(u32, bool)>) -> R<(
         return Ok(*tile);
     }
     let tile = find()?;
-    if keep {
+    // on Linux it is the free memory that did not do, which changes
+    if keep && (tile.1 || !LINUX) {
         remember(&mut lock(&FITTED), key, tile);
     }
     Ok(tile)
@@ -350,7 +362,7 @@ fn fit_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path, m: &filter::Mod
         if let Some(k) = kept.filter(|_| m.tile == 0 || held.is_some()) {
             k.end();
         }
-        fitting_tile(m.tile, held.is_some(), size, |tile| {
+        fitting_tile(m.tile, held.is_some(), size, LINUX, |tile| {
             if ctl.cancelled() {
                 return Err(Fail::Cancelled);
             }
@@ -362,8 +374,11 @@ fn fit_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path, m: &filter::Mod
                 cmd.arg(format!("held_run={}:{}:{}", h.factor, u8::from(h.half), h.tile));
             }
             match run_task(ctl, cmd, &tmp.join("fit.txt"), PROBE_LIMIT) {
-                // slow is not an error
-                Err(Fail::Msg(m)) if m.contains("took longer than") => Ok((Some(0), None)),
+                // slow is not an error, but on Linux it stops the job: a PC short of memory crawls
+                Err(Fail::Msg(m)) if m.contains("took longer than") => match LINUX {
+                    true => Err(Fail::msg(format!("Filters: AI model: The model took longer than {} s for one piece", PROBE_LIMIT.as_secs()))),
+                    false => Ok((Some(0), None)),
+                },
                 done => done.map(|(code, _, said)| (code, said)),
             }
         })
@@ -399,7 +414,11 @@ impl<'a> Runner<'a> {
                     return Err(Fail::msg("The picture after the AI model would be over 16384 pixels a side. Put Resize before the model or choose one that enlarges less."));
                 }
                 let (row, path) = run[0];
-                let (alone, _) = named(row, fit_model(e, &self.tmp, self.ctl, path, &models[0], sizes[0], None, kept))?;
+                let (alone, alone_fits) = named(row, fit_model(e, &self.tmp, self.ctl, path, &models[0], sizes[0], None, kept))?;
+                let no_room = || Err(Fail::msg("Filters: AI model: Not enough free memory for this model"));
+                if LINUX && !alone_fits {
+                    return named(row, no_room());
+                }
                 let (mut tiles, mut fits) = (vec![alone], true);
                 if let Some(&(row, second)) = run.get(1) {
                     let pair = fitting_pair(models[0].tile, alone, sizes[0], |tile| {
@@ -408,9 +427,13 @@ impl<'a> Runner<'a> {
                     })?;
                     (tiles, fits) = (vec![pair.0 .0, pair.0 .1], pair.1);
                 }
+                if LINUX && !fits {
+                    return named(Row::Model2, no_room());
+                }
                 for (i, tile) in tiles.into_iter().enumerate() {
                     if fits && tile != models[i].tile {
-                        self.notes.push(format!("{}: cut into pieces of at most {tile} pixels a side to fit the graphics card's memory", run[i].0.label()));
+                        let why = if LINUX { "to limit the memory used" } else { "to fit the graphics card's memory" };
+                        self.notes.push(format!("{}: cut into pieces of at most {tile} pixels a side {why}", run[i].0.label()));
                     }
                     models[i].tile = tile;
                 }
@@ -458,6 +481,7 @@ impl<'a> Runner<'a> {
                 }
                 (Some(0), None, _) => Err(Fail::msg("Filters: script: it ended without an answer")),
                 (Some(2), _, Some(line)) => Err(Fail::Msg(line)),
+                (Some(4), _, Some(line)) if LINUX => Err(Fail::Msg(line)),
                 _ => Err(Fail::msg(format!("Filters: crashed with exit code {}", code.unwrap_or(-1)))),
             };
         }
@@ -499,7 +523,7 @@ mod tests {
     /// The tiles tried and what came of them, when each try ends with the next of `codes`.
     fn tried(own: u32, size: (u32, u32), codes: &[i32]) -> (Vec<u32>, Result<u32, String>) {
         let mut tiles = Vec::new();
-        let chosen = fitting_tile(own, false, size, |tile| {
+        let chosen = fitting_tile(own, false, size, false, |tile| {
             let code = codes[tiles.len()];
             tiles.push(tile);
             Ok((Some(code), Some("why".into())))
@@ -529,6 +553,28 @@ mod tests {
         assert_eq!(tried(64, hd, &[]), (vec![], Ok(64)));
     }
 
+    #[test]
+    fn on_linux_one_tile_is_tried() {
+        let tried = |own, held, size, code| {
+            let mut tiles = Vec::new();
+            let chosen = fitting_tile(own, held, size, true, |tile| {
+                tiles.push(tile);
+                Ok((Some(code), Some("why".into())))
+            });
+            (tiles, chosen.ok())
+        };
+        let hd = (1920, 1080);
+        assert_eq!(tried(0, false, hd, 0), (vec![256], Some((256, true))));
+        assert_eq!(tried(0, false, (256, 200), 0), (vec![0], Some((0, true))));
+        // a model's own tile is tried, held or not
+        assert_eq!(tried(512, false, hd, 0), (vec![512], Some((512, true))));
+        assert_eq!(tried(64, true, hd, 0), (vec![64], Some((64, true))));
+        // a refusal
+        assert_eq!(tried(0, false, hd, 4), (vec![256], Some((256, false))));
+        assert_eq!(tried(512, false, hd, 4), (vec![512], Some((512, false))));
+        assert_eq!(tried(0, false, hd, 2), (vec![256], None));
+    }
+
     /// The first's tiles the second was tried with, and the pair chosen, when the first fits it at `room` or less.
     fn paired(own: u32, alone: u32, room: Option<u32>) -> (Vec<u32>, Option<((u32, u32), bool)>) {
         let mut tiles = Vec::new();
@@ -549,7 +595,7 @@ mod tests {
         // a first model with its own tile
         assert_eq!(paired(64, 64, None), (vec![64], Some(((64, 256), false))));
         // a second one with its own tile
-        let chosen = fitting_pair(0, 0, (1920, 1080), |first| fitting_tile(128, true, (1920, 1080), |tile| {
+        let chosen = fitting_pair(0, 0, (1920, 1080), |first| fitting_tile(128, true, (1920, 1080), false, |tile| {
             assert_eq!((tile, [0, 512, 256].contains(&first)), (128, true));
             Ok((Some(4), None))
         }));
@@ -569,7 +615,7 @@ mod tests {
     #[test]
     fn a_cancel_stops_the_tries() {
         let mut runs = 0;
-        let chosen = fitting_tile(0, false, (1920, 1080), |_| {
+        let chosen = fitting_tile(0, false, (1920, 1080), false, |_| {
             runs += 1;
             Err(Fail::Cancelled)
         });

@@ -46,7 +46,7 @@ pub use cards::{encoder_works, hardware_encoders, nvenc_encoders};
 pub use files::{make_ready, model_stamp, move_noreplace, place, read_script, NotReady, MARKER};
 pub use pth::pytorch_ready;
 use pth::{converted as torch, models_dir};
-use files::{check_model, make_tmp, mark_tmp, remove_tmp, script_gone, OWN_SCRIPT, PROBE_LIMIT, SCRIPT};
+use files::{check_model, make_tmp, mark_tmp, remove_tmp, script_gone, LINUX, OWN_SCRIPT, PROBE_LIMIT, SCRIPT};
 use process::{capture_within, lock, make_pipe, reader, run_task, run_task_limited, run_task_with, Flavor, Proc, Prog, BAD_CPU, NO_AMF, NO_APPLE, NO_QSV, R, UPDATE_CPU};
 #[cfg(windows)]
 use process::winjob;
@@ -694,7 +694,7 @@ impl<'a> Runner<'a> {
         if let Some(p) = midp.as_ref().filter(|p| prepared::own_failure(p.code())) {
             *script_failed = true;
             return Err(Fail::msg(match p.code() {
-                Some(2) => p.last_line(),
+                Some(c) if c == 2 || LINUX && c == 4 => p.last_line(),
                 Some(c) => format!("{}: crashed with exit code {c}", p.name),
                 None => format!("{}: stopped", p.name),
             }));

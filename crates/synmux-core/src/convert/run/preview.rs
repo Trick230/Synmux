@@ -104,9 +104,15 @@ impl<'a> Runner<'a> {
             let draw = |r: &Runner, first: u64| subtitles.as_ref().and_then(|(out, fps)| r.drawing(first, *fps, out, req.ten_bit));
             let said = r.notes.len();
             let mut after = None;
+            // on Linux a process with a model is not kept: it holds the lock that lets one run
+            let locks = LINUX && !req.filters.models().is_empty();
             if let Some(s) = script.as_ref().filter(|_| req.filters.script.is_none() && r.host.is_none()) {
                 let one = draw(r, from + offset);
-                after = kept.picture(r, &dec, s, (offset, matrix), one.as_deref(), size)?;
+                let made = kept.picture(r, &dec, s, (offset, matrix), one.as_deref(), size);
+                if locks {
+                    kept.end();
+                }
+                after = made?;
             }
             let after = match after {
                 Some(p) => p,
