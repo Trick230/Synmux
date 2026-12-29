@@ -1313,7 +1313,7 @@ if __name__ == "__main__":  # multiprocessing in a script imports this file agai
         if step == "filters" and text.startswith("Traceback"):  # a script's own function, run for a picture
             text = text.splitlines()[-1]
         text = " ".join(text.split()) or type(e).__name__
-        if modelled and ("ortapi->" in text or not trt and "operator ()" in text):
+        if modelled and ("ortapi->" in text or not trt and "operator()" in text.replace("operator ()", "operator()")):
             step, text = "AI model", model_error(text)
             # a converted model that PyTorch ran: the card is what cannot
             if any(a.startswith("want=") for a in sys.argv) and text not in (NO_MEMORY, "No DirectX 12 graphics card", "The model file cannot be read"):
