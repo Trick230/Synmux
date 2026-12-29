@@ -188,7 +188,7 @@ impl<'a> Runner<'a> {
                     used.push(p);
                     continue;
                 }
-                Err(Fail::Cancelled) => return Err(Fail::Cancelled),
+                Err(e @ (Fail::Cancelled | Fail::Memory(_))) => return Err(e),
                 Ok(Err(why)) | Err(Fail::Msg(why)) => why,
             };
             self.check()?;

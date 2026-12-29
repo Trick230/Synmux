@@ -162,7 +162,7 @@ impl<'a> Runner<'a> {
                 let mut r = Runner { tools, job, o, ctl, report: &mut report, tmp, notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, program: Program::Ffmpeg, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
                 match make_before(&mut r) {
                     // without it the other one is no use
-                    Err(Fail::Msg(m)) if !ctl.cancelled() => {
+                    Err(Fail::Msg(m) | Fail::Memory(m)) if !ctl.cancelled() => {
                         ctl.cancel();
                         Some(m)
                     }
@@ -232,12 +232,15 @@ impl<'a> Runner<'a> {
 /// soon as it is there. Writes nothing next to the source. `ctl` serves one call: a failure may use it to stop the rest.
 pub fn preview(tools: &Tools, req: &Request, kept: &Kept, before: &(dyn Fn(Before) + Sync), ctl: &Control) -> Result<Shown, preview::Error> {
     let res = preview_inner(tools, req, kept, before, ctl);
+    if matches!(res, Err(Fail::Memory(_))) {
+        forget_fitted();
+    }
     match res {
         Ok(Err(m)) => Err(preview::Error::Failed(m)),
         _ if ctl.cancelled() => Err(preview::Error::Cancelled),
         Ok(Ok(shown)) => Ok(shown),
         Err(Fail::Cancelled) => Err(preview::Error::Cancelled),
-        Err(Fail::Msg(m)) => Err(preview::Error::Failed(m)),
+        Err(Fail::Msg(m) | Fail::Memory(m)) => Err(preview::Error::Failed(m)),
     }
 }
 

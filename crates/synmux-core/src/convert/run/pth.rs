@@ -194,7 +194,7 @@ fn convert(torch: &pytorch::PyTorch, e: &Engine, ctl: &Control, path: &Path, siz
         let limit = memory_limit(physical_memory()) as usize;
         let (code, out, said, full) = match run_task_limited(ctl, cmd, &answer, LIMIT, limit, &mut || {}) {
             Ok(done) => done,
-            Err(Fail::Cancelled) => return Err(Fail::Cancelled),
+            Err(e @ (Fail::Cancelled | Fail::Memory(_))) => return Err(e),
             Err(Fail::Msg(why)) => {
                 let _ = writeln!(std::io::stderr(), "{file}: {why}");
                 return Err(Fail::Msg(refusal(None, &file)));

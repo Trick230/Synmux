@@ -16,7 +16,7 @@ pub fn join(tools: &Tools, parts: &[Media], out: &Path, control: &Control, repor
     match res {
         Ok(Ok(out)) => State::Done { output: out.output, seconds: started.elapsed().as_secs() as u32, note: out.note },
         Ok(Err(Fail::Cancelled)) => State::Cancelled,
-        Ok(Err(Fail::Msg(m))) => State::Failed { error: m },
+        Ok(Err(Fail::Msg(m) | Fail::Memory(m))) => State::Failed { error: m },
         Err(_) => State::Failed { error: "Internal error".into() },
     }
 }

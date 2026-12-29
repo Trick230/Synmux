@@ -774,3 +774,152 @@ fn ai_guard_is_not_held_by_an_idle_preview() {
     assert!(lock.try_lock().is_ok(), "a preview's process still has the model");
     drop(kept);
 }
+
+/// Tools whose engine is the real one behind a shell script: it notes every run of filter.py and, for those
+/// whose arguments match `when`, gives it `new` in place of `old`.
+#[cfg(target_os = "linux")]
+fn short_of_memory(c: &mut Ctx, when: &str, old: &str, new: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let real = Engine::find(&c.t).unwrap();
+    let root = c.dir.join("tools").join("filters");
+    let engine = root.join(real.dir.file_name().unwrap());
+    let python = engine.join(real.python.strip_prefix(&real.dir).unwrap());
+    std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+    std::fs::copy(real.dir.parent().unwrap().join("state.txt"), root.join("state.txt")).unwrap();
+    for name in ["synmux-engine.txt", "passed"] {
+        std::fs::copy(real.dir.join(name), engine.join(name)).unwrap();
+    }
+    let (runs, patched) = (c.dir.join("runs.txt"), c.dir.join("patched.py"));
+    std::fs::write(&patched, PATCHED).unwrap();
+    // engine_command's -I -X utf8 first
+    let wrapper = format!(
+        "#!/bin/sh\nshift 3\nprintf '%s\\n' \"$*\" >> '{runs}'\ncase \"$*\" in\n{when}) script=$1; shift; exec '{real}' -I -X utf8 '{patched}' \"$script\" '{old}' '{new}' \"$@\";;\nesac\nexec '{real}' -I -X utf8 \"$@\"\n",
+        runs = runs.display(),
+        real = real.python.display(),
+        patched = patched.display(),
+    );
+    std::fs::write(&python, wrapper).unwrap();
+    std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut t = synmux_core::tools::Tools::at(&c.dir.join("tools"));
+    (t.ffmpeg, t.mkvmerge, t.x264) = (c.t.ffmpeg.clone(), c.t.mkvmerge.clone(), c.t.x264.clone());
+    c.t = t;
+    runs
+}
+
+/// The runs noted since the last call: the model's tries and the runs that filter pictures.
+#[cfg(target_os = "linux")]
+fn runs_of(log: &Path) -> (Vec<String>, Vec<String>) {
+    let all = std::fs::read_to_string(log).unwrap_or_default();
+    let _ = std::fs::remove_file(log);
+    all.lines().map(str::to_string).partition(|l| l.contains(" check="))
+}
+
+#[cfg(target_os = "linux")]
+const NO_START: (&str, &str) = ("START = 4 << 30", "START = 1 << 60");
+
+#[cfg(target_os = "linux")]
+const KILL_SELF: (&str, &str) = ("START = 4 << 30", "START = 4 << 30; os.kill(os.getpid(), 9)");
+
+/// No core dump: the desktop must not report it.
+#[cfg(target_os = "linux")]
+const ABORT_SELF: (&str, &str) = ("START = 4 << 30", "START = 4 << 30; import resource; resource.setrlimit(resource.RLIMIT_CORE, (0, 0)); os.kill(os.getpid(), 6)");
+
+#[cfg(target_os = "linux")]
+const CRASHED: &str = "Filters: AI model: The model's engine crashed (signal 6)";
+
+#[cfg(target_os = "linux")]
+fn x2(c: &Ctx) -> Filters {
+    Filters { model: Some(model_file(c, "x2.onnx", &enlarging(2, 2, 3))), ..Default::default() }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ai_memory_stops_a_conversion_at_once() {
+    for (name, (old, new), why) in [("ai_memory_convert", NO_START, NO_ROOM), ("ai_memory_killed", KILL_SELF, NO_ROOM), ("ai_memory_aborted", ABORT_SELF, CRASHED)] {
+        let Some(mut c) = ai_ctx(name) else { return };
+        let src = filter_clip(&c, PREVIEW_CLIP, &[]);
+        let log = short_of_memory(&mut c, "*' check='*) ;;\n*", old, new);
+        let d = c.dir.join("out");
+        let o = filter_opts(&d, x2(&c));
+        // the second time the pieces are tried again
+        for _ in 0..2 {
+            assert_eq!(failed(run(&c, &job(&c, &src), &o, &[])), why);
+            let (tries, filtered) = runs_of(&log);
+            assert_eq!(filtered.len(), 1, "{filtered:?}");
+            assert!(tries.iter().any(|l| l.contains(" fit=")), "{tries:?}");
+            no_temp(&d);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ai_memory_stops_at_the_models_check() {
+    for (name, (old, new)) in [("ai_memory_check", NO_START), ("ai_memory_check_killed", KILL_SELF)] {
+        let Some(mut c) = ai_ctx(name) else { return };
+        let src = filter_clip(&c, PREVIEW_CLIP, &[]);
+        let log = short_of_memory(&mut c, "*' check='*", old, new);
+        let d = c.dir.join("out");
+        assert_eq!(failed(run(&c, &job(&c, &src), &filter_opts(&d, x2(&c)), &[])), NO_ROOM);
+        let (tries, filtered) = runs_of(&log);
+        assert_eq!((tries.len(), filtered.len()), (1, 0), "{tries:?} {filtered:?}");
+        no_temp(&d);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ai_memory_stops_auto_quality_before_the_whole_encode() {
+    let Some(mut c) = ai_ctx("ai_memory_quality") else { return };
+    let src = make(&c, "src.mkv", &Spec { frames: 360, subs: false, chapters: false, ..Default::default() });
+    let log = short_of_memory(&mut c, "*' check='*) ;;\n*", NO_START.0, NO_START.1);
+    let d = c.dir.join("out");
+    let mut o = filter_opts(&d, x2(&c));
+    o.auto_quality = true;
+    assert_eq!(failed(run(&c, &job(&c, &src), &o, &[])), NO_ROOM);
+    let filtered = runs_of(&log).1;
+    assert_eq!(filtered.len(), 1, "{filtered:?}");
+    no_temp(&d);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ai_memory_stops_the_preview_at_the_kept_process() {
+    for (name, (old, new), why) in [("ai_memory_preview", NO_START, NO_ROOM), ("ai_memory_preview_killed", KILL_SELF, NO_ROOM), ("ai_memory_preview_aborted", ABORT_SELF, CRASHED)] {
+        let Some(mut c) = ai_ctx(name) else { return };
+        let src = filter_clip(&c, PREVIEW_CLIP, &[]);
+        let log = short_of_memory(&mut c, "*' check='*) ;;\n*", old, new);
+        let r = request(&c, &src, x2(&c), 5);
+        let e = with(&c, &r, &Kept::default(), &Control::new()).map(|_| ()).unwrap_err();
+        assert!(matches!(&e, synmux_core::filters::preview::Error::Failed(m) if m == why), "{e:?}");
+        let filtered = runs_of(&log).1;
+        assert!(filtered.len() == 1 && filtered[0].ends_with(" keep=1"), "{filtered:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ai_memory_said_by_the_plugin_ends_with_4() {
+    let Some(c) = ai_ctx("ai_memory_plugin") else { return };
+    let check = format!("check={}", model_file(&c, "x2.onnx", &enlarging(2, 2, 3)).display());
+    for error in ["RuntimeError('ortapi-> out of memory')", "RuntimeError('ortapi-> std::bad_alloc')", "MemoryError()"] {
+        let new = format!("raise {error}; out = core.ort.Model(");
+        let (code, _, said) = python(&c, PATCHED, &["out = core.ort.Model(", &new, &check], None);
+        assert_eq!((code, said.as_str()), (4, NO_ROOM), "{error}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ai_memory_at_the_half_precision_try_is_final() {
+    let Some(mut c) = ai_ctx("ai_memory_half") else { return };
+    let src = filter_clip(&c, PREVIEW_CLIP, &[]);
+    // no ' in it: the wrapper quotes with that
+    let new = r#"exec("if half: raise RuntimeError(\"ortapi-> std::bad_alloc\")"); out = core.ort.Model("#;
+    let log = short_of_memory(&mut c, "*' check='*", "out = core.ort.Model(", new);
+    let d = c.dir.join("out");
+    assert_eq!(failed(run(&c, &job(&c, &src), &filter_opts(&d, x2(&c)), &[])), NO_ROOM);
+    let (tries, filtered) = runs_of(&log);
+    assert_eq!((tries.len(), filtered.len()), (1, 0), "{tries:?} {filtered:?}");
+    no_temp(&d);
+}

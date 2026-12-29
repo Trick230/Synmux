@@ -648,6 +648,9 @@ impl Control {
 pub(crate) enum Fail {
     Cancelled,
     Msg(String),
+    /// A failure after which the AI model must not be tried again by itself (too little memory, its engine
+    /// crashed): no retry may catch it.
+    Memory(String),
 }
 
 impl Fail {
@@ -1097,8 +1100,19 @@ impl Drop for Proc {
     }
 }
 
+/// Linux: the signal that ended the process.
+pub(super) fn signal(status: ExitStatus) -> Option<i32> {
+    #[cfg(target_os = "linux")]
+    return std::os::unix::process::ExitStatusExt::signal(&status);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = status;
+        None
+    }
+}
+
 /// Runs a task of filter.py that takes no pictures to its end: exit code, standard output (through the file
-/// `answer`) and the last line of standard error. What it started ends with it.
+/// `answer`) and the last line of standard error. What it started ends with it. Linux: a signal's code is minus it.
 pub(super) fn run_task(ctl: &Control, cmd: Command, answer: &Path, limit: Duration) -> R<(Option<i32>, String, Option<String>)> {
     run_task_with(ctl, cmd, answer, limit, &mut || {})
 }
@@ -1159,7 +1173,8 @@ pub(super) fn run_task_limited(ctl: &Control, mut cmd: Command, answer: &Path, l
         return Err(Fail::Cancelled);
     }
     let said = lock(&tail).back().map(|l| l.chars().take(240).collect());
-    Ok((status.code(), std::fs::read_to_string(answer).unwrap_or_default(), said, full))
+    let code = status.code().or(signal(status).map(|s| -s));
+    Ok((code, std::fs::read_to_string(answer).unwrap_or_default(), said, full))
 }
 
 /// Runs what reads a script to its end, in a kill scope of its own, keeping what it wrote.
@@ -1195,7 +1210,7 @@ pub(super) fn capture_within(ctl: &Control, mut cmd: Command, limit: Duration, r
     let mut child = match ctl.spawn(cmd, "Script") {
         Ok(c) => c,
         Err(Fail::Cancelled) => return Err(cancelled()),
-        Err(Fail::Msg(m)) => return Err(m),
+        Err(Fail::Msg(m) | Fail::Memory(m)) => return Err(m),
     };
     #[cfg(windows)]
     let scope = match winjob::Job::new().and_then(|j| j.assign(&child).map(|()| j)) {

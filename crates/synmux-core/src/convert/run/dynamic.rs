@@ -253,10 +253,10 @@ impl Runner<'_> {
                         None
                     }
                     Err(Fail::Cancelled) => return Err(Fail::Cancelled),
-                    Err(Fail::Msg(m)) => Some(m),
+                    Err(Fail::Msg(m) | Fail::Memory(m)) => Some(m),
                 },
                 Err(Fail::Cancelled) => return Err(Fail::Cancelled),
-                Err(Fail::Msg(m)) => Some(format!("it could not be read ({m})")),
+                Err(Fail::Msg(m) | Fail::Memory(m)) => Some(format!("it could not be read ({m})")),
             };
             if let Some(why) = why {
                 self.check()?;
@@ -429,7 +429,7 @@ impl Runner<'_> {
         let (old, new) = (self.tmp.join(name), self.tmp.join(NEW));
         let done = match self.run_tool(tool, exe, &args, Flavor::Plain, 0.0) {
             Err(Fail::Cancelled) => return Err(Fail::Cancelled),
-            Err(Fail::Msg(m)) => Err(m),
+            Err(Fail::Msg(m) | Fail::Memory(m)) => Err(m),
             Ok(p) if !p.ok() => Err(format!("{tool} failed: {}", p.error_line())),
             Ok(_) if size(&new) < size(&old) + more => Err(format!("{tool} wrote a file that is too small")),
             Ok(_) => std::fs::rename(&new, &old).map_err(|e| format!("cannot replace the encode: {e}")),
@@ -452,7 +452,7 @@ impl Runner<'_> {
         let done = match self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, 0.0) {
             Err(Fail::Cancelled) => return Err(Fail::Cancelled),
             Ok(p) => p.ok() && std::fs::rename(&new, self.tmp.join(name)).is_ok(),
-            Err(Fail::Msg(_)) => false,
+            Err(Fail::Msg(_) | Fail::Memory(_)) => false,
         };
         if !done {
             let _ = std::fs::remove_file(&new);

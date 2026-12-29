@@ -16,6 +16,19 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// The same for the first one of a process: the filters are still being loaded, and the next picture wants them.
 const LOADING: Duration = Duration::from_secs(30);
 
+/// Linux: why the process ended, when its model must not be tried again. It may not be reaped yet when its pipe closes.
+fn ran_short(ctl: &Control, child: &mut Child, model: bool) -> Option<String> {
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        match ctl.try_wait(child) {
+            Ok(Some(s)) if s.code() == Some(4) => return Some(NO_ROOM.into()),
+            Ok(Some(s)) => return signal(s).filter(|_| model && !ctl.cancelled()).map(signalled),
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(3)),
+            _ => return None,
+        }
+    }
+}
+
 /// The preview's filter process; clones share it. Dropping the last one ends it, and waits for that.
 #[derive(Clone, Default)]
 pub struct Kept(Arc<Inner>);
@@ -125,12 +138,17 @@ impl Kept {
         let mut live = lock(&self.0.live);
         // after the lock: whoever ends the process cancels the pictures first
         r.check()?;
-        let made = self.filtered(r, &mut live, dec, script, offset);
+        let mut short = None;
+        let made = self.filtered(r, &mut live, dec, script, offset, &mut short);
         if made.is_none() {
             *live = None;
         }
         drop(live);
         r.check()?;
+        // its stderr is not read; no one-shot run after this
+        if let Some(why) = short {
+            return Err(Fail::Memory(why));
+        }
         let Some(made) = made else { return Ok(None) };
         let y4m = made.ok_or_else(|| Fail::msg(preview::NO_PICTURE))?;
         let ff = &r.tools.ffmpeg.clone();
@@ -172,7 +190,7 @@ impl Kept {
     }
 
     /// The filtered picture as y4m; `Some(None)`: the source has none there. None: the process is not to be used again.
-    fn filtered(&self, r: &Runner, live: &mut Option<Live>, dec: &[OsString], script: &Script, offset: u64) -> Option<Option<Vec<u8>>> {
+    fn filtered(&self, r: &Runner, live: &mut Option<Live>, dec: &[OsString], script: &Script, offset: u64, short: &mut Option<String>) -> Option<Option<Vec<u8>>> {
         let mut decp = match r.start("ffmpeg", &r.tools.ffmpeg, dec, Flavor::Ffmpeg, Stdio::null(), Some(Stdio::piped())) {
             Ok(p) => p,
             Err(e) => return matches!(e, Fail::Cancelled).then_some(None),
@@ -196,7 +214,8 @@ impl Kept {
         }
         let l = live.as_mut()?;
         l.base += STEP;
-        let (ctl, input, output, head, base) = (&l.ctl, &mut l.input, &mut l.output, &l.head, l.base);
+        let model = has_model(&l.args, r.script_text(script).as_deref());
+        let (ctl, input, output, head, base, child) = (&l.ctl, &mut l.input, &mut l.output, &l.head, l.base, &mut l.child);
 
         let patience = if base == STEP { LOADING } else { PATIENCE };
         let (enough, emptied) = (AtomicBool::new(false), AtomicBool::new(false));
@@ -231,6 +250,8 @@ impl Kept {
                     }
                 }
             };
+            // before anything here kills it
+            *short = (LINUX && made.is_none()).then(|| ran_short(ctl, child, model)).flatten();
             let sound = !emptied.load(Ordering::SeqCst) || r.ctl.cancelled() || decoded(&mut decp);
             enough.store(true, Ordering::SeqCst);
             decp.kill();
@@ -242,7 +263,12 @@ impl Kept {
                 std::thread::sleep(Duration::from_millis(1));
             }
             let sent = matches!(relay.join(), Ok(Ok(())));
-            made.filter(|_| sound && sent)
+            let made = made.filter(|_| sound && sent);
+            // it can also end between its answer and the last picture given to it
+            if LINUX && !sent && short.is_none() {
+                *short = ran_short(ctl, child, model);
+            }
+            made
         })
     }
 }
@@ -261,6 +287,23 @@ fn decoded(p: &mut Proc) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_ran_short_of_memory_is_told_apart() {
+        let ran = |script: &str, model: bool| {
+            let ctl = Control::new();
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", script]);
+            let mut child = ctl.spawn(cmd, "Filters").unwrap();
+            ran_short(&ctl, &mut child, model)
+        };
+        assert_eq!(ran("exit 4", false).as_deref(), Some(NO_ROOM));
+        assert_eq!(ran("kill -9 $$", true).as_deref(), Some(NO_ROOM));
+        assert_eq!(ran("kill -SEGV $$", true), Some(signalled(11)));
+        assert_eq!(ran("kill -9 $$", false), None);
+        assert_eq!(ran("exit 2", true), None);
+    }
 
     #[test]
     fn the_answer_is_one_picture_or_none() {

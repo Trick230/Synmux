@@ -1,7 +1,7 @@
 # Runs in the filter engine's Python, between the decoder and the encoder: y4m on stdin, the filters asked for as
 # key=value arguments, y4m on stdout, progress on stderr like ffmpeg's -progress. A failure ends with one line
 # that says why. Exit code: 1 the encoder left, 2 a filter failed, 3 the input is bad, 4 the picture does not fit the
-# graphics card's memory (only with fit=) or, on Linux, a model the PC's, 5 (only with tensorrt=prepare) TensorRT cannot use the model.
+# graphics card's memory (only with fit=) or, on Linux, a model the PC's (also when its plugin says so), 5 (only with tensorrt=prepare) TensorRT cannot use the model.
 # With keep=1 it stays, for the preview: keep() says what then goes in and out.
 import os
 import sys
@@ -719,10 +719,8 @@ def check_model(path, want=None):
     tile = 0
     try:
         factor, full = run(False, 0)
-    except NoFit:
-        raise
-    except Exception:
-        tile = input_side(path)
+    except Exception as e:
+        tile = 0 if out_of_memory(e) else input_side(path)
         if not tile:
             raise
         factor, full = run(False, tile)
@@ -745,9 +743,9 @@ def check_model(path, want=None):
     try:
         halved = run(True, tile)[1]
         half = bool(numpy.isfinite(halved).all() and numpy.abs(halved - full).mean() < 0.01)
-    except NoFit:
-        raise
-    except Exception:
+    except Exception as e:
+        if out_of_memory(e):
+            raise
         half = False
     return factor, half, tile, count
 
@@ -796,7 +794,7 @@ def fit(path, size, run, held=None):
             with loaded[-1].get_frame(0):
                 look()
     except Exception as e:
-        if model_error(str(e)) != NO_MEMORY:
+        if not (LINUX and isinstance(e, MemoryError)) and model_error(str(e)) != NO_MEMORY:
             raise
         raise NoFit(NO_MEMORY)
     finally:
@@ -938,6 +936,8 @@ def model_error(text):
         return "The model keeps data in other files, which is not allowed"
     if any(s in low for s in ("out of memory", "not enough memory", "8007000e", "887a0005", "887a0006")):
         return NO_MEMORY
+    if LINUX and any(s in low for s in ("bad_alloc", "failed to allocate")):  # as ONNX Runtime says it on the processor
+        return NO_MEMORY
     if "887a0004" in low:
         return "No DirectX 12 graphics card"
     if "parse" in low:
@@ -945,6 +945,11 @@ def model_error(text):
     if any(s in low for s in ("input planes", "4-d io", "shape", "dimension", "80070057")):
         return NOT_IMAGE
     return "ONNX Runtime cannot run this model"
+
+
+def out_of_memory(e):
+    """Whether a try at a model failed for want of memory, on Linux: no other try may follow."""
+    return isinstance(e, NoFit) or LINUX and (isinstance(e, MemoryError) or model_error(str(e)) == NO_MEMORY)
 
 
 def graph(src, opt):
@@ -1423,8 +1428,12 @@ if __name__ == "__main__":  # multiprocessing in a script imports this file agai
             text = text.splitlines()[-1]
         text = " ".join(text.split()) or type(e).__name__
         # the plugin's own errors start with the name of a C++ function, which each compiler writes its way
-        if modelled and ("ortapi->" in text or not trt and ("operator ()" in text or "operator(): " in text)):
+        if LINUX and modelled and isinstance(e, MemoryError):
+            step, text, code = "AI model", NO_MEMORY, 4
+        elif modelled and ("ortapi->" in text or not trt and ("operator ()" in text or "operator(): " in text)):
             step, text = "AI model", model_error(text)
+            if LINUX and text == NO_MEMORY:
+                code = 4
             # a converted model that PyTorch ran: the card is what cannot
             if any(a.startswith("want=") for a in sys.argv) and text not in (NO_MEMORY, "No DirectX 12 graphics card", "The model file cannot be read"):
                 text = "The graphics card cannot run this model"

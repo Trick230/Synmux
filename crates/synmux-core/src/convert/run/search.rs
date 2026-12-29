@@ -486,11 +486,11 @@ impl<'a> Runner<'a> {
         Ok(Ok(()))
     }
 
-    /// Only a cancel ends the job; any other failure to measure becomes its reason.
+    /// Only a cancel or a lack of memory ends the job; any other failure to measure becomes its reason.
     pub(super) fn measured<T>(&self, r: Result<T, Stop>) -> R<Result<T, String>> {
         match r {
             Ok(v) => Ok(Ok(v)),
-            Err(Stop::Fail(Fail::Cancelled)) => Err(Fail::Cancelled),
+            Err(Stop::Fail(e @ (Fail::Cancelled | Fail::Memory(_)))) => Err(e),
             // no other quality would do either: the file fails now
             Err(Stop::Encoder(m)) if m == NO_AMF || m == NO_QSV || m == NO_APPLE || m == NO_SVT || m.ends_with(BAD_CPU) || m.ends_with(UPDATE_CPU) => Err(Fail::Msg(m)),
             Err(Stop::Fail(Fail::Msg(m)) | Stop::Encoder(m) | Stop::Pictures(m)) => {

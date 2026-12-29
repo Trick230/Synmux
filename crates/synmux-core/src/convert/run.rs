@@ -46,8 +46,8 @@ pub use cards::{encoder_works, hardware_encoders, nvenc_encoders};
 pub use files::{make_ready, model_stamp, move_noreplace, place, read_script, NotReady, MARKER};
 pub use pth::pytorch_ready;
 use pth::{converted as torch, models_dir};
-use files::{check_model, make_tmp, mark_tmp, remove_tmp, script_gone, LINUX, OWN_SCRIPT, PROBE_LIMIT, SCRIPT};
-use process::{capture_within, lock, make_pipe, reader, run_task, run_task_limited, run_task_with, Flavor, Proc, Prog, BAD_CPU, NO_AMF, NO_APPLE, NO_QSV, R, UPDATE_CPU};
+use files::{check_model, forget_fitted, make_tmp, mark_tmp, remove_tmp, script_gone, signalled, LINUX, NO_ROOM, OWN_SCRIPT, PROBE_LIMIT, SCRIPT};
+use process::{capture_within, lock, make_pipe, reader, run_task, run_task_limited, run_task_with, signal, Flavor, Proc, Prog, BAD_CPU, NO_AMF, NO_APPLE, NO_QSV, R, UPDATE_CPU};
 #[cfg(windows)]
 use process::winjob;
 pub use join::join;
@@ -105,7 +105,7 @@ pub fn write_script(tools: &Tools, filters: &Filters, path: &Path) -> Result<(),
     remove_tmp(&tmp);
     res.map_err(|e| match e {
         Fail::Cancelled => "Cancelled".into(),
-        Fail::Msg(m) => m,
+        Fail::Msg(m) | Fail::Memory(m) => m,
     })
 }
 
@@ -149,9 +149,21 @@ fn on_card(args: &[String], script_text: Option<&[u8]>) -> bool {
     denoise || aa
 }
 
+/// Whether filter.py runs an AI model with these arguments; `script_text`: the user's script, which may load one itself.
+fn has_model(args: &[String], script_text: Option<&[u8]>) -> bool {
+    // the words guard() in filter.py looks for, and ai_model(), which guards in enlarge()
+    let loads = |text: &[u8]| text.split(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).any(|w| matches!(w, b"ort" | b"onnx" | b"mlrt" | b"vsscale" | b"ai_model"));
+    args.iter().any(|a| a.starts_with("model=") || a.starts_with("model2=")) || script_text.is_some_and(loads)
+}
+
 /// Whether a failed run gives up TensorRT: not when a row that can leave the card says it failed.
 fn drops_trt(trt: bool, to_processor: bool, why: &str) -> bool {
     trt && !(to_processor && ["Filters: denoise: ", "Filters: anti-aliasing: "].iter().any(|row| why.starts_with(row)))
+}
+
+/// Whether an encode given HDR data is tried once more without: the encoder may be what refused it.
+fn refused_data<T>(res: &R<T>, data: &[String], draw_failed: bool) -> bool {
+    matches!(res, Err(Fail::Msg(_))) && !data.is_empty() && !draw_failed
 }
 
 // ---------- stages and progress ----------
@@ -617,8 +629,12 @@ impl<'a> Runner<'a> {
         }
     }
 
+    fn script_text(&self, m: &Script) -> Option<Vec<u8>> {
+        m.args.iter().any(|a| a.starts_with("script=")).then(|| std::fs::read(self.tmp.join(OWN_SCRIPT)).unwrap_or_default())
+    }
+
     fn script_on_card(&self, m: &Script) -> bool {
-        let text = m.args.iter().any(|a| a.starts_with("script=")).then(|| std::fs::read(self.tmp.join(OWN_SCRIPT)).unwrap_or_default());
+        let text = self.script_text(m);
         on_card(&final_args(m.engine, &m.args, false), text.as_deref())
     }
 
@@ -692,9 +708,17 @@ impl<'a> Runner<'a> {
         }
         // the script failed or crashed; 1 (the encoder left) and 3 (bad input) are judged after the others
         if let Some(p) = midp.as_ref().filter(|p| prepared::own_failure(p.code())) {
+            // too little memory for a model, or a crash with one; a kill of ours never gets here
+            let short = LINUX && p.code() == Some(4);
+            let died = p.status.and_then(signal).filter(|_| mid.is_some_and(|m| has_model(&m.args, self.script_text(m).as_deref())));
+            if short || died.is_some() {
+                let line = died.map_or_else(|| p.last_line(), signalled);
+                let at = lock(&p.prog).frames;
+                return Err(Fail::Memory(if at > 0 { format!("{line} (at picture {at})") } else { line }));
+            }
             *script_failed = true;
             return Err(Fail::msg(match p.code() {
-                Some(c) if c == 2 || LINUX && c == 4 => p.last_line(),
+                Some(2) => p.last_line(),
                 Some(c) => format!("{}: crashed with exit code {c}", p.name),
                 None => format!("{}: stopped", p.name),
             }));
@@ -1571,7 +1595,7 @@ impl<'a> Runner<'a> {
                                     self.stages.restart();
                                 }
                                 // an AV1 encoder given the HDR data may be what refuses it: once more without
-                                Err(Fail::Msg(_)) if !data.is_empty() && !draw_failed => {
+                                r if refused_data(&r, &data, draw_failed) => {
                                     self.check()?;
                                     self.notes.truncate(before);
                                     for (there, what) in [(keep.dv.is_some(), "Dolby Vision"), (keep.plus, "HDR10+")] {
@@ -2138,10 +2162,13 @@ pub fn run_job(
 ) -> State {
     let started = control.now();
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_inner(tools, job, o, taken, control, report)));
+    if matches!(res, Ok(Err(Fail::Memory(_)))) {
+        forget_fitted();
+    }
     match res {
         Ok(Ok(out)) => State::Done { output: out.output, seconds: control.now().duration_since(started).as_secs() as u32, note: out.note },
         Ok(Err(Fail::Cancelled)) => State::Cancelled,
-        Ok(Err(Fail::Msg(m))) => State::Failed { error: m },
+        Ok(Err(Fail::Msg(m) | Fail::Memory(m))) => State::Failed { error: m },
         Err(_) => State::Failed { error: "Internal error".into() },
     }
 }
@@ -2170,7 +2197,7 @@ pub fn real_range(tools: &Tools, job: &Job, o: &Options, control: &Control) -> R
         // pictures an edit list hides are before the file's zero
         Ok(Ok(range)) => Ok((range.start.max(0.0), range.end)),
         Ok(Err(Fail::Cancelled)) => Err("Cancelled".into()),
-        Ok(Err(Fail::Msg(m))) => Err(m),
+        Ok(Err(Fail::Msg(m) | Fail::Memory(m))) => Err(m),
         Err(_) => Err("Internal error".into()),
     }
 }
@@ -2284,6 +2311,15 @@ mod tests {
         }
         assert!(drops_trt(true, true, "Filters: filters: x") && drops_trt(true, true, "Filters: AI model: x"));
         assert!(!drops_trt(false, false, "Filters: AI model: x"));
+    }
+
+    #[test]
+    fn hdr_data_is_not_blamed_for_a_models_memory() {
+        let data = ["--dhdr10-info".to_string()];
+        let failed = |e| Err::<(), Fail>(e);
+        assert!(refused_data(&failed(Fail::msg("x")), &data, false));
+        assert!(!refused_data(&failed(Fail::Memory("x".into())), &data, false));
+        assert!(!refused_data(&failed(Fail::msg("x")), &[], false) && !refused_data(&failed(Fail::msg("x")), &data, true));
     }
 
     #[test]

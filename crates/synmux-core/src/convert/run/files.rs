@@ -106,6 +106,19 @@ pub fn place(from: &Path, desired: &Path) -> std::io::Result<PathBuf> {
 /// Whether filter.py guards the PC's memory: a model takes one try, and one that does not fit stops the job.
 pub(super) const LINUX: bool = cfg!(target_os = "linux");
 
+/// What filter.py says when a model does not fit the PC's memory.
+pub(super) const NO_ROOM: &str = "Filters: AI model: Not enough free memory for this model";
+
+/// Linux: what is said when a signal not sent from here ended a process with a model. SIGKILL (9) is the kernel's,
+/// for want of memory.
+pub(super) fn signalled(signal: i32) -> String {
+    if signal == 9 {
+        NO_ROOM.into()
+    } else {
+        format!("Filters: AI model: The model's engine crashed (signal {signal})")
+    }
+}
+
 /// filter.py's name in the job's temp folder.
 pub(super) const SCRIPT: &str = "filter.py";
 
@@ -257,7 +270,8 @@ pub(super) fn check_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path, co
             Ok(m)
         }
         (Some(2), _, Some(line)) => Err(Fail::Msg(line)),
-        (Some(4), _, Some(line)) if LINUX => Err(Fail::Msg(line)),
+        (Some(4), _, Some(line)) if LINUX => Err(Fail::Memory(line)),
+        (Some(c @ ..0), ..) if LINUX => Err(Fail::Memory(signalled(-c))),
         _ => Err(Fail::msg(format!("Filters: crashed with exit code {}", code.unwrap_or(-1)))),
     }
 }
@@ -293,6 +307,7 @@ fn fitting_tile(own: u32, held: bool, size: (u32, u32), linux: bool, mut run: im
             (Some(0), _) => return Ok((tile, true)),
             (Some(4), _) => {}
             (Some(2), Some(line)) => return Err(Fail::Msg(line)),
+            (Some(c @ ..0), _) if linux => return Err(Fail::Memory(signalled(-c))),
             (code, _) => return Err(Fail::msg(format!("Filters: crashed with exit code {}", code.unwrap_or(-1)))),
         }
     }
@@ -325,13 +340,20 @@ fn too_big(sizes: &[(u32, u32)], models: &[filter::Model]) -> bool {
 
 /// filter.py calls either model "AI model".
 fn named<T>(row: Row, done: R<T>) -> R<T> {
+    let second = |m: String| match m.strip_prefix("Filters: AI model: ") {
+        Some(said) => format!("Filters: AI model 2: {said}"),
+        None => m,
+    };
     done.map_err(|e| match e {
-        Fail::Msg(m) if row == Row::Model2 => Fail::Msg(match m.strip_prefix("Filters: AI model: ") {
-            Some(said) => format!("Filters: AI model 2: {said}"),
-            None => m,
-        }),
+        Fail::Msg(m) if row == Row::Model2 => Fail::Msg(second(m)),
+        Fail::Memory(m) if row == Row::Model2 => Fail::Memory(second(m)),
         e => e,
     })
+}
+
+/// Every model is tried again the next time: there was too little memory for one.
+pub(super) fn forget_fitted() {
+    lock(&FITTED).clear();
 }
 
 /// The tile `find` chooses, kept for the same model, engine and size when `keep`.
@@ -376,7 +398,7 @@ fn fit_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path, m: &filter::Mod
             match run_task(ctl, cmd, &tmp.join("fit.txt"), PROBE_LIMIT) {
                 // slow is not an error, but on Linux it stops the job: a PC short of memory crawls
                 Err(Fail::Msg(m)) if m.contains("took longer than") => match LINUX {
-                    true => Err(Fail::msg(format!("Filters: AI model: The model took longer than {} s for one piece", PROBE_LIMIT.as_secs()))),
+                    true => Err(Fail::Memory(format!("Filters: AI model: The model took longer than {} s for one piece", PROBE_LIMIT.as_secs()))),
                     false => Ok((Some(0), None)),
                 },
                 done => done.map(|(code, _, said)| (code, said)),
@@ -415,7 +437,7 @@ impl<'a> Runner<'a> {
                 }
                 let (row, path) = run[0];
                 let (alone, alone_fits) = named(row, fit_model(e, &self.tmp, self.ctl, path, &models[0], sizes[0], None, kept))?;
-                let no_room = || Err(Fail::msg("Filters: AI model: Not enough free memory for this model"));
+                let no_room = || Err(Fail::Memory(NO_ROOM.into()));
                 if LINUX && !alone_fits {
                     return named(row, no_room());
                 }
@@ -468,6 +490,11 @@ impl<'a> Runner<'a> {
             cmd.arg(self.tmp.join(SCRIPT)).args(&key.3);
             cmd.arg(format!("script={}", self.tmp.join(OWN_SCRIPT).display())).arg(format!("script_name={}", path.display()));
             let (code, out, said) = run_task(self.ctl, cmd, &self.tmp.join("probe.txt"), PROBE_LIMIT)?;
+            // too little memory for a model the script loads, or a crash with one: not run again on the processor
+            let died = code.filter(|c| LINUX && *c < 0 && has_model(&key.3, Some(&text)));
+            if LINUX && code == Some(4) || died.is_some() {
+                return Err(Fail::Memory(died.map_or_else(|| said.unwrap_or_else(|| NO_ROOM.into()), |c| signalled(-c))));
+            }
             if prepared::own_failure(code) && !self.processor && on_card(&key.3, Some(&text)) {
                 self.check()?;
                 self.processor = true;
@@ -481,7 +508,6 @@ impl<'a> Runner<'a> {
                 }
                 (Some(0), None, _) => Err(Fail::msg("Filters: script: it ended without an answer")),
                 (Some(2), _, Some(line)) => Err(Fail::Msg(line)),
-                (Some(4), _, Some(line)) if LINUX => Err(Fail::Msg(line)),
                 _ => Err(Fail::msg(format!("Filters: crashed with exit code {}", code.unwrap_or(-1)))),
             };
         }
@@ -510,6 +536,37 @@ mod tests {
     }
 
     #[test]
+    fn a_lack_of_memory_stays_one() {
+        // the kernel ended the try
+        let killed = fitting_tile(0, false, (1920, 1080), true, |_| Ok((Some(-9), None)));
+        assert!(matches!(killed, Err(Fail::Memory(m)) if m == NO_ROOM));
+        let crashed = fitting_tile(0, false, (1920, 1080), true, |_| Ok((Some(-6), None)));
+        assert!(matches!(crashed, Err(Fail::Memory(m)) if m == "Filters: AI model: The model's engine crashed (signal 6)"));
+        let second = named::<()>(Row::Model2, Err(Fail::Memory(NO_ROOM.into())));
+        assert!(matches!(second, Err(Fail::Memory(m)) if m.starts_with("Filters: AI model 2: ")));
+    }
+
+    #[test]
+    fn a_script_that_loads_a_model_has_one() {
+        let args = |a: &str| [a.to_string()];
+        assert!(has_model(&args("model=m.onnx"), None));
+        assert!(has_model(&args("model2=m.onnx"), None));
+        assert!(has_model(&args("script=a.vpy"), Some(b"clip = core.ort.Model([clip], 'm')")));
+        assert!(!has_model(&args("model_stamp=1:1"), Some(b"import sort_of")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_task_the_kernel_killed_says_so() {
+        let dir = make_tmp(&std::env::temp_dir()).unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "kill -9 $$"]);
+        let (code, ..) = run_task(&Control::new(), cmd, &dir.join("answer.txt"), Duration::from_secs(10)).unwrap();
+        assert_eq!(code, Some(-9));
+        remove_tmp(&dir);
+    }
+
+    #[test]
     fn the_model_is_tried_on_what_an_early_resize_gives_it() {
         let v = VideoInfo { width: 1920, height: 1080, ..Default::default() };
         let m = filter::parse_model("2 1 0", "1:1").unwrap();
@@ -529,7 +586,7 @@ mod tests {
             Ok((Some(code), Some("why".into())))
         });
         let chosen = chosen.map(|c| c.0).map_err(|e| match e {
-            Fail::Msg(m) => m,
+            Fail::Msg(m) | Fail::Memory(m) => m,
             Fail::Cancelled => "cancelled".into(),
         });
         (tiles, chosen)

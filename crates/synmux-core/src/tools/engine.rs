@@ -427,7 +427,7 @@ fn run_child(mut cmd: Command, stdin: Stdio, name: &str, timeout: Duration, ctl:
     cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = ctl.spawn(cmd, name).map_err(|e| match e {
         Fail::Cancelled => Error::Cancelled,
-        Fail::Msg(m) => Error::Failed(m),
+        Fail::Msg(m) | Fail::Memory(m) => Error::Failed(m),
     })?;
     let out = child.stdout.take().map(drain);
     let err = child.stderr.take().map(drain);
