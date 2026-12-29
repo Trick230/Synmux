@@ -63,6 +63,13 @@ fn aac_without_apples_files_is_said_and_any_other_answer_goes_on() {
     let alone = c.dir.join("qaac64.exe");
     // the real qaac with no QTfiles64 beside it
     std::fs::copy(&c.t.qaac, &alone).unwrap();
+    // in the same Wine: Synmux's own, if there is one, is beside QTfiles64
+    #[cfg(target_os = "linux")]
+    for e in std::fs::read_dir(synmux_core::tools::apple_dir(&c.t.qaac).parent().unwrap()).unwrap().flatten() {
+        if e.file_name().to_string_lossy().starts_with("wine-") {
+            std::os::unix::fs::symlink(e.path(), c.dir.join(e.file_name())).unwrap();
+        }
+    }
     c.t.qaac = alone.clone();
     assert_eq!(failed(run(&c, &j, &o, &[])), "qaac needs Apple's files: see Settings");
     // a program that answers --check in another way: the job runs it

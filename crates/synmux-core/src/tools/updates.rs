@@ -380,6 +380,12 @@ fn add_dlls(from: &Path, bin: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Puts a program on disk. Windows syncs only what is open for writing; the others refuse that ("Text file busy") while
+/// the program runs, and for some ms after it has ended.
+fn sync_program(path: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new().read(true).write(cfg!(windows)).open(path)?.sync_all()
+}
+
 /// Whether the system's programs stand in for the tools that are not in the folder: on macOS, and on Linux where there
 /// is no room to install them.
 fn uses_system(free: Option<u64>) -> bool {
@@ -1371,15 +1377,11 @@ impl Op<'_> {
             tries += 1;
             std::thread::sleep(Duration::from_millis(100));
         }
-        // on disk before the old version can go; syncing needs write access
+        // on disk before the old version can go
         let beside = if cfg!(target_os = "macos") { "libs" } else { tools::MKV_LIB };
         let libraries = std::fs::read_dir(bin.join(beside)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file());
         for p in tool.files(&new_tools).into_iter().chain(libraries) {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(p)
-                .and_then(|f| f.sync_all())
-                .map_err(|e| cannot("finish the update", e))?;
+            sync_program(&p).map_err(|e| cannot("finish the update", e))?;
         }
         let build = match tool {
             Tool::X265 if cfg!(windows) => format!("build={}\n", self.steps.cpu().name()),
@@ -1872,6 +1874,22 @@ mod dmg_copy_tests {
         for target in ["", ".", "..", "./a", "a/", "a/b", "../a", "/a"] {
             assert!(!plain_name(Path::new(target)), "{target}");
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_program_is_synced_while_it_runs() {
+        let dir = std::env::temp_dir().join(format!("synmux-sync-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("sleep");
+        // cp, not a write of this process, which another test's child could still hold open
+        assert!(Command::new("cp").arg("/bin/sleep").arg(&exe).status().unwrap().success());
+        let mut child = Command::new(&exe).arg("30").spawn().unwrap();
+        let synced = sync_program(&exe);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        synced.unwrap();
     }
 
     #[test]
