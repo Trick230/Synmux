@@ -1070,6 +1070,10 @@ pub fn audio_chain(codec: AudioCodec, channels: u32, stereo: bool, mp4: bool, vo
 /// The track is decoded to plain samples first and filtered from there. When it changes its channels or its rate
 /// midway, ffmpeg starts the filters of the first step over: with `af` there, first_pts would pad the start again.
 /// setts only keeps the null output from complaining about sources whose times overlap.
+///
+/// The silence of a delay (a start before zero) puts the output ahead of the null output, and ffmpeg holds back what is
+/// ahead: on a busy PC it could stop reading the samples the null output waits behind, forever. anullsink, always at the
+/// source's own time, keeps it reading. A second output instead of it would fail when nothing is left in the range.
 fn audio_input_args(src: &Path, index: u32, level: &str, af: &str, cut: Option<Cut>) -> Vec<OsString> {
     let mut a: Vec<OsString> = ["-hide_banner", "-loglevel", level, "-nostdin", "-progress", "pipe:2", "-nostats"]
         .iter()
@@ -1079,10 +1083,11 @@ fn audio_input_args(src: &Path, index: u32, level: &str, af: &str, cut: Option<C
         push(&mut a, &["-copyts"]);
     }
     push(&mut a, &["-i"]);
+    let rest = if cut.is_some_and(|c| c.start < 0.0) { "asplit[cut][rest];[rest]anullsink;[cut]" } else { "" };
     let af = cut.map_or_else(|| af.to_string(), |c| c.filters(af));
     a.push(src.as_os_str().to_owned());
     push(&mut a, &["-map", &format!("0:{index}"), "-c:a", "pcm_f32le", "-bsf:a", "setts=ts=N", "-f", "null", "-"]);
-    push(&mut a, &["-dec", "0:0", "-filter_complex", &format!("[dec:0]{af}[a]"), "-map", "[a]"]);
+    push(&mut a, &["-dec", "0:0", "-filter_complex", &format!("[dec:0]{rest}{af}[a]"), "-map", "[a]"]);
     a
 }
 
@@ -1859,6 +1864,15 @@ mod tests {
         assert!(s.contains("[dec:0]x,aresample=out_sample_fmt=s16:dither_method=triangular[a]") && s.ends_with("-compression_level 5 -sample_fmt s16 a.flac"), "{s}");
         let s = strs(&peak_args(Path::new("s.mkv"), 1, "x", None)).join(" ");
         assert!(s.contains("-loglevel info") && s.ends_with("[dec:0]x,aformat=sample_fmts=flt,astats=measure_overall=Peak_level:measure_perchannel=none[a] -map [a] -f null -"), "{s}");
+        // only a cut with a delay has the anullsink, whether it ends before the source or not
+        let graph = |start, end| strs(&audio_decoder_args(Path::new("s.mkv"), 1, "x", Some(Cut { start, end, origin: None }))).join(" ");
+        for (end, trim) in [(Some(3.0), ":end=3.000000"), (None, "")] {
+            let s = graph(-1.3, end);
+            let want = format!("[dec:0]asplit[cut][rest];[rest]anullsink;[cut]x,atrim=start=0.000000{trim},asetpts=PTS-STARTPTS,adelay=delays=1300:all=1[a] -map [a]");
+            assert!(s.contains(&want), "{s}");
+            let s = graph(1.0, end);
+            assert!(s.contains(&format!("[dec:0]x,atrim=start=1.000000{trim},asetpts=PTS-STARTPTS[a] -map [a]")), "{s}");
+        }
     }
 
     #[test]
