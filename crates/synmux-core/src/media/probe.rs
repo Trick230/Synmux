@@ -104,6 +104,17 @@ pub fn snap_fps(f: f64) -> Option<(u32, u32)> {
     Some(((num / g) as u32, (1000 / g) as u32))
 }
 
+/// The rate for a video of average `avg`: `tbr` where that is a standard rate at most 10% above an average that is
+/// none, as when one picture is held (ffmpeg's MP4s of a late video) or a few are missing. The average would drop pictures.
+fn steady_fps(avg: (u32, u32), tbr: Option<(u32, u32)>) -> (u32, u32) {
+    let r = |x: (u32, u32)| x.0 as f64 / x.1 as f64;
+    let standard = |x: (u32, u32)| x.1 == 1 || x.1 == 1001;
+    match tbr {
+        Some(t) if !standard(avg) && standard(t) && r(t) > r(avg) && r(t) <= r(avg) * 1.1 => t,
+        _ => avg,
+    }
+}
+
 fn parse_rate(s: &str) -> Option<f64> {
     let s = s.trim();
     if let Some(k) = s.strip_suffix('k') {
@@ -426,7 +437,7 @@ fn parse_stream_line(rest: &str) -> Option<FfStream> {
                     v.interlaced = il;
                 }
             }
-            v.fps = fps.and_then(snap_fps).or(s.tbr);
+            v.fps = fps.and_then(snap_fps).map(|f| steady_fps(f, s.tbr)).or(s.tbr);
             s.video = Some(v);
         }
         "Audio" => {
@@ -1258,6 +1269,18 @@ Input #0, aac, from 'a.aac':
         assert_eq!(snap_fps(12.5), Some((25, 2)));
         assert_eq!(snap_ns(41708333), Some((24000, 1001)));
         assert_eq!(snap_fps(0.0), None);
+    }
+
+    #[test]
+    fn a_held_picture_does_not_lower_the_rate() {
+        let of = |avg: f64, tbr: f64| steady_fps(snap_fps(avg).unwrap(), snap_fps(tbr));
+        assert_eq!(of(23.15, 25.0), (25, 1));
+        assert_eq!(of(29.6, 29.97), (30000, 1001));
+        assert_eq!(of(23.98, 24.0), (24000, 1001)); // a standard average stays
+        assert_eq!(of(24.0, 25.0), (24, 1));
+        assert_eq!(of(24.7, 29.97), snap_fps(24.7).unwrap()); // mixed rates
+        assert_eq!(of(23.15, 1000.0), snap_fps(23.15).unwrap());
+        assert_eq!(steady_fps((25, 2), None), (25, 2));
     }
 
     #[test]
