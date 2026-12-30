@@ -252,38 +252,46 @@ fn vulkan_gives_about_the_processors_picture_and_gives_way_to_it() {
         return;
     }
     let src = y4m_clip(&c);
-    let cpu: Vec<String> = ["denoise=bm3d", "denoise_strength=20", "aa=nnedi3", "aa_strength=60"].map(String::from).to_vec();
-    let mut vulkan = cpu.clone();
-    vulkan.push("vulkan=bm3d,nnedi3".into());
-    let (code, by_cpu, err) = filter_py(&c, &src, &cpu);
-    assert_eq!(code, 0, "{err}");
-    // on Linux the loader or the driver may be too old for it
-    if cfg!(windows) || !Engine::find(&c.t).unwrap().vulkan.is_empty() {
-        let (code, by_vulkan, err) = filter_py(&c, &src, &vulkan);
+    for rows in [&["denoise=bm3d", "denoise_strength=20", "aa=nnedi3", "aa_strength=60"][..], &["deint=qtgmc", "field=tff"]] {
+        let cpu: Vec<String> = rows.iter().map(|r| r.to_string()).collect();
+        let mut vulkan = cpu.clone();
+        vulkan.push("vulkan=bm3d,nnedi3,qtgmc".into());
+        let (code, by_cpu, err) = filter_py(&c, &src, &cpu);
         assert_eq!(code, 0, "{err}");
-        assert!(!err.contains("Vulkan failed"), "{err}");
-        let (a, b) = (y4m(&by_cpu).1, y4m(&by_vulkan).1);
-        assert_eq!((a.len(), b.len()), (30, 30));
-        for (x, y) in a.iter().zip(&b) {
-            let sum: u64 = x.iter().zip(y.iter()).map(|(p, q)| u64::from(p.abs_diff(*q))).sum();
-            assert!(sum < 2 * x.len() as u64, "mean difference {}", sum as f64 / x.len() as f64);
+        // on Linux the tests hide the card (NO_CARD)
+        if cfg!(windows) {
+            let (code, by_vulkan, err) = filter_py(&c, &src, &vulkan);
+            assert_eq!(code, 0, "{err}");
+            assert!(!err.contains("Vulkan failed"), "{err}");
+            let (a, b) = (y4m(&by_cpu).1, y4m(&by_vulkan).1);
+            assert_eq!((a.len(), b.len()), (30, 30));
+            for (x, y) in a.iter().zip(&b) {
+                let sum: u64 = x.iter().zip(y.iter()).map(|(p, q)| u64::from(p.abs_diff(*q))).sum();
+                assert!(sum < 2 * x.len() as u64, "mean difference {}", sum as f64 / x.len() as f64);
+            }
+        }
+        // a machine whose loader finds no Vulkan driver
+        let e = Engine::find(&c.t).unwrap();
+        let none = c.dir.join("none.json");
+        let o = synmux_core::tools::engine::engine_command(&e.dir, &e.python)
+            .arg(filter_file(&c))
+            .args(&vulkan)
+            .env("VK_DRIVER_FILES", &none)
+            .env("VK_ICD_FILENAMES", &none)
+            .stdin(std::fs::File::open(&src).unwrap())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(0), "{err}");
+        assert!(err.contains("Vulkan failed"), "{err}");
+        assert!(o.stdout == by_cpu, "the processor's picture was expected");
+        if rows[0] == "deint=qtgmc" {
+            // a usable NVIDIA GPU alone does not take it to Vulkan, which may be missing there
+            let (code, by_gpu, err) = filter_py(&c, &src, &[&cpu[..], &["gpu=1".to_string()]].concat());
+            assert_eq!(code, 0, "{err}");
+            assert!(cfg!(windows) || by_gpu == by_cpu, "the processor's picture was expected");
         }
     }
-    // a machine whose loader finds no Vulkan driver
-    let e = Engine::find(&c.t).unwrap();
-    let none = c.dir.join("none.json");
-    let o = synmux_core::tools::engine::engine_command(&e.dir, &e.python)
-        .arg(filter_file(&c))
-        .args(&vulkan)
-        .env("VK_DRIVER_FILES", &none)
-        .env("VK_ICD_FILENAMES", &none)
-        .stdin(std::fs::File::open(&src).unwrap())
-        .output()
-        .unwrap();
-    let err = String::from_utf8_lossy(&o.stderr);
-    assert_eq!(o.status.code(), Some(0), "{err}");
-    assert!(err.contains("Vulkan failed"), "{err}");
-    assert!(o.stdout == by_cpu, "the processor's picture was expected");
 }
 
 #[test]

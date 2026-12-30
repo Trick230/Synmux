@@ -924,7 +924,7 @@ The script finds these names ready:
 | `clip` | The video: YUV 4:2:0 at 16 bits, after deinterlace, deblock, crop and rotate |
 | `vs`, `core` | VapourSynth |
 | `gpu` | True with a usable NVIDIA GPU (CUDA) |
-| `vulkan` | The filters that are faster with Vulkan than with CUDA, or than on the processor without an NVIDIA GPU: a set of `"bm3d"` and `"nnedi3"`, or empty |
+| `vulkan` | The filters that are faster with Vulkan than with CUDA, or than on the processor without an NVIDIA GPU: a set of `"bm3d"`, `"nnedi3"` and `"qtgmc"`, or empty |
 | `cpu` | The filters that are faster on the processor than with CUDA: a set of `"dfttest"`, or empty |
 | `full_height` | The height before the crop, once rotated |
 | `par` | The pixel aspect, a `Fraction`; assign it if the script changes the shape of the pixels |
@@ -1077,19 +1077,19 @@ Nothing is downloaded until **Install** is clicked. Then:
 
 **Vulkan**
 
-With Vulkan, NNEDI3 and BM3D need a 1.4 loader and driver; without them BM3D uses CUDA or the processor, and
-NNEDI3 the processor.
+With Vulkan, NNEDI3 (the anti-aliasing row and the one inside QTGMC) and BM3D need a 1.4 loader and driver; without
+them BM3D uses CUDA or the processor, and NNEDI3 the processor. The rest of QTGMC always runs on the processor.
 
-Without a usable NVIDIA GPU, the install also times BM3D and NNEDI3 with Vulkan against the processor. Those
+Without a usable NVIDIA GPU, the install also times BM3D, NNEDI3 and QTGMC with Vulkan against the processor. Those
 at least 1.2 times as fast, with about the same picture, run with Vulkan, and the engine's row then says
-**(Vulkan)**. With one, it times BM3D with Vulkan and DFTTest on the processor against CUDA, by the same rule,
-and the row still says **(GPU)**. If Vulkan fails at the first picture, BM3D runs with CUDA instead; without an
-NVIDIA GPU, the rows' filters run on the processor. An engine installed before this test existed gets it at the next
-update check.
+**(Vulkan)**. With one, it times BM3D with Vulkan and DFTTest on the processor against CUDA, and QTGMC with Vulkan
+against the processor, by the same rule, and the row still says **(GPU)**. If Vulkan fails at the first picture, BM3D
+runs with CUDA instead and QTGMC on the processor; without an NVIDIA GPU, the rows' filters run on the processor. An
+engine installed before this test, or with an older one, gets it at the next update check.
 
 When the filters fail while they use the graphics card, at any picture, they start once more on the processor, with a
-note. A script of your own does so only when its text has the word `gpu` or `vulkan` outside comments: it then runs
-with `gpu` False and `vulkan` empty. An AI model alone has no processor fallback.
+note. A script of your own does so only when its text has the word `gpu` or `vulkan` outside comments, or when QTGMC
+uses the card: it then runs with `gpu` False and `vulkan` empty. An AI model alone has no processor fallback.
 
 **Updates**
 

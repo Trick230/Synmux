@@ -132,13 +132,14 @@ fn on_card(args: &[String], script_text: Option<&[u8]>) -> bool {
     let of = |key: &str| args.iter().find_map(|a| a.strip_prefix(key)?.strip_prefix('='));
     let named = |key: &str, way: &str| of(key).is_some_and(|v| v.split(',').any(|w| w == way));
     let (gpu, vulkan) = (of("gpu") == Some("1"), of("vulkan").is_some());
+    let qtgmc = of("deint") == Some("qtgmc") && named("vulkan", "qtgmc"); // before the script too
     if let Some(text) = script_text {
         let word = |w: &[u8]| w == b"gpu" || w == b"vulkan";
         // comment lines do not count: a written script's header names both
         let code = text.split(|c| *c == b'\n').filter(|l| !l.trim_ascii_start().starts_with(b"#"));
-        return (gpu || vulkan) && code.flat_map(|l| l.split(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))).any(word);
+        return qtgmc || (gpu || vulkan) && code.flat_map(|l| l.split(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))).any(word);
     }
-    // as chain() in filter.py picks them; deinterlacing and the other rows stay on the processor
+    // as chain() in filter.py picks them; the other rows stay on the processor
     let denoise = match of("denoise") {
         Some("dfttest") => gpu && !named("cpu", "dfttest"),
         Some("nlmeans" | "degrain") => gpu,
@@ -150,7 +151,7 @@ fn on_card(args: &[String], script_text: Option<&[u8]>) -> bool {
         Some("nnedi3") => gpu || named("vulkan", "nnedi3"),
         _ => false,
     };
-    denoise || aa
+    qtgmc || denoise || aa
 }
 
 /// Linux: why source.py stopped, when the script's own AI model is why (`ai`: it names a plugin).
@@ -2610,6 +2611,8 @@ mod tests {
         assert!(uses("gpu=1 cpu=dfttest denoise=degrain", None));
         assert!(uses("vulkan=bm3d,nnedi3 denoise=bm3d", None) && uses("vulkan=nnedi3 aa=nnedi3", None));
         assert!(!uses("vulkan=nnedi3 denoise=bm3d", None) && !uses("vulkan=bm3d,nnedi3 aa=eedi3 denoise=nlmeans", None));
+        assert!(uses("vulkan=qtgmc deint=qtgmc", None) && !uses("vulkan=bm3d,nnedi3 deint=qtgmc", None));
+        assert!(uses("vulkan=qtgmc deint=qtgmc", Some("clip.set_output()")) && !uses("vulkan=qtgmc deint=ivtc", Some("clip.set_output()")));
         assert!(!uses("gpu=1 deint=qtgmc deblock=20 dehalo=50 sharpen=10 deband=1 grain=5 size=640x360", None));
         assert!(!uses("gpu=1 model=m.onnx model_run=2:0:0", None));
         assert!(uses("gpu=1", Some("if gpu:")) && uses("vulkan=bm3d", Some("x = vulkan")));

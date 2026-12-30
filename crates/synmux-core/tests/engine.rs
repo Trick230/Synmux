@@ -673,7 +673,7 @@ fn an_openvino_that_does_not_run_never_fails_the_install() {
 
 #[test]
 fn without_the_gpu_what_vulkan_does_faster_is_kept() {
-    for (found, want) in [(Some("nnedi3,bm3d"), "nnedi3,bm3d"), (Some("bm3d"), "bm3d"), (Some(""), ""), (None, "")] {
+    for (found, want) in [(Some("nnedi3,bm3d,qtgmc"), "nnedi3,bm3d,qtgmc"), (Some("bm3d"), "bm3d"), (Some(""), ""), (None, "")] {
         let (t, _) = tools("vulkan");
         let f = Fake::new();
         f.gpu_ok.set(false);
@@ -707,14 +707,14 @@ fn with_the_gpu_what_is_faster_than_cuda_is_kept() {
 }
 
 #[test]
-fn an_engine_without_the_cpu_line_opens_and_gets_it_from_the_next_check() {
+fn an_engine_from_an_older_speed_test_opens_and_gets_it_from_the_next_check() {
     let (t, filters) = tools("no-cpu-line");
     let f = Fake::new();
     f.cuda.set(Some("vulkan= cpu=dfttest"));
     up(&f, &t, Kind::Install).unwrap();
     let passed = Engine::find(&t).unwrap().dir.join("passed");
     let text = std::fs::read_to_string(&passed).unwrap();
-    std::fs::write(&passed, text.replace("cpu=dfttest\n", "")).unwrap();
+    std::fs::write(&passed, text.replace("cpu=dfttest\n", "cpu=\n").replace("speed=2\n", "")).unwrap();
     let e = Engine::find(&t).unwrap();
     assert!(e.gpu);
     assert_eq!((e.vulkan.as_str(), e.cpu.as_str()), ("", ""));
@@ -729,6 +729,19 @@ fn an_engine_without_the_cpu_line_opens_and_gets_it_from_the_next_check() {
     let e = Engine::find(&t).unwrap();
     assert!(e.gpu);
     assert_eq!((e.version.as_str(), e.vulkan.as_str(), e.cpu.as_str()), ("82", "bm3d", "dfttest"));
+    drop(e);
+
+    // a test that gives no answer leaves what an older one found, and is not made again
+    let text = std::fs::read_to_string(&passed).unwrap();
+    std::fs::write(&passed, text.replace("speed=2\n", "")).unwrap();
+    f.cuda.set(None);
+    for _ in 0..2 {
+        tomorrow(&filters);
+        assert_eq!(up(&f, &t, Kind::Check), Ok(Outcome::UpToDate));
+    }
+    assert_eq!(f.count("cuda"), 3);
+    let e = Engine::find(&t).unwrap();
+    assert_eq!((e.vulkan.as_str(), e.cpu.as_str()), ("bm3d", "dfttest"));
 }
 
 #[test]

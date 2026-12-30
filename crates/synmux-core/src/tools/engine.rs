@@ -127,6 +127,9 @@ const RESOLVE_TIME: Duration = Duration::from_secs(5 * 60);
 const INSTALL_TIME: Duration = Duration::from_secs(30 * 60);
 const TEST_TIME: Duration = Duration::from_secs(2 * 60);
 
+/// The version of the speed test: an engine with another one is timed again.
+const SPEED_TEST: &str = "2";
+
 /// Run by python (modes names, full, gpu, vulkan, cuda; ends with one result line) and by vspipe (mode vspipe).
 const SELFTEST: &str = r#"import os
 import sys
@@ -172,7 +175,7 @@ def chain(path):
 
 def fastest(cuda):
     """The filters that run at least 1.2 times as fast, with about the same picture, with Vulkan and on the processor:
-    than with CUDA, or without it than on the processor."""
+    than with CUDA, or without it than on the processor (QTGMC, which has no CUDA, always than on the processor)."""
     import time
     import numpy as np
     import vapoursynth as vs
@@ -205,6 +208,12 @@ def fastest(cuda):
         luma = get_y(clip)
         return core.std.Merge(luma, NNEDI3(gpu=gpu).antialias(luma), 0.5)
 
+    def deinterlace(gpu):
+        from vsdeinterlace import QTempGaussMC
+        # its NNEDI3 skips smooth areas on the processor: without grain it would look faster than on a real video
+        grainy = clip[:12].noise.Add(var=25, seed=1).std.SetFieldBased(2)
+        return QTempGaussMC().basic(bobber=NNEDI3(nsize=1, gpu=gpu)).deinterlace(grainy, True).std.SelectEvery(2, 0)
+
     def timed(c):
         c.get_frame(0)
         start = time.perf_counter()
@@ -230,8 +239,8 @@ def fastest(cuda):
         return ",".join(good)
 
     if cuda:
-        return f"vulkan={faster(('bm3d', denoise))} cpu={faster(('dfttest', dfttest))}"
-    return f"vulkan={faster(('nnedi3', antialias), ('bm3d', denoise))}"
+        return f"vulkan={faster(('bm3d', denoise), ('qtgmc', deinterlace))} cpu={faster(('dfttest', dfttest))}"
+    return f"vulkan={faster(('nnedi3', antialias), ('bm3d', denoise), ('qtgmc', deinterlace))}"
 
 
 def run(mode, path, out):
@@ -560,7 +569,7 @@ pub struct Engine {
     /// The VapourSynth release, e.g. "82".
     pub version: String,
     pub gpu: bool,
-    /// The filters Vulkan runs faster than CUDA, or than the processor without CUDA: "nnedi3,bm3d", any subset, or "".
+    /// The filters Vulkan runs faster than CUDA, or than the processor without CUDA: "nnedi3,bm3d,qtgmc", any subset, or "".
     pub vulkan: String,
     /// The filters the processor runs faster than CUDA: "dfttest" or "".
     pub cpu: String,
@@ -1367,7 +1376,7 @@ impl Op<'_> {
             Err(Error::Cancelled) => return Err(Error::Cancelled.into()),
             Err(_) => false,
         };
-        let faster = self.speed_test(&dir, &script, gpu)?;
+        let faster = self.speed_test(&dir, &script, gpu, "")?;
         let version = value(&rest.replace(' ', "\n"), "version").unwrap_or_default().to_string();
         let gpu_missing = value(&rest.replace(' ', "\n"), "gpu_missing").unwrap_or_default().to_string();
         let ort = value(&rest.replace(' ', "\n"), "ort").unwrap_or_default().to_string();
@@ -1376,8 +1385,8 @@ impl Op<'_> {
         Ok((version, passed))
     }
 
-    /// The lines of `passed` with the filters that run faster another way; none found is no error.
-    fn speed_test(&self, engine: &Path, script: &Path, gpu: bool) -> Result<String, Error> {
+    /// The lines of `passed` with the filters that run faster another way; none found is no error. Without an answer, those of `old` stay.
+    fn speed_test(&self, engine: &Path, script: &Path, gpu: bool, old: &str) -> Result<String, Error> {
         let mut c = self.python_cmd(engine);
         c.arg(script).arg(if gpu { "cuda" } else { "vulkan" });
         let said = match self.run(c, "Speed test", TEST_TIME) {
@@ -1385,20 +1394,20 @@ impl Op<'_> {
             Err(Error::Cancelled) => return Err(Error::Cancelled),
             _ => String::new(),
         };
-        let of = |key| value(&said, key).unwrap_or_default();
-        Ok(format!("vulkan={}\ncpu={}\n", of("vulkan"), of("cpu")))
+        let of = |key| value(if said.is_empty() { old } else { &said }, key).unwrap_or_default();
+        Ok(format!("vulkan={}\ncpu={}\nspeed={SPEED_TEST}\n", of("vulkan"), of("cpu")))
     }
 
-    /// An engine from before the speed test against CUDA gets its lines without a new install.
+    /// An engine from before the current speed test gets its lines without a new install.
     fn add_speed(&mut self, e: &Engine) -> Result<(), Error> {
         let path = e.dir.join(PASSED);
         let Ok(passed) = std::fs::read_to_string(&path) else { return Ok(()) };
-        if value(&passed, "cpu").is_some() {
+        if value(&passed, "speed") == Some(SPEED_TEST) {
             return Ok(());
         }
         self.stage("Testing the GPU", 0.95)?;
-        let faster = self.speed_test(&e.dir, &self.script()?, e.gpu)?;
-        let kept: String = passed.lines().filter(|l| !l.starts_with("vulkan=")).map(|l| format!("{l}\n")).collect();
+        let faster = self.speed_test(&e.dir, &self.script()?, e.gpu, &passed)?;
+        let kept: String = passed.lines().filter(|l| !["vulkan=", "cpu=", "speed="].iter().any(|k| l.starts_with(k))).map(|l| format!("{l}\n")).collect();
         // whole or not at all; a failure is tried again by the next update
         let new = e.dir.join("passed.tmp");
         let _ = write_synced(&new, &(kept + &faster)).and_then(|()| std::fs::rename(&new, &path));

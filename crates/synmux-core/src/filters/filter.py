@@ -1119,9 +1119,12 @@ def graph(src, opt):
             matched = vfm(low, tff=top, clip2=clip) if src.dt.itemsize == 2 else vfm(clip, tff=top)
             clip = vdecimate(matched.resize.Point(format=vs.YUV420P8), clip2=matched) if src.dt.itemsize == 2 else vdecimate(matched)
         else:
+            from vsaa import NNEDI3
             from vsdeinterlace import QTempGaussMC
             rate = clip.fps
-            clip = QTempGaussMC().deinterlace(clip.resize.Point(format=vs.YUV420P16 if src.given == src.fmt else vs.YUV422P16), top)
+            # its own NNEDI3 on the card is about half of its work, with the same picture; nsize=1 is its default
+            bobber = NNEDI3(nsize=1, gpu="qtgmc" in vulkan)
+            clip = QTempGaussMC().basic(bobber=bobber).deinterlace(clip.resize.Point(format=vs.YUV420P16 if src.given == src.fmt else vs.YUV422P16), top)
             if clip.fps == rate * 2:
                 clip = clip.std.SelectEvery(2, 0)
         clip = clip.std.SetFrameProps(_FieldBased=0)
@@ -1289,7 +1292,7 @@ clip = Grainer.GAUSS(clip, {int(opt("grain")) / 10})"""))
 def write(path, opt):
     """The rows as a script of the user's own."""
     text = """# Synmux sets: vs, core, clip (YUV420P16, after deinterlace, deblock, crop and rotate), gpu (True with a usable NVIDIA GPU),
-# vulkan (the filters that are faster with Vulkan than with CUDA, or than on the processor without an NVIDIA GPU: "bm3d", "nnedi3"),
+# vulkan (the filters that are faster with Vulkan than with CUDA, or than on the processor without an NVIDIA GPU: "bm3d", "nnedi3", "qtgmc"),
 # cpu (the filters that are faster on the processor than with CUDA: "dfttest"),
 # full_height (the height before the crop, once rotated), par (pixel aspect, a Fraction), __file__ (this script),
 # ai_model(clip, path, factor, half, tile, matrix) (runs an ONNX model), matrix (the video's).
@@ -1418,6 +1421,7 @@ def checked(src, opt, offset=0):
     # the rows with Vulkan: a card that fails at the first picture gives way to CUDA or the processor
     vulkan = opt("vulkan", "").split(",")
     used = any(opt(row) == name and name in vulkan for row, name in (("denoise", "bm3d"), ("aa", "nnedi3")))
+    used = used or opt("deint") == "qtgmc" and "qtgmc" in vulkan
     if used and not opt("script") and src.end != src.first:
         try:
             clip, aspect, colors = graph(src, opt)
