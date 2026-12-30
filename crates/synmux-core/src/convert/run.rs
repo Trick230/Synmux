@@ -1014,17 +1014,20 @@ impl<'a> Runner<'a> {
                 return Err(self.failed(&p));
             }
         } else {
-            if attach {
-                self.notes.push("Attachments left out (they cannot be read from this file)".into());
-            }
-            if !chapters {
+            let covers = if attach { self.covers()? } else { Vec::new() };
+            if !chapters && covers.is_empty() {
                 return Ok(None);
             }
             // a moment of silence, because ffmpeg writes no file without a stream
             let mut args: Vec<OsString> =
                 ["-hide_banner", "-loglevel", "error", "-nostdin", "-progress", "pipe:2", "-nostats", "-i"].iter().map(|s| os(s)).collect();
             args.push(src.into_os_string());
-            args.extend(["-f", "lavfi", "-t", "0.1", "-i", "anullsrc", "-map", "1:a", "-map_chapters", "0", "-c", "copy", "side.mkv"].iter().map(|s| os(s)));
+            args.extend(["-f", "lavfi", "-t", "0.1", "-i", "anullsrc", "-map", "1:a", "-map_chapters", if chapters { "0" } else { "-1" }, "-c", "copy"].iter().map(|s| os(s)));
+            for (k, (name, mime)) in covers.iter().enumerate() {
+                args.extend([os("-attach"), os(name), os(&format!("-metadata:s:t:{k}")), os(&format!("mimetype={mime}"))]);
+                args.extend([os(&format!("-metadata:s:t:{k}")), os(&format!("filename={name}"))]);
+            }
+            args.push(os("side.mkv"));
             self.begin_hold("Muxing");
             let ff = self.tools.ffmpeg.clone();
             let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, 0.0)?;
@@ -1035,6 +1038,42 @@ impl<'a> Runner<'a> {
         let info = probe::mkv_info(&self.tools, &side).ok_or_else(|| Fail::msg("Cannot read the chapters and attachments"))?;
         let attachments = if attach { info.attachments } else { Vec::new() };
         Ok(Some(Group { path: side, primary: true, matroska: false, start: 0.0, chapters: chapters && info.chapters > 0, tids: Vec::new(), attachments }))
+    }
+
+    /// The source's cover pictures, taken out into files: (name, MIME type). Notes when there is none to keep.
+    fn covers(&mut self) -> R<Vec<(String, &'static str)>> {
+        let src = a(&self.job.media.path);
+        let streams = probe::ffmpeg_info(&self.tools, &src).map(|i| i.streams).unwrap_or_default();
+        let pictures: Vec<_> = streams.iter().filter(|s| s.attached_pic).collect();
+        let mut out: Vec<(String, &'static str)> = Vec::new();
+        for s in &pictures {
+            let (ext, mime) = match s.codec.as_str() {
+                "mjpeg" => ("jpg", "image/jpeg"),
+                "png" => ("png", "image/png"),
+                "bmp" => ("bmp", "image/bmp"),
+                "gif" => ("gif", "image/gif"),
+                "tiff" => ("tiff", "image/tiff"),
+                "webp" => ("webp", "image/webp"),
+                _ => continue,
+            };
+            let name = if out.is_empty() { format!("cover.{ext}") } else { format!("cover{}.{ext}", out.len() + 1) };
+            let mut args: Vec<OsString> =
+                ["-hide_banner", "-loglevel", "error", "-nostdin", "-progress", "pipe:2", "-nostats", "-i"].iter().map(|s| os(s)).collect();
+            args.push(src.clone().into_os_string());
+            args.extend([os("-map"), os(&format!("0:{}", s.index))]);
+            args.extend(["-c", "copy", "-f", "image2", "-update", "1"].iter().map(|s| os(s)));
+            args.push(os(&name));
+            self.begin_hold("Muxing");
+            let ff = self.tools.ffmpeg.clone();
+            let p = self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, 0.0)?;
+            if p.ok() && std::fs::metadata(self.tmp.join(&name)).is_ok_and(|m| m.len() > 0) {
+                out.push((name, mime));
+            }
+        }
+        if out.is_empty() || out.len() < pictures.len() {
+            self.notes.push("Attachments left out (they cannot be read from this file)".into());
+        }
+        Ok(out)
     }
 
     /// The installed engine, with the filter script written for it, and the user's own.
