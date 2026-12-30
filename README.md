@@ -167,13 +167,8 @@ The settings are kept in `settings.txt` beside the program, and the named profil
 - On Linux, the only hardware encoding tested is H.264 and HEVC on one integrated AMD card, and the filters have run on that card and on the processor. [AI models](docs/GUIDE.md#ai-models-on-linux) run through Vulkan there, tested only on one integrated AMD card, in runs of up to five and a half minutes. AAC runs the Windows qaac in Wine.
 - On macOS, AI models run through Core ML and are not tested on a real Mac's hardware yet.
 - At presets 6 and above, SVT-AV1 4.3 can report a rate control error: the quality may differ, and Synmux adds a note.
-- Every source is decoded to 4:2:0 before the filters, so 4:2:2 colour is reduced first; in interlaced video whose height is not divisible by 4 this can blur colour between fields.
-- A video that uses the engine is encoded in one piece, never in chunks.
-- Copied video is trimmed only at key pictures, and a few files cannot be trimmed without re-encoding: see [Trim](docs/GUIDE.md#trim).
-- H.264 with B pictures in a WMV file cannot be copied, only re-encoded.
-- Attachments of a source that mkvmerge cannot read (WMV, for example) are left out, with a note.
-- Picture subtitles (PGS, VobSub, DVB) and attachments are dropped for MP4; picture subtitles can be burned in instead.
-- There is no detailed media info view (the equivalent of ffprobe output).
+- Encoded video is always 4:2:0: 4:2:2 and 4:4:4 colour is reduced after deinterlacing.
+- H.264 with B pictures in a WMV file can be copied only at a constant frame rate; otherwise it has to be re-encoded.
 
 ## Acknowledgements
 

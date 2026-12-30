@@ -183,8 +183,10 @@ What to expect from some files:
 - Copied H.264 in an MPG file may keep much more than asked, up to the whole file; a note says so.
 - Copied TTA audio can run up to about 0.4 s past the end.
 - A second video track can start one picture off.
-- An encoded WMV whose sound starts later than its H.264 or MPEG-4 video loses the pictures before
-  the sound, with or without a trim.
+- H.264 with B pictures in a WMV file has no picture times. At a constant frame rate Synmux works them out,
+  and the video can be copied and trimmed; the real times of a copied trim are only known once it is converted.
+  At a variable rate the video has to be re-encoded, and a trim loses the pictures before the sound when the
+  sound starts later.
 
 ## Profiles
 
@@ -217,7 +219,7 @@ Writes each kept track to its own file, without encoding.
 | Attachments | `<source> attachments/`, with their own names, cleaned of paths and refused characters |
 
 - Chapters and attachments can be extracted alone, with no track selected.
-- Cover art of an MP4 counts as an attachment.
+- Cover art of an MP4 or a WMV counts as an attachment.
 - The extension follows the codec: `264`, `265`, `ivf` (AV1), `aac`, `ac3`, `eac3`, `dts`, `thd`,
   `flac`, `opus`, `ogg`, `mp3`, `wav`, `srt`, `ass`, `vtt`, `sup`, `idx` with its `sub`. Any other
   codec gets `bin`.
@@ -939,8 +941,9 @@ clip.set_output()
 - On Linux `ai_model` runs on the processor, or on the graphics card with `on='card'` last: see
   [AI models on Linux](#ai-models-on-linux). In a script the card's picture is not compared with the processor's,
   and without a usable card the model runs on the processor with no note.
-- Every source is decoded to 4:2:0 before the filters, so the colour of 4:2:2 sources is reduced
-  first. In interlaced video whose height is not divisible by 4 this can blur colour between the fields.
+- Encoded video is always 4:2:0. The colour of 4:2:2 and 4:4:4 sources is reduced after deinterlacing and before
+  the other filters. In interlaced video that is not deinterlaced and whose height is not divisible by 4 this can
+  blur colour between the fields.
 
 **Filter messages**
 
