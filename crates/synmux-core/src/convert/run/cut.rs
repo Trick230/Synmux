@@ -280,14 +280,22 @@ impl Runner<'_> {
             for &(i, tid) in own.iter().filter(|x| media.tracks[x.0].kind == kind) {
                 let t = &media.tracks[i];
                 let bsf = if t.codec == "aac" { Some("aac_adtstoasc") } else { trim::bare(&t.codec) };
-                let here = self.listed(&self.track_src(t), t.index, None, &["-frames", "64"], bsf)?;
+                let mut here = self.listed(&self.track_src(t), t.index, None, &["-frames", "64"], bsf)?;
                 let there = self.listed(whole, tid, None, &["-frames", "1000"], bsf)?;
                 if here.is_empty() {
                     continue;
                 }
-                let mut found = there.windows(here.len()).filter(|w| w.iter().zip(&here).all(|(a, b)| a.size == b.size && a.crc == b.crc));
-                if let (Some(w), None) = (found.next(), found.next()) {
-                    let (mut w, mut here) = (w.to_vec(), here.clone());
+                let once = |here: &[trim::Packet]| {
+                    let mut found = there.windows(here.len()).filter(|w| w.iter().zip(here).all(|(a, b)| a.size == b.size && a.crc == b.crc));
+                    found.next().filter(|_| found.next().is_none()).map(|w| w.to_vec())
+                };
+                let mut found = once(&here);
+                if found.is_none() {
+                    // mkvmerge drops the priming of delayed sound
+                    here = trim::unprimed(here, kind);
+                    found = once(&here);
+                }
+                if let Some(mut w) = found {
                     // the source's times for these are decoding ones: see `timed_h264`
                     if let Some((_, times)) = self.shown.iter().find(|x| x.0 == i) {
                         here.iter_mut().zip(times).for_each(|(p, &time)| (p.time, p.untimed) = (time, false));

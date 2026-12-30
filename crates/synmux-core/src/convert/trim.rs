@@ -1,6 +1,8 @@
 // The kept part of a trimmed job and the pure logic for finding it. No process is started here.
 use std::io::BufRead;
 
+use crate::media::model::Kind;
+
 /// The kept part of one source. Times are seconds after the container's start.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Range {
@@ -130,6 +132,14 @@ pub struct Packet {
     /// No presentation time; `time` is the decoding one (MPEG-4 with B pictures in AVI), see `shown`.
     pub untimed: bool,
     pub dts: f64,
+}
+
+/// Sound without the packets that are only an encoder's delay, unless there is nothing else.
+pub fn unprimed(mut packets: Vec<Packet>, kind: Kind) -> Vec<Packet> {
+    if kind == Kind::Audio && packets.iter().any(|p| !p.discard) {
+        packets.retain(|p| !p.discard);
+    }
+    packets
 }
 
 pub fn parse_packets(text: impl BufRead) -> Vec<Packet> {

@@ -2005,17 +2005,35 @@ impl<'a> Runner<'a> {
                 place_of[i] = Some((inp_idx, tid));
             }
             if beside && g.primary && !g.tids.is_empty() {
-                let mut first = f64::INFINITY;
+                let (mut first, mut next, mut heard) = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
+                let (mut priming, mut hidden) = (false, false);
                 for &(i, _) in &g.tids {
                     let t = &media.tracks[i];
-                    first = match self.shown.iter().find(|x| x.0 == i) {
-                        Some(x) => x.1.iter().copied().fold(first, f64::min),
-                        None => self.packet_times(&self.track_src(t), t.index, None, &["-frames", "8"])?.into_iter().map(|p| p.0).fold(first, f64::min),
+                    let times: Vec<(f64, bool)> = match self.shown.iter().find(|x| x.0 == i) {
+                        Some(x) => x.1.iter().map(|x| (*x, false)).collect(),
+                        None => {
+                            let packets = self.listed(&self.track_src(t), t.index, None, &["-frames", "8"], None)?;
+                            hidden |= t.kind == Kind::Video && packets.iter().any(|p| p.discard);
+                            packets.iter().filter(|p| !p.untimed && (!p.discard || t.kind == Kind::Audio)).map(|p| (p.time, p.discard)).collect()
+                        }
                     };
+                    if let Some(least) = times.iter().min_by(|a, b| a.0.total_cmp(&b.0)).filter(|x| x.0 < first) {
+                        (first, priming) = *least;
+                        next = times.iter().map(|x| x.0).filter(|x| *x > -0.001).fold(f64::INFINITY, f64::min);
+                        heard = times.iter().filter(|x| !x.1).map(|x| x.0).fold(f64::INFINITY, f64::min);
+                    }
                 }
-                // mkvmerge starts such a source at the first packet it keeps
-                if first.is_finite() && first > 0.001 {
+                // mkvmerge starts such a source at the first packet it keeps, without the priming of delayed sound.
+                // Where a cut hides more than was listed here (`heard` is infinite) it keeps all, from before the list
+                let delayed = priming && heard > 0.001 && !hidden && !g.matroska;
+                if first.is_finite() && (first > 0.001 || (first < -0.001 && delayed)) {
                     late.push((inp_idx, g.tids.iter().map(|x| x.0).collect()));
+                } else if first < -0.001 && (priming || next < -first) && !hidden && !g.matroska {
+                    // the encoder's priming, which an MP4 hides before its zero, would put the rest that much late: moved
+                    // back, mkvmerge drops it. Not where that loses more sound than it moves (AC-3), nor beside hidden
+                    // pictures: the key picture of the shown ones would go. A remux has the sound in its place already.
+                    // Rounded so that the next packet stays
+                    tracks.iter_mut().for_each(|t| t.sync_ms = Some((first * 1000.0).trunc() as i64));
                 }
             }
             inputs.push(MuxInput {
@@ -2146,7 +2164,8 @@ impl<'a> Runner<'a> {
                     let &(i, at) = own.iter().find(|x| media.tracks[x.0].kind == Kind::Audio).unwrap_or(&own[0]);
                     let first = |p: Vec<trim::Packet>| p.into_iter().map(|p| p.time).reduce(f64::min);
                     let there = first(self.listed(&mkv, at, None, &["-frames", "8"], None)?);
-                    let here = first(self.listed(&self.track_src(&media.tracks[i]), media.tracks[i].index, None, &["-frames", "8"], None)?);
+                    let here = self.listed(&self.track_src(&media.tracks[i]), media.tracks[i].index, None, &["-frames", "8"], None)?;
+                    let here = first(trim::unprimed(here, media.tracks[i].kind));
                     there.zip(here).map(|(there, here)| there + media.start - self.early - here).ok_or_else(|| Fail::msg("The tracks' times cannot be read"))?
                 }
             };

@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use synmux_core::media::model::*;
 use synmux_core::media::probe;
 use synmux_core::convert::run::{run_job, Control};
@@ -100,6 +102,94 @@ fn container_start_offset_mp4_with_copied_audio() {
         Container::Mkv,
         &["x264"],
     );
+}
+
+/// The AAC priming an MP4 hides must not put the copied sound after the new video.
+#[test]
+fn mp4_with_copied_aac() {
+    for (name, cont) in [("plain_mp4_mkv", Container::Mkv), ("plain_mp4_mp4", Container::Mp4)] {
+        let spec = Spec { container: "mp4", subs: false, chapters: false, ..Default::default() };
+        sync_case(name, spec, VideoCodec::X264, AudioCodec::Copy, cont, &["x264"]);
+    }
+}
+
+/// Sound a little late, and an MP4 cut without re-encoding: more is hidden, or the next packet is not at zero.
+#[test]
+fn mp4_with_more_or_less_hidden_sound() {
+    for (name, a_offset) in [("mp4_5ms", 0.005), ("mp4_15ms", 0.015), ("mp4_40ms", 0.04)] {
+        let spec = Spec { container: "mp4", a_offset, subs: false, chapters: false, ..Default::default() };
+        sync_case(name, spec, VideoCodec::X264, AudioCodec::Copy, Container::Mkv, &["x264"]);
+    }
+    let Some(c) = ctx("mp4_cut", &["x264"]) else { return };
+    let whole = make(&c, "whole.mp4", &Spec { container: "mp4", subs: false, chapters: false, ..Default::default() });
+    let src = c.dir.join("cut.mp4");
+    ff(&c.t, &[&"-ss", &"0.19", &"-i", &whole, &"-c", &"copy", &src]);
+    let (out, _) = done(run(&c, &job(&c, &src), &opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mkv, &c.dir.join("out")), &[]));
+    let (want, got) = (onset(&c, &src), onset(&c, &out));
+    assert!(want < 0.05 && (got - want).abs() < 0.005, "beep at {got} instead of {want}");
+}
+
+/// Copied video moves with the copied sound beside it and loses no picture. ffmpeg remuxes MPEG-4 first, and that
+/// has the priming right already.
+#[test]
+fn mp4_with_copied_video_and_aac_keeps_its_first_picture() {
+    let Some(c) = ctx("mp4_asp", &["opusenc"]) else { return };
+    let h264 = make(&c, "h264.mp4", &Spec { container: "mp4", second_audio: true, subs: false, chapters: false, ..Default::default() });
+    let mpeg4 = c.dir.join("mpeg4.mp4");
+    ff(&c.t, &[&"-i", &h264, &"-map", &"0", &"-c", &"copy", &"-c:v", &"mpeg4", &mpeg4]);
+    for src in [&h264, &mpeg4] {
+        let mut j = job(&c, src);
+        j.media.tracks[2].audio = Some(AudioPick { codec: AudioCodec::Opus, rate: Some(RateMode::Vbr), number: 128, bits: 0 });
+        let (out, _) = done(run(&c, &j, &opts(VideoCodec::Copy, false, AudioCodec::Copy, Container::Mkv, &c.dir.join("out")), &[]));
+        assert_eq!(pictures(&c, &out), pictures(&c, src), "{}", src.display());
+        let (want, got) = (onset(&c, src), onset(&c, &out));
+        assert!((got - want).abs() < 0.005, "{}: beep at {got} instead of {want}", src.display());
+    }
+}
+
+/// More hidden than ffmpeg lists, silence that tells no packets apart, and both in a trimmed job.
+#[test]
+fn mp4_with_much_hidden_or_silent_sound() {
+    let Some(c) = ctx("mp4_long", &["x264"]) else { return };
+    let srt = c.dir.join("cues.srt");
+    std::fs::write(&srt, "1\n00:00:00,100 --> 00:00:01,000\nHello\n").unwrap();
+    // one key picture, quiet noise until `noise`, a beep from 3 s on
+    let clip = |name: &str, noise: f64, late: &str| {
+        let sound = format!("aevalsrc=0.05*(2*random(0)-1)*lt(t\\,{noise})+0.8*sin(2*PI*1000*t)*gte(t\\,3):s=48000:d=5");
+        let out = c.dir.join(name);
+        ff(&c.t, &[&"-f", &"lavfi", &"-i", &"testsrc2=size=320x180:rate=25:duration=5", &"-itsoffset", &late, &"-f", &"lavfi", &"-i", &sound, &"-i", &srt, &"-map", &"0:v", &"-map", &"1:a", &"-map", &"2:s", &"-c:v", &"libx264", &"-preset", &"ultrafast", &"-g", &"250", &"-c:a", &"aac", &"-c:s", &"mov_text", &out]);
+        out
+    };
+    let cut = |name: &str, from: &Path, at: &str| {
+        let out = c.dir.join(name);
+        ff(&c.t, &[&"-ss", &at, &"-i", &from, &"-map", &"0:v", &"-map", &"0:a", &"-c", &"copy", &out]);
+        out
+    };
+    let noisy = cut("noisy.mp4", &clip("a.mp4", 9.0, "0"), "1.5");
+    let silent = clip("silent.mp4", 0.0, "0.03");
+    let ends = cut("ends.mp4", &clip("b.mp4", 2.0, "0"), "2.1");
+    let mut bad = Vec::new();
+    for (src, trim) in [(&noisy, None), (&silent, None), (&ends, Some((0.0, 1.6)))] {
+        let mut j = job(&c, src);
+        j.trim = trim;
+        let (out, _) = done(run(&c, &j, &opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mkv, &c.dir.join("out")), &[]));
+        let (want, got) = (onset(&c, src), onset(&c, &out));
+        if (got - want).abs() > 0.005 {
+            bad.push(format!("{}: beep at {got} instead of {want}", src.display()));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn mp4_with_copied_aac_trimmed() {
+    let Some(c) = ctx("plain_mp4_trim", &["x264"]) else { return };
+    let src = make(&c, "src.mp4", &Spec { container: "mp4", a_offset: 0.015, subs: false, chapters: false, ..Default::default() });
+    let mut j = job(&c, &src);
+    j.trim = Some((0.0, 1.5));
+    let (out, _) = done(run(&c, &j, &opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mkv, &c.dir.join("out")), &[]));
+    let (want, got) = (onset(&c, &src), onset(&c, &out));
+    assert!((got - want).abs() < 0.005, "beep at {got} instead of {want}");
 }
 
 #[test]
