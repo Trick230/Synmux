@@ -121,7 +121,7 @@ fn burn_through_chunks_and_trim() {
 }
 
 /// The time of the first cue of the output's subtitle track.
-fn cue_at(c: &Ctx, p: &Path) -> f64 {
+pub fn cue_at(c: &Ctx, p: &Path) -> f64 {
     let o = Command::new(&c.t.ffmpeg).args(["-hide_banner", "-loglevel", "error", "-nostdin", "-copyts", "-i"]).arg(p).args(["-map", "0:s:0", "-f", "srt", "-"]).output().unwrap();
     let text = String::from_utf8_lossy(&o.stdout).into_owned();
     let from = text.split(" --> ").next().unwrap().lines().last().unwrap().trim().replace(',', ".");

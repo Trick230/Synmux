@@ -28,8 +28,8 @@ impl Runner<'_> {
         let mut found = std::fs::File::open(&list).map(|f| trim::parse_packets(BufReader::new(f))).unwrap_or_default();
         let _ = std::fs::remove_file(&list);
         for p in &mut found {
-            p.time -= self.job.media.start;
-            p.dts -= self.job.media.start;
+            p.time -= self.job.media.start - self.early;
+            p.dts -= self.job.media.start - self.early;
         }
         Ok(found)
     }
@@ -288,6 +288,10 @@ impl Runner<'_> {
                 let mut found = there.windows(here.len()).filter(|w| w.iter().zip(&here).all(|(a, b)| a.size == b.size && a.crc == b.crc));
                 if let (Some(w), None) = (found.next(), found.next()) {
                     let (mut w, mut here) = (w.to_vec(), here.clone());
+                    // the source's times for these are decoding ones: see `timed_h264`
+                    if let Some((_, times)) = self.shown.iter().find(|x| x.0 == i) {
+                        here.iter_mut().zip(times).for_each(|(p, &time)| (p.time, p.untimed) = (time, false));
+                    }
                     // a remux gives the B pictures of WMV and AVI the times they lack
                     if w[0].untimed != here[0].untimed && matches!(t.codec.as_str(), "vc1" | "wmv3" | "mpeg4") {
                         let fps = t.video.as_ref().and_then(|v| v.fps).unwrap_or((25, 1));
@@ -365,7 +369,7 @@ impl Runner<'_> {
             }
             // what the file's own zero is in the file mkvmerge splits
             let base = if !g.primary {
-                0.0
+                -self.outside
             } else if !made && media.matroska {
                 media.start
             } else {

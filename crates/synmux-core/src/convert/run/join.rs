@@ -62,7 +62,7 @@ fn join_inner(tools: &Tools, parts: &[Media], out: &Path, ctl: &Control, report:
     let media = Media { duration: parts.iter().map(|m| m.duration).sum(), start: 0.0, ..parts[0].clone() };
     let job = Job { media, keep_chapters: true, keep_attachments: true, trim: None, edits: Default::default() };
     let o = Options::default();
-    let mut r = Runner { tools, job: &job, o: &o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0, 6.0, 3.0]), span: WHOLE, host: None, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
+    let mut r = Runner { tools, job: &job, chosen: &job.media.path, o: &o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0, 6.0, 3.0]), span: WHOLE, host: None, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None, shown: Vec::new(), early: 0.0, outside: 0.0 };
     let res = r.join_parts(parts).and_then(|result| {
         r.check()?;
         let placed = place(&result, &out).map_err(|e| Fail::msg(format!("Cannot write {}: {e}", out.display())))?;

@@ -88,7 +88,7 @@ impl Runner<'_> {
     pub(super) fn outside_chapters(&mut self, xml: String, late: f64) -> R<Option<&'static str>> {
         const FILE: &str = "chapters.xml";
         let cut = match self.range {
-            Some(r) => retime::chapters(&xml, r.start, if r.to_end { f64::INFINITY } else { r.end }),
+            Some(r) => retime::chapters(&xml, r.start - self.outside, if r.to_end { f64::INFINITY } else { r.end - self.outside }),
             None if late > 0.0 => retime::chapters(&xml, -late, f64::INFINITY),
             None => Some(xml),
         };

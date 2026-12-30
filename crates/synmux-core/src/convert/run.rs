@@ -67,6 +67,9 @@ use tone::Tone;
 pub const NO_ENGINE: &str = "The filters need VapourSynth: install it in Settings";
 /// Why an AI model cannot run: the engine was installed without its plugin.
 pub const NO_ORT: &str = "Update the filter engine in Settings";
+
+/// Has ffmpeg list the pictures as its decoder gives them, not the packets.
+const DECODED: [&str; 6] = ["-c", "rawvideo", "-fps_mode", "passthrough", "-enc_time_base", "demux"];
 const TOO_BIG: &str = "The enlarged picture is too big for this encoder. Choose a smaller Resize after the AI model or another encoder.";
 const DOVI_5: &str = "Dolby Vision profile 5 cannot be re-encoded without wrong colours";
 const FPS_ASSUMED: &str = "Frame rate unknown, 25 fps assumed";
@@ -243,6 +246,8 @@ struct Group {
 struct Runner<'a> {
     tools: Tools,
     job: &'a Job,
+    /// The source the user chose, which names the result; `retimed` gives `job` another.
+    chosen: &'a Path,
     o: &'a Options,
     ctl: &'a Control,
     report: &'a mut dyn FnMut(String, f32, Speed),
@@ -275,6 +280,12 @@ struct Runner<'a> {
     tone: Option<Tone>,
     /// Whether the graphics card can do that, once tried.
     card: Option<bool>,
+    /// (track, when each of its pictures is shown) for the copies `timed_h264` gave their times.
+    shown: Vec<(usize, Vec<f64>)>,
+    /// Seconds the video starts before the container says it does; see `find_early`.
+    early: f64,
+    /// Seconds the times of other files (tracks, chapters) are behind the output's, trimmed or not; less than 0 when they are ahead.
+    outside: f64,
 }
 
 #[derive(Default)]
@@ -416,7 +427,7 @@ impl<'a> Runner<'a> {
         // an external file is listed whole (its seek may only guess), and its times are its own
         // untimed pictures count by their decoding time: H.264 in AVI has no other
         let packets = self.listed(&self.track_src(t), t.index, (start > 0.0 && !external).then_some(start), &[], None)?;
-        let shift = if external { self.job.media.start } else { 0.0 };
+        let shift = if external { self.job.media.start + self.outside } else { 0.0 };
         Ok(!packets.iter().any(|p| !p.discard && p.time + shift >= start - 0.001))
     }
 
@@ -435,6 +446,11 @@ impl<'a> Runner<'a> {
                 break;
             }
         }
+        // H.264 in a WMV has no times of its own: the decoder's, which the encode goes by
+        if packets.is_empty() {
+            let limit: Vec<&str> = DECODED.iter().copied().chain(["-to", &to]).collect();
+            packets = self.packet_times(src, index, (asked > 10.0).then_some(asked - 10.0), &limit)?;
+        }
         if packets.is_empty() {
             return Err(Fail::msg("Trim: the pictures' times cannot be read"));
         }
@@ -449,7 +465,14 @@ impl<'a> Runner<'a> {
 
     /// What an untrimmed encode of the track has to add to its times; see `trim::discontinuous`.
     fn delay_of(&mut self, t: &Track) -> R<f64> {
-        if self.range.is_some() || self.host.is_some() || t.file.is_some() || self.job.media.matroska {
+        if self.range.is_some() || self.host.is_some() || self.job.media.matroska {
+            return Ok(0.0);
+        }
+        // the sound of other files too: the output starts that much before their zero
+        if self.early > 0.0 {
+            return Ok(self.early);
+        }
+        if t.file.is_some() {
             return Ok(0.0);
         }
         let src = self.track_src(t);
@@ -460,6 +483,28 @@ impl<'a> Runner<'a> {
         // ffmpeg's zero is the first packet's time, even where a reordered picture is before it
         let first = self.packet_times(&src, t.index, None, &["-frames", "16"])?.first().map_or(0.0, |p| p.0);
         Ok(if first > 0.001 { first } else { 0.0 })
+    }
+
+    /// ffmpeg takes the start of a WMV from the packets that say when they are shown. With B pictures H.264 has
+    /// none and MPEG-4 lacks some: what they have before the sound would be lost.
+    fn find_early(&mut self) -> R<()> {
+        let media = &self.job.media;
+        if self.range.is_some() || self.host.is_some() || media.matroska || media.start <= 0.001 {
+            return Ok(());
+        }
+        let Some(t) = media.tracks.iter().find(|t| t.keep && t.kind == Kind::Video && t.file.is_none() && matches!(t.codec.as_str(), "h264" | "mpeg4")) else { return Ok(()) };
+        let src = self.track_src(t);
+        if self.listed(&src, t.index, None, &["-frames", "1"], None)?.first().is_some_and(|p| p.untimed && p.time < -0.001) {
+            self.early = self.first_shown(&src, t.index)?.map_or(0.0, |at| (-at).max(0.0));
+            self.outside = self.early;
+        }
+        Ok(())
+    }
+
+    /// When the first picture the decoder gives is shown.
+    fn first_shown(&mut self, src: &Path, index: u32) -> R<Option<f64>> {
+        let one: Vec<&str> = DECODED.iter().copied().chain(["-frames", "1"]).collect();
+        Ok(self.listed(src, index, None, &one, None)?.first().filter(|p| !p.untimed).map(|p| p.time))
     }
 
     fn begin_hold(&mut self, name: &str) {
@@ -931,6 +976,15 @@ impl<'a> Runner<'a> {
                 out.push(Group { path, primary, matroska: primary && media.matroska, start: if primary { media.start } else { 0.0 }, chapters: primary && want_chapters, tids, attachments });
                 continue;
             }
+            // (track, its own MKV, where that starts)
+            let mut timed = Vec::new();
+            for &i in &idxs {
+                if media.tracks[i].codec == "h264" && primary {
+                    if let Some((mkv, shift)) = self.timed_h264(i)? {
+                        timed.push((i, mkv, shift));
+                    }
+                }
+            }
             // remux through ffmpeg: the copied tracks (mov_text becomes srt), chapters and attachments of the source
             let name = format!("rm{gi}.mkv");
             let mut args: Vec<OsString> =
@@ -944,8 +998,16 @@ impl<'a> Runner<'a> {
             if primary && self.range.is_some() {
                 args.insert(args.len() - 2, os("-copyts"));
             }
+            encode::delay_input(&mut args, if primary { self.early } else { 0.0 });
+            for (_, mkv, shift) in &timed {
+                args.extend([os("-itsoffset"), os(&format!("{shift:.6}")), os("-i"), os(mkv)]);
+            }
             for &i in &idxs {
-                args.extend([os("-map"), os(&format!("0:{}", media.tracks[i].index))]);
+                let map = match timed.iter().position(|x| x.0 == i) {
+                    Some(k) => format!("{}:0", k + 1),
+                    None => format!("0:{}", media.tracks[i].index),
+                };
+                args.extend([os("-map"), os(&map)]);
             }
             if primary && want_attach && media.matroska {
                 args.extend([os("-map"), os("0:t?")]);
@@ -967,6 +1029,9 @@ impl<'a> Runner<'a> {
             if !p.ok() {
                 return Err(self.failed(&p));
             }
+            for (_, mkv, _) in &timed {
+                let _ = std::fs::remove_file(self.tmp.join(mkv));
+            }
             let rm = self.tmp.join(&name);
             let re = probe::probe_any(&self.tools, &a(&rm)).map_err(|e| Fail::msg(format!("Cannot read the remuxed tracks: {e}")))?;
             if re.tracks.len() != idxs.len() || re.tracks.iter().any(|t| t.mkv_id.is_none()) {
@@ -986,6 +1051,68 @@ impl<'a> Runner<'a> {
             out.extend(self.side_group(side_chapters, side_attach, readable)?);
         }
         Ok(out)
+    }
+
+    /// H.264 with B pictures in WMV says only when each packet is decoded. At a constant rate mkvmerge works the
+    /// order of the pictures out from the stream: gives an MKV of the track and the time its first picture is shown
+    /// at. None: the track is left as it is.
+    fn timed_h264(&mut self, i: usize) -> R<Option<(String, f64)>> {
+        let job = self.job;
+        let t = &job.media.tracks[i];
+        // made already
+        if let Some((_, times)) = self.shown.iter().find(|x| x.0 == i) {
+            return Ok(Some((format!("h{i}.mkv"), times.iter().copied().fold(f64::INFINITY, f64::min))));
+        }
+        let src = self.track_src(t);
+        if !self.listed(&src, t.index, None, &["-frames", "64"], None)?.iter().any(|p| p.untimed) {
+            return Ok(None);
+        }
+        let video = t.video.as_ref();
+        let Some((num, den)) = video.and_then(|v| v.fps).filter(|_| self.range.is_none()) else { return Ok(None) };
+        let fps = num as f64 / den as f64;
+        let packets = self.listed(&src, t.index, None, &[], None)?;
+        let Some(first) = packets.first().map(|p| p.dts) else { return Ok(None) };
+        if packets.iter().enumerate().any(|(n, p)| (p.dts - first - n as f64 / fps).abs() >= 0.5 / fps) {
+            return Ok(None);
+        }
+        let (raw, mkv) = (format!("h{i}.264"), format!("h{i}.mkv"));
+        let mut args: Vec<OsString> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-progress", "pipe:2", "-nostats", "-i"].iter().map(|s| os(s)).collect();
+        args.push(src.clone().into_os_string());
+        args.extend([os("-map"), os(&format!("0:{}", t.index))]);
+        // ASF may keep the parameter sets apart from the pictures, where a raw stream has no place for them
+        args.extend(["-c", "copy", "-copyinkf", "-bsf:v", "h264_mp4toannexb,dump_extra=freq=keyframe", "-f", "h264"].iter().map(|s| os(s)));
+        args.push(os(&raw));
+        self.begin_hold("Muxing");
+        let ff = self.tools.ffmpeg.clone();
+        if !self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, 0.0)?.ok() {
+            return Ok(None);
+        }
+        let mut args: Vec<OsString> = ["--gui-mode", "--ui-language", tools::ENGLISH, "-o", &mkv].iter().map(|s| os(s)).collect();
+        // a shape told by the container only is not in the stream
+        if let Some(d) = video.and_then(|v| v.dar) {
+            args.extend([os("--aspect-ratio"), os(&format!("0:{}/{}", d.0, d.1))]);
+        }
+        args.extend([os("--default-duration"), os(&format!("0:{num}/{den}p")), os(&raw)]);
+        let mm = self.tools.mkvmerge.clone();
+        let p = self.run_tool("mkvmerge", &mm, &args, Flavor::Mkv, 0.0)?;
+        let _ = std::fs::remove_file(self.tmp.join(&raw));
+        if !matches!(p.code(), Some(0) | Some(1)) {
+            return Ok(None);
+        }
+        let made = self.listed(&self.tmp.join(&mkv), 0, None, &[], None)?;
+        // a picture in two fields, say
+        if made.len() != packets.len() {
+            return Ok(None);
+        }
+        let zero = made.iter().map(|p| p.time).fold(f64::INFINITY, f64::min);
+        // the source's times are decoding ones: the decoder tells how many pictures it holds back
+        let Some(shift) = self.first_shown(&src, t.index)? else { return Ok(None) };
+        // a video from before the file's own start would lose its place against the sound
+        if shift < -0.001 {
+            return Ok(None);
+        }
+        self.shown.push((i, made.iter().map(|p| shift + p.time - zero).collect()));
+        Ok(Some((mkv, shift)))
     }
 
     /// The source's chapters and attachments in a Matroska file of their own, with no track to use.
@@ -1022,6 +1149,7 @@ impl<'a> Runner<'a> {
             let mut args: Vec<OsString> =
                 ["-hide_banner", "-loglevel", "error", "-nostdin", "-progress", "pipe:2", "-nostats", "-i"].iter().map(|s| os(s)).collect();
             args.push(src.into_os_string());
+            encode::delay_input(&mut args, self.early);
             args.extend(["-f", "lavfi", "-t", "0.1", "-i", "anullsrc", "-map", "1:a", "-map_chapters", if chapters { "0" } else { "-1" }, "-c", "copy"].iter().map(|s| os(s)));
             for (k, (name, mime)) in covers.iter().enumerate() {
                 args.extend([os("-attach"), os(name), os(&format!("-metadata:s:t:{k}")), os(&format!("mimetype={mime}"))]);
@@ -1261,7 +1389,7 @@ impl<'a> Runner<'a> {
             let video = kept.iter().find(|&&i| act[i] != Act::Skip && media.tracks[i].kind == Kind::Video).map(|&i| &media.tracks[i]);
             let range = self.find_range(asked, video, engine.as_ref(), vo.ten_bit || video.and_then(|t| t.video.as_ref()).is_some_and(|v| self.tones(v)))?;
             for &i in &kept {
-                let own = self.tagged(&media.tracks[i]);
+                let own = self.tagged(&media.tracks[i]) + if media.tracks[i].file.is_some() { self.outside } else { 0.0 };
                 // subtitles are judged by their lines
                 if act[i] != Act::Skip && media.tracks[i].kind != Kind::Subtitle && range.start > 0.0 && own <= range.start && self.ends_before(&media.tracks[i], range.start)? {
                     act[i] = Act::Skip;
@@ -1286,6 +1414,7 @@ impl<'a> Runner<'a> {
             }
             self.range = Some(range);
         }
+        self.find_early()?;
 
         if stretch.is_some() && kept.iter().any(|&i| act[i] == Act::Copy && media.tracks[i].kind == Kind::Audio) {
             self.notes.push("Copied sound was not resampled: it may click or drift at the new speed".into());
@@ -1398,7 +1527,7 @@ impl<'a> Runner<'a> {
             w.push(2.0);
         }
         self.stages = Stages::new(w);
-        let out_final = files::output_path(job, o, taken);
+        let out_final = files::output_path(self.chosen, o, taken);
 
         // remux if needed, to know every copied track's mkvmerge id
         let primary_enc = kept.iter().any(|&i| act[i] != Act::Copy && media.tracks[i].file.is_none());
@@ -1723,7 +1852,10 @@ impl<'a> Runner<'a> {
                     // how long it lasts once encoded
                     let long = stretch.map_or(dur, |(n, d)| dur * n as f64 / d as f64);
                     self.unsure = self.range.is_some() && self.tagged(&t) != t.duration;
-                    let cut = self.range.map(|r| r.cut(t.file.is_some()));
+                    let mut cut = self.range.map(|r| r.cut(t.file.is_some()));
+                    if let Some(c) = cut.as_mut().filter(|_| t.file.is_some()) {
+                        (c.start, c.end) = (c.start - self.outside, c.end.map(|e| e - self.outside));
+                    }
                     let delay = self.delay_of(&t)?;
                     let count = if n_audio > 1 { format!(" {an}/{n_audio}") } else { String::new() };
                     let (gain, limit) = match o.volume {
@@ -1799,7 +1931,7 @@ impl<'a> Runner<'a> {
         if let Some(xml) = outside {
             // with nothing encoded a Matroska source's tracks keep its late start, and so do its own chapters
             let late = if media.matroska && !primary_enc && media.start > 0.0005 { media.start } else { 0.0 };
-            chapters = self.outside_chapters(xml, late)?;
+            chapters = self.outside_chapters(xml, late + self.outside)?;
         }
         let attach = if mp4 {
             Vec::new()
@@ -1814,6 +1946,7 @@ impl<'a> Runner<'a> {
         for g in groups.iter().filter(|_| whole) {
             // what ffmpeg remuxed of a source that is not Matroska is checked too, not shifted
             let shift = if g.matroska && !(g.primary && !media.matroska) && primary_enc && g.start > 0.0005 { Some(-((g.start * 1000.0).round() as i64)) } else { None };
+            let shift = if !g.primary && self.outside > 0.0 { Some(shift.unwrap_or(0) + (self.outside * 1000.0).round() as i64) } else { shift };
             let inp_idx = inputs.len();
             let mut tracks = Vec::new();
             for &(i, tid) in &g.tids {
@@ -1835,7 +1968,10 @@ impl<'a> Runner<'a> {
                 let mut first = f64::INFINITY;
                 for &(i, _) in &g.tids {
                     let t = &media.tracks[i];
-                    first = self.packet_times(&self.track_src(t), t.index, None, &["-frames", "8"])?.into_iter().map(|p| p.0).fold(first, f64::min);
+                    first = match self.shown.iter().find(|x| x.0 == i) {
+                        Some(x) => x.1.iter().copied().fold(first, f64::min),
+                        None => self.packet_times(&self.track_src(t), t.index, None, &["-frames", "8"])?.into_iter().map(|p| p.0).fold(first, f64::min),
+                    };
                 }
                 // mkvmerge starts such a source at the first packet it keeps
                 if first.is_finite() && first > 0.001 {
@@ -1965,13 +2101,13 @@ impl<'a> Runner<'a> {
             let own: Vec<(usize, u32)> = tracks.iter().filter_map(|&i| Some((i, order.iter().position(|x| Some(*x) == place_of[i])? as u32))).collect();
             // how much later the result has them than the source, each from its container's start
             let apart = match self.same_packet(media, &own, &mkv)? {
-                Some(apart) => apart + media.start,
+                Some(apart) => apart + media.start - self.early,
                 None => {
                     let &(i, at) = own.iter().find(|x| media.tracks[x.0].kind == Kind::Audio).unwrap_or(&own[0]);
                     let first = |p: Vec<trim::Packet>| p.into_iter().map(|p| p.time).reduce(f64::min);
                     let there = first(self.listed(&mkv, at, None, &["-frames", "8"], None)?);
                     let here = first(self.listed(&self.track_src(&media.tracks[i]), media.tracks[i].index, None, &["-frames", "8"], None)?);
-                    there.zip(here).map(|(there, here)| there + media.start - here).ok_or_else(|| Fail::msg("The tracks' times cannot be read"))?
+                    there.zip(here).map(|(there, here)| there + media.start - self.early - here).ok_or_else(|| Fail::msg("The tracks' times cannot be read"))?
                 }
             };
             if apart.abs() > 0.001 {
@@ -2062,6 +2198,82 @@ impl<'a> Runner<'a> {
         Ok(out)
     }
 
+    /// The source's own video, when it is one of a WMV that says only when it is decoded (H.264) or lacks some times
+    /// (MPEG-4 with B pictures).
+    fn untimed_video(&mut self) -> R<Option<usize>> {
+        let media = &self.job.media;
+        if self.host.is_some() || media.matroska {
+            return Ok(None);
+        }
+        let Some(i) = media.tracks.iter().position(|t| t.keep && t.file.is_none() && t.kind == Kind::Video) else { return Ok(None) };
+        let t = &media.tracks[i];
+        if !matches!(t.codec.as_str(), "h264" | "mpeg4") || t.mkv_id.is_some() {
+            return Ok(None);
+        }
+        let untimed = self.listed(&self.track_src(t), t.index, None, &["-frames", "64"], None)?.iter().any(|p| p.untimed);
+        Ok(untimed.then_some(i))
+    }
+
+    /// The job on a temporary MKV of its source, when it trims a WMV whose video cannot be cut by the source's times:
+    /// H.264 that says only when it is decoded, or MPEG-4 whose B pictures lack some times. None: the job as it is.
+    fn retimed(&mut self) -> R<Option<Job>> {
+        let job = self.job;
+        let media = &job.media;
+        let Some((asked, video)) = job.trim.zip(self.untimed_video()?) else { return Ok(None) };
+        let own: Vec<usize> = (0..media.tracks.len()).filter(|&i| media.tracks[i].keep && media.tracks[i].file.is_none()).collect();
+        self.find_early()?;
+        // not at a constant rate: its times stay unknown
+        if media.tracks[video].codec == "h264" && self.timed_h264(video)?.is_none() {
+            (self.early, self.outside) = (0.0, 0.0);
+            return Ok(None);
+        }
+        let mp4 = self.o.container == Container::Mp4;
+        let groups = self.groups(&own, true, job.keep_chapters && media.chapters > 0, job.keep_attachments && media.attachments > 0 && !mp4)?;
+        // the MKV has these times
+        let early = std::mem::take(&mut self.early);
+        self.shown.clear();
+        let main = groups.iter().find(|g| !g.tids.is_empty()).ok_or_else(|| Fail::msg("The remuxed tracks do not match"))?;
+        let path = a(&self.tmp.join("source.mkv"));
+        match groups.iter().find(|g| !g.attachments.is_empty()) {
+            Some(side) => {
+                let mut args: Vec<OsString> = ["--gui-mode", "--ui-language", tools::ENGLISH, "-o", "source.mkv", "--track-order"].iter().map(|s| os(s)).collect();
+                // or the video goes first
+                args.push(os(&(0..own.len()).map(|n| format!("0:{n}")).collect::<Vec<_>>().join(",")));
+                args.push(main.path.clone().into_os_string());
+                args.extend([os("--no-audio"), os("--no-chapters"), side.path.clone().into_os_string()]);
+                let mm = self.tools.mkvmerge.clone();
+                let p = self.run_tool("mkvmerge", &mm, &args, Flavor::Mkv, 0.0)?;
+                if !matches!(p.code(), Some(0) | Some(1)) {
+                    return Err(self.failed(&p));
+                }
+                let _ = std::fs::remove_file(&main.path);
+            }
+            None => std::fs::rename(&main.path, &path).map_err(|e| Fail::msg(format!("Cannot rename a temporary file: {e}")))?,
+        }
+        let made = probe::probe_any(&self.tools, &path).map_err(|e| Fail::msg(format!("Cannot read the remuxed tracks: {e}")))?;
+        if made.tracks.len() != own.len() || own.iter().zip(&made.tracks).any(|(&i, m)| media.tracks[i].kind != m.kind) {
+            return Err(Fail::msg("The remuxed tracks do not match"));
+        }
+        let mut new = job.clone();
+        for (&i, m) in own.iter().zip(&made.tracks) {
+            let t = &mut new.media.tracks[i];
+            (t.index, t.mkv_id, t.duration) = (m.index, m.mkv_id, m.duration);
+            t.codec.clone_from(&m.codec);
+        }
+        // the range and what is in other files go by the source's times, which are behind the MKV's by this: less than
+        // nothing when all that is left of the source starts late. From 0 it is from the very first picture
+        let by = early - made.start;
+        self.outside = by;
+        let start = if asked.0 > 0.0 { (asked.0 + by).max(0.0) } else { 0.0 };
+        new.trim = Some((start, if asked.1 >= media.duration { asked.1.max(made.duration) } else { asked.1 + by }));
+        let m = &mut new.media;
+        (m.path, m.matroska, m.duration, m.start) = (path, true, made.duration, made.start);
+        if !mp4 {
+            (m.attachments, m.chapters) = (made.attachments, made.chapters);
+        }
+        Ok(Some(new))
+    }
+
     // ----- extract -----
 
     fn extract(&mut self) -> R<Outcome> {
@@ -2073,6 +2285,7 @@ impl<'a> Runner<'a> {
         if kept.is_empty() && !want_chapters && !want_attach {
             return Err(Fail::msg("No track selected"));
         }
+        self.find_early()?;
         let groups = self.groups(&kept, true, want_chapters, want_attach)?;
         self.check()?;
         let steps: usize =
@@ -2221,7 +2434,6 @@ pub fn run_job(
 /// what the job does to find it, on the calling thread.
 pub fn real_range(tools: &Tools, job: &Job, o: &Options, control: &Control) -> Result<(f64, f64), String> {
     let Some(asked) = job.trim else { return Err("Nothing is trimmed".into()) };
-    let video = job.media.tracks.iter().find(|t| t.keep && t.kind == Kind::Video);
     if !job.media.path.is_file() {
         return Err("Source file not found".into());
     }
@@ -2234,8 +2446,15 @@ pub fn real_range(tools: &Tools, job: &Job, o: &Options, control: &Control) -> R
     }
     let tmp = make_tmp(&std::env::temp_dir()).map_err(|e| format!("Cannot make a temporary folder: {e}"))?;
     let mut report = |_: String, _: f32, _: Speed| {};
-    let mut r = Runner { tools, job, o, ctl: control, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.find_range(asked, video, None, o.vo().ten_bit)));
+    let mut r = Runner { tools, job, chosen: &job.media.path, o, ctl: control, report: &mut report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host: None, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None, shown: Vec::new(), early: 0.0, outside: 0.0 };
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // the job makes an MKV of the whole source to find them: too much for each change of the range
+        if r.untimed_video()?.is_some_and(|i| job.media.tracks[i].codec == "h264") {
+            return Err(Fail::msg("The key pictures of this WMV are only known once it is converted"));
+        }
+        let video = job.media.tracks.iter().find(|t| t.keep && t.kind == Kind::Video);
+        r.find_range(asked, video, None, o.vo().ten_bit)
+    }));
     remove_tmp(&tmp);
     match res {
         // pictures an edit list hides are before the file's zero
@@ -2277,9 +2496,15 @@ fn run_inner(tools: &Tools, job: &Job, o: &Options, taken: &[PathBuf], ctl: &Con
             return Err(if ctl.cancelled() { Fail::Cancelled } else { e });
         }
     };
-    let mut r = Runner { tools, job, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None };
+    let retimed = std::cell::OnceCell::new();
+    let mut r = Runner { tools, job, chosen: &job.media.path, o, ctl, report, tmp: tmp.clone(), notes: Vec::new(), stages: Stages::new(vec![1.0]), span: WHOLE, host, seen: Default::default(), trt: Vec::new(), processor: false, range: None, pictures: 0, unsure: false, holds: Vec::new(), key: None, burn: None, tone: None, card: None, shown: Vec::new(), early: 0.0, outside: 0.0 };
     let res = match o.mode {
-        Mode::Convert => r.convert(taken),
+        Mode::Convert => r.retimed().and_then(|j| {
+            if let Some(j) = j {
+                r.job = retimed.get_or_init(|| j);
+            }
+            r.convert(taken)
+        }),
         Mode::Extract => r.extract(),
     };
     drop(marker);

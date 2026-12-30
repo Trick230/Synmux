@@ -217,7 +217,7 @@ impl Runner<'_> {
         // the source's own tracks keep the container's start, which the copy moves to OWN_ZERO
         let near = near.filter(|_| t.file.is_none());
         let start = if near.is_some() { 0.0 } else { media.start };
-        let (zero, offset) = if t.file.is_none() { (OWN_ZERO, Some(format!("{:.6}", OWN_ZERO - start))) } else { (0.0, None) };
+        let (zero, offset) = if t.file.is_none() { (OWN_ZERO, Some(format!("{:.6}", OWN_ZERO - start))) } else { (-self.outside, None) };
         let map = format!("0:{}", t.index);
         // the preview reads only a part: a line that waits for the next one lasts at least as long as that
         let last = near.map_or(5.0, |_| BEFORE + AFTER);
@@ -320,7 +320,11 @@ impl Runner<'_> {
         let text = std::fs::read(self.tmp.join("burn.ass")).map_err(|e| Fail::msg(format!("Cannot read the subtitles: {e}")))?;
         let text = String::from_utf8(text).map_err(|_| Fail::msg("its text is not UTF-8"))?;
         // the source's own tracks keep the container's start
-        let zero = if t.file.is_none() && near.is_none() { media.start } else { 0.0 };
+        let zero = match t.file {
+            Some(_) => -self.outside,
+            None if near.is_none() => media.start,
+            None => 0.0,
+        };
         let (from, to) = self.burn_span(zero);
         if retime::ass(&text, from, to).1 == 0 {
             self.no_lines(i);

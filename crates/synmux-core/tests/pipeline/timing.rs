@@ -2,6 +2,8 @@ use synmux_core::media::model::*;
 use synmux_core::media::probe;
 use synmux_core::convert::run::{run_job, Control};
 
+use crate::burn::cue_at;
+use crate::edits::edits_chapters;
 use crate::support::*;
 
 fn sync_case(name: &str, spec: Spec, v: VideoCodec, a: AudioCodec, cont: Container, need: &[&str]) {
@@ -292,9 +294,50 @@ fn wmv_keeps_a_delay_and_copies_b_pictures() {
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
-    let j = job(&c, &make("h.wmv", (0.0, 0.0), "libx264", "2"));
-    let e = failed(run(&c, &j, &opts(copy, false, AudioCodec::Copy, Container::Mkv, &c.dir.join("out")), &[]));
+    // H.264 with B pictures has decoding times only: copied at a constant rate, with the pictures in their order
+    let pictures = |p: &std::path::Path| -> Vec<String> {
+        let text = c.dir.join("pictures.md5");
+        ff(&c.t, &[&"-copyts", &"-i", &p, &"-map", &"0:v:0", &"-fps_mode", &"passthrough", &"-f", &"framemd5", &text]);
+        std::fs::read_to_string(text).unwrap().lines().filter(|l| !l.starts_with('#')).map(|l| l.rsplit(',').next().unwrap().trim().to_string()).collect()
+    };
+    for (name, late, bf) in [("h.wmv", (0.0, 0.0), "2"), ("h3.wmv", (0.0, 0.0), "3"), ("hv.wmv", (0.48, 0.0), "2"), ("ha.wmv", (0.0, 0.48), "2"), ("ma.wmv", (0.0, 0.48), "2")] {
+        let src = make(name, late, if name == "ma.wmv" { "mpeg4" } else { "libx264" }, bf);
+        let j = job(&c, &src);
+        let (want, shown) = (late.0 - late.1, pictures(&src));
+        for (v, a, cont) in [
+            (copy, AudioCodec::Copy, Container::Mkv),
+            (copy, AudioCodec::Opus, Container::Mkv),
+            (copy, AudioCodec::Copy, Container::Mp4),
+            (copy, AudioCodec::Opus, Container::Mp4),
+            (x, AudioCodec::Copy, Container::Mkv),
+            (x, AudioCodec::Opus, Container::Mkv),
+        ] {
+            // MP4 cannot hold WMA
+            if cont == Container::Mp4 && a == AudioCodec::Copy {
+                continue;
+            }
+            let (out, note) = done(run(&c, &j, &opts(v, false, a, cont, &c.dir.join("out")), &[]));
+            let (got, frames) = (flash_after_beep(&c, &out), frames_of(&c, &out));
+            let line = format!("{name} {v:?}+{a:?} {cont:?}: {got:.3} for {want:.3}, {frames} frames ({note})");
+            // none of the pictures from before the sound is lost
+            if (got - want).abs() > 0.025 || shown.len() < 50 || frames < shown.len() as u64 || (v == copy && pictures(&out) != shown) {
+                bad.push(line);
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    // at a variable rate the order cannot be told
+    let uneven = c.dir.join("u.wmv");
+    let mkv = late_source(&c, "mkv", (0.0, 0.0), 50);
+    ff(&c.t, &[&"-i", &mkv, &"-vf", &"select=mod(n\\,5)", &"-fps_mode", &"vfr", &"-c:v", &"libx264", &"-bf", &"2", &"-c:a", &"wmav2", &"-f", &"asf", &uneven]);
+    let e = failed(run(&c, &job(&c, &uneven), &opts(copy, false, AudioCodec::Copy, Container::Mkv, &c.dir.join("out")), &[]));
     assert!(e.contains("cannot be copied; re-encode it"), "{e}");
+    // but it can be trimmed when it is re-encoded
+    let mut j = job(&c, &uneven);
+    j.trim = Some((0.4, 1.8));
+    let (out, _) = done(run(&c, &j, &opts(x, false, AudioCodec::Copy, Container::Mkv, &c.dir.join("out")), &[]));
+    // 1.4 s, with every fifth picture gone or filled in
+    assert!((27..=36).contains(&frames_of(&c, &out)), "{}", frames_of(&c, &out));
 }
 
 #[test]
@@ -330,4 +373,103 @@ fn a_ts_cut_anywhere_keeps_its_sync() {
             assert!(got.abs() < 0.03, "{part}% {a:?}: {got:.3} ({note})");
         }
     }
+}
+
+/// With B pictures H.264 in WMV has no time a cut could use, and MPEG-4 lacks some: they are cut in an MKV that has them.
+#[test]
+fn wmv_with_b_pictures_is_trimmed() {
+    let Some(c) = ctx("wmv_trims", &["x264", "opusenc"]) else { return };
+    let mut bad = Vec::new();
+    // the picture turns white at 2.6 s as the sound starts, `late` later
+    for (name, late, codec) in [("t.wmv", 0.0, "libx264"), ("ta.wmv", 0.48, "libx264"), ("m.wmv", 0.0, "mpeg4"), ("ma.wmv", 0.48, "mpeg4")] {
+        let src = c.dir.join(name);
+        let flash = "color=black:s=160x90:r=25:d=6,drawbox=c=white:t=fill:enable='gte(t,2.6)'";
+        let beep = "aevalsrc=0.8*sin(2*PI*1000*t)*gte(t\\,2.6):s=48000:d=6";
+        ff(&c.t, &[&"-f", &"lavfi", &"-i", &flash, &"-itsoffset", &late.to_string(), &"-f", &"lavfi", &"-i", &beep, &"-c:v", &codec, &"-g", &"25", &"-bf", &"2", &"-pix_fmt", &"yuv420p", &"-c:a", &"wmav2", &"-f", &"asf", &src]);
+        // the range is in the file's own times, where the video may start before 0; from 0 it is all there
+        let white = flash_after_beep(&c, &src) + onset(&c, &src);
+        let early = (2.6 - white).max(0.0);
+        for trim in [(0.0, 4.0), (0.2, 4.0), (0.8, 4.0), (2.0, 5.0)] {
+            for v in [VideoCodec::X264, VideoCodec::Copy] {
+                for a in [AudioCodec::Opus, AudioCodec::Copy] {
+                    let mut j = job(&c, &src);
+                    j.trim = Some(trim);
+                    let (out, note) = done(run(&c, &j, &opts(v, false, a, Container::Mkv, &c.dir.join("out")), &[]));
+                    let (got, frames) = (flash_after_beep(&c, &out), frames_of(&c, &out));
+                    let from = if trim.0 > 0.0 { trim.0 } else { -early };
+                    let want = ((trim.1 - from) * 25.0_f64).round() as u64;
+                    let flash = got + onset(&c, &out);
+                    let line = format!("{name} {trim:?} {v:?}+{a:?}: {got:.3} for {:.3}, {frames} frames for {want}, white at {flash:.3} for {:.3} ({note})", -late, white - from);
+                    eprintln!("{line}");
+                    // a copy goes from key picture to key picture, at most 25 apart
+                    let right = if v == VideoCodec::Copy { (want..=want + 50).contains(&frames) } else { frames.abs_diff(want) <= 2 && (flash - (white - from)).abs() < 0.045 };
+                    if (got + late).abs() > 0.025 || !right || !out.file_name().unwrap().to_string_lossy().starts_with(name.trim_end_matches(".wmv")) {
+                        bad.push(line);
+                    }
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// What comes from other files keeps its place on the source's clock when a WMV's video starts before its sound, or after 0.
+#[test]
+fn wmv_with_b_pictures_keeps_outside_tracks_in_place() {
+    let Some(c) = ctx("wmv_outside", &["x264", "opusenc"]) else { return };
+    let (srt, wav, ogm) = (c.dir.join("a.srt"), c.dir.join("a.wav"), c.dir.join("a.txt"));
+    let mut bad = Vec::new();
+    for (name, codec, video, sound) in [("early264", "libx264", "0", "0.48"), ("early4", "mpeg4", "0", "0.48"), ("late264", "libx264", "0.48", "0"), ("late4", "mpeg4", "0.48", "0")] {
+        let src = c.dir.join(format!("{name}.wmv"));
+        let flash = "color=c=0x303030:s=320x180:r=25:d=6,drawbox=c=white:t=fill:enable='gte(t,2.6)'";
+        ff(&c.t, &[&"-itsoffset", &video, &"-f", &"lavfi", &"-i", &flash, &"-itsoffset", &sound, &"-f", &"lavfi", &"-i", &"sine=d=6", &"-c:v", &codec, &"-g", &"25", &"-bf", &"2", &"-pix_fmt", &"yuv420p", &"-c:a", &"wmav2", &"-f", &"asf", &src]);
+        let white = bright(&c, &src).iter().find(|x| x.0 > 60).unwrap().1 - job(&c, &src).media.start;
+        // all of them 1 s before the picture turns white
+        let at = white - 1.0;
+        std::fs::write(&srt, format!("1\n00:00:{at:06.3} --> 00:00:{:06.3}\nHHHH\n", at + 0.6).replace('.', ",")).unwrap();
+        std::fs::write(&ogm, format!("CHAPTER01=00:00:{at:06.3}\r\nCHAPTER01NAME=One\r\n")).unwrap();
+        ff(&c.t, &[&"-f", &"lavfi", &"-i", &format!("aevalsrc=0.8*sin(2*PI*1000*t)*gte(t\\,{at:.3}):s=48000:d=5.5"), &wav]);
+        for trim in [None, Some((0.0, 4.0)), Some((0.8, 4.0))] {
+            for (v, a) in [(VideoCodec::X264, AudioCodec::Opus), (VideoCodec::X264, AudioCodec::Copy), (VideoCodec::Copy, AudioCodec::Copy), (VideoCodec::Copy, AudioCodec::Opus)] {
+                let mut j = job(&c, &src);
+                j.media.tracks.iter_mut().filter(|t| t.kind == Kind::Audio).for_each(|t| t.keep = false);
+                j.media.tracks.push(probe::probe_external(&c.t, &wav, "eng").unwrap());
+                j.media.tracks.push(probe::probe_external(&c.t, &srt, "eng").unwrap());
+                j.edits.chapters = Some(ogm.clone());
+                j.trim = trim;
+                let (out, note) = done(run(&c, &j, &opts(v, false, a, Container::Mkv, &c.dir.join("out")), &[]));
+                let beep = -flash_after_beep(&c, &out);
+                let white = onset(&c, &out) - beep;
+                let (cue, chapter) = (cue_at(&c, &out) - white, edits_chapters(&c, &out).last().map_or(f64::NAN, |x| x.1) - white);
+                let line = format!("{name} {trim:?} {v:?}+{a:?}: from the white, sound {beep:.3}, line {cue:.3}, chapter {chapter:.3} ({note})");
+                eprintln!("{line}");
+                if ![beep, cue, chapter].iter().all(|x| (x + 1.0).abs() < 0.045) {
+                    bad.push(line);
+                }
+            }
+            let mut j = with_external(&c, &src, &srt);
+            j.trim = trim;
+            let (out, note) = done(run(&c, &j, &opts(VideoCodec::X264, false, AudioCodec::Copy, Container::Mkv, &c.dir.join("burn")), &[]));
+            let lit = bright(&c, &out);
+            // the line, then the white
+            let white = lit.windows(2).find(|w| w[1].1 - w[0].1 > 0.1).map_or(f64::NAN, |w| w[1].1);
+            let line = format!("{name} {trim:?} burned: from the white {:.3} ({note})", lit[0].1 - white);
+            eprintln!("{line}");
+            if !((lit[0].1 - white + 1.0).abs() < 0.045) {
+                bad.push(line);
+            }
+        }
+        if codec == "libx264" {
+            let mut j = job(&c, &src);
+            j.media.tracks.iter_mut().filter(|t| t.kind == Kind::Audio).for_each(|t| t.keep = false);
+            let mut o = Options::default();
+            o.mode = Mode::Extract;
+            let to = c.dir.join(format!("{name} extracted"));
+            o.out_dir = to.to_string_lossy().into_owned();
+            done(run(&c, &j, &o, &[]));
+            let raw = std::fs::read_dir(&to).unwrap().map(|e| e.unwrap().path()).find(|p| p.extension().is_some_and(|e| e == "264")).unwrap();
+            assert_eq!(frames_of(&c, &raw), frames_of(&c, &src), "{name}");
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

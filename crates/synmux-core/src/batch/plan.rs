@@ -292,7 +292,7 @@ pub fn dry_run(sources: &[Source], o: &Options, skip: bool) -> Vec<String> {
         let to = match o.mode {
             Mode::Extract => files::out_folder(&job, o),
             Mode::Convert => {
-                let to = files::output_path(&job, o, &taken);
+                let to = files::output_path(&job.media.path, o, &taken);
                 taken.push(to.clone());
                 to
             }

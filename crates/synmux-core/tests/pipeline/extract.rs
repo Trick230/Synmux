@@ -275,6 +275,18 @@ fn the_cover_of_a_wmv_is_kept() {
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
         assert_eq!(std::fs::read(&got).unwrap(), jpeg, "{v:?}");
     }
+    // cut through a remuxed copy, where the sound has to stay the first track
+    let first = c.dir.join("sound first.wmv");
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &"testsrc=s=160x90:r=25:d=4", &"-f", &"lavfi", &"-i", &"sine=d=4", &"-map", &"1:a", &"-map", &"0:v", &"-c:v", &"libx264", &"-g", &"25", &"-bf", &"2", &"-pix_fmt", &"yuv420p", &"-c:a", &"wmav2", &"-f", &"asf", &first]);
+    add_cover(&first, &jpeg);
+    for (v, a) in [(VideoCodec::Copy, AudioCodec::Copy), (VideoCodec::X264, AudioCodec::Opus)] {
+        let mut j = job(&c, &first);
+        assert_eq!((kinds(&j.media), j.media.attachments), (vec![Kind::Audio, Kind::Video], 1));
+        j.trim = Some((1.0, 3.0));
+        let (out, note) = done(run(&c, &j, &opts(v, false, a, Container::Mkv, &c.dir.join("out")), &[]));
+        let m = probe::probe(&c.t, &out).unwrap();
+        assert_eq!((m.tracks.len(), m.attachments), (2, 1), "{v:?}: {note}");
+    }
     for chapters in [true, false] {
         let mut j = job(&c, &src);
         j.keep_chapters = chapters;

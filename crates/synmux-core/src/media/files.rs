@@ -278,14 +278,14 @@ pub fn result_name(source: &Path, container: Container) -> String {
 
 /// The result's path: `result_name` in the output folder; "stem (2).mkv" ... when that exists,
 /// is in `taken` or is the source itself. Never an existing file.
-pub fn output_path(job: &Job, o: &Options, taken: &[PathBuf]) -> PathBuf {
-    let dir = out_folder(job, o);
-    let first = result_name(&job.media.path, o.container);
+pub fn output_path(source: &Path, o: &Options, taken: &[PathBuf]) -> PathBuf {
+    let dir = folder_for(source, o);
+    let first = result_name(source, o.container);
     let mut n = 1;
     loop {
         let name = if n == 1 { first.clone() } else { with_counter(&first, n) };
         let p = dir.join(name);
-        if !p.exists() && !taken.iter().any(|t| same_path(t, &p)) && !same_path(&p, &job.media.path) {
+        if !p.exists() && !taken.iter().any(|t| same_path(t, &p)) && !same_path(&p, source) {
             return p;
         }
         n += 1;

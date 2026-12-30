@@ -8,7 +8,7 @@ use synmux_core::convert::run::{run_job, Control, Kept};
 use crate::support::*;
 
 /// (name, start in seconds) of the file's chapters.
-fn edits_chapters(c: &Ctx, p: &Path) -> Vec<(String, f64)> {
+pub fn edits_chapters(c: &Ctx, p: &Path) -> Vec<(String, f64)> {
     let mut got = Vec::new();
     let mut start = None;
     for l in ff_text(&c.t, p).lines().map(str::trim) {
