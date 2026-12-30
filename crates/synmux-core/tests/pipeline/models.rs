@@ -884,14 +884,16 @@ fn ai_memory_stops_a_conversion_at_once() {
         let log = short_of_memory(&mut c, "*' check='*) ;;\n*", old, new);
         let d = c.dir.join("out");
         let o = filter_opts(&d, x2(&c));
-        // the second time the pieces are tried again
-        for _ in 0..2 {
+        let ov = Engine::find(&c.t).unwrap().ov;
+        // the second time the pieces are tried again, and OpenVINO is not
+        for first in [true, false] {
             let ctl = Control::new();
             assert_eq!(failed(run_job(&c.t, &job(&c, &src), &o, &[], &ctl, &mut |_, _, _| {})), why);
             assert!(ctl.memory_failed());
             let (tries, filtered) = runs_of(&log);
             assert_eq!(filtered.len(), 1, "{filtered:?}");
             assert!(tries.iter().any(|l| l.contains(" fit=")), "{tries:?}");
+            assert_eq!(filtered[0].contains(":ov"), ov && first, "{filtered:?}");
             no_temp(&d);
         }
     }
@@ -907,7 +909,10 @@ fn ai_memory_stops_at_the_models_check() {
         let d = c.dir.join("out");
         assert_eq!(failed(run(&c, &job(&c, &src), &filter_opts(&d, x2(&c)), &[])), NO_ROOM);
         let (tries, filtered) = runs_of(&log);
-        assert_eq!((tries.len(), filtered.len()), (1, 0), "{tries:?} {filtered:?}");
+        // too little memory for the card's check ends it; without that one OpenVINO's comes first, and gives way
+        let e = Engine::find(&c.t).unwrap();
+        let checks = 1 + usize::from(e.ov && !e.ncnn);
+        assert_eq!((tries.len(), filtered.len()), (checks, 0), "{tries:?} {filtered:?}");
         no_temp(&d);
     }
 }
@@ -965,7 +970,9 @@ fn ai_processor_has_no_half_precision_try() {
     let d = c.dir.join("out");
     done(run(&c, &job(&c, &src), &filter_opts(&d, x2(&c)), &[]));
     let (tries, filtered) = runs_of(&log);
-    assert_eq!((tries.len(), filtered.len()), (2, 1), "{tries:?} {filtered:?}");
+    // the check, OpenVINO's when the engine has it, and the fit
+    let tried = 2 + usize::from(Engine::find(&c.t).unwrap().ov);
+    assert_eq!((tries.len(), filtered.len()), (tried, 1), "{tries:?} {filtered:?}");
     no_temp(&d);
 }
 
@@ -1380,4 +1387,66 @@ assert numpy.abs(whole - plain).max() <= 0.02 and numpy.abs(pieces - plain).max(
     const PROCESSOR: &str = "out = core.ort.Model(";
     let (code, _, said) = check(Some((PROCESSOR, format!("raise RuntimeError('broken here')\n        {PROCESSOR}"))));
     assert_eq!((code, said.as_str()), (2, "Filters: AI model: broken here"));
+}
+
+#[cfg(target_os = "linux")]
+fn ov_ctx(name: &str) -> Option<Ctx> {
+    let c = ai_ctx(name)?;
+    if !Engine::find(&c.t).unwrap().ov {
+        eprintln!("SKIP {name}: the filter engine has no OpenVINO (update it in Settings)");
+        return None;
+    }
+    Some(c)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ai_openvino_gives_what_onnx_runtime_gives() {
+    let Some(c) = ov_ctx("ai_ov") else { return };
+    let model = model_file(&c, "blur.onnx", &blurring_model());
+    let code = format!(
+        r#"{IMPORT}import numpy, vapoursynth as vs
+core = vs.core
+core.max_cache_size = 1024  # MB, as main() sets it
+blank = core.std.BlankClip(width=640, height=384, format=vs.RGBS, length=1)
+picture = blank.std.ModifyFrame(blank, f.texture)
+def made(on):
+    with f.enlarge(picture, sys.argv[2], False, 256, on=on)[0].get_frame(0) as frame:
+        return numpy.stack([numpy.asarray(frame[p]) for p in range(3)])
+plain = made(None)
+assert not f.ov_used
+assert numpy.abs(made('ov') - plain).max() <= 0.02
+assert f.ov_used
+"#
+    );
+    let (code, _, said) = python(&c, &code, &[model.to_str().unwrap()], None);
+    assert_eq!(code, 0, "{said}");
+    let (code, out, err) = filter_py(&c, &y4m_clip(&c), &[format!("check={}", model.display()), "on=ov".into()]);
+    assert!(code == 0 && String::from_utf8_lossy(&out).trim().ends_with(" ov"), "{code} {err}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ai_openvino_that_fails_gives_way_to_onnx_runtime() {
+    const LOAD: &str = "out = core.ov.Model(";
+    const MADE: &str = r#"**how, **tiles)"#;
+    let check = "*' check='*' on=ov'";
+    let cases = [
+        ("ai_ov_used", check, LOAD, LOAD.to_string()),
+        ("ai_ov_raises", check, LOAD, format!("raise RuntimeError(1); {LOAD}")),
+        ("ai_ov_wrong", check, MADE, format!("{MADE}.std.Expr(\"x 0.5 +\")")),
+        ("ai_ov_aborts", check, LOAD, format!("import resource; resource.setrlimit(resource.RLIMIT_CORE, (0, 0)); os.kill(os.getpid(), 6); {LOAD}")),
+        ("ai_ov_memory", "*' fit='*':ov'", NO_START.0, NO_START.1.to_string()),
+    ];
+    for (name, when, old, new) in cases {
+        let Some(mut c) = ov_ctx(name) else { return };
+        let src = filter_clip(&c, PREVIEW_CLIP, &[]);
+        let log = short_of_memory(&mut c, when, old, &new);
+        let d = c.dir.join("out");
+        done(run(&c, &job(&c, &src), &filter_opts(&d, x2(&c)), &[]));
+        let (tries, filtered) = runs_of(&log);
+        assert_eq!(filtered.len(), 1, "{name}: {filtered:?}");
+        assert_eq!(filtered[0].contains(":ov"), name == "ai_ov_used", "{name}: {tries:?} {filtered:?}");
+        no_temp(&d);
+    }
 }

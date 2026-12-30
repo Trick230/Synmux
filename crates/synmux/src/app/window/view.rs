@@ -39,7 +39,7 @@ const NO_ENGINE_YET: &str = if cfg!(windows) {
 } else if cfg!(target_os = "macos") {
     "VapourSynth is not installed"
 } else {
-    "VapourSynth is not installed (about 200 MB download and 600 MB on disk; twice that with an NVIDIA card)"
+    "VapourSynth is not installed (about 250 MB download and 750 MB on disk; about twice that with an NVIDIA card)"
 };
 
 const LEAD: f32 = 72.; // the width of a row's caption

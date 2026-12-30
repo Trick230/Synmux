@@ -196,8 +196,8 @@ pub(super) fn remove_tmp(p: &Path) {
 static CHECKED: Mutex<Vec<((PathBuf, PathBuf), filter::Model)>> = Mutex::new(Vec::new());
 
 /// A model file, its stamp, the engine and the size of the picture it is given; with a model held while it is tried,
-/// that one's file, stamp, size and tile; for each whether it runs on the card.
-type FitFor = (PathBuf, String, PathBuf, (u32, u32), bool, Option<(PathBuf, String, (u32, u32), u32, bool)>);
+/// that one's file, stamp, size and tile; for each whether it runs on the card, and whether with OpenVINO.
+type FitFor = (PathBuf, String, PathBuf, (u32, u32), (bool, bool), Option<(PathBuf, String, (u32, u32), u32, (bool, bool))>);
 /// The tiles the last fits chose, and what each was for.
 static FITTED: Mutex<Vec<(FitFor, (u32, bool))>> = Mutex::new(Vec::new());
 
@@ -268,14 +268,14 @@ pub(super) fn check_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path, co
     }
     let want = path.with_extension("check");
     let card = LINUX && e.ncnn;
-    let check = |on_card: bool| {
+    let check = |on: Option<&str>| {
         let mut cmd = engine::engine_command(&e.dir, &e.python);
         cmd.arg(tmp.join(SCRIPT)).arg(format!("check={}", path.display()));
         if path.parent() == Some(converted) && want.is_file() {
             cmd.arg(format!("want={}", want.display()));
         }
-        if on_card {
-            cmd.arg("on=card");
+        if let Some(on) = on {
+            cmd.arg(format!("on={on}"));
         }
         let answer = tmp.join("check.txt");
         run_task(ctl, cmd, &answer, PROBE_LIMIT).map_err(|e| match e {
@@ -284,14 +284,32 @@ pub(super) fn check_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path, co
             e => e,
         })
     };
-    let mut done = check(card)?;
-    if card && again_without_card(done.0, &done.1) {
-        done = check(false)?;
+    let mut done = None;
+    if card {
+        done = Some(check(Some("card"))?).filter(|d| !again_without_card(d.0, &d.1));
     }
-    let (code, out, said) = done;
+    let mut passing = false;
+    // OpenVINO when the model is not on the card; whatever stops its check, ONNX Runtime's answer is what counts
+    let on_processor = |d: &(Option<i32>, String, Option<String>)| d.0 == Some(0) && filter::parse_model(&d.1, &stamp).is_some_and(|m| !m.on_card);
+    if LINUX && e.ov && done.as_ref().is_none_or(on_processor) {
+        let tried = check(Some("ov"));
+        passing = matches!(tried, Ok((Some(4), ..)));
+        match tried {
+            Ok(d) if d.0 == Some(0) && filter::parse_model(&d.1, &stamp).is_some() => done = Some(d),
+            Err(Fail::Cancelled) => return Err(Fail::Cancelled),
+            _ => {}
+        }
+    }
+    let (code, out, said) = match done {
+        Some(d) => d,
+        None => check(None)?,
+    };
     match (code, filter::parse_model(&out, &stamp), said) {
         (Some(0), Some(m), _) => {
-            remember(&mut lock(&CHECKED), key, m.clone());
+            // OpenVINO may have the memory it lacked the next time
+            if !passing {
+                remember(&mut lock(&CHECKED), key, m.clone());
+            }
             Ok(m)
         }
         (Some(2), _, Some(line)) => Err(Fail::Msg(line)),
@@ -398,9 +416,11 @@ fn named<T>(row: Row, done: R<T>) -> R<T> {
     })
 }
 
-/// Every model is tried again the next time: there was too little memory for one.
+/// Every model is tried again the next time: there was too little memory for one, or it crashed. With ONNX Runtime where
+/// OpenVINO was chosen: it takes less memory, and which model failed is not known here.
 pub(super) fn forget_fitted() {
     lock(&FITTED).clear();
+    lock(&CHECKED).iter_mut().for_each(|c| c.1.openvino = false);
 }
 
 /// The tile `find` chooses, kept for the same model, engine and size when `keep`.
@@ -426,8 +446,8 @@ fn fit_sizes(v: &VideoInfo, fps: (u32, u32), f: &Filters, crop: Option<[u32; 4]>
 /// `kept`: the preview's process, ended before a try: the model it holds takes from the card's memory.
 #[allow(clippy::too_many_arguments)]
 fn fit_model(e: &Engine, tmp: &Path, ctl: &Control, path: &Path, m: &filter::Model, size: (u32, u32), held: Option<(&Path, &filter::Model, (u32, u32))>, kept: Option<&Kept>) -> R<(u32, bool)> {
-    let with = held.map(|(p, h, s)| (p.to_path_buf(), h.stamp.clone(), s, h.tile, h.on_card));
-    fitted((path.to_path_buf(), m.stamp.clone(), e.dir.clone(), size, m.on_card, with), !ctl.is_aside(), || {
+    let with = held.map(|(p, h, s)| (p.to_path_buf(), h.stamp.clone(), s, h.tile, (h.on_card, h.openvino)));
+    fitted((path.to_path_buf(), m.stamp.clone(), e.dir.clone(), size, (m.on_card, m.openvino), with), !ctl.is_aside(), || {
         if let Some(k) = kept.filter(|_| m.tile == 0 || held.is_some()) {
             k.end();
         }
@@ -487,23 +507,39 @@ impl<'a> Runner<'a> {
                 if too_big(&sizes, &models) {
                     return Err(Fail::msg("The picture after the AI model would be over 16384 pixels a side. Put Resize before the model or choose one that enlarges less."));
                 }
-                let (row, path) = run[0];
-                let (alone, alone_fits) = named(row, fit_model(e, &self.tmp, self.ctl, path, &models[0], sizes[0], None, kept))?;
-                let no_room = || Err(Fail::Memory(NO_ROOM.into()));
-                if LINUX && !alone_fits {
-                    return named(row, no_room());
-                }
-                let (mut tiles, mut fits) = (vec![alone], true);
-                if let Some(&(row, second)) = run.get(1) {
-                    let pair = fitting_pair(models[0].tile, alone, sizes[0], |tile| {
-                        let held = filter::Model { tile, ..models[0].clone() };
-                        named(row, fit_model(e, &self.tmp, self.ctl, second, &models[1], sizes[1], Some((path, &held, sizes[0])), kept))
-                    })?;
-                    (tiles, fits) = (vec![pair.0 .0, pair.0 .1], pair.1);
-                }
-                if LINUX && !fits {
-                    return named(Row::Model2, no_room());
-                }
+                // whether the last try had a model on OpenVINO
+                let with_ov = std::cell::Cell::new(false);
+                let fit = |models: &[filter::Model]| -> R<(Vec<u32>, bool)> {
+                    let (row, path) = run[0];
+                    with_ov.set(models[0].openvino);
+                    let (alone, alone_fits) = named(row, fit_model(e, &self.tmp, self.ctl, path, &models[0], sizes[0], None, kept))?;
+                    let no_room = || Err(Fail::Memory(NO_ROOM.into()));
+                    if LINUX && !alone_fits {
+                        return named(row, no_room());
+                    }
+                    let (mut tiles, mut fits) = (vec![alone], true);
+                    if let Some(&(row, second)) = run.get(1) {
+                        with_ov.set(models.iter().any(|m| m.openvino));
+                        let pair = fitting_pair(models[0].tile, alone, sizes[0], |tile| {
+                            let held = filter::Model { tile, ..models[0].clone() };
+                            named(row, fit_model(e, &self.tmp, self.ctl, second, &models[1], sizes[1], Some((path, &held, sizes[0])), kept))
+                        })?;
+                        (tiles, fits) = (vec![pair.0 .0, pair.0 .1], pair.1);
+                    }
+                    if LINUX && !fits {
+                        return named(Row::Model2, no_room());
+                    }
+                    Ok((tiles, fits))
+                };
+                let done = match fit(&models) {
+                    // OpenVINO takes more memory: what ONNX Runtime can still do is not stopped by it
+                    Err(e) if !matches!(e, Fail::Cancelled) && with_ov.get() => {
+                        models.iter_mut().for_each(|m| m.openvino = false);
+                        fit(&models)
+                    }
+                    done => done,
+                };
+                let (tiles, fits) = done?;
                 for (i, tile) in tiles.into_iter().enumerate() {
                     if fits && tile != models[i].tile {
                         let why = if LINUX { "to limit the memory used" } else { "to fit the graphics card's memory" };
@@ -764,7 +800,7 @@ mod tests {
 
     #[test]
     fn a_fit_is_kept_for_its_size_only() {
-        let key = |w| (PathBuf::from("m.onnx"), "1:1".to_string(), PathBuf::from("engine"), (w, 1080), false, None);
+        let key = |w| (PathBuf::from("m.onnx"), "1:1".to_string(), PathBuf::from("engine"), (w, 1080), (false, false), None);
         let asked = |w, tile| fitted(key(w), true, || Ok((tile, true))).ok().map(|f| f.0);
         assert_eq!(asked(1920, 512), Some(512));
         assert_eq!(asked(1920, 0), Some(512));
@@ -783,8 +819,12 @@ mod tests {
         assert_eq!(asked(100, 9), Some(9));
         // the same model on the card is fitted again
         let mut card = key(100);
-        card.4 = true;
+        card.4 .0 = true;
         assert_eq!(fitted(card, true, || Ok((64, true))).ok().map(|f| f.0), Some(64));
+        // and with OpenVINO
+        let mut ov = key(100);
+        ov.4 .1 = true;
+        assert_eq!(fitted(ov, true, || Ok((32, true))).ok().map(|f| f.0), Some(32));
     }
 }
 

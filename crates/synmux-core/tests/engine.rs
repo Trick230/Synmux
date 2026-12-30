@@ -19,6 +19,7 @@ const FFMPEG: &str = if cfg!(windows) { "ffmpeg/ffmpeg.exe" } else { "ffmpeg/ffm
 const SITE: &str = if cfg!(windows) { "py/Lib/site-packages/vapoursynth" } else { "py/lib/python3.14/site-packages/vapoursynth" };
 
 const NCNN_SHA256: &str = "a87d642169c9ff60e80bff54c178991943e3ec4403dca111558dc38702969e44";
+const OPENVINO_SHA256: &str = "360661ad0684ba4f76eab72cd9677a04bad80d49f07a12575f5aaf6ed8180d34";
 
 const PIP: &[u8] = b"fake pip";
 const ZIP: &[u8] = b"fake python";
@@ -58,6 +59,7 @@ struct Fake {
     hold_tmp: Cell<bool>,
     held: RefCell<Option<std::fs::File>>,
     gpu_ok: Cell<bool>,
+    ov_ok: Cell<bool>,
     /// what the Vulkan test finds; None: it fails
     vulkan: Cell<Option<&'static str>>,
     /// what the CUDA test finds; None: it fails
@@ -84,6 +86,7 @@ impl Fake {
             hold_tmp: Cell::new(false),
             held: RefCell::new(None),
             gpu_ok: Cell::new(true),
+            ov_ok: Cell::new(true),
             vulkan: Cell::new(Some("")),
             cuda: Cell::new(Some("vulkan= cpu=")),
             starts: Cell::new(true),
@@ -246,6 +249,9 @@ impl Steps for Fake {
                             items.push(format!(
                                 r#"{{"download_info":{{"url":"https://files.pythonhosted.org/ncnn.whl","archive_info":{{"hashes":{{"sha256":"{NCNN_SHA256}"}}}}}},"is_direct":false,"metadata":{{"name":"vapoursynth-mlrt-ncnn","version":"17.1.2"}}}}"#
                             ));
+                            items.push(format!(
+                                r#"{{"download_info":{{"url":"https://files.pythonhosted.org/ov.whl","archive_info":{{"hashes":{{"sha256":"{OPENVINO_SHA256}"}}}}}},"is_direct":false,"metadata":{{"name":"vapoursynth-mlrt-ov","version":"17.1.1"}}}}"#
+                            ));
                         }
                         std::fs::write(after("--report"), format!(r#"{{"install":[{}]}}"#, items.join(","))).unwrap();
                     } else {
@@ -259,6 +265,8 @@ impl Steps for Fake {
                         if cfg!(target_os = "linux") {
                             std::fs::create_dir_all(site.join("plugins")).unwrap();
                             std::fs::write(site.join("plugins/libvsncnn.so"), "x").unwrap();
+                            std::fs::create_dir_all(site.join("plugins/ov")).unwrap();
+                            std::fs::write(site.join("plugins/ov/libvsov.so"), "x").unwrap();
                         }
                         if self.cancel_at_install.get() {
                             ctl.cancel();
@@ -292,6 +300,10 @@ impl Steps for Fake {
                         std::fs::remove_dir_all(&temp).unwrap();
                     }
                     return if self.gpu_ok.get() { done(0, "SYNMUX-RESULT ok") } else { Err(Error::Failed("timeout".into())) };
+                }
+                if has("ov") {
+                    self.log("ov");
+                    return if self.ov_ok.get() { done(0, "SYNMUX-RESULT ok") } else { done(-4, "") };
                 }
                 if has("vulkan") {
                     self.log("vulkan");
@@ -644,6 +656,21 @@ fn the_gpu_test_never_fails_the_install() {
     assert!(!Engine::find(&t).unwrap().gpu);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn an_openvino_that_does_not_run_never_fails_the_install() {
+    for ok in [true, false] {
+        let (t, _) = tools("ov");
+        let f = Fake::new();
+        f.ov_ok.set(ok);
+        assert_eq!(up(&f, &t, Kind::Install), installed());
+        let e = Engine::find(&t).unwrap();
+        assert_eq!((e.ov, f.count("ov")), (ok, 1));
+        let site = e.vspipe.parent().unwrap();
+        assert!(site.join("aside/ov/libvsov.so").is_file() && !site.join("plugins/ov").exists());
+    }
+}
+
 #[test]
 fn without_the_gpu_what_vulkan_does_faster_is_kept() {
     for (found, want) in [(Some("nnedi3,bm3d"), "nnedi3,bm3d"), (Some("bm3d"), "bm3d"), (Some(""), ""), (None, "")] {
@@ -901,7 +928,7 @@ fn size(dir: &Path) -> u64 {
 }
 
 #[test]
-#[ignore = "downloads the real engine: about 440 MB on Windows, 200 MB on Linux"]
+#[ignore = "downloads the real engine: about 440 MB on Windows, 250 MB on Linux"]
 fn real_install() {
     // the self-test reaches no graphics card of this PC
     if cfg!(target_os = "linux") {

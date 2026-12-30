@@ -50,23 +50,26 @@ pub struct Model {
     pub pictures: u32,
     /// It runs on the graphics card with the plugin Linux has for that.
     pub on_card: bool,
+    /// It runs on the processor with OpenVINO, on Linux.
+    pub openvino: bool,
     /// The file that was checked: `len:time`.
     pub stamp: String,
 }
 
-/// The model's `_run` text for filter.py: `factor:half:tile`, then `:card` when it runs there.
+/// The model's `_run` text for filter.py: `factor:half:tile`, then `:card` when it runs there or `:ov` for OpenVINO.
 pub(crate) fn run_text(m: &Model, tile: u32) -> String {
-    format!("{}:{}:{tile}{}", m.factor, u8::from(m.half), if m.on_card { ":card" } else { "" })
+    format!("{}:{}:{tile}{}", m.factor, u8::from(m.half), if m.on_card { ":card" } else if m.openvino { ":ov" } else { "" })
 }
 
-/// `factor half tile`, then the pictures it reads and `card` or `cpu` when it says so, on the last line.
+/// `factor half tile`, then the pictures it reads and `card`, `ov` or `cpu` when it says so, on the last line.
 pub fn parse_model(text: &str, stamp: &str) -> Option<Model> {
     let line = text.trim_end().lines().last()?;
     let on_card = line.split_whitespace().any(|w| w == "card");
+    let openvino = line.split_whitespace().any(|w| w == "ov");
     let mut words = line.split_whitespace().map(|w| w.parse::<u32>().ok());
     let (factor, half, tile) = (words.next()??, words.next()??, words.next()??);
     let pictures = words.next().flatten().unwrap_or(1);
-    (factor > 0).then(|| Model { factor, half: half == 1, tile, pictures, on_card, stamp: stamp.into() })
+    (factor > 0).then(|| Model { factor, half: half == 1, tile, pictures, on_card, openvino, stamp: stamp.into() })
 }
 
 /// `WxH@num:den par=n:d`, then `assumed` and `enlarged`, each when it is so.
@@ -490,6 +493,9 @@ mod tests {
         assert!(card.on_card && !m.on_card && !parse_model("2 0 0 1 cpu", "9:7").unwrap().on_card);
         assert_eq!((run_text(&card, 256), run_text(&m, 0)), ("2:1:256:card".to_string(), "2:1:0".to_string()));
         assert_eq!(parse_model("on-card\n", "9:7"), None);
+        let ov = parse_model("2 0 256 1 ov\n", "9:7").unwrap();
+        assert!(ov.openvino && !ov.on_card && !card.openvino && !m.openvino);
+        assert_eq!(run_text(&ov, 256), "2:0:256:ov");
         let p = plan(&v, FILM, &f, None, false, std::slice::from_ref(&tiled), None, &mut Vec::new()).unwrap();
         assert!(p.args.contains(&"model_run=2:1:512".into()), "{:?}", p.args);
         assert_eq!(row_args(&f, std::slice::from_ref(&m)), ["model=D:\\m.onnx", "model_run=2:1:0", "height=2160"]);

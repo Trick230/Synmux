@@ -51,6 +51,10 @@ const REQUIREMENTS: &[&str] = &[
 const NCNN: &str = "vapoursynth-mlrt-ncnn==17.1.2";
 const NCNN_SHA256: &str = "a87d642169c9ff60e80bff54c178991943e3ec4403dca111558dc38702969e44";
 
+/// The plugin that runs AI models with OpenVINO on the processor, Linux only, and the one file of it that is accepted.
+const OPENVINO: &str = "vapoursynth-mlrt-ov==17.1.1";
+const OPENVINO_SHA256: &str = "360661ad0684ba4f76eab72cd9677a04bad80d49f07a12575f5aaf6ed8180d34";
+
 /// REQUIREMENTS without what this system cannot use. fmtconv has no Linux wheel (vsjetpack asks it only for BM3D on RGB);
 /// the AI models' plugin runs on DirectX in Windows, on Core ML in macOS and, as installed here, on the processor in Linux;
 /// CUDA is 270 MB of downloads.
@@ -59,14 +63,15 @@ fn requirements(os: &str, nvidia: bool) -> Vec<&'static str> {
     let (windows, macos) = (os == "windows", os == "macos");
     let nvidia = nvidia && !macos;
     let kept = REQUIREMENTS.iter().filter(|r| windows || **r != "vapoursynth-fmtconv");
-    // AI models on the card
-    let ncnn = (os == "linux").then_some(NCNN);
+    // AI models on the card, and with OpenVINO on the processor
+    let models: &[&str] = if os == "linux" { &[NCNN, OPENVINO] } else { &[] };
+    let models = models.iter().copied();
     if windows || nvidia {
-        return kept.copied().chain(ncnn).collect();
+        return kept.copied().chain(models).collect();
     }
     let kept = kept.filter(|r| **r != "vapoursynth-vszipcu");
     let dfttest = if macos { "dfttest2[gcc]" } else { "dfttest2[cpu]" };
-    kept.map(|r| if *r == "dfttest2[cpu,cufft]" { dfttest } else { r }).chain(ncnn).collect()
+    kept.map(|r| if *r == "dfttest2[cpu,cufft]" { dfttest } else { r }).chain(models).collect()
 }
 
 const PY_MINOR: u32 = 14;
@@ -244,6 +249,11 @@ def run(mode, path, out):
     if mode in ("vulkan", "cuda"):
         step = mode
         return "ok " + fastest(mode == "cuda")
+    if mode == "ov":  # a process of its own: an old processor may not run it
+        step = "openvino"
+        core.std.LoadPlugin(os.path.join(os.path.dirname(vs.__file__), "aside", "ov", "libvsov.so"))
+        core.ov.Version()
+        return "ok"
     step = "VapourSynth version"
     version = vs.__version__.release_major
     if version < 82:
@@ -558,6 +568,8 @@ pub struct Engine {
     pub ort: bool,
     /// The one that runs them on the graphics card, on Linux.
     pub ncnn: bool,
+    /// OpenVINO runs them on the processor, on Linux.
+    pub ov: bool,
     _marker: Arc<File>,
 }
 
@@ -597,6 +609,7 @@ impl Engine {
             cpu: value(&passed, "cpu").unwrap_or_default().to_string(),
             ort: value(&passed, "ort") == Some("1"),
             ncnn: value(&passed, "ncnn") == Some("1"),
+            ov: value(&passed, "ov") == Some("1"),
             dir,
             _marker: Arc::new(marker),
         })
@@ -981,7 +994,8 @@ fn lock_from_report(json: &str, wanted: &[&str]) -> Result<String, String> {
             return Err(format!("{name}: a direct reference is not accepted"));
         }
         let sha = info["archive_info"]["hashes"]["sha256"].as_str().filter(|s| hex64(s)).ok_or_else(|| format!("{name}: no sha256"))?;
-        if NCNN.starts_with(&format!("{name}==")) && !sha.eq_ignore_ascii_case(NCNN_SHA256) {
+        let pinned = [(NCNN, NCNN_SHA256), (OPENVINO, OPENVINO_SHA256)];
+        if pinned.iter().any(|(p, hash)| p.starts_with(&format!("{name}==")) && !sha.eq_ignore_ascii_case(hash)) {
             return Err(format!("{name}: not the expected file"));
         }
         lines.push(format!("{name}=={version} --hash=sha256:{}\n", sha.to_ascii_lowercase()));
@@ -1292,6 +1306,7 @@ impl Op<'_> {
         }
         if cfg!(target_os = "linux") {
             put_ncnn_aside(vspipe_exe(&dir).parent().unwrap()).map_err(failed)?;
+            put_ov_aside(vspipe_exe(&dir).parent().unwrap()).map_err(failed)?;
         }
         self.add_vcrt(&dir)?;
 
@@ -1333,6 +1348,17 @@ impl Op<'_> {
             }
         }
 
+        let mut ov = false;
+        if cfg!(target_os = "linux") {
+            let mut c = self.python_cmd(&dir);
+            c.arg(&script).arg("ov").arg(&clip);
+            ov = match self.run(c, "OpenVINO test", TEST_TIME) {
+                Ok(d) => d.code == Some(0) && matches!(result_line(&d.stdout), Some(Ok(_))),
+                Err(Error::Cancelled) => return Err(Error::Cancelled.into()),
+                Err(_) => false,
+            };
+        }
+
         self.stage("Testing the GPU", 0.95)?;
         let mut c = self.python_cmd(&dir);
         c.arg(&script).arg("gpu").arg(&clip);
@@ -1346,7 +1372,7 @@ impl Op<'_> {
         let gpu_missing = value(&rest.replace(' ', "\n"), "gpu_missing").unwrap_or_default().to_string();
         let ort = value(&rest.replace(' ', "\n"), "ort").unwrap_or_default().to_string();
         let ncnn = value(&rest.replace(' ', "\n"), "ncnn").unwrap_or_default().to_string();
-        let passed = format!("version={version}\ngpu={}\ngpu_missing={gpu_missing}\n{faster}ort={ort}\nncnn={ncnn}\n", u8::from(gpu));
+        let passed = format!("version={version}\ngpu={}\ngpu_missing={gpu_missing}\n{faster}ort={ort}\nncnn={ncnn}\nov={}\n", u8::from(gpu), u8::from(ov));
         Ok((version, passed))
     }
 
@@ -1563,6 +1589,12 @@ fn name_dylib(plugins: &Path) -> std::io::Result<()> {
 fn put_ncnn_aside(vapoursynth: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(vapoursynth.join("ncnn"))?;
     std::fs::rename(vapoursynth.join("plugins/libvsncnn.so"), vapoursynth.join("ncnn/libvsncnn.so"))
+}
+
+/// As put_ncnn_aside(): the folder stays as deep, for its libraries to be found.
+fn put_ov_aside(vapoursynth: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(vapoursynth.join("aside"))?;
+    std::fs::rename(vapoursynth.join("plugins/ov"), vapoursynth.join("aside/ov"))
 }
 
 const NOT_AVAILABLE: &str = "The filter engine is not available on this system";
@@ -1903,14 +1935,15 @@ mod tests {
     fn linux_leaves_out_what_it_cannot_use() {
         assert_eq!(requirements("windows", false), REQUIREMENTS);
         let nvidia = requirements("linux", true);
-        assert!(nvidia.contains(&"dfttest2[cpu,cufft]") && nvidia.contains(&"vapoursynth-mlrt-ort") && nvidia.len() == REQUIREMENTS.len());
+        assert!(nvidia.contains(&"dfttest2[cpu,cufft]") && nvidia.contains(&"vapoursynth-mlrt-ort") && nvidia.len() == REQUIREMENTS.len() + 1);
         let other = requirements("linux", false);
         assert!(nvidia.contains(&NCNN) && other.contains(&NCNN) && !requirements("windows", true).contains(&NCNN));
-        assert!(other.contains(&"dfttest2[cpu]") && !other.contains(&"vapoursynth-vszipcu") && other.len() == REQUIREMENTS.len() - 1);
+        assert!(nvidia.contains(&OPENVINO) && other.contains(&OPENVINO) && !requirements("windows", true).contains(&OPENVINO));
+        assert!(other.contains(&"dfttest2[cpu]") && !other.contains(&"vapoursynth-vszipcu") && other.len() == REQUIREMENTS.len());
         let mac = requirements("macos", false);
         assert_eq!(requirements("macos", true), mac);
         let gone = ["vapoursynth-fmtconv", "vapoursynth-vszipcu", "dfttest2[cpu,cufft]"];
-        assert!(mac.contains(&"dfttest2[gcc]") && mac.contains(&"vapoursynth-mlrt-ort") && !mac.iter().any(|r| gone.contains(r) || *r == NCNN) && mac.len() == REQUIREMENTS.len() - 2);
+        assert!(mac.contains(&"dfttest2[gcc]") && mac.contains(&"vapoursynth-mlrt-ort") && !mac.iter().any(|r| gone.contains(r) || *r == NCNN || *r == OPENVINO) && mac.len() == REQUIREMENTS.len() - 2);
     }
 
     #[test]
@@ -1954,6 +1987,18 @@ mod tests {
         assert!(report(|i| i[0]["download_info"]["archive_info"] = serde_json::json!({})).is_err());
         assert!(report(|i| i[0]["download_info"]["archive_info"]["hashes"]["sha256"] = "abc".into()).is_err());
         assert!(report(|i| i[0]["metadata"]["version"] = "1 --index-url x".into()).is_err());
+        for (name, hash) in [("vapoursynth-mlrt-ncnn", NCNN_SHA256), ("vapoursynth-mlrt-ov", OPENVINO_SHA256)] {
+            let pinned = |sha: String| {
+                report(move |i| {
+                    let mut item = i[0].clone();
+                    item["metadata"]["name"] = name.into();
+                    item["download_info"]["archive_info"]["hashes"]["sha256"] = sha.clone().into();
+                    i.push(item);
+                })
+            };
+            assert!(pinned(hash.to_string()).is_ok());
+            assert_eq!(pinned("b".repeat(64)).unwrap_err(), format!("{name}: not the expected file"));
+        }
     }
 
     #[test]

@@ -664,7 +664,7 @@ pub(crate) enum Fail {
     Cancelled,
     Msg(String),
     /// A failure after which the AI model must not be tried again by itself (too little memory, its engine
-    /// crashed): no retry may catch it.
+    /// crashed): no retry may catch it, but for the fit's with ONNX Runtime after OpenVINO.
     Memory(String),
 }
 

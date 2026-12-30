@@ -17,6 +17,7 @@ NOT_IMAGE = "Not an image model (3 colour channels in and out, any picture size)
 WRONG = "The graphics card draws this model wrong"
 CARD_START = 1 << 30  # the least of the card's memory that must be free to load a model
 ncnn_loaded = False  # card() loaded the plugin that runs them there
+ov_used = False  # OpenVINO runs a model on the processor
 cards = []  # what vulkan_card() found
 card_used = False  # a model is on the card: from then on every failure is the card's, unless it is a verdict
 checking = False  # check_model() tries a model on the card
@@ -490,18 +491,33 @@ def around(rgb, count, luma=None):
 
 def provider():
     """core.ort.Model's arguments for where it runs."""
-    if on_processor or sys.platform not in ("win32", "darwin"):  # the Linux engine has nothing else for them
+    if on_processor or sys.platform not in ("win32", "darwin"):  # in Linux ONNX Runtime has nothing else for them
         return {"provider": "CPU"}
     if sys.platform == "darwin":  # ML program: the Core ML format with far more operations
         return {"provider": "COREML", "ml_program": 1}
     return {"provider": "DML", "device_id": card()}
 
 
+def openvino():
+    """Whether OpenVINO's plugin is there, loading it first; in a user's script one that cannot be is no error."""
+    import vapoursynth as vs
+    from vapoursynth import core
+    if not hasattr(core, "ov"):
+        try:
+            core.std.LoadPlugin(os.path.join(os.path.dirname(vs.__file__), "aside", "ov", "libvsov.so"))
+        except Exception:
+            if not scripted:
+                raise
+            return False
+    return True
+
+
 def enlarge(rgb, path, half, tile, row="model", luma=None, on=None):
     """The model's output for an RGBS clip, and the size the clip was padded to (mirrored) before it. `luma`: where a
-    model that reads several pictures sees the changes of scene. `on`: "card" for the graphics card, where it can."""
+    model that reads several pictures sees the changes of scene. `on`: "card" for the graphics card, where it can;
+    "ov" for OpenVINO on the processor, in Linux."""
     from vapoursynth import core
-    global modelled
+    global modelled, ov_used
     modelled = True
     if LINUX:
         guard()
@@ -530,6 +546,11 @@ def enlarge(rgb, path, half, tile, row="model", luma=None, on=None):
         model, how = path, {}
     if card_there:
         out = on_the_card(card_there, clips, model, half, how | tiles)
+    elif on == "ov" and LINUX and openvino():
+        ov_used = True
+        # one stream: more take several times the memory; f32: some processors would take bf16 by themselves
+        out = core.ov.Model(clips, model, device="CPU", config=lambda: {"NUM_STREAMS": "1", "INFERENCE_PRECISION_HINT": "f32"},
+                            **how, **tiles)
     else:
         out = core.ort.Model(clips, model, fp16=half and not LINUX, **how, **provider(), **tiles)
     if LINUX:  # 3 pictures of the output, and what VapourSynth's cache may still grow
@@ -573,7 +594,7 @@ def unrepeated(clip, out):
 def ai_model(clip, path, factor, half, tile, matrix, row="model", on=None):
     """`clip` (YUV420P16) enlarged `factor` times by the ONNX model at `path`. `half`: in half precision; `tile`: the side
     of the squares the picture is cut into, or the most a piece's side may be, 0 for the whole picture; `matrix`: the clip's;
-    `row`: "model2" for the second model; `on`: "card" for the graphics card."""
+    `row`: "model2" for the second model; `on`: "card" for the graphics card, "ov" for OpenVINO."""
     global enlarged
     enlarged |= factor > 1
     import vapoursynth as vs
@@ -730,7 +751,7 @@ def texture(n, f):
 
 
 def compare(want, path, factor, tile, on=None):
-    """Raises unless the card gives, within 0.02, PyTorch's answer for the picture in `want`: a 3x128x192 picture,
+    """Raises unless the card, or what `on` says, gives, within 0.02, PyTorch's answer for the picture in `want`: a 3x128x192 picture,
     then its 3x(128*factor)x(192*factor) answer, float32."""
     import numpy
     import vapoursynth as vs
@@ -752,7 +773,7 @@ def compare(want, path, factor, tile, on=None):
         got = numpy.stack([numpy.asarray(f[p]) for p in range(3)])
     # written so that NaN fails
     if got.shape != (3, 128 * factor, 192 * factor) or not numpy.abs(got.ravel() - data[size:]).max() <= 0.02:
-        raise Verdict(WRONG if on or not LINUX else "The converted model gives a wrong picture")
+        raise Verdict(WRONG if on == "card" or not LINUX else "The converted model gives a wrong picture")
 
 
 def check_middle(path, count, factor, tile, on=None):
@@ -777,7 +798,8 @@ def check_middle(path, count, factor, tile, on=None):
 def check_model(path, want=None, on=None):
     """Tries the model on one picture: how many times it enlarges, whether half precision will do, its tile and how many
     pictures it reads for each one.
-    `want`: the .check file of a converted model, see compare(). `on`: "card" to try it on the graphics card."""
+    `want`: the .check file of a converted model, see compare(). `on`: "card" to try it on the graphics card, "ov"
+    with OpenVINO."""
     global step, on_processor, checking
     step = "AI model"
     import numpy
@@ -796,12 +818,12 @@ def check_model(path, want=None, on=None):
     picture = blank.std.ModifyFrame(blank, texture)
 
     there = bool(on == "card" and for_card(path) and vulkan_card())
-    on = "card" if there else None
+    on = "card" if there else "ov" if on == "ov" and LINUX else None
     checking = there
 
     def run(half, tile, on=on):
         out, w, h = enlarge(picture, path, half, tile, on=on)
-        if on:  # the marker: after it a crash is not tried again on the processor
+        if on == "card":  # the marker: after it a crash is not tried again on the processor
             OUT.write(b"on-card\n")
             OUT.flush()
         factor = out.width // w
@@ -831,7 +853,7 @@ def check_model(path, want=None, on=None):
         # written so that NaN fails
         if not numpy.abs(full - plain).max() <= 0.02:
             raise Verdict(WRONG)
-    if there:  # as the card may too
+    if on:  # as the card may too, and OpenVINO
         try:
             plain = run(False, tile, None)[1]
         except Exception as e:  # the processor's own failure, unless it is the memory
@@ -839,7 +861,7 @@ def check_model(path, want=None, on=None):
                 raise
             raise Verdict(str(e)) from e
         if not numpy.abs(full - plain).max() <= 0.02:
-            raise Verdict(WRONG)
+            raise Verdict(WRONG if there else "OpenVINO draws this model wrong")
     count = pictures(path)[0]
     if count > 1:
         check_middle(path, count, factor, tile, on)
@@ -1045,7 +1067,7 @@ def model_error(text):
         return "The model keeps data in other files, which is not allowed"
     if any(s in low for s in ("out of memory", "not enough memory", "8007000e", "887a0005", "887a0006")):
         return NO_MEMORY
-    if LINUX and any(s in low for s in ("bad_alloc", "failed to allocate")):  # as ONNX Runtime says it on the processor
+    if LINUX and any(s in low for s in ("bad_alloc", "failed to allocate", "could not allocate")):  # ONNX Runtime and OpenVINO on the processor
         return NO_MEMORY
     if LINUX and any(s in low for s in ("operator(): inference failed", "operator(): cmd reset failed")):  # the card's plugin
         return NO_MEMORY
@@ -1055,7 +1077,7 @@ def model_error(text):
         return "The model file cannot be read"
     if any(s in low for s in ("input planes", "4-d io", "shape", "dimension", "80070057")):
         return NOT_IMAGE
-    return "ONNX Runtime cannot run this model"
+    return "OpenVINO cannot run this model" if ov_used else "ONNX Runtime cannot run this model"
 
 
 def out_of_memory(e):
@@ -1489,7 +1511,7 @@ def main():
             return
         factor, half, tile, count = check_model(opt("check"), opt("want"), opt("on"))
         if LINUX:
-            OUT.write(f"{factor} {half:d} {tile} {count} {'card' if card_used else 'cpu'}\n".encode())
+            OUT.write(f"{factor} {half:d} {tile} {count} {'card' if card_used else 'ov' if ov_used else 'cpu'}\n".encode())
         else:
             OUT.write(f"{factor} {half:d} {tile}{f' {count}' if count > 1 else ''}\n".encode())
         OUT.flush()

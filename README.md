@@ -117,7 +117,7 @@ Each source can pick its tracks, chapters and attachments. External audio and su
 
 In Convert, the **Tracks** tab also takes a **Start** and an **End** time for the selected source; the source file is not changed. Details: [Trim](docs/GUIDE.md#trim).
 
-The **Filters** tab works with any video encoder but Copy: **Add filter** adds the ones you want. None is on by default, so interlaced video stays interlaced unless you add **Deinterlace**. Denoise, dehalo, anti-aliasing, AI model (up to two), resize and sharpen can be put in another order by dragging; the rest run in a fixed order. Most need the optional [filter engine](docs/GUIDE.md#filter-engine), which Settings installs apart from the rest of the system (1 GB on disk; on Linux without an NVIDIA card, 600 MB). **Load script...** runs your own VapourSynth script (`.vpy`) in place of the filters from denoise on: a script is a program, so only use ones you trust. **Preview...** shows one picture before and after the filters. Details: [Video filters](docs/GUIDE.md#video-filters) and [Preview](docs/GUIDE.md#preview).
+The **Filters** tab works with any video encoder but Copy: **Add filter** adds the ones you want. None is on by default, so interlaced video stays interlaced unless you add **Deinterlace**. Denoise, dehalo, anti-aliasing, AI model (up to two), resize and sharpen can be put in another order by dragging; the rest run in a fixed order. Most need the optional [filter engine](docs/GUIDE.md#filter-engine), which Settings installs apart from the rest of the system (1 GB on disk; on Linux without an NVIDIA card, 750 MB). **Load script...** runs your own VapourSynth script (`.vpy`) in place of the filters from denoise on: a script is a program, so only use ones you trust. **Preview...** shows one picture before and after the filters. Details: [Video filters](docs/GUIDE.md#video-filters) and [Preview](docs/GUIDE.md#preview).
 
 The settings are kept in `settings.txt` beside the program, and the named profiles in `profiles.txt` beside it, so copying the folder takes them along (`%APPDATA%\Synmux`, or `~/.config/synmux` on Linux, if they cannot be put there in the first place or Synmux is installed). Everything else, with exact limits, file names and environment variables: **[docs/GUIDE.md](docs/GUIDE.md)**.
 
@@ -182,6 +182,7 @@ The settings are kept in `settings.txt` beside the program, and the named profil
 - [VapourSynth](https://www.vapoursynth.com), [AviSynth+](https://github.com/AviSynth/AviSynthPlus) and [BestSource](https://github.com/vapoursynth/bestsource) for scripts
 - [Opus tools](https://opus-codec.org) for Opus
 - [PyTorch](https://pytorch.org), [spandrel](https://github.com/chaiNNer-org/spandrel) and [ONNX](https://onnx.ai) for PyTorch models (Windows and Linux, not macOS): downloaded by a click, not bundled; the model architectures in spandrel have their own licences
+- [vs-mlrt](https://github.com/AmusementClub/vs-mlrt)'s OpenVINO plugin (GPL-3.0-or-later) and [OpenVINO](https://github.com/openvinotoolkit/openvino) (Apache-2.0) for AI models on the processor on Linux: downloaded with the filter engine, not bundled
 
 ## License
 

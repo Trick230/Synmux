@@ -841,6 +841,10 @@ malicious file.
   one. It runs `.onnx` files, and on x64 [PyTorch models](#pytorch-models) converted to ONNX.
 - Before a model is used, its picture on the card is compared with the processor's. A model that ncnn cannot load or
   draws wrong runs on the processor, as all do without such a card: slowly, with a note.
+- On the processor a model runs with OpenVINO, which is faster, or else with ONNX Runtime. OpenVINO's picture of
+  the model is compared with ONNX Runtime's first, and ONNX Runtime is used when it differs or fails, and on a
+  processor OpenVINO does not run on. OpenVINO takes more memory: when the try of one piece does not have enough
+  with it, the model is tried again with ONNX Runtime.
 - Tested only on one integrated AMD card (Ryzen 7 7730U), in runs of up to five and a half minutes, with
   steady memory. There a light x2 model ran at about 1.6 fps from 720p (1.5 fps with the encoding) and 0.8 fps from
   1080p, and heavier ones at 0.5 and 0.3 fps from 720p: practical only for short clips. Two models in a row work too.
@@ -949,9 +953,9 @@ clip.set_output()
 
 **Limits**
 
-- On Linux `ai_model` runs on the processor, or on the graphics card with `on='card'` last: see
-  [AI models on Linux](#ai-models-on-linux). In a script the card's picture is not compared with the processor's,
-  and without a usable card the model runs on the processor with no note.
+- On Linux `ai_model` runs on the processor, with OpenVINO with `on='ov'` last, or on the graphics card with
+  `on='card'` last: see [AI models on Linux](#ai-models-on-linux). In a script neither picture is compared with
+  ONNX Runtime's on the processor, and without a usable card or OpenVINO the model runs there with no note.
 - Encoded video is always 4:2:0. The colour of 4:2:2 and 4:4:4 sources is reduced after deinterlacing and before
   the other filters. In interlaced video that is not deinterlaced and whose height is not divisible by 4 this can
   blur colour between the fields.
@@ -1041,7 +1045,7 @@ QTGMC. A script of your own is started again for each picture. This is not real-
 
 **Filter engine** in Settings (the gear) installs an isolated Python 3.14 with
 VapourSynth, filter plugins and the ONNX plugin for AI models into `<tools folder>/filters`; on Linux also the ncnn
-plugin, which runs them on the graphics card, at a fixed version and SHA-256. Nothing is installed in or changed on the system. Only the
+plugin, which runs them on the graphics card, and the OpenVINO plugin, which runs them on the processor, each at a fixed version and SHA-256. Nothing is installed in or changed on the system. Only the
 video filters that need VapourSynth use it; see [Video filters](#video-filters).
 
 **Requirements**
@@ -1050,8 +1054,8 @@ video filters that need VapourSynth use it; see [Video filters](#video-filters).
 - On Windows and Linux, a processor with SSE4.2 and POPCNT (Intel since 2008, AMD since 2011). Without them the engine's row says
   so, with no **Install**, and nothing installs or updates it by itself. With AVX2 the filters are faster.
 - FFmpeg in the tools folder: the self-test uses it.
-- About 440 MB downloaded and 1 GB on disk (on Linux without an NVIDIA driver 200 MB and 600 MB, as the CUDA
-  plugins are left out), with 3 GB free on the drive of the engine folder.
+- About 440 MB downloaded and 1 GB on disk on Windows. On Linux 490 MB and 1.15 GB with an NVIDIA driver, and
+  250 MB and 750 MB without one, as the CUDA plugins are left out. With 3 GB free on the drive of the engine folder.
 - On Windows, a tools folder path of at most 100 characters.
 
 **Install**
