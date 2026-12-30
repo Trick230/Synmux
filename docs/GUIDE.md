@@ -431,8 +431,8 @@ encode, and SVT-AV1 then encodes the file in one piece.
 - Dolby Vision profile 7 becomes 8.1. Profiles 8.1 and 8.4 stay, and are 10.1 and 10.4 in AV1. The
   output must still be PQ for 8.1 and HLG for 8.4. Profile 5 is refused.
 - After a crop, a resize, borders or a turn, Dolby Vision no longer describes black borders.
-- Turning profile 7 into 8.1 and keeping the data with AMD or Intel HEVC encoders are not tested on
-  real files or hardware yet.
+- Turning profile 7 into 8.1 is not tested on real files yet, nor is keeping the data with Intel's HEVC
+  encoder. With AMD's it is tested only on Linux, with a made-up video.
 
 The data is dropped, and a note says why, when the output is not 10-bit HEVC or AV1, the source is not
 HEVC, a script is used, the extra arguments change the size, crop or colours or give this data
@@ -665,6 +665,7 @@ A finished job can carry a note about what was changed or left out.
 | Dolby Vision kept (profile ...), HDR10+ kept | The output carries the source's data |
 | HDR10+ kept (the source lacks it on some pictures; hdr10plus_tool filled them in) | Those pictures carry data the tool made up from their neighbours |
 | Dolby Vision dropped: ..., HDR10+ dropped: ... | The video was re-encoded without it, for the reason given |
+| The colours could not be written into the video itself, only into the file | AMD on Linux: some players may show the colours wrong or miss Dolby Vision |
 | HDR to SDR: made by the processor (the graphics card could not be used) | [HDR to SDR](#hdr-to-sdr) ran on the processor, which is slower |
 | HDR to SDR not used: the video is not HDR | HDR to SDR is on, but this video is not PQ or HLG; nothing was changed |
 | Font ... not found, Arial used | A font the burned-in subtitles ask for is not found; Arial is drawn instead |

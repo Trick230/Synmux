@@ -461,6 +461,41 @@ impl Runner<'_> {
         Ok(())
     }
 
+    /// Linux: VCEEncC leaves "unspecified" in the stream for the colours it is told. Writes them into `name`; on a failure
+    /// it stays as it was, and only the container says them.
+    pub(super) fn write_colours(&mut self, codec: VideoCodec, color: &Color, extra: &str, name: &str) -> R<()> {
+        let (filter, format) = match codec {
+            VideoCodec::AmfH264 => ("h264_metadata", "h264"),
+            VideoCodec::AmfHevc => ("hevc_metadata", "hevc"),
+            _ => return Ok(()),
+        };
+        let known = [("colour_primaries", color.primaries), ("transfer_characteristics", color.transfer), ("matrix_coefficients", color.matrix)];
+        let known: Vec<String> = known.iter().filter_map(|(k, v)| v.filter(|v| *v != 2).map(|v| format!("{k}={v}"))).collect();
+        // the user's own are not known here
+        if !LINUX || known.is_empty() || chunk::uses(extra, &["--colorprim", "--transfer", "--colormatrix"], &[]) {
+            return Ok(());
+        }
+        const NEW: &str = "colours.tmp";
+        self.begin_hold("Writing colour data");
+        let filter = format!("{filter}={}", known.join(":"));
+        let args: Vec<OsString> = ["-v", "error", "-xerror", "-nostdin", "-y", "-f", format, "-i", name, "-c", "copy", "-bsf:v", &filter, "-f", format, NEW]
+            .map(Into::into)
+            .into();
+        let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        let (ff, old, new) = (self.tools.ffmpeg.clone(), self.tmp.join(name), self.tmp.join(NEW));
+        let done = match self.run_tool("ffmpeg", &ff, &args, Flavor::Ffmpeg, 0.0) {
+            Err(Fail::Cancelled) => return Err(Fail::Cancelled),
+            // -xerror: a picture it cannot read is an error, not left out
+            Ok(p) => p.ok() && size(&new) >= size(&old) / 100 * 99 && std::fs::rename(&new, &old).is_ok(),
+            Err(Fail::Msg(_) | Fail::Memory(_)) => false,
+        };
+        if !done {
+            let _ = std::fs::remove_file(&new);
+            self.note("The colours could not be written into the video itself, only into the file".into());
+        }
+        Ok(())
+    }
+
     /// `written`: the Dolby Vision profile and compatibility of each track that got it; the finished file must say so.
     pub(super) fn check_dovi(&mut self, file: &Path, written: &[(u8, u8)]) {
         if written.is_empty() {

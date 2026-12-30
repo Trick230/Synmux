@@ -1821,6 +1821,7 @@ impl<'a> Runner<'a> {
                             }
                         };
                         self.pictures = 0;
+                        self.write_colours(o.video, &color, &vo.extra, &name)?;
                     }
                     if planned.any() {
                         if dynamic::hevc(o.video) {

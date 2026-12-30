@@ -264,7 +264,10 @@ fn a_stand_in_vceencc_encodes_in_parts() {
     let Some(mut c) = ctx("vceencc_parts", &[]) else { return };
     let dir = c.dir.join("vce");
     let exe = built(&c, &dir, "vceencc", FAKE_VCEENCC);
-    let src = make(&c, "src.mkv", &Spec { frames: 100, ..Default::default() });
+    let plain = make(&c, "plain.mkv", &Spec { frames: 100, ..Default::default() });
+    let src = c.dir.join("src.mkv");
+    let tags = "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1";
+    ff(&c.t, &[&"-i", &plain, &"-map", &"0", &"-c", &"copy", &"-bsf:v", &tags, &src]);
     let j = job(&c, &src);
     c.t.vceencc = exe;
     let calls = || std::fs::read_to_string(dir.join("calls.txt")).unwrap_or_default().lines().filter(|l| l.contains("-i - ")).count();
@@ -304,6 +307,10 @@ fn a_stand_in_vceencc_encodes_in_parts() {
         let times: Vec<f64> = timed_pictures(&c, &out, AS_IS).iter().map(|p| p.0).collect();
         assert_eq!(times.len(), 100);
         assert!(times.iter().enumerate().all(|(k, t)| (t - k as f64 * 1001.0 / 24000.0).abs() < 0.002), "{times:?}");
+        // the encoder leaves the colours out of the stream itself
+        let raw = c.dir.join(if codec == VideoCodec::AmfH264 { "raw.h264" } else { "raw.hevc" });
+        ff(&c.t, &[&"-i", &out, &"-map", &"0:v:0", &"-c", &"copy", &raw]);
+        assert!(ff_text(&c.t, &raw).contains("bt709"), "{codec:?}: {}", ff_text(&c.t, &raw));
     }
 
     let (_, note) = done(go("pad", VideoCodec::AmfAv1));
