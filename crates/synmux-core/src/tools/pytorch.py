@@ -1,10 +1,14 @@
 # PyTorch models in the filter engine's Python, run in an install's folder. "test": saves a tiny Compact model, reads it
-# back and converts it to ONNX. "convert source target check": the model in `source` as ONNX, and a picture with
-# PyTorch's answer. Ends with one result line; a failed conversion's is "fail <code word> <why>".
+# back and converts it to ONNX. "convert source target check [bytes]": the model in `source` as ONNX, and a picture with
+# PyTorch's answer; with `bytes` (Linux only), in at most that much memory. "unpack file" (Linux): the wheel tmp/file
+# into the current folder. Ends with one result line; a failed conversion's is "fail <code word> <why>".
+import fnmatch
 import itertools
 import os
 import struct
 import sys
+import threading
+import time
 import warnings
 import zipfile
 
@@ -17,10 +21,74 @@ step = "start"
 
 
 MAX_MODEL = 1 << 30  # filter.py takes no larger ONNX file
+FLOOR = 3 << 30  # bytes of memory left on Linux: twice guard.py's, so this leaves before a running AI encode
+LEAST = 256 << 20  # the least a conversion can work with
+# not needed to run, in the Linux wheels: headers, tests, programs (torch refuses to import without the one) and man pages
+LEFT_OUT = ("torch/include/*", "torch/test/*", "torch/bin/*", "*.data/*")
+KEPT = "torch/bin/torch_shm_manager"
+said = threading.Lock()
 
 
 class Refused(Exception):
     """A code word for the app."""
+
+
+def say(line):
+    """The one result line: whoever comes first prints it and leaves."""
+    said.acquire()  # never released
+    try:
+        print("\nSYNMUX-RESULT " + line, flush=True)
+    finally:
+        os._exit(0)  # nothing is left to save
+
+
+def memory(path, key):
+    """The bytes a /proc file gives for `key`."""
+    with open(path, "rb") as f:
+        return next(int(line.split()[1]) * 1024 for line in f if line.startswith(key))
+
+
+def watch():
+    """Leaves before the system runs out of memory."""
+    while True:
+        try:
+            free = memory("/proc/meminfo", b"MemAvailable:")
+        except Exception as e:
+            say(f"fail memory cannot read /proc/meminfo: {type(e).__name__}")
+        if free < FLOOR:
+            say("fail memory too little of the system's memory is free")
+        time.sleep(0.02)
+
+
+def hold_memory(limit):
+    """Linux: from here the conversion takes at most `limit` bytes, and is the first the system would end."""
+    import resource
+
+    threading.Thread(target=watch, daemon=True).start()
+    try:
+        with open("/proc/self/oom_score_adj", "w") as f:
+            f.write("1000")
+    except OSError:
+        pass
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    import torch
+    import spandrel
+
+    used = memory("/proc/self/status", b"VmData:")
+    limit = min(limit, memory("/proc/meminfo", b"MemAvailable:") - FLOOR + used)
+    hard = resource.getrlimit(resource.RLIMIT_DATA)[1]
+    if hard != resource.RLIM_INFINITY:
+        limit = min(limit, hard)
+    if limit - used < LEAST:
+        say("fail memory too little memory to convert")
+    resource.setrlimit(resource.RLIMIT_DATA, (limit, limit))
+
+
+def unpack(file):
+    """The wheel tmp/`file` into the current folder. Wheels are pinned by sha256 and checked before."""
+    with zipfile.ZipFile(os.path.join("tmp", file)) as z:
+        names = [n for n in z.namelist() if n == KEPT or not any(fnmatch.fnmatchcase(n, p) for p in LEFT_OUT)]
+        z.extractall(".", names)
 
 
 def legacy(path):
@@ -121,7 +189,29 @@ def load(source):
 
 def out_of_memory(e):
     text = str(e).lower()
-    return isinstance(e, MemoryError) or any(s in text for s in ("not enough memory", "bad allocation", "bad_alloc"))
+    words = ("not enough memory", "bad allocation", "bad_alloc", "allocate memory", "allocate bytes object")
+    return isinstance(e, MemoryError) or any(s in text for s in words)
+
+
+def without_identity(target):
+    """Takes out of the model the Identity nodes torch gives to equal weights: they do nothing, and the graphics
+    card's library on Linux refuses them."""
+    import onnx
+
+    model = onnx.load(target)
+    graph = model.graph
+    if any(a.type in (a.GRAPH, a.GRAPHS) for n in graph.node for a in n.attribute):
+        return  # a graph in a node may use their names
+    outputs = {o.name for o in graph.output}
+    source = {}
+    for n in list(graph.node):
+        for i, name in enumerate(n.input):
+            n.input[i] = source.get(name, name)
+        if n.op_type == "Identity" and n.output[0] not in outputs:
+            source[n.output[0]] = n.input[0]
+            graph.node.remove(n)
+    if source:
+        onnx.save(model, target)
 
 
 def convert(source, target):
@@ -147,13 +237,17 @@ def convert(source, target):
         torch.onnx.export(one, (torch.rand(1, 3, 64, 128),), target, input_names=["input"],
                           output_names=["output"], opset_version=17, dynamo=False,
                           dynamic_axes={"input": {0: "b", 2: "h", 3: "w"}, "output": {0: "b", 2: "H", 3: "W"}})
+    if sys.platform == "linux":
+        without_identity(target)
     if os.path.getsize(target) > MAX_MODEL:
         raise Refused("large")
     return one, model.scale
 
 
-def make(source, target, check):
+def make(source, target, check, limit=None):
     """`target` and, in `check`, a 128x192 picture and the model's answer, both float32 as filter.py reads them."""
+    if limit is not None:
+        hold_memory(int(limit))
     import torch
 
     model, factor = convert(source, target)
@@ -206,7 +300,10 @@ if __name__ == "__main__":
     try:
         if sys.argv[1] == "convert":
             step = "convert"
-            make(*sys.argv[2:5])
+            make(*sys.argv[2:6])
+        elif sys.argv[1] == "unpack":
+            step = "unpack"
+            unpack(sys.argv[2])
         elif sys.argv[1] == "test":
             test()
         else:
@@ -220,5 +317,4 @@ if __name__ == "__main__":
             line = f"fail {word} {why}"
         else:
             line = f"fail {step}: {why}"
-    print("\nSYNMUX-RESULT " + line, flush=True)
-    os._exit(0)  # nothing is left to save
+    say(line)

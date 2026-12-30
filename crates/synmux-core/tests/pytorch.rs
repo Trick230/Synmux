@@ -1,6 +1,6 @@
-// PyTorch models' install with a fake curl, tar and self-test: no network. The ignored test at the end does the real
+// PyTorch models' install with a fake curl, unpacking (tar, or pytorch.py off Windows) and self-test: no network. The ignored test at the end does the real
 // one, with the wheels kept in build/test/exp/pth/dl (the missing ones are downloaded).
-#![cfg(windows)]
+#![cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -76,7 +76,8 @@ impl Steps for Fake {
 
     fn run(&self, cmd: Command, _: &str, _: Duration, ctl: &Control) -> Result<Done, Error> {
         let exe = PathBuf::from(cmd.get_program());
-        assert!(exe.is_absolute(), "{exe:?}");
+        // off Windows the system's curl is found in the PATH
+        assert!(exe.is_absolute() || !cfg!(windows) && exe == Path::new("curl"), "{exe:?}");
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let cwd = cmd.get_current_dir().unwrap().to_path_buf();
         match exe.file_stem().and_then(OsStr::to_str).unwrap() {
@@ -85,7 +86,8 @@ impl Steps for Fake {
                 self.step(Stage::Download, ctl)?;
                 let after = |a: &str| args[args.iter().position(|x| x == a).unwrap() + 1].clone();
                 let url = args.last().unwrap();
-                assert!(url.starts_with("https://files.pythonhosted.org/") && url.ends_with(".whl"), "{url}");
+                let torch = !cfg!(windows) && url.starts_with("https://download-r2.pytorch.org/whl/cpu/torch");
+                assert!((url.starts_with("https://files.pythonhosted.org/") || torch) && url.ends_with(".whl"), "{url}");
                 assert_eq!(after("--max-filesize"), WHEEL.len().to_string());
                 assert_eq!(Path::new(&after("-o")).file_name().unwrap(), url.rsplit('/').next().unwrap());
                 std::fs::write(after("-o"), self.first.get().filter(|_| first).unwrap_or(WHEEL)).unwrap();
@@ -101,10 +103,25 @@ impl Steps for Fake {
                 done(0, "")
             }
             "python" => {
-                assert_eq!(args[..4], ["-X", "utf8", "-I", "-B"]);
+                // off Windows the engine's command isolates it: no ._pth file does there
+                let isolated: &[&str] = if cfg!(windows) { &["-X", "utf8", "-I", "-B"] } else { &["-I", "-X", "utf8", "-I", "-B"] };
+                let (first, args) = args.split_at(isolated.len());
+                assert_eq!(first, isolated);
                 assert!(cmd.get_envs().any(|(k, v)| k.eq_ignore_ascii_case("TORCH_SYNMUX_T") && v.is_none()));
-                assert!(Path::new(&args[4]).is_file(), "{args:?}");
-                assert_eq!(args[5..], ["test"]);
+                assert!(Path::new(&args[0]).is_file(), "{args:?}");
+                if !cfg!(windows) {
+                    let env = |name: &str| cmd.get_envs().find(|e| e.0 == name).map(|e| e.1.map(OsStr::to_os_string));
+                    assert_eq!(env("OPENBLAS_NUM_THREADS"), Some(Some("1".into())));
+                    assert_eq!(env("LD_LIBRARY_PATH"), Some(None));
+                    assert_eq!(env("TMPDIR"), Some(Some(cwd.join("tmp").into_os_string())));
+                }
+                if !cfg!(windows) && args[1] == "unpack" {
+                    self.step(Stage::Unpack, ctl)?;
+                    assert!(cwd.join("tmp").join(&args[2]).is_file(), "{args:?}");
+                    std::fs::write(cwd.join("unpacked"), "x").unwrap();
+                    return done(0, "SYNMUX-RESULT ok");
+                }
+                assert_eq!(args[1..], ["test"]);
                 self.step(Stage::Test, ctl)?;
                 // no wheel is left
                 assert_eq!(std::fs::read_dir(cwd.join("tmp")).unwrap().count(), 0);
@@ -142,8 +159,14 @@ fn engine(dir: &Path, passed: &str) -> PathBuf {
 fn fake_engine(dir: &Path) {
     let py = engine(dir, "version=82\nort=1\n").join("py");
     std::fs::create_dir_all(&py).unwrap();
-    std::fs::write(py.join("python.exe"), "x").unwrap();
-    std::fs::write(py.join("python314.dll"), "x").unwrap();
+    if cfg!(windows) {
+        std::fs::write(py.join("python.exe"), "x").unwrap();
+        std::fs::write(py.join("python314.dll"), "x").unwrap();
+    } else {
+        std::fs::create_dir_all(py.join("bin")).unwrap();
+        std::fs::write(py.join("bin").join("python"), "x").unwrap();
+        std::fs::create_dir_all(py.join("lib").join("python3.14")).unwrap();
+    }
 }
 
 /// A tools folder with a fake engine; and its pytorch folder.
@@ -211,6 +234,10 @@ fn no_space_or_too_long_a_path_stops_before_the_download() {
     assert_eq!(f.count("Download"), 0);
     assert!(folders(&root).is_empty());
 
+    // only Windows has a short limit for a path
+    if !cfg!(windows) {
+        return;
+    }
     let dir = new_folder("long").join("x".repeat(120));
     fake_engine(&dir);
     let f = Fake::new();
@@ -265,7 +292,11 @@ fn another_version_or_engine() {
     assert_eq!(folders(&root).len(), 1);
     assert_eq!(status(&t), Some(State::Installed));
     let engine_dir = t.dir().join("filters").join("20260101-000000");
-    std::fs::remove_file(engine_dir.join("py").join("python314.dll")).unwrap();
+    if cfg!(windows) {
+        std::fs::remove_file(engine_dir.join("py").join("python314.dll")).unwrap();
+    } else {
+        std::fs::remove_dir(engine_dir.join("py").join("lib").join("python3.14")).unwrap();
+    }
     assert_eq!(status(&t), Some(State::Unusable));
     assert!(install(&Fake::new(), &t).unwrap_err().to_string().contains("Python 3.14"));
     std::fs::write(engine_dir.join("passed"), "version=82\n").unwrap();
@@ -328,14 +359,24 @@ fn size(dir: &Path, base: &Path) -> (u64, usize) {
 fn real_install_and_self_test() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
     let wheels = repo.join("build").join("test").join("exp").join("pth").join("dl");
-    let real = Engine::find(&Tools::at(&repo.join("runtime").join("tools"))).expect("no filter engine");
+    let tools = std::env::var_os("SYNMUX_TOOLS").map(PathBuf::from).unwrap_or_else(|| repo.join("runtime").join("tools"));
+    let real = Engine::find(&Tools::at(&tools)).expect("no filter engine");
     let dir = wheels.with_file_name("install");
     std::fs::create_dir_all(&wheels).unwrap();
-    // the installed engine's Python, through a junction: nothing of it is copied or written
+    // the installed engine's Python, through a junction (a link off Windows): nothing of it is copied or written
     let link = engine(&dir, "version=82\nort=1\n").join("py");
-    let target = real.python.parent().unwrap();
-    let ok = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(target).output().unwrap();
-    assert!(ok.status.success());
+    let target = real.dir.join("py");
+    #[cfg(windows)]
+    {
+        let ok = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&target).output().unwrap();
+        assert!(ok.status.success());
+    }
+    #[cfg(not(windows))]
+    {
+        // fake_engine's folders are not there in a fresh engine()
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+    }
     let t = Tools::at(&dir);
 
     let started = Instant::now();
@@ -351,18 +392,24 @@ fn real_install_and_self_test() {
     if let Some(u) = &used {
         let (bytes, longest) = size(&u.dir, &u.dir);
         println!("{bytes} bytes on disk in {}, longest path {longest}", u.dir.display());
-        assert_eq!(longest, LONGEST);
+        if cfg!(windows) {
+            assert_eq!(longest, LONGEST);
+        }
     }
     let ok = used.is_some();
     drop(used);
     let removed = remove(&t);
     let after = status(&t);
     // the junction alone, not what it points at
-    std::fs::remove_dir(&link).unwrap();
+    if cfg!(windows) {
+        std::fs::remove_dir(&link).unwrap();
+    } else {
+        std::fs::remove_file(&link).unwrap();
+    }
     assert!(matches!(r, Ok(Outcome::Installed { .. })), "{r:?}");
     assert!(ok);
     assert_eq!(state, Some(State::Installed));
     assert_eq!(removed, Ok(Outcome::UpToDate));
     assert_eq!(after, Some(State::Absent));
-    assert!(target.join("python.exe").is_file());
+    assert!(target.join(if cfg!(windows) { "python.exe" } else { "bin/python" }).is_file());
 }

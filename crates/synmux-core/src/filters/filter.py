@@ -752,7 +752,7 @@ def compare(want, path, factor, tile, on=None):
         got = numpy.stack([numpy.asarray(f[p]) for p in range(3)])
     # written so that NaN fails
     if got.shape != (3, 128 * factor, 192 * factor) or not numpy.abs(got.ravel() - data[size:]).max() <= 0.02:
-        raise Verdict(WRONG)
+        raise Verdict(WRONG if on or not LINUX else "The converted model gives a wrong picture")
 
 
 def check_middle(path, count, factor, tile, on=None):
@@ -1575,7 +1575,7 @@ if __name__ == "__main__":  # multiprocessing in a script imports this file agai
                 code = 4
             # a converted model that PyTorch ran: the card is what cannot
             if any(a.startswith("want=") for a in sys.argv) and text not in (NO_MEMORY, "No DirectX 12 graphics card", "The model file cannot be read"):
-                text = "The graphics card cannot run this model"
+                text = "The converted model cannot be run" if LINUX and not checking else "The graphics card cannot run this model"
         if card_used and code != 3 and not isinstance(e, Verdict):
             code = 4
         failure = f"\nFilters: {step}: {text}"

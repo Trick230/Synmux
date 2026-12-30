@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
 use std::sync::atomic::Ordering;
 
@@ -21,11 +22,22 @@ impl Drop for Pth {
     fn drop(&mut self) {
         // the junctions alone, not what they point at
         for l in ["filters", "pytorch"] {
-            let _ = std::fs::remove_dir(self.tools.dir().join(l));
+            unlink(&self.tools.dir().join(l));
         }
     }
 }
 
+/// A junction; off Windows, a symbolic link.
+#[cfg(not(windows))]
+fn junction(link: &Path, to: &Path) {
+    std::os::unix::fs::symlink(to, link).unwrap();
+}
+
+fn unlink(link: &Path) {
+    let _ = if cfg!(windows) { std::fs::remove_dir(link) } else { std::fs::remove_file(link) };
+}
+
+#[cfg(windows)]
 fn junction(link: &Path, to: &Path) {
     let o = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(to).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
@@ -190,6 +202,12 @@ fn pytorch_models_are_converted_once() {
         p.save(name, "a.vpy").unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!((p.kept(".onnx").len(), p.kept(".check").len()), (n + 1, n + 1), "{name}");
     }
+    // torch ties the equal weights of these models with nodes the card's library refuses
+    if cfg!(target_os = "linux") {
+        for made in p.kept(".onnx") {
+            assert!(!std::fs::read(&made).unwrap().windows(8).any(|w| w == b"Identity"), "{}", made.display());
+        }
+    }
     let script = std::fs::read_to_string(p.c.dir.join("a.vpy")).unwrap();
     assert!(script.contains(".onnx") && script.contains("models"), "{script}");
     // whether a job with this model converted it
@@ -224,7 +242,9 @@ fn pytorch_models_are_converted_once() {
         data[at..].copy_from_slice(&last.to_le_bytes());
         std::fs::write(&want, &data).unwrap();
         let (code, _, err) = filter_py(&p.c, &src, &args(&want));
-        assert!(code == 2 && err.ends_with("Filters: AI model: The graphics card draws this model wrong\n"), "{code} {err}");
+        // off Windows this check is the processor's
+        let said = if cfg!(windows) { "The graphics card draws this model wrong" } else { "The converted model gives a wrong picture" };
+        assert!(code == 2 && err.ends_with(&format!("Filters: AI model: {said}\n")), "{code} {err}");
     }
 }
 
@@ -286,7 +306,7 @@ fn a_pytorch_conversion_can_be_cancelled_and_shared() {
     assert_eq!((p.kept(".onnx").len(), p.kept(".check").len(), p.kept(".tmp").len()), (1, 1, 0));
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 #[test]
 fn a_pytorch_model_needs_the_tool() {
     let Some(c) = ai_ctx("pth_missing") else { return };
@@ -295,8 +315,58 @@ fn a_pytorch_model_needs_the_tool() {
     junction(&dir.join("filters"), &std::path::absolute(c.t.dir()).unwrap().join("filters"));
     let f = Filters { model: Some(c.dir.join("x.pth")), ..Default::default() };
     let said = write_script(&Tools::at(&dir), &f, &c.dir.join("a.vpy"));
-    std::fs::remove_dir(dir.join("filters")).unwrap();
+    unlink(&dir.join("filters"));
     assert_eq!(said, Err("Install PyTorch models in Settings to use x.pth".into()));
+}
+
+/// Linux: pytorch.py holds the conversion to the memory it is given.
+/// Only a limit too small to begin with: one reached halfway needs a model of hundreds of MB.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pytorch_conversion_over_its_memory_limit_says_so() {
+    let Some(p) = pth_ctx("pth_memory") else { return };
+    p.make("");
+    let e = Engine::find(&p.c.t).unwrap();
+    let script = root().join("crates").join("synmux-core").join("src").join("tools").join("pytorch.py");
+    let out = [p.c.dir.join("out.onnx"), p.c.dir.join("out.check")];
+    let o = synmux_core::tools::engine::engine_command(&e.dir, &e.python)
+        .envs(NO_CARD.iter().copied())
+        .current_dir(&p.torch)
+        .args(["-I", "-B"])
+        .arg(script)
+        .arg("convert")
+        .arg(p.c.dir.join("zip.pth"))
+        .args(&out)
+        .arg((64 << 20).to_string())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&o.stdout).into_owned();
+    let lines: Vec<&str> = said.lines().filter(|l| l.starts_with("SYNMUX-RESULT ")).collect();
+    assert!(o.status.success() && lines.len() == 1 && lines[0].starts_with("SYNMUX-RESULT fail memory "), "{said}");
+    assert!(!out[0].exists() && !out[1].exists());
+}
+
+/// Off Windows the file is not held against writes.
+#[cfg(not(windows))]
+#[test]
+fn a_pytorch_model_that_changes_while_converted_is_not_kept() {
+    let Some(p) = pth_ctx("pth_changed") else { return };
+    p.make("");
+    let over = std::sync::atomic::AtomicBool::new(false);
+    let said = std::thread::scope(|s| {
+        s.spawn(|| {
+            // changed once pytorch.py runs, before it has read the file
+            while p.kept(".out.tmp").is_empty() && !over.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            std::fs::copy(p.c.dir.join("other.bin"), p.c.dir.join("zip.pth")).unwrap();
+        });
+        let said = p.save("zip.pth", "a.vpy");
+        over.store(true, Ordering::Relaxed);
+        said
+    });
+    assert_eq!(said, Err("zip.pth changed during the conversion".into()));
+    assert_eq!((p.kept(".onnx").len(), p.kept(".check").len(), p.kept(".tmp").len()), (0, 0, 0));
 }
 
 #[test]

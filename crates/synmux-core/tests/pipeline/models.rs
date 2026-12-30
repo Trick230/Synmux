@@ -93,7 +93,8 @@ fn ai_check_says_what_a_model_is() {
     assert_eq!(checked_model(&c, &src, &c.dir.join("none.onnx")), "Filters: AI model: The model file is missing");
     // a converted model is compared with the answer beside it: black in, black or white out
     let model = model_file(&c, "want.onnx", &enlarging(2, 2, 3));
-    for (value, expected) in [(0.0f32, on_processor("2 1 0")), (1.0, "Filters: AI model: The graphics card draws this model wrong".to_string())] {
+    let wrong = if cfg!(target_os = "linux") { "The converted model gives a wrong picture" } else { "The graphics card draws this model wrong" };
+    for (value, expected) in [(0.0f32, on_processor("2 1 0")), (1.0, format!("Filters: AI model: {wrong}"))] {
         let (picture, answer) = (vec![0u8; 3 * 128 * 192 * 4], value.to_le_bytes().repeat(3 * 256 * 384));
         let want = model_file(&c, "want.check", &[picture, answer].concat());
         let (code, out, err) = filter_py(&c, &src, &[format!("check={}", model.display()), format!("want={}", want.display())]);
@@ -1355,6 +1356,12 @@ assert numpy.abs(whole - plain).max() <= 0.02 and numpy.abs(pieces - plain).max(
     };
     let (code, out, said) = check(None);
     assert!(code == 0 && out.starts_with("to-card\non-card\n") && out.lines().last().unwrap().ends_with(" card"), "{code} {out} {said}");
+    // a converted model whose answer the card does not give: said after its first picture, so that it is left
+    let want = model_file(&c, "blur.check", &[vec![0u8; 3 * 128 * 192 * 4], 1.0f32.to_le_bytes().repeat(3 * 256 * 384)].concat());
+    let choose = format!("[[{:?}, {:?}]]", CHOOSE.0, CHOOSE.1);
+    let (code, out, err) = run(PATCHED_ALL, &[&choose, &format!("check={}", model.display()), &format!("want={}", want.display()), "on=card"]);
+    assert_eq!((code, err.lines().last().unwrap_or("")), (2, "Filters: AI model: The graphics card draws this model wrong"), "{out}");
+    assert!(out.starts_with("to-card\non-card\n"), "{out}");
     for failure in ["raise RuntimeError('operator(): inference failed')", "if half: raise RuntimeError('operator(): cmd reset failed')"] {
         let (code, _, said) = check(Some((LOAD, format!("        {failure}\n{LOAD}"))));
         assert_eq!((code, said.as_str()), (4, "Filters: AI model: Not enough free memory for this model"), "{failure}");

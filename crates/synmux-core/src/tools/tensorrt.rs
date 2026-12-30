@@ -277,7 +277,7 @@ pub fn clean(tools: &Tools) {
 }
 
 pub(crate) fn clean_root(root: &Path, marker: &str) {
-    if !cfg!(windows) || !root.is_dir() {
+    if !root.is_dir() {
         return;
     }
     if let Ok(Some(_lock)) = busy(root) {

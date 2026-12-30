@@ -1141,11 +1141,9 @@ pub(super) fn run_task_with(ctl: &Control, cmd: Command, answer: &Path, limit: D
     run_task_limited(ctl, cmd, answer, limit, 0, tick).map(|(code, out, said, _)| (code, out, said))
 }
 
-/// `run_task_with` whose processes get at most `memory` bytes (0: no limit, and Windows only); also whether they
-/// came close to it.
+/// `run_task_with` whose processes get at most `memory` bytes (0: no limit; only Windows holds them to it, elsewhere
+/// the program does); also whether they came close to it, off Windows whether a signal of too little memory ended it.
 pub(super) fn run_task_limited(ctl: &Control, mut cmd: Command, answer: &Path, limit: Duration, memory: usize, tick: &mut dyn FnMut()) -> R<(Option<i32>, String, Option<String>, bool)> {
-    #[cfg(not(windows))]
-    let _ = memory;
     let out = std::fs::File::create(answer).map_err(|e| Fail::msg(format!("Filters: {e}")))?;
     cmd.stdin(Stdio::null()).stdout(out).stderr(Stdio::piped());
     let mut child = ctl.spawn(cmd, "Filters")?;
@@ -1179,8 +1177,9 @@ pub(super) fn run_task_limited(ctl: &Control, mut cmd: Command, answer: &Path, l
     };
     #[cfg(windows)]
     let full = memory > 0 && scope.peak_memory() >= memory / 10 * 9;
+    // the kernel's OOM killer, or a library that gave up at its limit
     #[cfg(not(windows))]
-    let full = false;
+    let full = memory > 0 && status.as_ref().ok().and_then(|&s| signal(s)).is_some_and(|s| [libc::SIGKILL, libc::SIGABRT, libc::SIGSEGV].contains(&s));
     #[cfg(windows)]
     drop(scope);
     if status.is_err() {

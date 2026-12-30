@@ -942,15 +942,16 @@ impl MainWindow {
                 }),
             );
         }
-        let text = |t: &'static str| div().min_w(px(0.)).text_color(c.dim).child(t);
+        let text = |t: String| div().min_w(px(0.)).text_color(c.dim).child(t);
         let install = |row: Div| row.child(Btn::new("pytorch-install", "Install").enabled(free).on_click(click(Op::PyTorch)));
         let remove = |row: Div| row.child(Btn::new("pytorch-remove", "Remove").enabled(free).on_click(click(Op::PyTorchRemove)));
         let row = match state {
-            pytorch::State::Absent => install(row.child(text(
-                "PyTorch models are not installed (170 MB download, about 500 MB on disk). Opens .pth and .safetensors AI models.",
-            ))),
-            pytorch::State::Outdated => remove(install(row.child(text("PyTorch models must be installed again (170 MB download, about 500 MB on disk).")))),
-            pytorch::State::Unusable => remove(row.child(text("PyTorch models cannot be used with this filter engine."))),
+            pytorch::State::Absent => install(row.child(text(format!(
+                "PyTorch models are not installed ({}). Opens .pth and .safetensors AI models.",
+                pytorch::SIZE
+            )))),
+            pytorch::State::Outdated => remove(install(row.child(text(format!("PyTorch models must be installed again ({}).", pytorch::SIZE))))),
+            pytorch::State::Unusable => remove(row.child(text("PyTorch models cannot be used with this filter engine.".into()))),
             pytorch::State::Installed => remove(row.child(div().flex_none().child(format!("PyTorch {}", pytorch::VERSION)))),
         };
         Some(row.when_some(f.pytorch_note.clone(), |d, (note, warn)| {
@@ -1922,10 +1923,10 @@ impl MainWindow {
             } else if path.as_ref().is_some_and(|p| self.filters.model_gone.contains(p)) {
                 (format!("The model is gone: {name}"), true)
             } else if path.as_ref().is_some_and(|p| self.filters.model_no_pytorch.contains(p)) {
-                if cfg!(windows) {
+                if pytorch::AVAILABLE {
                     (format!("Install PyTorch models in Settings to use {name}"), true)
                 } else {
-                    ("PyTorch models can only be used on Windows for now".to_string(), true)
+                    ("PyTorch models can only be used on Windows and Linux for now".to_string(), true)
                 }
             } else {
                 (name, false)

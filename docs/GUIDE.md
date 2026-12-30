@@ -791,7 +791,7 @@ note says so. The video is encoded again, so with **Copy** it has no effect.
 
 **Add filter**, **AI model** asks for an `.onnx`, `.pth`, `.pt` or `.safetensors` file and adds its row once one
 is picked; **Choose...** picks another. **AI model** is listed only when the filter engine can run models. No model comes with Synmux, and no other format is taken. The last
-three need [PyTorch models](#pytorch-models), which are Windows only.
+three need [PyTorch models](#pytorch-models), which are for Windows and Linux x64.
 
 With one model in use, **Add filter** also offers **AI model 2**, which runs after it. Two models can restore
 a picture at its size and then enlarge it, or enlarge it twice. Put **Resize** between them to shrink the
@@ -838,7 +838,7 @@ malicious file.
 #### AI models on Linux
 
 - Models run on a graphics card with Vulkan, through ncnn: a dedicated card if there is one, else the integrated
-  one. Only `.onnx` files.
+  one. It runs `.onnx` files, and on x64 [PyTorch models](#pytorch-models) converted to ONNX.
 - Before a model is used, its picture on the card is compared with the processor's. A model that ncnn cannot load or
   draws wrong runs on the processor, as all do without such a card: slowly, with a note.
 - Tested only on one integrated AMD card (Ryzen 7 7730U), in runs of up to five and a half minutes, with
@@ -862,16 +862,20 @@ malicious file.
 #### PyTorch models
 
 **PyTorch models** in Settings, optional, installs PyTorch (for the processor), spandrel, ONNX and what they need
-from PyPI into `<tools folder>/pytorch`: 170 MB downloaded, about 500 MB on disk. It needs the filter engine, and
-is Windows only.
+from PyPI into `<tools folder>/pytorch`: 170 MB downloaded, about 500 MB on disk. On Linux x64, PyTorch comes from
+pytorch.org and the rest from PyPI: 263 MB downloaded, about 710 MB on disk. It needs the filter engine, and is not
+there on macOS.
 
 - A `.pth`, `.pt` or `.safetensors` model is converted to ONNX once, when first used (**Start**, the preview or
   **Save as script...**), on the processor. The file is at most 1 GB. The conversion uses at most half of the
-  computer's memory (at least 4, at most 8 GB) and 10 minutes.
+  computer's memory (at least 4, at most 8 GB) and 10 minutes. On Linux it also leaves 3 GB of the system's memory
+  free: it does not start, or ends, when it cannot.
 - Files are opened as weights only: one that carries code, and a TorchScript file, are refused. spandrel must
   recognise the model's architecture.
 - The converted model is used only if the graphics card gives about the same picture as PyTorch. Some
-  architectures are drawn wrong by DirectML, and are refused.
+  architectures are drawn wrong by DirectML, and are refused. On Linux, a model that the card cannot load or draws
+  wrong runs on the processor, slowly, with a note; it is refused only when the processor's picture is not PyTorch's
+  either.
 - Converted models are kept in the `models` folder beside the tools folder. It can be deleted: they are made
   again when needed. Saved scripts use the files in it, and stop working without them.
 
@@ -966,7 +970,7 @@ clip.set_output()
 | The model is gone: NAME | The chosen model is not there any more. Choose another or remove it |
 | Update the filter engine in Settings | The engine was installed without the ONNX plugin |
 | Install PyTorch models in Settings to use NAME | A `.pth`, `.pt` or `.safetensors` model needs [PyTorch models](#pytorch-models) |
-| PyTorch models can only be used on Windows for now | On macOS and Linux, use an `.onnx` model |
+| PyTorch models can only be used on Windows and Linux for now | On macOS, use an `.onnx` model |
 | NAME carries code or is damaged and was not opened | The file is not only weights, or cannot be read |
 | NAME is a TorchScript file, which is not supported | Use a file with the weights only |
 | NAME is not a model Synmux knows. If its author has an .onnx file of it, choose that one | Not a picture model that spandrel recognises. Those that read several pictures are among them |
@@ -974,12 +978,15 @@ clip.set_output()
 | NAME needs too much memory to convert | The conversion reached its memory limit |
 | NAME is over 1 GB once converted | Its weights, or the ONNX file made of them, are over 1 GB |
 | NAME could not be converted | The conversion failed or took over 10 minutes |
+| NAME changed during the conversion | Off Windows the file can be written while it is read: nothing is kept. Try again |
 | NAME is over 1 GB | The model file is too large |
 | There is not enough free disk space to convert NAME | It needs three times the file's size and 200 MB more |
 | Filters: AI model: The model does not give the middle one of the pictures it reads | It would move the video in time: the model is refused |
 | AI model: reads N pictures for each one | The model also looks at the pictures around the one it gives |
 | Filters: AI model: The graphics card draws this model wrong | The card's picture is not PyTorch's: the converted model is not used. On macOS, Core ML's picture is not the processor's: the model is not used |
 | Filters: AI model: The graphics card cannot run this model | The card cannot load or run the converted model |
+| Filters: AI model: The converted model gives a wrong picture | On Linux, the processor's picture is not PyTorch's: the converted model is not used |
+| Filters: AI model: The converted model cannot be run | On Linux, the processor cannot load or run the converted model |
 | Filters: AI model: The converted model is damaged. Delete the models folder beside the tools folder | A kept file is not whole |
 | AI model: runs on the processor, slowly | On Linux there is no card with Vulkan that can run this model, or the filter engine needs an **Update** in Settings: the processor runs it. Only short clips are practical. The job goes on |
 | Filters: AI model: Not enough free memory for this model | On Linux, close other programs or use a lighter model. The queue stops |

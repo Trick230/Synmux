@@ -27,8 +27,8 @@ fn name(path: &Path) -> String {
 }
 
 fn not_installed(path: &Path) -> String {
-    if !cfg!(windows) {
-        return "PyTorch models can only be used on Windows for now".into();
+    if !pytorch::AVAILABLE {
+        return "PyTorch models can only be used on Windows and Linux for now".into();
     }
     format!("Install PyTorch models in Settings to use {}", name(path))
 }
@@ -93,7 +93,9 @@ fn physical_memory() -> u64 {
 
 #[cfg(not(windows))]
 fn physical_memory() -> u64 {
-    0
+    // 0 where /proc is not there
+    let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    text.lines().find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok()).map_or(0, |kb| kb * 1024)
 }
 
 /// The message for pytorch.py's code word; None: it gave none.
@@ -151,19 +153,17 @@ fn one(tools: &Tools, e: &Engine, ctl: &Control, path: &Path, stage: &mut dyn Fn
         return Ok(onnx.clone());
     }
     let unread = |e: std::io::Error| Fail::msg(format!("Cannot read the model {file}: {e}"));
-    // held until converted: it cannot change under the name its sha256 gives
+    // held until converted: on Windows it cannot change under the name its sha256 gives; elsewhere it is hashed again
+    // after the conversion
     let source = hold(path).map_err(unread)?;
     let size = source.metadata().map_err(unread)?.len();
     if size > MAX_SOURCE {
         return Err(Fail::msg(format!("{file} is over 1 GB")));
     }
-    let sha256 = sha256_file(path, ctl).map_err(|e| match e {
-        engine::Error::Cancelled => Fail::Cancelled,
-        e => Fail::Msg(e.to_string()),
-    })?;
+    let sha256 = sha256_of(path, ctl)?;
     let onnx = kept_at(&dir, &sha256);
     if !there(&onnx) {
-        convert(&torch, e, ctl, path, size, &onnx, stage)?;
+        convert(&torch, e, ctl, path, size, &sha256, &onnx, stage)?;
     }
     let mut made = lock(&MADE);
     made.retain(|m| m.0 != key);
@@ -171,7 +171,14 @@ fn one(tools: &Tools, e: &Engine, ctl: &Control, path: &Path, stage: &mut dyn Fn
     Ok(onnx)
 }
 
-fn convert(torch: &pytorch::PyTorch, e: &Engine, ctl: &Control, path: &Path, size: u64, onnx: &Path, stage: &mut dyn FnMut(&str)) -> R<()> {
+fn sha256_of(path: &Path, ctl: &Control) -> R<String> {
+    sha256_file(path, ctl).map_err(|e| match e {
+        engine::Error::Cancelled => Fail::Cancelled,
+        e => Fail::Msg(e.to_string()),
+    })
+}
+
+fn convert(torch: &pytorch::PyTorch, e: &Engine, ctl: &Control, path: &Path, size: u64, sha256: &str, onnx: &Path, stage: &mut dyn FnMut(&str)) -> R<()> {
     let file = name(path);
     let dir = onnx.parent().unwrap_or(onnx);
     let failed = |e: std::io::Error| Fail::msg(format!("Cannot write the converted model: {e}"));
@@ -192,6 +199,10 @@ fn convert(torch: &pytorch::PyTorch, e: &Engine, ctl: &Control, path: &Path, siz
         let mut cmd = pytorch::converter(e, torch).map_err(|e| Fail::Msg(e.to_string()))?;
         cmd.arg(std::path::absolute(path).map_err(failed)?).arg(&model_tmp).arg(&check_tmp);
         let limit = memory_limit(physical_memory()) as usize;
+        if cfg!(target_os = "linux") {
+            // no job object holds it there: pytorch.py does
+            cmd.arg(limit.to_string());
+        }
         let (code, out, said, full) = match run_task_limited(ctl, cmd, &answer, LIMIT, limit, &mut || {}) {
             Ok(done) => done,
             Err(e @ (Fail::Cancelled | Fail::Memory(_))) => return Err(e),
@@ -207,6 +218,9 @@ fn convert(torch: &pytorch::PyTorch, e: &Engine, ctl: &Control, path: &Path, siz
             // a process that died at its limit says nothing, or only that it failed
             let word = if full && matches!(word, None | Some("failed")) { Some("memory") } else { word };
             return Err(Fail::Msg(refusal(word, &file)));
+        }
+        if !cfg!(windows) && sha256_of(path, ctl)? != sha256 {
+            return Err(Fail::msg(format!("{file} changed during the conversion")));
         }
         // the check first: the model is what says both are there
         for (from, to) in [(&check_tmp, check.as_path()), (&model_tmp, onnx)] {
@@ -265,6 +279,29 @@ mod tests {
         for (physical, limit) in [(0, 4), (6, 4), (8, 4), (12, 6), (16, 8), (64, 8)] {
             assert_eq!(memory_limit(physical << 30), limit << 30, "{physical} GB");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_ended_by_a_signal_of_memory_says_full() {
+        let dir = make_tmp(&std::env::temp_dir()).unwrap();
+        let run = |script: &str, memory: usize, limit: u64, ctl: &Control| {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", script]);
+            run_task_limited(ctl, c, &dir.join("answer"), Duration::from_secs(limit), memory, &mut || {})
+        };
+        for (script, memory, full) in [
+            ("kill -KILL $$", 1, true), ("kill -ABRT $$", 1, true), ("kill -SEGV $$", 1, true),
+            ("kill -TERM $$", 1, false), ("exit 1", 1, false), ("kill -KILL $$", 0, false),
+        ] {
+            let done = run(script, memory, 60, &Control::new());
+            assert!(matches!(done, Ok((.., f)) if f == full), "{script} {memory}");
+        }
+        assert!(matches!(run("sleep 30", 1, 0, &Control::new()), Err(Fail::Msg(m)) if m.contains("took longer than")));
+        let ctl = Control::new();
+        ctl.cancel();
+        assert!(matches!(run("sleep 30", 1, 60, &ctl), Err(Fail::Cancelled)));
+        remove_tmp(&dir);
     }
 
     #[test]
