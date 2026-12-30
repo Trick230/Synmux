@@ -33,6 +33,7 @@ mod files;
 mod join;
 mod kept;
 mod left;
+mod parts;
 mod prepared;
 mod preview;
 mod process;
@@ -59,6 +60,7 @@ pub use process::on_end_signals;
 pub use process::{Control, Temp};
 pub(crate) use process::{capture_scoped, Fail};
 use cards::rigaya_exe;
+use parts::Parts;
 use prepared::Prepared;
 use search::{converted, DAMAGED, WHOLE};
 use tone::Tone;
@@ -609,6 +611,11 @@ impl<'a> Runner<'a> {
     /// Waits for every process, reporting progress from `procs[main]`; `dur` is the length (s) the
     /// decoder's time is measured against.
     fn wait(&mut self, procs: &mut [&mut Proc], main: usize, dur: f64) -> R<()> {
+        self.wait_parts(procs, main, dur, None)
+    }
+
+    /// `wait`, with `parts` for the encoder `procs[1]`.
+    fn wait_parts(&mut self, procs: &mut [&mut Proc], main: usize, dur: f64, mut parts: Option<&mut Parts>) -> R<()> {
         loop {
             let mut all = true;
             for p in procs.iter_mut() {
@@ -619,6 +626,9 @@ impl<'a> Runner<'a> {
                         return Err(e);
                     }
                 }
+            }
+            if let Some(parts) = &mut parts {
+                all &= self.turn(parts, procs[1])?;
             }
             let (frac, fps) = {
                 let p = &procs[main];
@@ -656,15 +666,16 @@ impl<'a> Runner<'a> {
 
     /// Decoder into encoder, through the filter script when there is one, then the drawing step (`draw`). Returns the
     /// decoder's final numbers, with the script's picture count. When the script fails with TensorRT, all is run once more with DirectML;
-    /// when it fails on the graphics card, once more on the processor.
-    fn pipeline(&mut self, dec: (&Path, Vec<OsString>), mid: Option<&Script>, draw: Option<&[OsString]>, enc: (&Path, Vec<OsString>), out: &str, dur: f64, draw_failed: &mut bool) -> R<Prog> {
+    /// when it fails on the graphics card, once more on the processor. `part`: the size above which the encoder gives way
+    /// to another one, whose output is added.
+    fn pipeline(&mut self, dec: (&Path, Vec<OsString>), mid: Option<&Script>, draw: Option<&[OsString]>, enc: (&Path, Vec<OsString>), out: &str, dur: f64, part: Option<u64>, draw_failed: &mut bool) -> R<Prog> {
         let Some(m) = mid else {
-            return self.pipeline_once(dec, mid, draw, enc, out, dur, &mut false, draw_failed);
+            return self.pipeline_once(dec, mid, draw, enc, out, dur, part, &mut false, draw_failed);
         };
         loop {
             let mut script_failed = false;
             *draw_failed = false;
-            match self.pipeline_once((dec.0, dec.1.clone()), mid, draw, (enc.0, enc.1.clone()), out, dur, &mut script_failed, draw_failed) {
+            match self.pipeline_once((dec.0, dec.1.clone()), mid, draw, (enc.0, enc.1.clone()), out, dur, part, &mut script_failed, draw_failed) {
                 Err(Fail::Msg(why)) if script_failed => {
                     self.check()?;
                     let to_processor = !self.processor && self.script_on_card(m);
@@ -707,9 +718,11 @@ impl<'a> Runner<'a> {
     }
 
     /// `script_failed`, `draw_failed`: whether the failure was the script's own, or the drawing step's.
-    fn pipeline_once(&mut self, dec: (&Path, Vec<OsString>), mid: Option<&Script>, draw: Option<&[OsString]>, enc: (&Path, Vec<OsString>), out: &str, dur: f64, script_failed: &mut bool, draw_failed: &mut bool) -> R<Prog> {
+    fn pipeline_once(&mut self, dec: (&Path, Vec<OsString>), mid: Option<&Script>, draw: Option<&[OsString]>, enc: (&Path, Vec<OsString>), out: &str, dur: f64, part: Option<u64>, script_failed: &mut bool, draw_failed: &mut bool) -> R<Prog> {
         let pipe = || make_pipe().map_err(|e| Fail::msg(format!("Cannot make a pipe: {e}")));
-        let (mut r, w) = pipe()?;
+        // the first here is the last one dropped, after the programs its thread waits for
+        let mut parts = None;
+        let (mut r, mut w) = pipe()?;
         // the script's end of the decoder's pipe and its own pipe into the encoder
         let mut ends = None;
         if mid.is_some() {
@@ -722,7 +735,17 @@ impl<'a> Runner<'a> {
             let (r3, w3) = pipe()?;
             lines = Some((args, std::mem::replace(&mut r, r3), w3));
         }
+        let mut relayed = None;
+        if part.is_some() {
+            let (from, to) = std::io::pipe().map_err(|e| Fail::msg(format!("Cannot make a pipe: {e}")))?;
+            let last = lines.as_mut().map(|l| &mut l.2).or(ends.as_mut().map(|e| &mut e.1));
+            *last.unwrap_or(&mut w) = to.into();
+            (r, relayed) = (Stdio::piped(), Some(from));
+        }
         let mut encp = self.start(&exe_name(enc.0), enc.0, &enc.1, Flavor::Plain, r, None)?;
+        if let (Some(limit), Some(from)) = (part, relayed) {
+            parts = Some(Parts::new(&self.tmp, enc.0, enc.1, out, self.o.video, limit, from, &mut encp));
+        }
         // an early return drops what was started, which kills it
         let mut drawp = match lines {
             Some((args, input, output)) => Some(self.start(self.drawer().0, &self.tools.ffmpeg, args, Flavor::Ffmpeg, input, Some(output))?),
@@ -755,7 +778,7 @@ impl<'a> Runner<'a> {
         let mut procs = vec![&mut decp, &mut encp];
         procs.extend(midp.as_mut());
         procs.extend(drawp.as_mut());
-        let res = self.wait(&mut procs, 0, dur);
+        let res = self.wait_parts(&mut procs, 0, dur, parts.as_mut());
         if let Err(e) = res {
             decp.kill();
             encp.kill();
@@ -842,6 +865,9 @@ impl<'a> Runner<'a> {
                 return Err(Fail::msg(format!("The {} step lost pictures ({drawn} of {frames})", self.drawer().1)));
             }
             self.note_fonts(p);
+        }
+        if let Some(p) = &mut parts {
+            self.finish_parts(p, &encp.name, frames)?;
         }
         self.note_damage(&decp, g.out_us, dur);
         Ok(Prog { out_us: g.out_us, fps: g.fps, frames, own_frames: false, dup: g.dup, drop: g.drop, pct: g.pct, peak: None, warnings: Vec::new(), fonts: Vec::new(), rate_error: false })
@@ -1740,6 +1766,18 @@ impl<'a> Runner<'a> {
                         if let Some(c) = cap {
                             limits.extend(scenes::cap_args(c, vo.quality));
                         }
+                        let mut part = None;
+                        if LINUX && matches!(o.video, VideoCodec::AmfAv1 | VideoCodec::AmfHevc | VideoCodec::AmfH264) {
+                            let whole = if o.video == VideoCodec::AmfAv1 {
+                                Some("AV1")
+                            } else {
+                                chunk::needs_one_vceencc(&vo.extra).then_some("the extra arguments need it")
+                            };
+                            match whole {
+                                Some(why) => self.note(format!("Encoded in one piece ({why}): VCEEncC may need as much memory as the finished video is large")),
+                                None => part = Some(parts::limit()),
+                            }
+                        }
                         let before = self.notes.len();
                         let mut draw = self.drawing(0, out_fps, out, vo.ten_bit);
                         if range.is_some_and(|r| !r.seeks) {
@@ -1752,7 +1790,7 @@ impl<'a> Runner<'a> {
                             let enc = encode::encoder_args(o.video, &vo, o.content, &color, out_fps, &all, &name);
                             self.seen.args = vec![enc.clone()];
                             let mut draw_failed = false;
-                            match self.pipeline((&tl.ffmpeg, dec.clone()), script.as_ref(), draw.as_deref(), (&exe, enc), &name, dur, &mut draw_failed) {
+                            match self.pipeline((&tl.ffmpeg, dec.clone()), script.as_ref(), draw.as_deref(), (&exe, enc), &name, dur, part, &mut draw_failed) {
                                 // the graphics card may be what failed: once more on the processor
                                 Err(Fail::Msg(_)) if draw_failed && self.tone.is_some() && self.card == Some(true) => {
                                     self.check()?;
@@ -1896,7 +1934,7 @@ impl<'a> Runner<'a> {
                             let n = if rate == RateMode::Vbr { number } else { kbps };
                             (tl.qaac.clone(), encode::qaac_args(rate, n, &o.qaac_extra, &name))
                         };
-                        self.pipeline((&tl.ffmpeg, dec), None, None, (&exe, enc), &name, long, &mut false)?;
+                        self.pipeline((&tl.ffmpeg, dec), None, None, (&exe, enc), &name, long, None, &mut false)?;
                     }
                     let made = self.range.and_then(|_| probe::probe_any(&tl, &self.tmp.join(&name)).ok()).map(|m| m.duration);
                     // an empty Opus file still lasts its pre-skip

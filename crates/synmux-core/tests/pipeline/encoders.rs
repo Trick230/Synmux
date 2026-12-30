@@ -164,17 +164,25 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("calls.txt")).unwrap();
     writeln!(log, "{}", args.join(" ")).unwrap();
-    let mode = std::fs::read_to_string(dir.join("mode.txt")).unwrap();
+    let mut mode = std::fs::read_to_string(dir.join("mode.txt")).unwrap();
+    // "fail2": the first part works
+    if let Some(later) = mode.strip_suffix('2') {
+        let calls = std::fs::read_to_string(dir.join("calls.txt")).unwrap();
+        mode = if calls.lines().filter(|l| l.contains("-i - ")).count() < 2 { "work" } else { later }.to_string();
+    }
     let value = |name: &str| &args[args.iter().position(|a| a == name).unwrap() + 1];
-    if mode == "work" || mode == "pad" {
+    if mode == "work" || mode == "pad" || mode == "other" {
         let ffmpeg = std::fs::read_to_string(dir.join("ffmpeg.txt")).unwrap();
         // "pad": like some AMD cards in AV1, which leave added rows in the picture
-        let (pad, encoder, preset) = if mode == "pad" { ("pad=iw:ih+8,format=yuv420p", "libsvtav1", "12") } else { ("null", "libx264", "ultrafast") };
+        let (pad, encoder, preset) = if mode == "pad" { ("pad=iw:ih+8,format=yuv420p", "libsvtav1", "12") } else { ("null", if args.iter().any(|a| a == "hevc") { "libx265" } else { "libx264" }, if mode == "other" { "medium" } else { "ultrafast" }) };
         let s = std::process::Command::new(ffmpeg)
             .args(["-v", "error", "-y", "-f", "yuv4mpegpipe", "-i", value("-i").as_str(), "-vf", pad, "-c:v", encoder, "-preset", preset, value("-o").as_str()])
             .status()
             .unwrap();
         std::process::exit(s.code().unwrap_or(1));
+    }
+    if mode == "stall" {
+        std::thread::sleep(std::time::Duration::from_secs(120));
     }
     // off Windows it writes colours into a pipe too
     let (red, end) = if cfg!(windows) { ("", "") } else { ("\x1b[31m", "\x1b[0m") };
@@ -237,6 +245,78 @@ fn a_stand_in_vceencc_is_used_and_stopped() {
     c.t.vceencc = c.dir.join("none.exe");
     let want = if cfg!(target_os = "macos") { "No AMD graphics card or driver that can encode was found" } else { "VCEEncC not found: install it in Settings" };
     assert_eq!(failed(go(&c, "gone", "").0), want);
+}
+
+/// Runs itself again with parts of 24 pictures: the variable is the whole process's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stand_in_vceencc_encodes_in_parts() {
+    const SIZE: &str = "SYNMUX_PART_MB";
+    if std::env::var_os(SIZE).is_none() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+        let o = again.args(["--exact", "encoders::a_stand_in_vceencc_encodes_in_parts", "--nocapture"]).env(SIZE, "0").output().unwrap();
+        let said = String::from_utf8_lossy(&o.stdout);
+        eprint!("{}", String::from_utf8_lossy(&o.stderr));
+        assert!(o.status.success() && said.contains("1 passed"), "{said}");
+        return;
+    }
+    let Some(mut c) = ctx("vceencc_parts", &[]) else { return };
+    let dir = c.dir.join("vce");
+    let exe = built(&c, &dir, "vceencc", FAKE_VCEENCC);
+    let src = make(&c, "src.mkv", &Spec { frames: 100, ..Default::default() });
+    let j = job(&c, &src);
+    c.t.vceencc = exe;
+    let calls = || std::fs::read_to_string(dir.join("calls.txt")).unwrap_or_default().lines().filter(|l| l.contains("-i - ")).count();
+    // each ends in time, and leaves no program and no folder
+    let go = |mode: &str, codec: VideoCodec| {
+        std::fs::write(dir.join("mode.txt"), mode).unwrap();
+        let _ = std::fs::remove_file(dir.join("calls.txt"));
+        let out_dir = c.dir.join(format!("{mode}{codec:?}"));
+        let (ctl, started, held) = (Control::new(), std::time::Instant::now(), std::cell::Cell::new(false));
+        let st = synmux_core::convert::run::run_job(&c.t, &j, &opts(codec, false, AudioCodec::Copy, Container::Mkv, &out_dir), &[], &ctl, &mut |_, _, _| {
+            if mode == "stall2" && calls() == 2 {
+                ctl.cancel();
+            }
+            // once, between two parts or in one
+            if mode == "work" && calls() == 2 && !held.replace(true) {
+                ctl.pause().unwrap();
+                let ctl = ctl.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    ctl.resume();
+                });
+            }
+        });
+        assert!(started.elapsed().as_secs() < 30, "{mode}: {:?}", started.elapsed());
+        if out_dir.exists() {
+            no_temp(&out_dir);
+        }
+        // all of them run in the job's folder
+        let left = std::fs::read_dir("/proc").unwrap().flatten().filter(|p| std::fs::read_link(p.path().join("cwd")).is_ok_and(|d| d.starts_with(&out_dir)));
+        assert_eq!(left.count(), 0, "{mode}");
+        st
+    };
+
+    for codec in [VideoCodec::AmfH264, VideoCodec::AmfHevc] {
+        let (out, note) = done(go("work", codec));
+        assert_eq!((calls(), note.as_str()), (5, ""), "{codec:?}");
+        let times: Vec<f64> = timed_pictures(&c, &out, AS_IS).iter().map(|p| p.0).collect();
+        assert_eq!(times.len(), 100);
+        assert!(times.iter().enumerate().all(|(k, t)| (t - k as f64 * 1001.0 / 24000.0).abs() < 0.002), "{times:?}");
+    }
+
+    let (_, note) = done(go("pad", VideoCodec::AmfAv1));
+    assert!(calls() == 1 && note.contains("Encoded in one piece (AV1)"), "{note}");
+
+    for mode in ["fail2", "hang2"] {
+        let error = failed(go(mode, VideoCodec::AmfH264));
+        assert!(calls() == 2 && error.contains("Failed to allocate the surfaces."), "{mode}: {error}");
+    }
+    let error = failed(go("other2", VideoCodec::AmfH264));
+    assert!(error.contains("the parts' stream headers differ"), "{error}");
+    let st = go("stall2", VideoCodec::AmfH264);
+    assert!(matches!(st, State::Cancelled), "{st:?}");
 }
 
 #[test]

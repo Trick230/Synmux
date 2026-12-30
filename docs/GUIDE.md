@@ -460,6 +460,12 @@ FFmpeg-style arguments saved for AMD or Intel by an older version must be replac
 On real hardware, only H.264 and HEVC on one AMD card, on Linux, have been run so far. AV1 on AMD and
 all of Intel have not. A Mac has none of these encoders.
 
+On Linux, VCEEncC 9.26 keeps the whole encoded video in memory until it ends. So a long H.264 or HEVC
+video is encoded in parts of about 512 MB, one after the other, joined without re-encoding; the filters
+run once, over the whole video. AV1, and extra arguments that need the whole video (`--seek`, for
+example), are encoded in one piece, with a note: VCEEncC may then need as much memory as the finished
+video is large. With a bitrate of your own, each part starts its rate control anew.
+
 On a Mac there are Apple's H.264 and HEVC encoders (VideoToolbox), through FFmpeg; there is no AV1.
 Each is listed when it works. They have two presets, speed and quality, and the quality number is
 turned into Apple's own (`-q:v`); a bitrate of your own replaces it. They have not been measured on

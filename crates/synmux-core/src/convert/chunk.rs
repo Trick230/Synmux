@@ -148,6 +148,17 @@ pub fn needs_whole_file(codec: VideoCodec, extra: &str) -> bool {
     uses(extra, WHOLE, short)
 }
 
+/// VCEEncC's own, for an encode of all pictures by one encoder after the other: a place in the video, or a file each would write.
+const PLACES: &[&str] = &["--dynamic-rc", "--vpp-subburn", "--vpp-overlay", "--tcfile-in", "--timecode", "--option-file"];
+
+/// The user's extra arguments only make sense for one VCEEncC. It takes no shortened names, and its `--pa` is not `--pass`.
+pub fn needs_one_vceencc(extra: &str) -> bool {
+    split_args(extra).iter().any(|a| {
+        let name = a.split('=').next().unwrap_or(a);
+        WHOLE.contains(&name) || PLACES.contains(&name)
+    })
+}
+
 /// Arguments whose effect runs across the cuts (a bitrate, a buffer) or that count frames, but do samples no harm.
 const ACROSS: &[&str] = &[
     "--bitrate", "--tbr", "--rc", "--mbr", "--vbv-maxrate", "--vbv-bufsize", "--nal-hrd", "--hrd", "--roi-map-file", "--nalu-file",
@@ -443,6 +454,10 @@ mod tests {
             assert!(needs_whole_file(VC::X264, s), "{s}");
         }
         assert!(needs_whole_file(VC::X265, "--dolby-vision-rpu=\"a b.bin\""));
+        for s in ["--vpp-subburn filename=a.ass", "--dynamic-rc start=100,end=200,qvbr=20", "--timecode", "--seek 10"] {
+            assert!(needs_one_vceencc(s), "{s}");
+        }
+        assert!(!needs_one_vceencc("--pa --vbr 5000 --vpp-deband"));
         assert!(needs_whole_file(VC::SvtAv1, "--force-key-frames 10f") && needs_whole_file(VC::SvtAv1, "-n 5"));
         for s in ["", "--tune grain", "--keyint 240", "--aq-mode 3 --ref 5", "--frame-threads 2", "-p slow"] {
             assert!(!needs_whole_file(VC::X265, s), "{s}");

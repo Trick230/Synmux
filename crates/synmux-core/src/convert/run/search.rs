@@ -86,7 +86,7 @@ fn some_pictures(_: usize, part: Part) -> Result<(), String> {
 }
 
 /// The start of a file, enough for its headers.
-fn head_of(p: &Path) -> std::io::Result<Vec<u8>> {
+pub(super) fn head_of(p: &Path) -> std::io::Result<Vec<u8>> {
     let mut b = Vec::new();
     std::fs::File::open(p)?.take(64 << 10).read_to_end(&mut b)?;
     Ok(b)
@@ -151,7 +151,7 @@ impl<'a> Runner<'a> {
             let dur = sources as f64 * from.1 as f64 / from.0 as f64;
             let script = Script { engine: script.engine, args, rates: script.rates, start };
             let draw = self.drawing(picture, plan.fps, &plan.info, s.ten_bit);
-            made = self.pipeline((&ff, dec), Some(&script), draw.as_deref(), (&ff, encode::ffv1_args(&name(i))), &name(i), dur, &mut false).map(|_| ());
+            made = self.pipeline((&ff, dec), Some(&script), draw.as_deref(), (&ff, encode::ffv1_args(&name(i))), &name(i), dur, None, &mut false).map(|_| ());
             if made.is_err() {
                 break;
             }
@@ -191,7 +191,7 @@ impl<'a> Runner<'a> {
             let dur = frames as f64 * s.fps.1 as f64 / s.fps.0 as f64;
             let picture = (t * s.fps.0 as f64 / s.fps.1 as f64).round() as u64;
             let draw = self.drawing(picture, s.fps, s.info, s.ten_bit);
-            made = self.pipeline((&ff, s.sample_args(Some(*t), frames)), None, draw.as_deref(), (&ff, encode::ffv1_args(&name(i))), &name(i), dur, &mut false).map(|_| ());
+            made = self.pipeline((&ff, s.sample_args(Some(*t), frames)), None, draw.as_deref(), (&ff, encode::ffv1_args(&name(i))), &name(i), dur, None, &mut false).map(|_| ());
             if made.is_err() {
                 break;
             }

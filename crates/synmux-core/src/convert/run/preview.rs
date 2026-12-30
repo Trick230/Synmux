@@ -208,7 +208,7 @@ impl<'a> Runner<'a> {
         dur: f64,
     ) -> R<Picture> {
         let ff = self.tools.ffmpeg.clone();
-        if let Err(e) = self.pipeline((&ff, dec), script, draw, (&ff, preview::bgra_args(offset, matrix, out)), out, dur, &mut false) {
+        if let Err(e) = self.pipeline((&ff, dec), script, draw, (&ff, preview::bgra_args(offset, matrix, out)), out, dur, None, &mut false) {
             return Err(match e {
                 // the position lies past the last picture: nothing was selected
                 Fail::Msg(m) if m.ends_with(" wrote nothing") || m.ends_with("no picture arrived") => Fail::msg(preview::NO_PICTURE),
