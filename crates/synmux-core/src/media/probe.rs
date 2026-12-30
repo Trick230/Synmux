@@ -817,6 +817,7 @@ fn vpy_track(j: &serde_json::Value) -> Option<(Track, f64)> {
         profile: String::new(),
         angle: 0,
         bwdif: false,
+        tall: false,
         unmark: false,
         color,
         dovi_profile: None,

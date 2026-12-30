@@ -119,6 +119,11 @@ pub fn decoded(v: &VideoInfo, f: &Filters) -> VideoInfo {
     VideoInfo { interlaced, bwdif, unmark: interlaced && wrong && !f.needs_engine(), ..v }
 }
 
+/// Whether every line of the picture has its own colour, which 4:2:0 has not.
+fn full_lines(v: &VideoInfo) -> bool {
+    v.color.rgb || ["411", "422", "444"].iter().any(|s| v.pix_fmt.contains(s))
+}
+
 fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 {
         a
@@ -353,7 +358,8 @@ pub fn plan(
         arg("expect", format!("{width}x{height}@{}:{}{aspect}", out_fps.0, out_fps.1));
     }
     let kept = if cropped { turned_sides([left, top, right, bottom], f.rotate) } else { [0; 4] };
-    Ok(Plan { info, fps: out_fps, args, decoded: decoded(v, f), kept, enlarged, input: (cw, ch), model_inputs })
+    let decoded = VideoInfo { tall: (ivtc || f.deint == Deint::Qtgmc) && full_lines(v), ..decoded(v, f) };
+    Ok(Plan { info, fps: out_fps, args, decoded, kept, enlarged, input: (cw, ch), model_inputs })
 }
 
 /// The last x, y, w, h that cropdetect wrote.
@@ -676,6 +682,24 @@ mod tests {
         assert!(unmark(486, turn(Rotate::Off)) && !unmark(485, turn(Rotate::Off)));
         assert!(!unmark(486, Filters { deint: Deint::Qtgmc, ..Default::default() }));
         assert!(!unmark(486, Filters { deint: Deint::Bwdif, ..Default::default() }));
+    }
+
+    #[test]
+    fn the_engine_deinterlaces_with_every_colour_line() {
+        let tall = |pix_fmt: &str, fps: (u32, u32), deint: Deint| {
+            let v = VideoInfo { pix_fmt: pix_fmt.into(), interlaced: true, ..video(720, 486, None) };
+            let p = planned(&v, fps, &Filters { deint, grain: true, ..Default::default() });
+            assert!(!p.info.tall);
+            p.decoded.tall
+        };
+        for pix_fmt in ["yuv422p10le", "uyvy422", "yuv444p", "yuv411p"] {
+            assert!(tall(pix_fmt, NTSC, Deint::Qtgmc) && tall(pix_fmt, NTSC, Deint::Ivtc), "{pix_fmt}");
+            // inverse telecine is skipped at other rates, and ffmpeg's filter needs no help
+            assert!(!tall(pix_fmt, (25, 1), Deint::Ivtc) && !tall(pix_fmt, NTSC, Deint::Bwdif) && !tall(pix_fmt, NTSC, Deint::Off), "{pix_fmt}");
+        }
+        for pix_fmt in ["yuv420p", "yuv420p10le", "nv12", "yuv410p", "yuv440p", ""] {
+            assert!(!tall(pix_fmt, NTSC, Deint::Qtgmc), "{pix_fmt}");
+        }
     }
 
     #[test]

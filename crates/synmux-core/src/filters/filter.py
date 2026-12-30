@@ -58,12 +58,16 @@ class Input:
         self.field = tag.get("I", "p")
         self.aspect = tag.get("A", "1:1")
         chroma = tag.get("C", "420")
-        if not chroma.startswith("420") or (chroma[3:4] == "p" and chroma[3:6] not in ("p10", "pal")):
+        if not chroma.startswith(("420", "422")) or (chroma[3:4] == "p" and chroma[3:6] not in ("p10", "pal")):
             raise RuntimeError(f"unexpected picture format {chroma}")
-        ten = chroma.startswith("420p10")
-        self.fmt = vs.YUV420P10 if ten else vs.YUV420P8
+        ten = chroma[3:6] == "p10"
+        self.fmt = self.given = vs.YUV420P10 if ten else vs.YUV420P8
+        tall = chroma.startswith("422")  # for a deinterlace: the fields keep all of their colour lines
+        if tall:
+            self.given = vs.YUV422P10 if ten else vs.YUV422P8
         self.dt = numpy.dtype("<u2" if ten else "u1")
-        self.planes = [(self.h, self.w), (self.h // 2, self.w // 2), (self.h // 2, self.w // 2)]
+        half = (self.h if tall else self.h // 2, self.w // 2)
+        self.planes = [(self.h, self.w), half, half]
         self.size = sum(a * b for a, b in self.planes) * self.dt.itemsize
         # pictures are numbered as in the whole source: the first one here is number `start`
         self.begin(start)
@@ -127,7 +131,7 @@ class Shape(Input):
         size, rest = text.split("@")
         self.w, self.h = map(int, size.split("x"))
         self.num, self.den, depth = map(int, rest.split(":"))
-        self.fmt = vs.YUV420P10 if depth == 10 else vs.YUV420P8
+        self.fmt = self.given = vs.YUV420P10 if depth == 10 else vs.YUV420P8
         self.dt = numpy.dtype("<u2" if depth == 10 else "u1")
         a = fraction(aspect)
         self.field, self.aspect = "p", f"{a.numerator}:{a.denominator}"
@@ -1074,7 +1078,7 @@ def graph(src, opt):
     cpu = set(filter(None, opt("cpu", "").split(",")))
     if LINUX and (gpu or vulkan) and shares_card(opt):  # with a model on the card no other filter uses it
         gpu, vulkan = False, set()
-    blank = core.std.BlankClip(width=src.w, height=src.h, format=src.fmt, length=LENGTH, fpsnum=src.num, fpsden=src.den, keep=True)
+    blank = core.std.BlankClip(width=src.w, height=src.h, format=src.given, length=LENGTH, fpsnum=src.num, fpsden=src.den, keep=True)
     clip = blank.std.ModifyFrame(blank, src.frame)
     guess = 1 if src.h > 576 else 6
     color = {k: int(opt(k.lower(), guess)) for k in ("Matrix", "Transfer", "Primaries")}
@@ -1089,16 +1093,18 @@ def graph(src, opt):
         clip = clip.std.SetFrameProps(_FieldBased=2 if top else 1)
         if deint == "ivtc":
             from vsdeinterlace import vdecimate, vfm
-            low = clip.resize.Point(format=vs.YUV420P8)  # vivtc only measures; the pictures keep their depth
+            low = clip.resize.Point(format=vs.YUV420P8 if src.given == src.fmt else vs.YUV422P8)  # vivtc only measures; the pictures keep their depth
             matched = vfm(low, tff=top, clip2=clip) if src.dt.itemsize == 2 else vfm(clip, tff=top)
             clip = vdecimate(matched.resize.Point(format=vs.YUV420P8), clip2=matched) if src.dt.itemsize == 2 else vdecimate(matched)
         else:
             from vsdeinterlace import QTempGaussMC
             rate = clip.fps
-            clip = QTempGaussMC().deinterlace(clip.resize.Point(format=vs.YUV420P16), top)
+            clip = QTempGaussMC().deinterlace(clip.resize.Point(format=vs.YUV420P16 if src.given == src.fmt else vs.YUV422P16), top)
             if clip.fps == rate * 2:
                 clip = clip.std.SelectEvery(2, 0)
         clip = clip.std.SetFrameProps(_FieldBased=0)
+        if src.given != src.fmt:
+            clip = clip.resize.Bicubic(format=vs.YUV420P16)
 
     if opt("deblock"):  # before the crop and the turn: its 8x8 blocks are counted from the picture's corner
         step = "deblock"

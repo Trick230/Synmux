@@ -198,3 +198,23 @@ fn a_preview_turns_both_pictures() {
     assert_eq!((before.width, before.height, s.after.width, s.after.height), (180, 320, 180, 320));
     assert!(before.bgra == s.after.bgra, "before and after differ");
 }
+
+#[test]
+fn deinterlacing_4_2_2_keeps_every_colour_line() {
+    let Some(c) = filter_ctx("filter_tall") else { return };
+    let src = c.dir.join("src.mkv");
+    // each field of a height like this has an odd number of 4:2:0 colour lines, which QTGMC does not take
+    let graph = "testsrc2=size=320x242:rate=60000/1001,format=yuv422p10le,tinterlace=interleave_top,setfield=tff";
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &graph, &"-c:v", &"ffv1", &"-frames:v", &"30", &src]);
+    for deint in [Deint::Qtgmc, Deint::Ivtc] {
+        let f = Filters { deint, ..Default::default() };
+        let (out, _) = done(run(&c, &job(&c, &src), &filter_opts(&c.dir.join(format!("{deint:?}")), f.clone()), &[]));
+        let v = video_of(&c, &out);
+        assert_eq!((v.width, v.height, v.interlaced), (320, 242, false), "{deint:?}");
+        assert!(v.pix_fmt.starts_with("yuv420p"), "{}", v.pix_fmt);
+        assert_eq!(frames_of(&c, &out), if deint == Deint::Ivtc { 24 } else { 30 });
+        // the preview's kept process reads the same pictures
+        let both = shown(&c, &request(&c, &src, f, 5));
+        assert_eq!((both.after.width, both.after.height), (320, 242), "{deint:?}");
+    }
+}

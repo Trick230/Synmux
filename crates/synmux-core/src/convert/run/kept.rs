@@ -88,12 +88,14 @@ impl Live {
     }
 }
 
-/// The bytes of one picture, from the first line of a y4m stream (4:2:0, 8 or 10 bits, even sizes).
+/// The bytes of one picture, from the first line of a y4m stream (4:2:0 or 4:2:2, 8 or 10 bits, even sizes).
 fn picture_size(head: &[u8]) -> Option<usize> {
     let head = std::str::from_utf8(head).ok()?.strip_prefix("YUV4MPEG2 ")?;
     let tag = |c: char| head.split_whitespace().find_map(|t| t.strip_prefix(c));
     let (w, h) = (tag('W')?.parse::<usize>().ok()?, tag('H')?.parse::<usize>().ok()?);
-    Some((w * h + w / 2 * (h / 2) * 2) * if tag('C').is_some_and(|c| c.starts_with("420p10")) { 2 } else { 1 })
+    let chroma = tag('C').unwrap_or("420");
+    let lines = if chroma.starts_with("422") { h } else { h / 2 };
+    Some((w * h + w / 2 * lines * 2) * if chroma.get(3..6) == Some("p10") { 2 } else { 1 })
 }
 
 const FRAME: &[u8] = b"FRAME\n";
@@ -309,6 +311,8 @@ mod tests {
     fn the_answer_is_one_picture_or_none() {
         assert_eq!(picture_size(b"YUV4MPEG2 W64 H36 F24:1 Ip A1:1 C420p10 XYSCSS=420P10\n"), Some(64 * 36 * 3));
         assert_eq!(picture_size(b"YUV4MPEG2 W64 H36 F24:1 Ip A1:1 C420mpeg2 XYSCSS=420MPEG2\n"), Some(64 * 36 * 3 / 2));
+        assert_eq!(picture_size(b"YUV4MPEG2 W64 H38 F24:1 It A1:1 C422p10 XYSCSS=422P10\n"), Some(64 * 38 * 4));
+        assert_eq!(picture_size(b"YUV4MPEG2 W64 H38 F24:1 It A1:1 C422 XYSCSS=422\n"), Some(64 * 38 * 2));
         assert_eq!(picture_size(b"FRAME\n"), None);
         assert_eq!(answer(&mut &b"NONE\n"[..]), Some(None));
         assert_eq!(answer(&mut &b""[..]), None);

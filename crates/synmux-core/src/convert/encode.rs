@@ -111,7 +111,7 @@ fn filters(v: &VideoInfo) -> Vec<String> {
     }
     let unmark = || v.unmark.then(|| "setparams=field_mode=prog".to_string());
     // field by field is only possible with whole 4:2:0 fields, and after a quarter turn the fields are no longer lines
-    let fields = v.interlaced && (v.height & !1) % 4 == 0 && !matches!(v.turn, Rotate::Right | Rotate::Left);
+    let fields = v.interlaced && !v.tall && (v.height & !1) % 4 == 0 && !matches!(v.turn, Rotate::Right | Rotate::Left);
     vf.extend(unmark().filter(|_| !fields));
     let mut scale: Vec<&str> = Vec::new();
     if v.color.rgb {
@@ -223,7 +223,12 @@ impl Source<'_> {
         if !vf.is_empty() {
             push(a, &["-vf", &vf.join(",")]);
         }
-        let pix = if self.ten_bit { "yuv420p10le" } else { "yuv420p" };
+        let pix = match (self.info.tall, self.ten_bit) {
+            (false, false) => "yuv420p",
+            (false, true) => "yuv420p10le",
+            (true, false) => "yuv422p",
+            (true, true) => "yuv422p10le",
+        };
         push(a, &["-pix_fmt", pix, "-fps_mode", "cfr", "-r", &format!("{}/{}", self.fps.0, self.fps.1)]);
         if let Some(n) = frames {
             push(a, &["-frames:v", &n.to_string()]);

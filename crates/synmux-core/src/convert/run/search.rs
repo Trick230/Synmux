@@ -121,6 +121,7 @@ impl<'a> Runner<'a> {
     /// search then reads like a source; subtitles are drawn into it here, and HDR is made SDR.
     pub(super) fn find_filtered_quality(&mut self, s: &Source, script: &Script, plan: &filter::Plan, vo: &VideoOptions, exe: &Path, starts: &[f64]) -> R<Result<i32, String>> {
         let ff = self.tools.ffmpeg.clone();
+        let s = &Source { info: &plan.decoded, ..*s };
         let name = |i: usize| format!("f{i}.mkv");
         let (from, to) = script.rates;
         let frames = quality::sample_frames(plan.fps.0 as f64 / plan.fps.1 as f64);

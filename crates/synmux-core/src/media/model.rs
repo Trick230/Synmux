@@ -52,6 +52,8 @@ pub struct VideoInfo {
     pub angle: i32,
     /// ffmpeg's bwdif is still to run.
     pub bwdif: bool,
+    /// The engine is to deinterlace them with all of their colour lines: it gets 4:2:2, not 4:2:0.
+    pub tall: bool,
     /// The pictures' interlaced mark is to be taken off: it would be wrong, or x264 would refuse the height.
     pub unmark: bool,
     pub color: Color,
