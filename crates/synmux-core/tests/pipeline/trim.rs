@@ -174,7 +174,9 @@ fn trim_needs_a_second() {
 /// A trimmed run through the filters gives the same pictures as that part of an untrimmed one.
 fn trim_filtered(name: &str, rate: &str, late: &str, set: impl FnOnce(&Ctx) -> Filters, out_rate: f64, from: usize) {
     let Some(c) = filter_ctx(name) else { return };
-    let src = filter_clip(&c, &format!("testsrc2=size=320x180:rate={rate}:duration=10"), &["-g", "48", "-bf", "3"]);
+    // film as 29.97 fps video for the inverse telecine
+    let (rate, telecine) = if rate == "30000/1001" { ("24000/1001", ",fps=60000/1001,tinterlace=interleave_top") } else { (rate, "") };
+    let src = filter_clip(&c, &format!("testsrc2=size=320x180:rate={rate}:duration=10{telecine}"), &["-g", "48", "-bf", "3"]);
     let src = if late.is_empty() {
         src
     } else {
@@ -192,7 +194,9 @@ fn trim_filtered(name: &str, rate: &str, late: &str, set: impl FnOnce(&Ctx) -> F
     let (part, _) = done(run(&c, &trimmed(&c, &src, 3.0, 8.0), &o, &[]));
     let (whole, part) = (timed_pictures(&c, &whole, AS_IS), timed_pictures(&c, &part, AS_IS));
     assert!((part.len() as f64 - 5.0 * out_rate).abs() <= 2.0, "{} pictures", part.len());
-    let wrong = part.iter().zip(&whole[from..]).filter(|(a, b)| a.1 != b.1).count();
+    // the first film picture can need a field of the picture before the cut
+    let first = usize::from(!telecine.is_empty());
+    let wrong = part.iter().zip(&whole[from..]).skip(first).filter(|(a, b)| a.1 != b.1).count();
     assert_eq!(wrong, 0, "of {} pictures from {from}", part.len());
 }
 

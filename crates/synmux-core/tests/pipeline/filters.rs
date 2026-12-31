@@ -48,6 +48,44 @@ fn inverse_telecine_gives_film_frames() {
 }
 
 #[test]
+fn inverse_telecine_leaves_no_stripes_where_video_was_put_over_film() {
+    let Some(c) = filter_ctx("filter_ivtc_credits") else { return };
+    // film with white strokes that move at every field, as rolling credits do, and the same film alone; the second
+    // height gives the colour an odd number of lines
+    for (high, stroke, step) in [(240, 12, 5), (246, 2, 3)] {
+        let film = format!("testsrc2=size=320x{high}:rate=24000/1001,fps=60000/1001,format=yuv420p");
+        let text = format!("lt(mod(X\\,12)\\,{stroke})*between(X\\,36\\,119)*lt(mod(Y+99000-N*{step}\\,60)\\,20)");
+        let text = format!("geq=lum=if({text}\\,235\\,lum(X\\,Y)):cb=cb(X\\,Y):cr=cr(X\\,Y)");
+        let made = |graph: &str| {
+            let src = c.dir.join("src.y4m");
+            let graph = format!("{graph},tinterlace=interleave_bottom");
+            ff(&c.t, &[&"-f", &"lavfi", &"-i", &graph, &"-frames:v", &"60", &"-pix_fmt", &"yuv420p", &src]);
+            let (code, out, err) = filter_py(&c, &src, &["deint=ivtc".into(), "field=bff".into()]);
+            assert_eq!(code, 0, "{err}");
+            out
+        };
+        let (alone, with) = (made(&film), made(&format!("{film},{text}")));
+        let (alone, with) = (y4m(&alone).1, y4m(&with).1);
+        assert_eq!((alone.len(), with.len()), (48, 48));
+        let at = |p: &[u8], x: usize, y: usize| p["FRAME\n".len() + y * 320 + x] as i32;
+        let stripes = |p: &[u8]| {
+            let alternates = |x, y| {
+                let (up, down) = (at(p, x, y) - at(p, x, y - 1), at(p, x, y) - at(p, x, y + 1));
+                up.min(down) > 40 || up.max(down) < -40
+            };
+            (36..120).map(|x| (20..high - 20).filter(|&y| alternates(x, y)).count()).sum::<usize>()
+        };
+        for (i, (a, b)) in alone.iter().zip(&with).enumerate() {
+            // too few pictures around the first and the last ones to tell, and too few lines at the edges for fast text
+            let (film, both) = (stripes(a), stripes(b));
+            assert!(both < film + 84 || !(3..44).contains(&i), "{high} lines, picture {i}: {both} striped pixels, {film} without the text");
+            // the film beside the text stays as it was
+            assert!((0..high).all(|y| (160..320).all(|x| at(a, x, y) == at(b, x, y))), "{high} lines, picture {i}");
+        }
+    }
+}
+
+#[test]
 fn a_failing_filter_says_why() {
     let Some(c) = filter_ctx("filter_fails") else { return };
     // NLMeans cannot search a picture this small

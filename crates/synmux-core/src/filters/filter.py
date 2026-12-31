@@ -97,7 +97,7 @@ class Input:
 
     def frame(self, n, f):
         with self.lock:
-            n = max(n, self.first)
+            asked, n = n, max(n, self.first)
             while n >= self.next and self.end is None:
                 self.read()
             if self.end is not None:
@@ -110,6 +110,7 @@ class Input:
             a = self.np.frombuffer(buf, self.dt, h * w, at).reshape(h, w)
             self.np.asarray(out[p])[:] = a
             at += a.nbytes
+        out.props["_Past"] = int(n != asked)  # not a new picture
         return out
 
 
@@ -1171,6 +1172,34 @@ def out_of_memory(e):
     return isinstance(e, NoFit) or LINUX and (isinstance(e, MemoryError) or model_error(str(e)) == NO_MEMORY)
 
 
+def redrawn(clip, low, matched, top):
+    """`matched`, the film taken out of `clip` (`low`: in 8 bits), without the stripes left where real interlaced video,
+    such as rolling credits, was put over it: there one field is drawn again from the other."""
+    import vapoursynth as vs
+    from vapoursynth import core
+    # Fine drawing looks combed too, so the source tells them apart: telecined film repeats a field of each kind in
+    # every five pictures, video never does. Where both kinds changed, looking a little around, at each of five steps
+    # in a row is video; any such five steps that touch the picture count, so that letters are found as they arrive.
+    y = low.std.ShufflePlanes(0, vs.GRAY)
+    size = y.num_frames
+    step_to_next = core.akarin.Expr([y, y[1:] + y[-1]], "x._Past y._Past or 0 x y - abs ?")
+    fields = step_to_next.std.SeparateFields(top)
+    kinds = [fields[::2], fields[1::2]]
+    for _ in range(10):
+        kinds = [kind.std.Maximum() for kind in kinds]
+    changed = core.akarin.Expr(kinds, "x y min")
+    none = changed.std.BlankClip(length=5, color=0, keep=True)
+    changed = none + changed + none
+    five = core.akarin.Expr([changed[i:size + 5 + i] for i in range(5)], "x y min z min a min b min")
+    video = core.akarin.Expr([five[i:size + i] for i in range(6)], "x y max z max a max b max c max 60 > 255 0 ?").resize.Point(y.width, y.height)
+    comb = matched.std.ShufflePlanes(0, vs.GRAY).resize.Point(format=vs.GRAY8).vszip.CombMask(cthresh=9, mthresh=0).std.Maximum().std.Maximum()
+    bits = matched.format.bits_per_sample
+    mask = core.akarin.Expr([comb, video], f"x y min 0 > {(1 << bits) - 1} 0 ?", vs.GRAY8 if bits == 8 else vs.GRAY10)
+    fixed = matched.std.MaskedMerge(matched.znedi3.nnedi3(field=int(top)), mask, first_plane=True)
+    # not VFM's own `_Combed`: thin letters stay below it
+    return core.akarin.Select([matched, fixed], mask.std.PlaneStats(), "x.PlaneStatsMax 0 >")
+
+
 def graph(src, opt):
     """The filtered clip, in the format that came in; its pixel aspect; with a script, the colours it was given."""
     global step
@@ -1201,9 +1230,17 @@ def graph(src, opt):
         clip = clip.std.SetFrameProps(_FieldBased=2 if top else 1)
         if deint == "ivtc":
             from vsdeinterlace import vdecimate, vfm
+            # VFM spoils the last colour line, and can crash, where the colour has an odd number of lines, as in 720x486
+            pad = 2 if src.given == src.fmt and clip.height % 4 else 0
+            if pad:
+                clip = core.std.StackVertical([clip, clip.std.Crop(top=clip.height - pad)])
             low = clip.resize.Point(format=vs.YUV420P8 if src.given == src.fmt else vs.YUV422P8)  # vivtc only measures; the pictures keep their depth
             matched = vfm(low, tff=top, clip2=clip) if src.dt.itemsize == 2 else vfm(clip, tff=top)
-            clip = vdecimate(matched.resize.Point(format=vs.YUV420P8), clip2=matched) if src.dt.itemsize == 2 else vdecimate(matched)
+            clean = redrawn(clip, low, matched, top)
+            # the pictures to drop are chosen as if nothing was redrawn
+            clip = vdecimate(matched.resize.Point(format=vs.YUV420P8) if src.dt.itemsize == 2 else matched, clip2=clean)
+            if pad:
+                clip = clip.std.Crop(bottom=pad)
         else:
             from vsaa import NNEDI3
             from vsdeinterlace import QTempGaussMC
