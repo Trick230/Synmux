@@ -276,3 +276,41 @@ fn preview_inner(tools: &Tools, req: &Request, kept: &Kept, before: &(dyn Fn(Bef
     remove_tmp(&tmp);
     res.unwrap_or_else(|_| Err(Fail::msg("Internal error")))
 }
+
+/// A still picture of any format ffmpeg reads, to match the colours of.
+pub fn reference(tools: &Tools, path: &Path) -> Result<Picture, String> {
+    let unread = || format!("Cannot read {}", path.file_name().unwrap_or_default().to_string_lossy());
+    // through stdin, as a % in a picture's name would stand for numbers; fd: can seek in it, which TIFF needs
+    let file = std::fs::File::open(path).map_err(|_| unread())?;
+    let args = ["-hide_banner", "-loglevel", "error", "-i", "fd:", "-frames:v", "1", "-pix_fmt", "rgb24", "-c:v", "ppm", "-f", "image2pipe", "pipe:1"];
+    let out = crate::tools::command(&tools.ffmpeg).args(args).stdin(file).output().map_err(|e| format!("Cannot run ffmpeg: {e}"))?;
+    from_ppm(&out.stdout).ok_or_else(unread)
+}
+
+fn from_ppm(data: &[u8]) -> Option<Picture> {
+    // P6, the width, the height and 255, each with one white space after it
+    let mut parts = data.splitn(5, |b| b.is_ascii_whitespace());
+    let mut next = || std::str::from_utf8(parts.next()?).ok();
+    let kind = next()?;
+    let (width, height): (u32, u32) = (next()?.parse().ok()?, next()?.parse().ok()?);
+    let depth = next()?;
+    let rgb = parts.next()?;
+    if kind != "P6" || depth != "255" || rgb.len() != width as usize * height as usize * 3 {
+        return None;
+    }
+    Some(Picture { width, height, bgra: rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_ppm_is_read() {
+        // the pixels may hold white space
+        let p = from_ppm(b"P6\n2 1\n255\n\x20\x0a\x01\x02\x03\x04").unwrap();
+        assert_eq!((p.width, p.height, p.bgra), (2, 1, vec![1, 10, 32, 255, 4, 3, 2, 255]));
+        assert!(from_ppm(b"P6\n2 1\n255\n123").is_none());
+        assert!(from_ppm(b"").is_none());
+    }
+}

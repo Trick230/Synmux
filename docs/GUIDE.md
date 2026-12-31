@@ -791,6 +791,12 @@ Drag a slider, or focus it and press the arrow keys (with Shift by 10); a double
 and temperature and tint (shadow temperature and shadow tint for a dark spot) are set so that it comes out
 grey; a cast too strong for the sliders is only reduced. The preview's notes say when the settings lose detail in the blacks or the whites.
 
+**Match picture...**, in the [Preview](#preview), goes from the colors you have to the ones you want: choose a
+picture, such as the same scene from another release, and the sliders are set so that the video gets its colors.
+**Match strength** then takes as much of it as you like, from 0 to 100%, and the sliders can still be moved by
+hand. It compares how the colors are spread over the whole picture, so the two should show the same scene; the size
+and dark borders do not matter. With different scenes it is only a starting point.
+
 Color is for SDR video; an HDR video is converted without it, with a note. There is one setting for the whole
 video. A 10-bit output is advised, so that smooth gradients do not show steps.
 
@@ -1052,6 +1058,10 @@ QTGMC. A script of your own is started again for each picture. This is not real-
 - **Pick neutral:** click a spot of the picture that should have no color; [Color](#color) is set to match,
   and added if it is not in use. Escape cancels. It needs an up-to-date filtered picture and the filter engine,
   and is not available with a script of your own, a copied video or an HDR video.
+- **Match picture...:** choose a picture whose colors the video should get; [Color](#color) is set to match,
+  and **Match strength** shows until the color settings are changed in another way or the preview is closed. With the
+  keyboard, Up, Down and Home move it outside the Crop view. It needs what Pick neutral needs, except that the filtered
+  picture is not waited for.
 - **Zoom:** Fit, 100% or 200%; drag to pan. At 100% each row of the after picture takes one screen
   pixel row, and with a resize the before picture is scaled to match.
 - **Position:** the seek bar, **-1 s**, **<**, **>** and **+1 s**. Left and Right move one picture (outside the Crop view),

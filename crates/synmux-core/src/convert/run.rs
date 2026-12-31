@@ -54,7 +54,7 @@ pub use join::join;
 pub use kept::Kept;
 #[doc(hidden)]
 pub use prepared::forget_refused;
-pub use preview::preview;
+pub use preview::{preview, reference};
 #[cfg(not(windows))]
 pub use process::on_end_signals;
 pub use process::{Control, Temp};

@@ -25,10 +25,12 @@ use super::text::{self, parse_time, time, GAP};
 use super::{running, Done, MainWindow, RunHandle, Slot, Tab, TabPrev};
 use crate::app::frame;
 use crate::app::theme::{self, Theme};
-use crate::app::widgets::{self, Btn};
+use crate::app::widgets::{self, Btn, Slider};
 
 /// A change of the options waits this long before a new picture is asked for.
 const PAUSE: Duration = Duration::from_millis(250);
+/// A match whose colours are further off than this (0..1) is told.
+const ROUGH: f64 = 0.04;
 /// Work that takes longer is told.
 const SLOW: Duration = Duration::from_millis(300);
 
@@ -258,6 +260,14 @@ fn replace(slot: &mut Option<Arc<RenderImage>>, new: Option<Arc<RenderImage>>, w
     }
 }
 
+/// The adjustment that gives a source the colours of a reference picture.
+struct Matched {
+    source: (PathBuf, u32),
+    grade: Grade,
+    strength: i32, // how much of it is in the options, in percent
+    rough: bool,
+}
+
 pub struct PreviewWindow {
     main: Entity<MainWindow>,
     tools: Tools,
@@ -295,7 +305,9 @@ pub struct PreviewWindow {
     split: f32, // of the area's width
     side: usize, // the crop edge that the arrows move
     picking: bool, // a click takes the neutral colour
-    unread: bool,  // the last one gave none
+    unread: Option<String>, // why the last one, or a match, gave none
+    matching: bool, // a reference picture is asked for or compared
+    matched: Option<Matched>,
     drag: Option<Drag>,
     area: Rc<Cell<Bounds<Pixels>>>,
     rail: Rc<Cell<Bounds<Pixels>>>,
@@ -359,7 +371,9 @@ impl PreviewWindow {
             split: 0.5,
             side: 0,
             picking: false,
-            unread: false,
+            unread: None,
+            matching: false,
+            matched: None,
             drag: None,
             area: Rc::default(),
             rail: Rc::default(),
@@ -452,7 +466,7 @@ impl PreviewWindow {
         if self.wanted.as_ref() == Some(&wanted) {
             return;
         }
-        self.unread = false;
+        self.unread = None;
         // with other filters the process is of no use, and may still be loading them
         if self.keeping && self.wanted.as_ref().is_none_or(|w| w.request.filters != wanted.request.filters || !keeps(&wanted.request)) {
             self.keeping = false;
@@ -624,9 +638,9 @@ impl PreviewWindow {
                     let before = self.before.as_ref().and_then(|p| p.as_bytes(0));
                     if let (Some(before), Some(i)) = (before, self.info.as_mut()) {
                         let note = match grade::lost(&f.grade, before, preview::matrix(v)) {
-                            (true, true) => Some("Color: detail lost in the blacks and whites"),
-                            (true, false) => Some("Color: detail lost in the blacks"),
-                            (false, true) => Some("Color: detail lost in the whites"),
+                            (true, true) => Some("Color clips blacks and whites"),
+                            (true, false) => Some("Color clips the blacks"),
+                            (false, true) => Some("Color clips the whites"),
                             (false, false) => None,
                         };
                         i.notes.extend(note.map(String::from));
@@ -747,7 +761,7 @@ impl PreviewWindow {
         // what made the picture: values left from before it was off did not
         let was = if f.grade.on { f.grade } else { Grade::default() };
         let new = grade::neutral(&was, shown, preview::matrix(&wanted.request.video));
-        (self.picking, self.unread) = (false, new.is_none());
+        (self.picking, self.unread) = (false, new.is_none().then(|| "No colour can be read there".into()));
         if let Some(new) = new {
             self.main.update(cx, |m, cx| {
                 m.edit_options(|o| o.filters.grade = new);
@@ -755,6 +769,108 @@ impl PreviewWindow {
             });
         }
         cx.notify();
+    }
+
+    /// What is shown now takes a colour adjustment.
+    fn takes_color(&self) -> bool {
+        let w = self.wanted.as_ref().filter(|w| w.engine.is_some() && w.request.filters.script.is_none());
+        !self.copy && w.is_some_and(|w| !hdr(&w.request.video))
+    }
+
+    /// The source's picture is there too.
+    fn can_match(&self) -> bool {
+        self.takes_color()
+            && !self.matching
+            && self.info.is_some()
+            && self.before.is_some()
+            && self.before_of.as_ref().map(spot) == self.wanted.as_ref().map(|w| spot(&w.request))
+    }
+
+    /// Asks for a picture and sets the colour adjustment so that the source gets its colours.
+    fn match_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_match() || self.main.read(cx).browsing {
+            return;
+        }
+        let (Some(source), Some(wanted), Some(i), Some(before)) = (self.source.clone(), &self.wanted, &self.info, self.before.clone()) else { return };
+        let (size, kept, matrix, tools) = (i.source, i.kept, preview::matrix(&wanted.request.video), self.tools.clone());
+        (self.picking, self.unread) = (false, None);
+        #[cfg(feature = "drive")]
+        let given = crate::app::drive::PICK.lock().unwrap().take();
+        #[cfg(not(feature = "drive"))]
+        let given: Option<PathBuf> = None;
+        let dialog = given.is_none().then(|| {
+            let dialog = rfd::AsyncFileDialog::new().set_parent(&*window).set_title("Choose a picture with the colors you want");
+            dialog.add_filter("Pictures", &["png", "jpg", "jpeg", "bmp", "webp", "tif", "tiff"]).add_filter("All files", &["*"])
+        });
+        self.matching = true;
+        self.main.update(cx, |m, _| m.browsing = true);
+        let main = self.main.downgrade();
+        cx.spawn_in(window, async move |this, cx| {
+            let path = match dialog {
+                Some(d) => d.pick_file().await.map(|f| f.path().to_path_buf()),
+                None => given,
+            };
+            main.update(cx, |m, cx| {
+                m.browsing = false;
+                cx.notify();
+            })
+            .ok();
+            let found = match path {
+                Some(path) => {
+                    let work = cx.background_executor().spawn(async move {
+                        let r = run::reference(&tools, &path)?;
+                        let from = grade::colors(before.as_bytes(0).unwrap_or_default(), size, kept);
+                        grade::fit(&from, &grade::colors(&r.bgra, (r.width, r.height), [0; 4]), matrix)
+                            .ok_or_else(|| "Too dark or too small to match".to_string())
+                    });
+                    Some(work.await)
+                }
+                None => None,
+            };
+            this.update(cx, |t, cx| {
+                t.matching = false;
+                match found {
+                    // another source is shown, or this one no longer takes colours
+                    _ if t.source.as_ref() != Some(&source) || !t.takes_color() => {}
+                    None => {}
+                    Some(Err(why)) => t.unread = Some(why),
+                    Some(Ok((grade, off))) => {
+                        t.matched = Some(Matched { source, grade, strength: 100, rough: off > ROUGH });
+                        if !t.set_strength(100, cx) {
+                            t.unread = Some("The colors cannot be changed now".into());
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The match, while the options still hold it as it was set here.
+    fn held(&self, cx: &App) -> Option<&Matched> {
+        let m = self.matched.as_ref().filter(|m| self.takes_color() && self.source.as_ref() == Some(&m.source))?;
+        (self.main.read(cx).main_options().filters.grade == grade::part(&m.grade, m.strength)).then_some(m)
+    }
+
+    /// False when the options cannot be changed now.
+    fn set_strength(&mut self, strength: i32, cx: &mut Context<Self>) -> bool {
+        let Some(m) = &mut self.matched else { return false };
+        let new = grade::part(&m.grade, strength);
+        let done = self.main.update(cx, |m, cx| {
+            // the other selected rows get only what changes: from off to on, all the values go together
+            m.edit_options(|o| o.filters.grade = Grade::default());
+            m.edit_options(|o| o.filters.grade = new);
+            cx.notify();
+            m.main_options().filters.grade == new
+        });
+        if done {
+            m.strength = strength;
+        }
+        cx.notify();
+        done
     }
 
     /// Moves one edge; the crop becomes a custom one.
@@ -849,6 +965,9 @@ impl PreviewWindow {
         if self.wanted.is_none() {
             return ("Select a video that is re-encoded".into(), false);
         }
+        if let Some(why) = &self.unread {
+            return (why.clone(), true);
+        }
         // the edges move at once: the picture behind them is not waited for
         if let (View::Crop, None, Some(sides), Some(i)) = (self.view, &self.error, self.crop_sides(cx), &self.info) {
             if sides == [0; 4] {
@@ -869,9 +988,6 @@ impl PreviewWindow {
         }
         if self.copy {
             return ("The video is copied".into(), false);
-        }
-        if self.unread {
-            return ("No colour can be read there".into(), true);
         }
         let Some(i) = &self.info else { return (String::new(), false) };
         let mut s = format!("{}x{}", i.source.0, i.source.1);
@@ -1092,7 +1208,7 @@ impl Render for PreviewWindow {
         let view = |id, text, v: View, f| button(id, text, f).solid(self.view == v).enabled(!self.copy || v == View::Before);
         let zoom = |id, text, z: Zoom, f| button(id, text, f).solid(self.zoom == z);
         let (status, warn) = self.status(cx);
-        let choices = row()
+        let choices = row().flex_wrap()
             .child(view("view-split", "Split", View::Split, |t, _, cx| {
                 t.view = View::Split;
                 cx.notify();
@@ -1114,13 +1230,14 @@ impl Render for PreviewWindow {
             )
             .child(
                 button("pick-neutral", "Pick neutral", |t, _, cx| {
-                    (t.picking, t.unread) = (!t.picking, false);
+                    (t.picking, t.unread) = (!t.picking, None);
                     cx.notify();
                 })
                 .solid(self.picking)
                 // it can always be switched off
                 .enabled(self.picking || self.can_pick()),
             )
+            .child(button("match-picture", "Match picture...", |t, window, cx| t.match_picture(window, cx)).enabled(self.can_match()))
             .child(div().w(px(8.)))
             .child(zoom("zoom-fit", "Fit", Zoom::Fit, |t, _, cx| {
                 (t.zoom, t.pan) = (Zoom::Fit, (0., 0.));
@@ -1146,7 +1263,8 @@ impl Render for PreviewWindow {
                 div()
                     .id("preview-status")
                     .flex_1()
-                    .min_w(px(0.))
+                    // below this it takes a line of its own
+                    .min_w(px(200.))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
@@ -1155,6 +1273,20 @@ impl Render for PreviewWindow {
                     .aria_label(SharedString::from(status.clone()))
                     .child(status),
             );
+        let strength = self.held(cx).map(|m| {
+            let t = this.downgrade();
+            let slider = Slider::new("match-strength", "Match strength", m.strength, 0, 100).on_change(move |v, _, cx| {
+                t.update(cx, |t, cx| {
+                    t.set_strength(v, cx);
+                })
+                .ok();
+            });
+            row()
+                .child(div().flex_none().text_color(c.dim).child("Match strength"))
+                .child(slider)
+                .child(div().flex_none().child(format!("{}%", m.strength)))
+                .when(m.rough, |d| d.child(div().text_color(c.warn).child("Only partly matched: the pictures are too different")))
+        });
         let seek = row()
             .child(self.seek_bar(window, cx))
             .child(button("back-second", "-1 s", |t, window, cx| t.step(-t.second(), window, cx)))
@@ -1244,6 +1376,7 @@ impl Render for PreviewWindow {
             .text_size(px(13.))
             .child(self.picture_area(&this, window, cx))
             .child(choices)
+            .children(strength)
             .child(kept)
             .children(bad.map(|why| row().child(div().text_color(c.warn).child(why))))
             .child(seek);
