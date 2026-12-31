@@ -610,3 +610,18 @@ fn wmv_with_b_pictures_keeps_outside_tracks_in_place() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
+
+/// A copied video that starts late, by a time that is not a whole number of milliseconds, keeps its first key picture when trimmed.
+#[test]
+fn trimmed_late_copy_keeps_its_key_picture() {
+    let Some(c) = ctx("late_key", &["x264"]) else { return };
+    for off in [0.0, 0.5, 0.52, 7.0] {
+        let src = make(&c, "late.mkv", &Spec { frames: 120, v_offset: off, a_offset: off, subs: false, chapters: false, ..Default::default() });
+        let mut j = job(&c, &src);
+        for trim in [Some((0.4, 3.5)), Some((0.0, 3.5)), Some((0.0, 60.0))] {
+            j.trim = trim;
+            let (out, note) = done(run(&c, &j, &opts(VideoCodec::Copy, false, AudioCodec::Copy, Container::Mkv, &c.dir.join("out")), &[]));
+            assert_eq!(pictures(&c, &out).len(), 120, "start {off} {trim:?} ({note})");
+        }
+    }
+}

@@ -437,7 +437,8 @@ impl Runner<'_> {
                     whole.clone()
                 };
                 let new_id = |k: usize, tid: u32| if cut { k as u32 } else { tid };
-                let mut shift = ms(from);
+                // rounded up, the shift would put the first key picture before zero, where mkvmerge drops it
+                let mut shift = if video { -((from * 1000.0 + 0.01).floor() as i64) } else { ms(from) };
                 if let Some(key) = self.key.clone().filter(|_| video) {
                     if lead.is_none() {
                         let k = tids.iter().position(|x| Some(x.0) == decides).unwrap_or(0);
