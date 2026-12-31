@@ -2021,7 +2021,7 @@ impl<'a> Runner<'a> {
             let chaptered = g.primary && !media.matroska && (g.chapters || outside.is_some());
             if ((beside || chaptered) && g.primary && !g.tids.is_empty()) || added {
                 let (mut first, mut next, mut heard) = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
-                let (mut priming, mut hidden) = (false, false);
+                let (mut priming, mut hidden, mut aac) = (false, false, false);
                 for &(i, _) in &g.tids {
                     let t = &media.tracks[i];
                     let times: Vec<(f64, bool)> = match self.shown.iter().find(|x| x.0 == i) {
@@ -2037,6 +2037,7 @@ impl<'a> Runner<'a> {
                     let times: Vec<(f64, bool)> = times.into_iter().map(|x| (x.0 + zero, x.1)).collect();
                     if let Some(least) = times.iter().min_by(|a, b| a.0.total_cmp(&b.0)).filter(|x| x.0 < first) {
                         (first, priming) = *least;
+                        aac = t.codec == "aac";
                         next = times.iter().map(|x| x.0).filter(|x| *x > -0.001).fold(f64::INFINITY, f64::min);
                         heard = times.iter().filter(|x| !x.1).map(|x| x.0).fold(f64::INFINITY, f64::min);
                     }
@@ -2050,10 +2051,11 @@ impl<'a> Runner<'a> {
                     // chapters alone do not move the tracks
                 } else if first.is_finite() && (first > 0.001 || (first < -0.001 && delayed)) {
                     late.push((inp_idx, g.tids.iter().map(|x| x.0).collect()));
-                } else if first < -0.001 && (priming || next < -first) && !g.matroska {
+                } else if first < -0.001 && (priming || next < -first || (aac && first < -0.005)) && !g.matroska {
                     // the encoder's priming, which an MP4 hides before its zero, would put the rest that much late: moved
                     // back, mkvmerge drops it. Not where that loses more sound than it moves (AC-3), nor beside hidden
                     // pictures: the key picture of the shown ones would go. A remux has the sound in its place already.
+                    // An AAC packet hidden in part is priming too: without the one before it, it does not decode whole.
                     // Rounded so that the next packet stays
                     tracks.iter_mut().for_each(|t| t.sync_ms = Some(shift.unwrap_or(0) + (first * 1000.0).trunc() as i64));
                 }
