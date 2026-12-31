@@ -27,6 +27,7 @@ encoder is driven, the notes a job can show, and the test suite.
 - [Tool updates](#tool-updates)
 - [Settings and environment](#settings-and-environment)
 - [Testing](#testing)
+- [Source layout](#source-layout)
 
 ## Adding files
 
@@ -457,8 +458,8 @@ replaces the quality number.
 FFmpeg-style arguments saved for AMD or Intel by an older version must be replaced: `-b:v 5M` is now
 `--vbr 5000`.
 
-On real hardware, only H.264 and HEVC on one AMD card, on Linux, have been run so far. AV1 on AMD and
-all of Intel have not. A Mac has none of these encoders.
+Of the AMD and Intel encoders, only H.264 and HEVC on one AMD card, on Linux, have been run on real
+hardware so far. AV1 on AMD and all of Intel have not. A Mac has none of these encoders.
 
 On Linux, VCEEncC 9.26 keeps the whole encoded video in memory until it ends. So a long H.264 or HEVC
 video is encoded in parts of about 512 MB, one after the other, joined without re-encoding; the filters
@@ -514,7 +515,8 @@ above that; fewer when free memory is short (about 2.5 GB each at 1080p, with 2 
 Every piece's pictures are compared, by checksum, with a scan of the source. If they do not match
 or the pieces cannot be joined, the track is encoded whole and a note says why. Interlaced video,
 and extra arguments that only make sense for the whole file (`--pass`, `--zones`, `--bitrate`,
-an endless `--keyint`), are always encoded whole. So are the hardware encoders.
+an endless `--keyint`), are always encoded whole. So is video for the hardware encoders, except long
+AMD videos on Linux: see [Hardware encoders](#hardware-encoders).
 
 ## Audio
 
@@ -850,6 +852,8 @@ malicious file.
 - Tested only on one integrated AMD card (Ryzen 7 7730U), in runs of up to five and a half minutes, with
   steady memory. There a light x2 model ran at about 1.6 fps from 720p (1.5 fps with the encoding) and 0.8 fps from
   1080p, and heavier ones at 0.5 and 0.3 fps from 720p: practical only for short clips. Two models in a row work too.
+- Three real models that read 5 pictures were tried there, on short clips. All three ran on the processor: two at 0.5
+  and 0.3 fps from 640x480, a heavier one at about 0.08 fps from 320x240.
 - Denoise and anti-aliasing run on the processor with a model on the card, and [HDR to SDR](#hdr-to-sdr)
   with any model chosen in **AI model**.
 - Pictures are cut into overlapping pieces of at most 256 pixels a side, or the model's own fixed square.
@@ -1360,3 +1364,20 @@ has not the system's services. AAC has not been tested in the Flatpak.
 
 The `drive` cargo feature, off in normal builds, plays a script of input into the window for
 automated interface checks; `crates/synmux/src/app/drive.rs` lists its steps.
+
+## Source layout
+
+| Path | Contents |
+| --- | --- |
+| `crates/synmux/src/` | Window: the GPUI front end, lists, widgets, themes, the preview window |
+| `crates/synmux-cli/src/main.rs` | The command-line program: console output, Ctrl+C |
+| `crates/synmux-core/src/batch/` | Batch (library): the settings file, named profiles, the list's rules, the command line's arguments and plan |
+| `crates/synmux-core/src/media/` | Sources (library): options, probing, file naming; how an `.avs` is opened and a `.vpy` is read |
+| `crates/synmux-core/src/convert/` | Conversion (library): the job runner, encoder arguments, chunked encoding, automatic quality, scenes |
+| `crates/synmux-core/src/filters/` | Video filters (library): the plan and script arguments, crop detection, the VapourSynth script; the preview's one-picture request |
+| `crates/synmux-core/src/tools/` | Tools (library): tool lookup; the filter engine's install, checks and self-test; tool updates |
+| `packaging/` | The Linux packages (`.deb`, `.rpm`, pacman, AppImage, `tar.gz`, AUR, Flatpak), the macOS app, their tests, the Windows zip's README, and the list of licences |
+| `crates/synmux-core/tests/pipeline/` | End-to-end tests with the real tools on generated clips |
+| `crates/synmux-cli/tests/cli.rs` | `synmux-cli` itself on small generated clips, with the real tools |
+| `crates/synmux-core/tests/engine.rs`, `updates.rs`, `updates_linux.rs` | Filter engine and tool update tests with fake tools and no network; the real installs are ignored by default |
+| `crates/synmux-core/tests/pytorch.rs`, `tensorrt.rs` | The two optional installs for AI models, with fake tools |

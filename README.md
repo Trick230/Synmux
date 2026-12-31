@@ -20,19 +20,6 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 > [!IMPORTANT]
 > Synmux does not include the encoders or muxers. Settings (the gear) installs FFmpeg, MKVToolNix, x264, x265, SVT-AV1, opusenc, qaac, dovi_tool and hdr10plus_tool, and for NVIDIA, AMD or Intel graphics NVEncC, VCEEncC or QSVEncC; qaac also needs [Apple's files for AAC](#apples-files-for-aac). **Install tools** gets all of these but qaac. Only FFmpeg, mkvmerge and mkvextract are required.
 
-## Contents
-
-- [Highlights](#highlights)
-- [Status](#status)
-- [Installation](#installation)
-- [Usage](#usage)
-- [How it works](#how-it-works)
-- [Security and data](#security-and-data)
-- [Development](#development)
-- [Limitations](#limitations)
-- [Acknowledgements](#acknowledgements)
-- [License](#license)
-
 ## Highlights
 
 - **One file or a batch.** Set the options once and apply them to all, save them as a named profile, give a source its own, or [watch a folder](docs/GUIDE.md#watch-folder) and convert the videos that appear in it.
@@ -52,8 +39,10 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 | NVENC AV1, 1500-frame 1080p test pattern, RTX 4060, 24 threads | ~400 fps end to end (decode alone ~2390 fps); measured at 36a5baa with the older, lighter settings, not re-measured with the average cap |
 | A/V onset of a test beep, Opus and AAC, MKV and MP4, audio starting 0.5 s late | within 0.1 ms of the source (measured at 36a5baa) |
 | Denoise (BM3D) at 1080p on an integrated AMD card (Ryzen 7 7730U, Linux) | 14.0 and 16.5 fps with Vulkan, 7.8 and 8.7 fps on the processor |
+| QTGMC on a 1080i clip, whole conversion with x264, same PC | veryslow 41.3 s, veryfast 26.5 s with part of it on the card; 51 s and 33.6 s on the processor alone |
+| AI model on the processor, 72 frames from 720p to 1440p, whole conversion with x264, same PC | 49.7 and 49.6 s with OpenVINO, 101.2 and 100.0 s with ONNX Runtime |
 
-Method: the NVENC job is the ignored `nvenc_throughput_over_the_pipe` test in `crates/synmux-core/tests/pipeline/`, two interleaved runs; the onset cases are the `late_audio_*` tests, using generated clips with a 1 kHz beep; the denoise case is the filter alone on 24 pictures, two interleaved runs.
+Method: the NVENC job is the ignored `nvenc_throughput_over_the_pipe` test in `crates/synmux-core/tests/pipeline/`, two interleaved runs; the onset cases are the `late_audio_*` tests, using generated clips with a 1 kHz beep; the denoise case is the filter alone on 24 pictures, two interleaved runs; the QTGMC and AI model cases time the whole conversion of the same clip each way, the AI model one in two interleaved runs.
 
 Content profiles, filter strengths, automatic quality and chunked encoding have not yet been validated on real video; no speed, size or quality gain is claimed for them.
 
@@ -125,7 +114,7 @@ The settings are kept in `settings.txt` beside the program, and the named profil
 
 1. **Probe:** the source is read with mkvmerge -J and FFmpeg, for tracks, chapters, attachments and HDR side data.
 2. **Plan:** each track is copied or encoded, and the job is written to a temporary folder next to the output.
-3. **Encode:** the encoders run as child processes that end with Synmux: in a Job Object on Windows, in process groups on Linux and macOS. x264, x265 and SVT-AV1 encode longer tracks in [parallel chunks](docs/GUIDE.md#parallel-chunks), each checked against the source; the hardware encoders take the track whole.
+3. **Encode:** the encoders run as child processes that end with Synmux: in a Job Object on Windows, in process groups on Linux and macOS. x264, x265 and SVT-AV1 encode longer tracks in [parallel chunks](docs/GUIDE.md#parallel-chunks), each checked against the source; the hardware encoders take the track whole, except [long AMD videos on Linux](docs/GUIDE.md#hardware-encoders), which are encoded in parts one after the other.
 4. **Mux:** mkvmerge assembles the result; tracks it cannot read go through FFmpeg first.
 5. **Verify:** the output is checked for its tracks and frame count before it is moved to its final name.
 
@@ -141,30 +130,14 @@ The settings are kept in `settings.txt` beside the program, and the named profil
 ```pwsh
 ./build.ps1 check                       # cargo check
 ./build.ps1 test                        # all tests
-./build.ps1 test --test pipeline        # the pipeline tests, with the real tools
-./build.ps1 test --test cli             # the command line, with the real tools
-./build.ps1 test --test engine          # the filter engine, with fake tools
-./build.ps1 test --test updates         # the tool updates, with fake downloads
+./build.ps1 test --test pipeline        # one target: end to end, with the real tools
 ```
 
-| Path | Contents |
-| --- | --- |
-| `crates/synmux/src/` | Window: the GPUI front end, lists, widgets, themes, the preview window |
-| `crates/synmux-cli/src/main.rs` | The command-line program: console output, Ctrl+C |
-| `crates/synmux-core/src/batch/` | Batch (library): the settings file, named profiles, the list's rules, the command line's arguments and plan |
-| `crates/synmux-core/src/media/` | Sources (library): options, probing, file naming; how an `.avs` is opened and a `.vpy` is read |
-| `crates/synmux-core/src/convert/` | Conversion (library): the job runner, encoder arguments, chunked encoding, automatic quality, scenes |
-| `crates/synmux-core/src/filters/` | Video filters (library): the plan and script arguments, crop detection, the VapourSynth script; the preview's one-picture request |
-| `crates/synmux-core/src/tools/` | Tools (library): tool lookup; the filter engine's install, checks and self-test; tool updates |
-| `packaging/` | The Linux packages (`.deb`, `.rpm`, pacman, AppImage, `tar.gz`, AUR, Flatpak), the macOS app, their tests, the Windows zip's README, and the list of licences |
-| `crates/synmux-core/tests/pipeline/` | End-to-end tests with the real tools on generated clips |
-| `crates/synmux-cli/tests/cli.rs` | `synmux-cli` itself on small generated clips, with the real tools |
-| `crates/synmux-core/tests/engine.rs`, `updates.rs`, `updates_linux.rs` | Filter engine and tool update tests with fake tools and no network; the real installs are ignored by default |
-| `crates/synmux-core/tests/pytorch.rs`, `tensorrt.rs` | The two optional installs for AI models, with fake tools |
+Every test target and the map of the source: [Testing](docs/GUIDE.md#testing) and [Source layout](docs/GUIDE.md#source-layout).
 
 ## Limitations
 
-- On Linux, the only hardware encoding tested is H.264 and HEVC on one integrated AMD card, and the filters have run on that card and on the processor. [AI models](docs/GUIDE.md#ai-models-on-linux) run through Vulkan there, tested only on one integrated AMD card, in runs of up to five and a half minutes. AAC runs the Windows qaac in Wine.
+- On Linux, the only hardware encoding tested is H.264 and HEVC on one integrated AMD card, and the filters have run on that card and on the processor. [AI models](docs/GUIDE.md#ai-models-on-linux) run through Vulkan or on the processor there, tested only on that PC, where they are practical only for short clips. AAC runs the Windows qaac in Wine.
 - On macOS, AI models run through Core ML and are not tested on a real Mac's hardware yet.
 - At presets 6 and above, SVT-AV1 4.3 can report a rate control error: the quality may differ, and Synmux adds a note.
 - Encoded video is always 4:2:0: 4:2:2 and 4:4:4 colour is reduced after deinterlacing.
