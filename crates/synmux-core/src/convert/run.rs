@@ -466,17 +466,19 @@ impl<'a> Runner<'a> {
         Ok(self.listed(src, index, from, limit, None)?.into_iter().filter(|p| !p.discard && !p.untimed).map(|p| (p.time, p.key)).collect())
     }
 
-    /// What an untrimmed encode of the track has to add to its times; see `trim::discontinuous`.
+    /// What an encode of the track has to add to its times: for another file, how late that starts, which ffmpeg takes
+    /// off; for the source's own, untrimmed, see `trim::discontinuous`.
     fn delay_of(&mut self, t: &Track) -> R<f64> {
+        if let Some(file) = &t.file {
+            let said = probe::capture(&self.tools.ffmpeg, &["-hide_banner".as_ref(), "-i".as_ref(), file.as_ref()]).map_err(Fail::msg)?;
+            // with a trim `early` is 0: the range has it
+            return Ok(self.early + trim::late_start(&said.stderr));
+        }
         if self.range.is_some() || self.host.is_some() || self.job.media.matroska {
             return Ok(0.0);
         }
-        // the sound of other files too: the output starts that much before their zero
         if self.early > 0.0 {
             return Ok(self.early);
-        }
-        if t.file.is_some() {
-            return Ok(0.0);
         }
         let src = self.track_src(t);
         let said = probe::capture(&self.tools.ffmpeg, &["-hide_banner".as_ref(), "-i".as_ref(), src.as_os_str()]).map_err(Fail::msg)?;
@@ -1968,10 +1970,15 @@ impl<'a> Runner<'a> {
         let mut inputs: Vec<MuxInput> = Vec::new();
         let mut place_of: Vec<Option<(usize, u32)>> = vec![None; media.tracks.len()];
         let mut chapters = self.cut_inputs(&groups, &mut inputs, &mut place_of, want_attach)?;
-        if let Some(xml) = outside {
-            // with nothing encoded a Matroska source's tracks keep its late start, and so do its own chapters
-            let late = if media.matroska && !primary_enc && media.start > 0.0005 { media.start } else { 0.0 };
-            chapters = self.outside_chapters(xml, late + self.outside)?;
+        // with nothing encoded a Matroska source's tracks keep its late start, and so do its own chapters: what is not
+        // its own goes that much later
+        let kept_start = groups.iter().find(|g| g.primary && !g.tids.is_empty()).map_or(media.start, |g| g.start);
+        let kept_start = if self.range.is_none() && media.matroska && !primary_enc && kept_start > 0.0005 { kept_start } else { 0.0 };
+        let later = self.outside + kept_start;
+        // the second pass of Change speed moves copied tracks and text, not encoded sound
+        let sync = |i: usize, s: f64| (s * stretch.filter(|_| act[i] == Act::Audio).map_or(1.0, |(n, d)| n as f64 / d as f64) * 1000.0).round() as i64;
+        if let Some(xml) = &outside {
+            chapters = self.outside_chapters(xml.clone(), later)?;
         }
         let attach = if mp4 {
             Vec::new()
@@ -1986,12 +1993,14 @@ impl<'a> Runner<'a> {
         for g in &groups {
             edited.push(whole && !g.primary && self.edited(g)?);
         }
-        // sound put in its place beside the source needs the source in its own
-        let beside = self.host.is_none() && !media.matroska && (edited.contains(&true) || enc_files.iter().any(|x| media.tracks[x.0].file.is_none()));
+        // what is put in its place beside the source needs the source in its own
+        let beside = self.host.is_none() && !media.matroska && (!enc_files.is_empty() || groups.iter().any(|g| !g.primary && !g.tids.is_empty()));
+        // the copied video that brings back pictures its source hides: (input, tracks)
+        let mut pushed: Option<(usize, Vec<usize>)> = None;
         for (g, &added) in groups.iter().zip(&edited).filter(|_| whole) {
             // what ffmpeg remuxed of a source that is not Matroska is checked too, not shifted
             let shift = if g.matroska && !(g.primary && !media.matroska) && primary_enc && g.start > 0.0005 { Some(-((g.start * 1000.0).round() as i64)) } else { None };
-            let shift = if !g.primary && self.outside > 0.0 { Some(shift.unwrap_or(0) + (self.outside * 1000.0).round() as i64) } else { shift };
+            let shift = if !g.primary && later > 0.0 { Some(shift.unwrap_or(0) + (later * 1000.0).round() as i64) } else { shift };
             let inp_idx = inputs.len();
             let mut tracks = Vec::new();
             for &(i, tid) in &g.tids {
@@ -2009,7 +2018,8 @@ impl<'a> Runner<'a> {
                 });
                 place_of[i] = Some((inp_idx, tid));
             }
-            if (beside && g.primary && !g.tids.is_empty()) || added {
+            let chaptered = g.primary && !media.matroska && (g.chapters || outside.is_some());
+            if ((beside || chaptered) && g.primary && !g.tids.is_empty()) || added {
                 let (mut first, mut next, mut heard) = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
                 let (mut priming, mut hidden) = (false, false);
                 for &(i, _) in &g.tids {
@@ -2034,9 +2044,13 @@ impl<'a> Runner<'a> {
                 // mkvmerge starts such a source at the first packet it keeps, without the priming of delayed sound.
                 // Where a cut hides more than was listed here (`heard` is infinite) it keeps all, from before the list
                 let delayed = priming && heard > 0.001 && !hidden && !g.matroska;
-                if first.is_finite() && (first > 0.001 || (first < -0.001 && delayed)) {
+                if hidden && g.primary {
+                    pushed = Some((inp_idx, g.tids.iter().map(|x| x.0).collect()));
+                } else if !beside && !added {
+                    // chapters alone do not move the tracks
+                } else if first.is_finite() && (first > 0.001 || (first < -0.001 && delayed)) {
                     late.push((inp_idx, g.tids.iter().map(|x| x.0).collect()));
-                } else if first < -0.001 && (priming || next < -first) && !hidden && !g.matroska {
+                } else if first < -0.001 && (priming || next < -first) && !g.matroska {
                     // the encoder's priming, which an MP4 hides before its zero, would put the rest that much late: moved
                     // back, mkvmerge drops it. Not where that loses more sound than it moves (AC-3), nor beside hidden
                     // pictures: the key picture of the shown ones would go. A remux has the sound in its place already.
@@ -2071,7 +2085,7 @@ impl<'a> Runner<'a> {
                 chapters: false,
                 attachments: false,
                 chapter_sync_ms: None,
-                tracks: vec![MuxTrack { kind: t.kind, tid: 0, lang: self.lang(&t.lang), title: t.title.clone(), default: t.default, forced: t.forced, video, tags, sync_ms: None }],
+                tracks: vec![MuxTrack { kind: t.kind, tid: 0, lang: self.lang(&t.lang), title: t.title.clone(), default: t.default, forced: t.forced, video, tags, sync_ms: (kept_start > 0.0).then(|| sync(*i, kept_start)) }],
             });
             place_of[*i] = Some((inp_idx, 0));
         }
@@ -2094,10 +2108,38 @@ impl<'a> Runner<'a> {
             }
             self.mkvmerge_opts(margs)?;
             self.verify_mkv(&mkv, &order, &frames, &place_of)?;
-            if again || !self.resync(&late, &mut inputs, &order, &place_of, &mkv)? {
+            if again {
                 break;
             }
-            again = true;
+            again = self.resync(&late, later, &mut inputs, &order, &place_of, &mkv)?;
+            // moved back, those pictures would take the key one along: all the rest goes later instead
+            let push = match &pushed {
+                Some((_, tracks)) => self.apart(tracks, 0.0, &order, &place_of, &mkv)?,
+                None => 0.0,
+            };
+            if push > 0.001 {
+                let ms = (push * 1000.0).round() as i64;
+                let own = pushed.as_ref().map(|x| x.0);
+                for (k, input) in inputs.iter_mut().enumerate() {
+                    input.chapter_sync_ms = Some(input.chapter_sync_ms.unwrap_or(0) + ms);
+                    if Some(k) != own {
+                        let encoded = place_of.iter().position(|p| *p == Some((k, 0))).filter(|&i| enc_files.iter().any(|x| x.0 == i));
+                        let ms = encoded.map_or(ms, |i| sync(i, push));
+                        input.tracks.iter_mut().for_each(|t| t.sync_ms = Some(t.sync_ms.unwrap_or(0) + ms));
+                    }
+                }
+                if let Some(xml) = &outside {
+                    chapters = self.outside_chapters(xml.clone(), push + self.outside)?;
+                }
+                again = true;
+            } else if let Some((input, _)) = pushed.as_ref().filter(|_| push < -0.001) {
+                // they start later than what is hidden of them: moved on, nothing is lost
+                inputs[*input].tracks.iter_mut().for_each(|t| t.sync_ms = Some(t.sync_ms.unwrap_or(0) - (push * 1000.0).round() as i64));
+                again = true;
+            }
+            if !again {
+                break;
+            }
         }
         // copied sound is cut at packets: held to the range where the source's own end is known to reach it
         if let Some(r) = self.range {
@@ -2168,32 +2210,35 @@ impl<'a> Runner<'a> {
     }
 
     /// Holds the copied tracks of `late` against the source in the muxed file: sets their inputs' sync and says
-    /// whether to mux again.
-    fn resync(&mut self, late: &[(usize, Vec<usize>)], inputs: &mut [MuxInput], order: &[(usize, u32)], place_of: &[Option<(usize, u32)>], mkv: &Path) -> R<bool> {
-        let media = &self.job.media;
-        let mkv = a(mkv);
+    /// whether to mux again. `later`: see `apart`.
+    fn resync(&mut self, late: &[(usize, Vec<usize>)], later: f64, inputs: &mut [MuxInput], order: &[(usize, u32)], place_of: &[Option<(usize, u32)>], mkv: &Path) -> R<bool> {
         let mut moved = false;
         for (input, tracks) in late {
-            let own: Vec<(usize, u32)> = tracks.iter().filter_map(|&i| Some((i, order.iter().position(|x| Some(*x) == place_of[i])? as u32))).collect();
-            // how much later the result has them than the source, each from its container's start
-            let zero = if own.iter().any(|x| media.tracks[x.0].file.is_some()) { -self.outside } else { media.start - self.early };
-            let apart = match self.same_packet(media, &own, &mkv)? {
-                Some(apart) => apart + zero,
-                None => {
-                    let &(i, at) = own.iter().find(|x| media.tracks[x.0].kind == Kind::Audio).unwrap_or(&own[0]);
-                    let first = |p: Vec<trim::Packet>| p.into_iter().map(|p| p.time).reduce(f64::min);
-                    let there = first(self.listed(&mkv, at, None, &["-frames", "8"], None)?);
-                    let here = self.listed(&self.track_src(&media.tracks[i]), media.tracks[i].index, None, &["-frames", "8"], None)?;
-                    let here = first(trim::unprimed(here, media.tracks[i].kind));
-                    there.zip(here).map(|(there, here)| there + zero - here).ok_or_else(|| Fail::msg("The tracks' times cannot be read"))?
-                }
-            };
+            let apart = self.apart(tracks, later, order, place_of, mkv)?;
             if apart.abs() > 0.001 {
                 inputs[*input].tracks.iter_mut().for_each(|t| t.sync_ms = Some(t.sync_ms.unwrap_or(0) - (apart * 1000.0).round() as i64));
                 moved = true;
             }
         }
         Ok(moved)
+    }
+
+    /// How much later the muxed file has the copied tracks of one input than the source, each from its container's start.
+    /// `later`: how much later than its own times another file belongs.
+    fn apart(&mut self, tracks: &[usize], later: f64, order: &[(usize, u32)], place_of: &[Option<(usize, u32)>], mkv: &Path) -> R<f64> {
+        let media = &self.job.media;
+        let mkv = a(mkv);
+        let own: Vec<(usize, u32)> = tracks.iter().filter_map(|&i| Some((i, order.iter().position(|x| Some(*x) == place_of[i])? as u32))).collect();
+        let zero = if own.iter().any(|x| media.tracks[x.0].file.is_some()) { -later } else { media.start - self.early };
+        if let Some(apart) = self.same_packet(media, &own, &mkv)? {
+            return Ok(apart + zero);
+        }
+        let &(i, at) = own.iter().find(|x| media.tracks[x.0].kind == Kind::Audio).unwrap_or(&own[0]);
+        let first = |p: Vec<trim::Packet>| p.into_iter().map(|p| p.time).reduce(f64::min);
+        let there = first(self.listed(&mkv, at, None, &["-frames", "8"], None)?);
+        let here = self.listed(&self.track_src(&media.tracks[i]), media.tracks[i].index, None, &["-frames", "8"], None)?;
+        let here = first(trim::unprimed(here, media.tracks[i].kind));
+        there.zip(here).map(|(there, here)| there + zero - here).ok_or_else(|| Fail::msg("The tracks' times cannot be read"))
     }
 
     /// The finished MKV has every track and every frame sent.

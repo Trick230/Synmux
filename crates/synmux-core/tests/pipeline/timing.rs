@@ -625,3 +625,177 @@ fn trimmed_late_copy_keeps_its_key_picture() {
         }
     }
 }
+
+/// When the first beep of the n-th sound and the first picture come, on the container's own clock.
+fn beep_and_picture(c: &Ctx, p: &Path, n: usize) -> (f64, f64) {
+    let run = |args: &[&str]| std::process::Command::new(&c.t.ffmpeg).args(["-hide_banner", "-loglevel", "error", "-nostdin", "-copyts", "-i"]).arg(p).args(args).output().unwrap().stdout;
+    let sound = run(&["-map", &format!("0:a:{n}"), "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1"]);
+    let beep = sound.chunks_exact(4).position(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]).abs() > 0.3).expect("no beep") as f64 / 48000.0;
+    let pictures = String::from_utf8(run(&["-map", "0:v:0?", "-fps_mode", "passthrough", "-enc_time_base", "1:90000", "-f", "framecrc", "-"])).unwrap();
+    let first = pictures.lines().filter(|l| !l.starts_with('#')).map(|l| l.split(',').nth(2).unwrap().trim().parse::<f64>().unwrap() / 90000.0).fold(f64::INFINITY, f64::min);
+    (beep, first)
+}
+
+/// Sound of another file, copied or encoded, against the pictures: where that file starts late itself, where a
+/// Matroska source does and nothing of it is encoded, and where an MP4 hides pictures that a copy brings back.
+#[test]
+fn added_sound_that_starts_late_is_in_step() {
+    added_in_step("added_late", "plain.mp4");
+}
+
+#[test]
+fn added_sound_is_in_step_with_a_late_matroska() {
+    added_in_step("added_start", "start.mkv");
+}
+
+#[test]
+fn added_sound_is_in_step_with_hidden_pictures() {
+    added_in_step("added_hidden", "cut.mp4");
+}
+
+/// An MP4 cut without encoding: a second of pictures and sound is hidden before its start.
+fn hidden_second(c: &Ctx) -> std::path::PathBuf {
+    let (long, cut) = (c.dir.join("long.mp4"), c.dir.join("cut.mp4"));
+    let video = "testsrc2=s=320x180:r=25:d=8";
+    let beep = "aevalsrc=0.05*(2*random(0)-1)+0.8*sin(2*PI*1000*t)*gte(t\\,2.5):s=48000:d=8";
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &video, &"-f", &"lavfi", &"-i", &beep, &"-c:v", &"libx264", &"-g", &"50", &"-bf", &"2", &"-pix_fmt", &"yuv420p", &"-c:a", &"aac", &long]);
+    ff(&c.t, &[&"-ss", &"1.0", &"-i", &long, &"-c", &"copy", &cut]);
+    cut
+}
+
+/// Chapters go with the shown pictures where a copy brings hidden ones back.
+#[test]
+fn chapters_keep_their_place_beside_hidden_pictures() {
+    let Some(c) = ctx("hidden_chapters", &[]) else { return };
+    let cut = hidden_second(&c);
+    let meta = c.dir.join("chapters.txt");
+    std::fs::write(&meta, ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=One\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=2000\nEND=4000\ntitle=Two\n").unwrap();
+    let own = c.dir.join("own.mp4");
+    ff(&c.t, &[&"-i", &cut, &"-i", &meta, &"-map", &"0", &"-map_chapters", &"1", &"-c", &"copy", &own]);
+    let given = c.dir.join("given.txt");
+    std::fs::write(&given, "CHAPTER01=00:00:00.000\nCHAPTER01NAME=One\nCHAPTER02=00:00:02.000\nCHAPTER02NAME=Two\n").unwrap();
+    for (src, outside) in [(&own, false), (&cut, true)] {
+        let (_, zero) = beep_and_picture(&c, src, 0);
+        let o = opts(VideoCodec::Copy, false, AudioCodec::Copy, Container::Mkv, &c.dir.join("out"));
+        let mut j = job(&c, src);
+        j.edits.chapters = outside.then(|| given.clone());
+        let (out, _) = done(run(&c, &j, &o, &[]));
+        let said = ff_text(&c.t, &out);
+        let starts: Vec<f64> = said.lines().filter(|l| l.trim_start().starts_with("Chapter #")).map(|l| l.split("start ").nth(1).unwrap().split(',').next().unwrap().parse().unwrap()).collect();
+        let hidden = beep_and_picture(&c, &out, 0).0 - (beep_and_picture(&c, src, 0).0 - zero);
+        eprintln!("outside {outside}: chapters at {starts:?}, the shown pictures {hidden:.3} s in");
+        assert!((hidden - 1.0).abs() < 0.03 && (starts.last().unwrap() - 2.0 - hidden).abs() < 0.03, "{said}");
+    }
+}
+
+/// An MP4 of ffmpeg whose first track starts `by` seconds late and hides `more` of its own time units: an empty edit
+/// goes before its only one. ffmpeg itself no longer writes these.
+fn starts_late(mut b: Vec<u8>, by: f64, more: u32) -> Vec<u8> {
+    let field = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+    let find = |b: &[u8], name: &[u8]| b.windows(4).position(|w| w == name).unwrap();
+    let (moov, elst) = (find(&b, b"moov"), find(&b, b"elst"));
+    assert!(moov > find(&b, b"mdat") && field(&b, elst + 4) == 0 && field(&b, elst + 8) == 1);
+    let empty = (by * field(&b, find(&b, b"mvhd") + 16) as f64).round() as u32;
+    let from = field(&b, elst + 16) + more;
+    b[elst + 16..elst + 20].copy_from_slice(&from.to_be_bytes());
+    b[elst + 8..elst + 12].copy_from_slice(&2u32.to_be_bytes());
+    for name in [b"moov", b"trak", b"edts", b"elst"] {
+        let at = find(&b, name) - 4;
+        let size = field(&b, at) + 12;
+        b[at..at + 4].copy_from_slice(&size.to_be_bytes());
+    }
+    let edit = [empty.to_be_bytes(), u32::MAX.to_be_bytes(), 0x10000u32.to_be_bytes()].concat();
+    b.splice(elst + 12..elst + 12, edit);
+    b
+}
+
+/// Encoded sound beside copied pictures whose hidden part comes back: with Change speed, and where the pictures also
+/// start later than what is hidden of them.
+#[test]
+fn encoded_sound_is_in_step_with_hidden_pictures() {
+    let Some(c) = ctx("hidden_speed", &[]) else { return };
+    let cut = hidden_second(&c);
+    // the pictures start at 0.5 s, and an edit list hides the first 0.2 s of them
+    let late = c.dir.join("late.mp4");
+    let long = c.dir.join("long.mp4");
+    std::fs::write(&late, starts_late(std::fs::read(&long).unwrap(), 0.5, 2560)).unwrap();
+    for (src, back, speed) in [(&cut, 1.0, 1.0), (&cut, 1.0, 0.5), (&late, 0.2 - 0.5, 1.0)] {
+        let mut o = opts(VideoCodec::Copy, false, AudioCodec::Flac, Container::Mkv, &c.dir.join("out"));
+        if speed != 1.0 {
+            (o.rate, o.rate_to) = (Rate::Speed, (50, 1));
+        }
+        let mut j = job(&c, src);
+        let mut added = probe::probe_external(&c.t, &long, "eng").unwrap();
+        added.audio = Some(o.pick(AudioCodec::Flac, None, None));
+        j.media.tracks.push(added);
+        let (out, note) = done(run(&c, &j, &o, &[]));
+        for (n, file) in [src, &long].into_iter().enumerate() {
+            let want = (beep_and_picture(&c, file, 0).0 + back) * speed;
+            let (got, first) = beep_and_picture(&c, &out, n);
+            eprintln!("{} speed {speed} sound {n}: {:+.1} ms ({note})", src.file_name().unwrap().to_string_lossy(), (got - first - want) * 1000.0);
+            assert!((got - first - want).abs() < 0.03, "sound {n} of {}: {got} - {first}, not {want}", out.display());
+        }
+    }
+}
+
+fn added_in_step(name: &str, source: &str) {
+    let Some(c) = ctx(name, &["x264"]) else { return };
+    let d = |n: &str| c.dir.join(n);
+    let sound = "aevalsrc=(0.05*(2*random(0)-1)+0.8*sin(2*PI*1000*t))*gte(t\\,1):s=48000:d=4";
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &sound, &"-c:a", &"aac", &d("a.m4a")]);
+    std::fs::write(d("late.m4a"), starts_late(std::fs::read(d("a.m4a")).unwrap(), 0.3, 0)).unwrap();
+    ff(&c.t, &[&"-itsoffset", &"0.3", &"-i", &d("a.m4a"), &"-c", &"copy", &"-copyts", &d("late.mka")]);
+    let spec = |container, at| Spec { container, frames: 120, v_offset: at, a_offset: at, subs: false, chapters: false, ..Default::default() };
+    // `hidden`: the pictures a copy brings back, in seconds; the zero of each source is its container's start
+    let (src, zero, hidden) = match source {
+        "plain.mp4" => (make(&c, source, &spec("mp4", 0.0)), 0.0, 0.0),
+        "start.mkv" => (make(&c, source, &spec("mkv", 0.5)), 0.5, 0.0),
+        _ => (hidden_second(&c), 0.0, 1.0),
+    };
+    let src = &src;
+    let (own_beep, _) = beep_and_picture(&c, src, 0);
+    let of = &|file: &str| {
+        let mut bad = Vec::new();
+        let want = beep_and_picture(&c, &d(file), 0).0;
+        assert!((want - if file.starts_with("late") { 1.3 } else { 1.0 }).abs() < 0.03, "{file}: its beep is at {want}");
+        for (video, sound) in [(VideoCodec::X264, AudioCodec::Copy), (VideoCodec::X264, AudioCodec::Flac), (VideoCodec::Copy, AudioCodec::Copy), (VideoCodec::Copy, AudioCodec::Flac)] {
+            // the source's own sound is kept as it is, or encoded too
+            for own in [AudioCodec::Copy, AudioCodec::Flac] {
+                for trim in [None, Some((0.6, 3.4))] {
+                    let o = opts(video, false, AudioCodec::Copy, Container::Mkv, &d(&format!("out-{file}")));
+                    let mut j = job(&c, src);
+                    j.trim = trim;
+                    if own == AudioCodec::Flac {
+                        j.media.tracks[1].audio = Some(o.pick(AudioCodec::Flac, None, None));
+                    }
+                    let mut added = probe::probe_external(&c.t, &d(file), "eng").unwrap();
+                    if sound == AudioCodec::Flac {
+                        added.audio = Some(o.pick(AudioCodec::Flac, None, None));
+                    }
+                    j.media.tracks.push(added);
+                    let (out, note) = done(run(&c, &j, &o, &[]));
+                    // the source's zero in the result, from where its first shown picture went
+                    let (got, first) = beep_and_picture(&c, &out, 1);
+                    let back = if video == VideoCodec::Copy { hidden } else { 0.0 };
+                    let from = trim.map_or(0.0, |t: (f64, f64)| if video == VideoCodec::Copy { 0.0 } else { t.0 });
+                    let off = (got - first) - (want + back - from);
+                    // its beep may be before the range
+                    let own_off = if own_beep - zero > from { (beep_and_picture(&c, &out, 0).0 - first) - (own_beep - zero + back - from) } else { 0.0 };
+                    let line = format!("{} + {file} {video:?} {sound:?} own {own:?} {trim:?}: added {:+.1} ms, own {:+.1} ms ({note})", src.file_name().unwrap().to_string_lossy(), off * 1000.0, own_off * 1000.0);
+                    eprintln!("{line}");
+                    // a cut on a picture is up to half a picture from the time asked
+                    let near = if from > 0.0 { 0.022 } else { 0.007 };
+                    if off.abs() > near || own_off.abs() > 0.022 {
+                        bad.push(line);
+                    }
+                }
+            }
+        }
+        bad
+    };
+    let bad: Vec<String> = std::thread::scope(|s| {
+        let runs = ["a.m4a", "late.m4a", "late.mka"].map(|file| s.spawn(move || of(file)));
+        runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+    });
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}

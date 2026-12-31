@@ -113,6 +113,13 @@ pub fn mp4(said: &str) -> bool {
     container(said) == Some("mov")
 }
 
+/// How late the file starts where that is a delay of what is in it, in MP4 and Matroska: the first time of others
+/// (MPEG-TS) says nothing, and mkvmerge takes it off too.
+pub fn late_start(said: &str) -> f64 {
+    let start = if matches!(container(said), Some("mov" | "matroska")) { crate::media::probe::parse_ffmpeg(said).start } else { 0.0 };
+    if start > 0.001 { start } else { 0.0 }
+}
+
 /// Whether it names one whose times may jump: there ffmpeg counts from the streams it uses, not from the container.
 pub fn discontinuous(said: &str) -> bool {
     matches!(container(said), Some("mpegts" | "mpeg"))
