@@ -1322,7 +1322,8 @@ def graph(src, opt):
         shape = ":".join(reversed(shape.split(":")))
     par = fraction(shape)
     space = {"vs": vs, "core": core, "clip": clip, "gpu": gpu, "vulkan": vulkan, "cpu": cpu,
-             "full_height": src.w if quarter else src.h, "par": par, "ai_model": ai_model, "matrix": color["Matrix"]}
+             "full_height": src.w if quarter else src.h, "par": par, "ai_model": ai_model, "matrix": color["Matrix"],
+             "transfer": color["Transfer"]}
     if opt("script"):
         step = "script"
         clip, aspect = script(opt("script"), opt("script_name") or opt("script"), space)
@@ -1438,6 +1439,24 @@ clip = fine_sharp(clip, sstr={int(opt("sharpen")) / 10})"""))
         order = opt("order").split(",")
         pieces.sort(key=lambda p: order.index({"anti-aliasing": "aa", "AI model": "model", "AI model 2": "model2"}.get(p[0], p[0])))
 
+    if opt("color"):  # lift r,g,b, gain r,g,b, gamma, contrast, saturation
+        *ends, gamma, contrast, saturation = map(float, opt("color").split(","))
+        curves = []
+        for lift, gain in zip(ends[:3], ends[3:]):  # what black and white become, per channel
+            curve = f"x {gain - lift!r} * {lift!r} + "
+            if gamma != 1:
+                curve += f"A! A@ 0 > A@ {1 / gamma!r} pow A@ ? "
+            if contrast:
+                curve += f"B! B@ 0 > B@ 1 < and B@ B@ 1 B@ - * B@ 2 * 1 - * {contrast!r} * + B@ ? "
+            curves.append(curve)
+        # the change alone is resampled, so neutral values change nothing and detail stays
+        pieces.append(("color", f"""if matrix == 14:
+    raise RuntimeError("Color cannot take ICtCp video")
+if transfer not in (16, 18):  # not for HDR
+    color_rgb = clip.resize.Bicubic(format=vs.RGBS, matrix_in=matrix)
+    color_yuv = [c.resize.Bicubic(format=vs.YUV420PS, matrix=matrix) for c in (color_rgb.akarin.Expr({curves}), color_rgb)]
+    clip = core.akarin.Expr([clip, *color_yuv], ["x y z - 56064 * +", "x 32768 - y z - 57344 * + {saturation!r} * 32768 +"])"""))
+
     if opt("deband"):
         pieces.append(("deband", f"""from vsdeband import f3k_deband
 clip = f3k_deband(clip, thr={int(opt("deband_strength"))})"""))
@@ -1454,7 +1473,7 @@ def write(path, opt):
 # vulkan (the filters that are faster with Vulkan than with CUDA, or than on the processor without an NVIDIA GPU: "bm3d", "nnedi3", "qtgmc"),
 # cpu (the filters that are faster on the processor than with CUDA: "dfttest"),
 # full_height (the height before the crop, once rotated), par (pixel aspect, a Fraction), __file__ (this script),
-# ai_model(clip, path, factor, half, tile, matrix) (runs an ONNX model), matrix (the video's).
+# ai_model(clip, path, factor, half, tile, matrix) (runs an ONNX model), matrix and transfer (the video's).
 # The result is output 0.
 """
     for name, piece in chain(opt):

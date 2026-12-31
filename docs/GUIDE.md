@@ -701,8 +701,8 @@ filter that needs the engine is on. The other encoders keep the lines but never 
 deinterlace it by itself. Add Deinterlace before you resize interlaced video or use other filters that change the picture.
 
 The filters run in this order: deinterlace, deblock, crop, rotate, denoise, dehalo, anti-aliasing, AI model,
-AI model 2, resize, sharpen, deband, grain. Deinterlace, deblock, crop and rotate always run first, deband and grain
-after. FFmpeg decodes the source, the VapourSynth script (`crates/synmux-core/src/filters/filter.py`) filters the pictures at 16
+AI model 2, resize, sharpen, color, deband, grain. Deinterlace, deblock, crop and rotate always run first, color,
+deband and grain after. FFmpeg decodes the source, the VapourSynth script (`crates/synmux-core/src/filters/filter.py`) filters the pictures at 16
 bits, and the encoder gets the result. [HDR to SDR](#hdr-to-sdr) runs after them, before the burned-in subtitles are drawn.
 
 With two or more of denoise, dehalo, anti-aliasing, AI model, AI model 2, resize and sharpen in use, each of their
@@ -742,6 +742,7 @@ ask for an engine choice, **Start** does not run.
 | Sharpen | FineSharp | Makes edges and detail crisper; high values make coloured specks. Strength below |
 | Deband | f3kdb | Strength below |
 | Grain | Gaussian | Strength below |
+| Color | Nine sliders from -100 to 100 | Brightness, contrast and color by hand. SDR only. See [Color](#color) |
 | HDR to SDR | No settings | Off by default. See [HDR to SDR](#hdr-to-sdr). Works without the engine |
 
 - **Automatic crop** looks at nine places over the video and crops only the border that all of them
@@ -777,6 +778,21 @@ the filtered picture, not with the source. A video that uses the engine is encod
 
 Filters help sources with noise, banding or halos, and may take detail from clean ones. They can make
 a conversion much slower: BM3D and SMDegrain are the slowest, and several filters together add up.
+
+### Color
+
+**Color** corrects the picture by hand, with nine sliders: **Temperature** and **Tint** (positive is warmer and
+more magenta), **Shadow temperature** and **Shadow tint** (the same, mostly in the dark parts), **Blacks**,
+**Whites**, **Gamma**, **Contrast** and **Saturation**. Each goes from -100 to 100, and 0 changes nothing.
+Drag a slider, or focus it and press the arrow keys (with Shift by 10); a double click or Home sets 0.
+**Reset** sets all of them to 0.
+
+**Pick neutral**, in the [Preview](#preview), corrects a color cast: click a spot that should have no color,
+and temperature and tint (shadow temperature and shadow tint for a dark spot) are set so that it comes out
+grey; a cast too strong for the sliders is only reduced. The preview's notes say when the settings lose detail in the blacks or the whites.
+
+Color is for SDR video; an HDR video is converted without it, with a note. There is one setting for the whole
+video. A 10-bit output is advised, so that smooth gradients do not show steps.
 
 ### HDR to SDR
 
@@ -938,7 +954,7 @@ The script finds these names ready:
 | `par` | The pixel aspect, a `Fraction`; assign it if the script changes the shape of the pixels |
 | `__file__` | The script's own path. Its folder is the current folder, so it can import modules beside it |
 | `ai_model(clip, path, factor, half, tile, matrix)` | Runs an ONNX model; **Save as script...** fills it in, with `'model2'` last for a second model |
-| `matrix` | The video's colour matrix, for `ai_model` |
+| `matrix`, `transfer` | The video's colour matrix, for `ai_model`, and its transfer (16 and 18 are HDR) |
 
 `factor` is how many times the model enlarges; `half` is half precision (on Linux only on the card); `tile` is the largest
 side of a piece, 0 for the whole picture (on Linux still at most 256). For example:
@@ -1033,6 +1049,9 @@ QTGMC. A script of your own is started again for each picture. This is not real-
   move the white edge by 2 pixels, with Shift by 20; an arrow across it picks the edge on that side.
   Edges can also be dragged. Moving one sets the crop to Custom. It needs the filter engine and is
   not available with a script of your own.
+- **Pick neutral:** click a spot of the picture that should have no color; [Color](#color) is set to match,
+  and added if it is not in use. Escape cancels. It needs an up-to-date filtered picture and the filter engine,
+  and is not available with a script of your own, a copied video or an HDR video.
 - **Zoom:** Fit, 100% or 200%; drag to pan. At 100% each row of the after picture takes one screen
   pixel row, and with a resize the before picture is scaled to match.
 - **Position:** the seek bar, **-1 s**, **<**, **>** and **+1 s**. Left and Right move one picture (outside the Crop view),

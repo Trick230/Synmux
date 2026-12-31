@@ -1,6 +1,7 @@
 // The video filters: what comes out of them, what filter.py is asked for and what the crop detection says.
 // Pure logic: no process is started here.
 use crate::convert::encode;
+use crate::filters::{grade, preview};
 use crate::media::model::{Aa, Crop, Deband, Deint, Denoise, Field, Filters, Kernel, Rotate, Row, VideoInfo};
 use std::path::Path;
 
@@ -203,6 +204,11 @@ fn rows(f: &Filters, models: &[Model], resize: Option<(&str, String)>, arg: &mut
     if f.sharpen {
         arg("sharpen", f.sharpen_strength.to_string());
     }
+    if f.grade.on {
+        let n = grade::numbers(&f.grade);
+        let all = n.lift.into_iter().chain(n.gain).chain([n.gamma, n.contrast, n.saturation]);
+        arg("color", all.map(|x| format!("{x:.6}")).collect::<Vec<_>>().join(","));
+    }
     if f.deband != Deband::Off {
         arg("deband", "f3k".into());
         arg("deband_strength", f.deband_strength.to_string());
@@ -315,7 +321,9 @@ pub fn plan(
     if gpu {
         arg("gpu", "1".into());
     }
-    for (key, code) in [("matrix", color.matrix), ("transfer", color.transfer), ("primaries", color.primaries)] {
+    // Color works with the matrix the preview is shown with, which the eyedropper reads
+    let matrix = if f.grade.on && !script { Some(preview::matrix(v)) } else { color.matrix };
+    for (key, code) in [("matrix", matrix), ("transfer", color.transfer), ("primaries", color.primaries)] {
         if let Some(n) = code.filter(|n| *n != 0 && *n != 2) {
             arg(key, n.to_string());
         }
@@ -350,7 +358,16 @@ pub fn plan(
         let (n, d) = if f.rotate.quarter() { (par.1, par.0) } else { par };
         arg("par", format!("{n}:{d}"));
     } else {
-        rows(f, models, size.map(|(w, h)| ("size", format!("{w}x{h}"))), &mut arg);
+        // the colour adjustment is for SDR only
+        let hdr = matches!(color.transfer, Some(16 | 18));
+        if hdr && f.grade.on {
+            notes.push("Color skipped: the video is HDR".into());
+        }
+        rows(f, models, size.map(|(w, h)| ("size", format!("{w}x{h}"))), &mut |k, value| {
+            if !(hdr && k == "color") {
+                arg(k, value);
+            }
+        });
         for (row, _, m) in in_fields(f, models) {
             arg(&format!("{}_stamp", row.key()), m.stamp.clone());
         }
@@ -394,7 +411,7 @@ pub fn merge_crop(places: &[[i64; 4]], width: u32, height: u32) -> Option<[u32; 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::model::Color;
+    use crate::media::model::{Color, Grade};
 
     const NTSC: (u32, u32) = (30000, 1001);
     const FILM: (u32, u32) = (24000, 1001);
@@ -758,6 +775,7 @@ mod tests {
             kernel: Kernel::Soft,
             sharpen: true,
             sharpen_strength: 10,
+            grade: Grade { on: true, values: [0, 0, 0, 0, 0, 0, 0, 0, 50] },
             deband: Deband::F3k,
             deband_strength: 32,
             grain: true,
@@ -766,9 +784,24 @@ mod tests {
         };
         let p = plan(&v, NTSC, &f, Some([0, 140, 0, 140]), true, &[], None, &mut Vec::new()).unwrap();
         let expected = "gpu=1 matrix=1 primaries=1 deint=qtgmc field=tff deblock=32 crop=0,140,0,140 denoise=nlmeans \
-                        denoise_strength=20 dehalo=50 aa=eedi3 aa_strength=35 size=1280x534 kernel=soft sharpen=10 deband=f3k deband_strength=32 grain=5 \
+                        denoise_strength=20 dehalo=50 aa=eedi3 aa_strength=35 size=1280x534 kernel=soft sharpen=10 \
+                        color=0.000000,0.000000,0.000000,1.000000,1.000000,1.000000,1.000000,0.000000,1.500000 deband=f3k deband_strength=32 grain=5 \
                         source=1920x1080 expect=1280x534@30000:1001";
         assert_eq!(p.args.join(" "), expected);
+    }
+
+    #[test]
+    fn color_is_left_out_of_an_hdr_video() {
+        let mut v = video(1920, 1080, None);
+        v.color = Color { transfer: Some(16), ..Default::default() };
+        let f = Filters { grade: Grade { on: true, ..Default::default() }, grain: true, ..Default::default() };
+        let mut notes = Vec::new();
+        let p = plan(&v, FILM, &f, None, false, &[], None, &mut notes).unwrap();
+        assert!(p.args.iter().any(|a| a.starts_with("grain=")) && !p.args.iter().any(|a| a.starts_with("color=")), "{:?}", p.args);
+        assert_eq!(notes, ["Color skipped: the video is HDR"]);
+        // an untagged video: the preview's matrix
+        let p = plan(&video(1280, 534, None), FILM, &f, None, false, &[], None, &mut Vec::new()).unwrap();
+        assert!(p.args.contains(&"matrix=1".to_string()), "{:?}", p.args);
     }
 
     #[test]

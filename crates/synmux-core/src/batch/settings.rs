@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use crate::convert::run::move_noreplace;
 use crate::media::model::{
-    Aa, AudioCodec, Container, Content, Crop, Deband, Deint, Denoise, Field, Filters, Kernel, Mode, Options, Rate, RateMode, Rotate, Row, Strength, VideoCodec,
+    Aa, AudioCodec, Container, Content, Crop, Deband, Deint, Denoise, Field, Filters, Grade, Kernel, Mode, Options, Rate, RateMode, Rotate, Row, Strength, VideoCodec,
     Volume, follow_model, AAC_LEVELS, BITRATES, CROP_MAX, FLAC_BITS, FLAC_LEVELS, FRAME_RATES, HEIGHTS,
 };
 
@@ -390,6 +390,10 @@ pub fn render(o: &Options) -> String {
     put("kernel", name(&KERNELS, f.kernel));
     put("sharpen", if f.sharpen { "1" } else { "0" });
     put("sharpen_strength", &f.sharpen_strength.to_string());
+    put("color", if f.grade.on { "1" } else { "0" });
+    for ((key, _), value) in Grade::NAMES.iter().zip(f.grade.values) {
+        put(&format!("color_{key}"), &value.to_string());
+    }
     put("deband", name(&DEBANDS, f.deband));
     put("deband_strength", &f.deband_strength.to_string());
     put("grain", if f.grain { "1" } else { "0" });
@@ -459,6 +463,9 @@ fn comparable(mut o: Options) -> Options {
     if !f.sharpen {
         f.sharpen_strength = d.sharpen_strength;
     }
+    if !f.grade.on {
+        f.grade.values = d.grade.values;
+    }
     if f.deband == Deband::Off {
         f.deband_strength = d.deband_strength;
     }
@@ -490,13 +497,27 @@ pub fn apply_changes(before: &Options, after: &Options, to: &Options) -> Options
 
 /// What a choice brings along: set or shown together with it, so it goes with it even when the
 /// source it was made on had it already. The first is the start of the choice's new line.
-const LINKED: [(&str, &[&str]); 16] = [
+const LINKED: [(&str, &[&str]); 17] = [
     ("deblock=", &["deblock_strength"]),
     ("denoise=", &["denoise_strength"]),
     ("dehalo=", &["dehalo_strength"]),
     ("aa=", &["aa_strength"]),
     ("sharpen=", &["sharpen_strength"]),
     ("deband=", &["deband_strength"]),
+    (
+        "color=",
+        &[
+            "color_temperature",
+            "color_tint",
+            "color_shadow_temperature",
+            "color_shadow_tint",
+            "color_blacks",
+            "color_whites",
+            "color_gamma",
+            "color_contrast",
+            "color_saturation",
+        ],
+    ),
     ("grain=", &["grain_strength"]),
     ("deint=", &["field"]),
     ("height=", &["kernel"]),
@@ -691,6 +712,7 @@ pub fn parse(text: &str) -> Options {
             "kernel" => set(&KERNELS, v, &mut o.filters.kernel),
             "sharpen" => flag(v, &mut o.filters.sharpen),
             "sharpen_strength" => number(v, &mut o.filters.sharpen_strength),
+            "color" => flag(v, &mut o.filters.grade.on),
             "deband" => {
                 placebo = v == "placebo";
                 set(&DEBANDS, if placebo { "f3k" } else { v }, &mut o.filters.deband);
@@ -715,6 +737,12 @@ pub fn parse(text: &str) -> Options {
                     if old {
                         follow_model(&mut o.filters.order);
                     }
+                }
+            }
+            key if key.starts_with("color_") => {
+                let i = Grade::NAMES.iter().position(|(k, _)| key.strip_prefix("color_") == Some(*k));
+                if let (Some(i), Some(n)) = (i, v.parse().ok().filter(|n| (-100..=100).contains(n))) {
+                    o.filters.grade.values[i] = n;
                 }
             }
             key => {
@@ -871,6 +899,7 @@ mod tests {
             kernel: Kernel::Sharp,
             sharpen: true,
             sharpen_strength: 20,
+            grade: Grade { on: true, values: [-100, 100, 1, -1, 25, -25, 50, -50, 7] },
             deband: Deband::F3k,
             deband_strength: 400,
             grain: true,
@@ -906,7 +935,8 @@ mod tests {
     #[test]
     fn filter_values_out_of_range_fall_back_to_the_defaults() {
         let text = "crop=half\ncrop_px=2,3,4,6\ndeint=yadif\nfield=both\ndenoise=nlmeans\ndenoise_strength=101\ndehalo=yes\n\
-                    dehalo_strength=0\naa_strength=101\nheight=700\nkernel=x\ndeband_strength=513\ngrain_strength=-1\ndeblock_strength=59\nsharpen_strength=21\n";
+                    dehalo_strength=0\naa_strength=101\nheight=700\nkernel=x\ndeband_strength=513\ngrain_strength=-1\ndeblock_strength=59\nsharpen_strength=21\n\
+                    color=yes\ncolor_tint=101\ncolor_gamma=-101\ncolor_blacks=x\ncolor_hue=1\n";
         let expected = Filters { denoise: Denoise::Nlmeans, denoise_strength: 20, ..Filters::default() };
         assert_eq!(parse(text).filters, expected);
         assert_eq!(parse("crop_px=2,4,6").filters, Filters::default());
@@ -1061,6 +1091,7 @@ mod tests {
                 kernel: Kernel::Sharp,
                 sharpen: true,
                 sharpen_strength: 20,
+                grade: Grade { on: true, values: [-100, 100, 1, -1, 25, -25, 50, -50, 7] },
                 deband: Deband::F3k,
                 deband_strength: 400,
                 grain: true,
@@ -1111,6 +1142,7 @@ mod tests {
         (f.denoise_strength, f.dehalo_strength, f.aa_strength, f.deband_strength, f.grain_strength) = (55, 55, 55, 55, 55);
         f.deblock_strength = 55;
         f.sharpen_strength = 15;
+        f.grade.values = [5; 9];
         (f.crop_px, f.kernel, f.field) = ([2; 4], Kernel::Sharp, Field::Top);
         f.script_text = Some(b"x".to_vec().into());
         assert!(matches_profile(&text, &o));
@@ -1121,12 +1153,13 @@ mod tests {
         o.filters.denoise_strength = 56;
         assert!(!matches_profile(&text, &o));
         // each of the others: turned on, then a value it uses changed
-        let cases: [(fn(&mut Filters), fn(&mut Filters)); 9] = [
+        let cases: [(fn(&mut Filters), fn(&mut Filters)); 10] = [
             (|f| f.sharpen = true, |f| f.sharpen_strength = 16),
             (|f| f.deblock = true, |f| f.deblock_strength = 56),
             (|f| f.dehalo = true, |f| f.dehalo_strength = 56),
             (|f| f.aa = Aa::Nnedi3, |f| f.aa_strength = 56),
             (|f| f.deband = Deband::F3k, |f| f.deband_strength = 56),
+            (|f| f.grade.on = true, |f| f.grade.values[Grade::SATURATION] = 10),
             (|f| f.grain = true, |f| f.grain_strength = 56),
             (|f| f.crop = Crop::Custom, |f| f.crop_px = [4; 4]),
             (|f| f.height = 720, |f| f.kernel = Kernel::Soft),

@@ -4,6 +4,7 @@ use std::sync::Mutex;
 
 use synmux_core::media::model::*;
 use synmux_core::convert::run::{run_job, Control};
+use synmux_core::filters::{filter, grade};
 
 use crate::support::*;
 
@@ -117,6 +118,62 @@ fn video_put_over_film_keeps_the_film_behind_it() {
         let wrong = (36..120).map(|x| (20..220).filter(|&y| other(x, y)).count()).sum::<usize>();
         assert!(wrong < 800, "picture {i}: {wrong} pixels of another picture of the film");
     }
+}
+
+#[test]
+fn color_with_nothing_set_changes_nothing() {
+    let Some(c) = filter_ctx("filter_color_zero") else { return };
+    let src = y4m_clip(&c);
+    let args = filter::row_args(&Filters { grade: Grade { on: true, ..Default::default() }, ..Default::default() }, &[]);
+    assert!(args.iter().any(|a| a.starts_with("color=")), "{args:?}");
+    let (code, out, err) = filter_py(&c, &src, &args);
+    assert_eq!(code, 0, "{err}");
+    assert!(y4m(&out).1 == y4m(&std::fs::read(&src).unwrap()).1, "the pictures changed");
+}
+
+#[test]
+fn color_takes_all_the_color_away_and_leaves_hdr_alone() {
+    let Some(c) = filter_ctx("filter_color_grey") else { return };
+    let src = c.dir.join("src.y4m");
+    // colour noise: every chroma sample differs from the next
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &"color=c=0x908070:size=64x64:rate=24:duration=0.2,noise=c1s=60:c2s=60:allf=t", &"-pix_fmt", &"yuv420p", &"-f", &"yuv4mpegpipe", &src]);
+    let mut grade = Grade { on: true, ..Default::default() };
+    grade.values[Grade::SATURATION] = -100;
+    let mut args = filter::row_args(&Filters { grade, ..Default::default() }, &[]);
+    args.push("matrix=1".into());
+    let (code, out, err) = filter_py(&c, &src, &args);
+    assert_eq!(code, 0, "{err}");
+    let (_, pictures) = y4m(&out);
+    let chroma = &pictures[0]["FRAME\n".len() + 64 * 64..];
+    assert!(chroma.iter().all(|&b| b == 128), "colour left: {:?}", chroma.iter().filter(|&&b| b != 128).take(8).collect::<Vec<_>>());
+    args.push("transfer=16".into());
+    let (code, out, err) = filter_py(&c, &src, &args);
+    assert_eq!(code, 0, "{err}");
+    assert!(y4m(&out).1 == y4m(&std::fs::read(&src).unwrap()).1, "an HDR video changed");
+}
+
+#[test]
+fn a_cast_picked_as_neutral_comes_out_grey() {
+    let Some(c) = filter_ctx("filter_color_cast") else { return };
+    let src = c.dir.join("src.y4m");
+    ff(&c.t, &[&"-f", &"lavfi", &"-i", &"color=c=0x908070:size=64x64:rate=24:duration=0.2", &"-pix_fmt", &"yuv420p", &"-f", &"yuv4mpegpipe", &src]);
+    // Y, U and V of the first picture's first pixel
+    let pixel = |data: &[u8]| {
+        let (_, pictures) = y4m(data);
+        [0, 64 * 64, 64 * 64 * 5 / 4].map(|at| pictures[0]["FRAME\n".len() + at] as f64)
+    };
+    let [y, u, v] = pixel(&std::fs::read(&src).unwrap());
+    assert!((u - 128.).abs() > 5. && (v - 128.).abs() > 5., "no cast: {u} {v}");
+    // its RGB by BT.601, what the filter is told the video is
+    let (y, u, v) = ((y - 16.) / 219., (u - 128.) / 224., (v - 128.) / 224.);
+    let shown = [y + 1.402 * v, y - 0.344136 * u - 0.714136 * v, y + 1.772 * u];
+    let picked = grade::neutral(&Grade { on: true, ..Default::default() }, shown, 6).unwrap();
+    let mut args = filter::row_args(&Filters { grade: picked, ..Default::default() }, &[]);
+    args.push("matrix=6".into());
+    let (code, out, err) = filter_py(&c, &src, &args);
+    assert_eq!(code, 0, "{err}");
+    let [_, u, v] = pixel(&out);
+    assert!((u - 128.).abs() <= 1. && (v - 128.).abs() <= 1., "{picked:?}: {u} {v}");
 }
 
 #[test]

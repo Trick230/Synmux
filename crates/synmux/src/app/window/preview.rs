@@ -8,14 +8,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, relative, rgb, rgba, size, App, Bounds, ContentMask, Context, Corners, Entity, FocusHandle, IntoElement,
+    canvas, div, fill, point, prelude::*, px, relative, rgb, rgba, size, App, Bounds, ContentMask, Context, Corners, CursorStyle, Entity, FocusHandle, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, DispatchPhase, Pixels, Point, Render, RenderImage, SharedString,
     Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use synmux_core::media::files;
-use synmux_core::filters::filter;
-use synmux_core::media::model::{Crop, Deint, Filters, Kind, Mode, Rotate, VideoCodec, CROP_MAX};
+use synmux_core::filters::{filter, grade};
+use synmux_core::media::model::{Crop, Deint, Filters, Grade, Kind, Mode, Rotate, VideoCodec, VideoInfo, CROP_MAX};
 use synmux_core::filters::preview::{self, Before, Error, Picture, Request, Shown};
+use synmux_core::convert::encode;
 use synmux_core::convert::run::{self, Control, Kept};
 use synmux_core::convert::trim;
 use synmux_core::tools::Tools;
@@ -233,6 +234,24 @@ fn image(p: Picture) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
 }
 
+/// The colour adjustment is for SDR only.
+fn hdr(v: &VideoInfo) -> bool {
+    matches!(encode::effective_color(v).transfer, Some(16 | 18))
+}
+
+/// The mean colour (RGB, 0..1) of the 7x7 pixels around x, y of a BGRA picture, those outside it left out.
+fn mean(bgra: &[u8], (w, h): (u32, u32), (x, y): (u32, u32)) -> [f64; 3] {
+    let (mut sum, mut n) = ([0u32; 3], 0u32);
+    for row in y.saturating_sub(3)..(y + 4).min(h) {
+        for col in x.saturating_sub(3)..(x + 4).min(w) {
+            let Some(p) = bgra.get((row as usize * w as usize + col as usize) * 4..).and_then(|p| p.get(..3)) else { continue };
+            (0..3).for_each(|c| sum[c] += p[2 - c] as u32);
+            n += 1;
+        }
+    }
+    sum.map(|s| s as f64 / (255 * n.max(1)) as f64)
+}
+
 fn replace(slot: &mut Option<Arc<RenderImage>>, new: Option<Arc<RenderImage>>, window: &mut Window) {
     if let Some(old) = std::mem::replace(slot, new) {
         let _ = window.drop_image(old);
@@ -275,6 +294,8 @@ pub struct PreviewWindow {
     pan: (f32, f32),
     split: f32, // of the area's width
     side: usize, // the crop edge that the arrows move
+    picking: bool, // a click takes the neutral colour
+    unread: bool,  // the last one gave none
     drag: Option<Drag>,
     area: Rc<Cell<Bounds<Pixels>>>,
     rail: Rc<Cell<Bounds<Pixels>>>,
@@ -337,6 +358,8 @@ impl PreviewWindow {
             pan: (0., 0.),
             split: 0.5,
             side: 0,
+            picking: false,
+            unread: false,
             drag: None,
             area: Rc::default(),
             rail: Rc::default(),
@@ -429,6 +452,7 @@ impl PreviewWindow {
         if self.wanted.as_ref() == Some(&wanted) {
             return;
         }
+        self.unread = false;
         // with other filters the process is of no use, and may still be loading them
         if self.keeping && self.wanted.as_ref().is_none_or(|w| w.request.filters != wanted.request.filters || !keeps(&wanted.request)) {
             self.keeping = false;
@@ -595,6 +619,19 @@ impl PreviewWindow {
                 self.after_info = None;
                 self.after_of = Some(spot(&request));
                 replace(&mut self.after, image(shown.after), window);
+                let f = &request.filters;
+                if f.grade.on && f.script.is_none() && !hdr(v) && self.before_of.as_ref().map(spot) == Some(spot(&request)) {
+                    let before = self.before.as_ref().and_then(|p| p.as_bytes(0));
+                    if let (Some(before), Some(i)) = (before, self.info.as_mut()) {
+                        let note = match grade::lost(&f.grade, before, preview::matrix(v)) {
+                            (true, true) => Some("Color: detail lost in the blacks and whites"),
+                            (true, false) => Some("Color: detail lost in the blacks"),
+                            (false, true) => Some("Color: detail lost in the whites"),
+                            (false, false) => None,
+                        };
+                        i.notes.extend(note.map(String::from));
+                    }
+                }
             }
         }
     }
@@ -677,6 +714,47 @@ impl PreviewWindow {
         // as in a conversion, a detection that leaves next to nothing is not followed
         let nothing = source.0 < sides[0] + sides[2] + 64 || source.1 < sides[1] + sides[3] + 64;
         Some(if f.crop == Crop::Auto && nothing { [0; 4] } else { sides })
+    }
+
+    /// The eyedropper can read the picture: a filtered one, of what is wanted, that the colour adjustment applies to.
+    fn can_pick(&self) -> bool {
+        let Some(w) = self.wanted.as_ref().filter(|w| w.engine.is_some() && w.request.filters.script.is_none()) else { return false };
+        matches!(self.view, View::Split | View::After)
+            && !self.copy
+            && !hdr(&w.request.video)
+            && self.live.is_none()
+            && self.asked.as_ref() == Some(w)
+            && self.after.is_some()
+            && !self.ahead()
+            && self.error.is_none()
+    }
+
+    /// The spot under the mouse is made neutral.
+    fn pick(&mut self, at: Point<Pixels>, scale: f32, cx: &mut Context<Self>) {
+        if !self.can_pick() {
+            return;
+        }
+        let bytes = self.after.as_ref().and_then(|a| a.as_bytes(0));
+        let (Some(place), Some(i), Some(bytes), Some(wanted)) = (self.place(scale), self.info.as_ref(), bytes, self.wanted.as_ref()) else { return };
+        let p = at - self.area.get().origin;
+        let (u, v) = ((p.x.as_f32() - place.after.x) / place.after.w, (p.y.as_f32() - place.after.y) / place.after.h);
+        if !(0. ..1.).contains(&u) || !(0. ..1.).contains(&v) {
+            return;
+        }
+        let (w, h) = i.after;
+        let shown = mean(bytes, (w, h), ((u * w as f32) as u32, (v * h as f32) as u32));
+        let f = &wanted.request.filters;
+        // what made the picture: values left from before it was off did not
+        let was = if f.grade.on { f.grade } else { Grade::default() };
+        let new = grade::neutral(&was, shown, preview::matrix(&wanted.request.video));
+        (self.picking, self.unread) = (false, new.is_none());
+        if let Some(new) = new {
+            self.main.update(cx, |m, cx| {
+                m.edit_options(|o| o.filters.grade = new);
+                cx.notify();
+            });
+        }
+        cx.notify();
     }
 
     /// Moves one edge; the crop becomes a custom one.
@@ -792,6 +870,9 @@ impl PreviewWindow {
         if self.copy {
             return ("The video is copied".into(), false);
         }
+        if self.unread {
+            return ("No colour can be read there".into(), true);
+        }
         let Some(i) = &self.info else { return (String::new(), false) };
         let mut s = format!("{}x{}", i.source.0, i.source.1);
         if i.after != i.source {
@@ -902,6 +983,9 @@ impl PreviewWindow {
                 MouseButton::Left,
                 cx.listener(|t, e: &MouseDownEvent, window, cx| {
                     widgets::set_keyboard(false, cx);
+                    if t.picking && matches!(t.view, View::Split | View::After) {
+                        return t.pick(e.position, window.scale_factor(), cx);
+                    }
                     if let Some((side, value)) = t.edge_at(e.position, window.scale_factor(), cx) {
                         t.side = side;
                         t.drag = Some(Drag::Edge { side, from: e.position, value });
@@ -913,6 +997,7 @@ impl PreviewWindow {
                     cx.notify();
                 }),
             )
+            .when(self.picking && matches!(self.view, View::Split | View::After), |d| d.cursor(CursorStyle::Crosshair))
             .child(paint)
             .when(self.view == View::Split && !self.ahead(), |d| {
                 d.child(
@@ -1027,6 +1112,15 @@ impl Render for PreviewWindow {
                 })
                 .enabled(self.crop_sides(cx).is_some()),
             )
+            .child(
+                button("pick-neutral", "Pick neutral", |t, _, cx| {
+                    (t.picking, t.unread) = (!t.picking, false);
+                    cx.notify();
+                })
+                .solid(self.picking)
+                // it can always be switched off
+                .enabled(self.picking || self.can_pick()),
+            )
             .child(div().w(px(8.)))
             .child(zoom("zoom-fit", "Fit", Zoom::Fit, |t, _, cx| {
                 (t.zoom, t.pan) = (Zoom::Fit, (0., 0.));
@@ -1125,6 +1219,10 @@ impl Render for PreviewWindow {
                     "right" => t.step(one, window, cx),
                     k @ ("i" | "o") if !e.keystroke.modifiers.modified() => t.set_here(usize::from(k == "o"), cx),
                     "space" if !widgets::keyboard(cx) => t.swap(cx),
+                    "escape" if t.picking => {
+                        t.picking = false;
+                        cx.notify();
+                    }
                     _ => return,
                 }
                 cx.stop_propagation();
@@ -1364,5 +1462,14 @@ mod tests {
         assert!(!goes_on(Some(&live), &wanted("a", 6, 720), false));
         assert!(!goes_on(Some(&live), &wanted("a", 6, 480), true) && !goes_on(Some(&live), &wanted("b", 6, 720), true));
         assert!(!goes_on(None, &live, true));
+    }
+
+    #[test]
+    fn the_picked_colour_is_the_mean_within_the_picture() {
+        // 10x8, BGRA: blue 51, red by the column
+        let p: Vec<u8> = (0..80).flat_map(|n| [51, 0, (n % 10) as u8 * 10, 255]).collect();
+        assert_eq!(mean(&p, (10, 8), (5, 4)), [50. / 255., 0., 0.2]);
+        // at a corner 4x4 are left
+        assert_eq!(mean(&p, (10, 8), (0, 0)), [15. / 255., 0., 0.2]);
     }
 }

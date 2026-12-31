@@ -5,6 +5,7 @@ mod dropdown;
 mod radios;
 mod scroll;
 mod section;
+mod slider;
 mod stepper;
 mod tabs;
 mod textbox;
@@ -15,6 +16,7 @@ pub use dropdown::Dropdown;
 pub use radios::Radios;
 pub use scroll::ScrollView;
 pub use section::Section;
+pub use slider::Slider;
 pub use stepper::Stepper;
 pub use tabs::Tabs;
 #[cfg(target_os = "macos")]

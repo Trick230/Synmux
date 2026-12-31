@@ -16,7 +16,7 @@ use synmux_core::tools::pytorch;
 use synmux_core::tools::tensorrt;
 use synmux_core::tools::updates::{cpu, Cpu, Kind as Updates, Status, Tool, NO_SVT};
 use synmux_core::media::model::{
-    Aa, AudioCodec, AudioPick, Container, Content, Crop, Deband, Deint, Denoise, Field, Job, Kind, Kernel, Mode, Options, Rate, RateMode, Rotate, State, Strength, Track, VideoCodec,
+    Aa, AudioCodec, AudioPick, Container, Content, Crop, Deband, Deint, Denoise, Field, Grade, Job, Kind, Kernel, Mode, Options, Rate, RateMode, Rotate, State, Strength, Track, VideoCodec,
     Row as FilterRow, Volume, CROP_MAX, FLAC_BITS, FRAME_RATES, HEIGHTS,
 };
 
@@ -25,7 +25,7 @@ use super::matching::judge;
 use super::{grouped, text, Dialog, MainWindow, Pane, ProfileRow, Tab, TabPrev};
 use crate::app::frame;
 use crate::app::theme::{self, Colors};
-use crate::app::widgets::{self, Btn, CheckBox, Dropdown, IconButton, Radios, ScrollView, Section, Stepper, Tabs, TextBox};
+use crate::app::widgets::{self, Btn, CheckBox, Dropdown, IconButton, Radios, ScrollView, Section, Slider, Stepper, Tabs, TextBox};
 
 type Me = Entity<MainWindow>;
 
@@ -62,7 +62,7 @@ const FILTER_GROUPS: [(&str, &[&str]); 4] = [
     ("Picture", &["Crop", "Rotate", "Resize"]),
     ("Repair", &["Deinterlace", "Deblock", "Denoise", "Dehalo", "Anti-aliasing", "Deband"]),
     ("Enhance", &["AI model", "AI model 2", "Sharpen", "Grain"]),
-    ("Color", &["HDR to SDR"]),
+    ("Color", &["Color", "HDR to SDR"]),
 ];
 
 /// The menu's items that `can` be added, and the name of each group that has any with the place of its first item.
@@ -1794,6 +1794,7 @@ impl MainWindow {
                                     f.deband = Deband::F3k;
                                     f.deband_strength = Deband::F3k.strength().profiles[1];
                                 }
+                                "Color" => f.grade = Grade { on: true, ..Grade::default() },
                                 "HDR to SDR" => f.sdr = true,
                                 _ => {
                                     f.grain = true;
@@ -2014,6 +2015,24 @@ impl MainWindow {
                     })
                     .on_drop(act_on(this, move |t, from: &FilterRow| t.edit_options(|o| o.filters.move_row(*from, row)))),
             );
+        }
+
+        if used.contains(&"Color") {
+            let grade = f.grade;
+            let reset = Btn::new("color-reset", "Reset").enabled(free && engine && grade.values != Grade::default().values).on_click(act(this, |t, w, cx| {
+                t.edit_options(|o| o.filters.grade.values = Grade::default().values);
+                w.focus(&t.focus, cx);
+            }));
+            let first = remove(row("Color").child(reset), "filter-remove-color", "Remove Color", |t: &mut MainWindow| t.edit_options(|o| o.filters.grade = Grade::default()));
+            // two columns at most; one when the panel is narrow
+            let controls = div().flex().flex_row().flex_wrap().max_w(px(620.)).gap_x(px(16.)).gap_y(px(8.)).children(Grade::NAMES.iter().enumerate().map(|(i, &(key, name))| {
+                let value = grade.values[i];
+                let slider = Slider::new(SharedString::from(format!("color-{key}")), name, value, -100, 100)
+                    .enabled(free && engine)
+                    .on_change(act1(this, move |t, v: i32, _, _| t.edit_options(|o| o.filters.grade.values[i] = v)));
+                line().flex_none().w(px(302.)).child(cap(name).w(px(128.))).child(slider).child(div().flex_none().w(px(28.)).child(value.to_string()))
+            }));
+            panel = panel.child(aligned(div().flex().flex_col().gap(px(8.)).child(first).child(controls)));
         }
 
         if used.contains(&"Deband") {
@@ -2791,7 +2810,7 @@ mod tests {
     #[test]
     fn the_filter_menu_is_grouped_and_leaves_empty_groups_out() {
         let (all, groups) = filter_menu(|_| true);
-        assert_eq!(all.len(), 14);
+        assert_eq!(all.len(), 15);
         assert_eq!(groups.iter().map(|g| (g.0, &*g.1)).collect::<Vec<_>>(), [(0, "Picture"), (3, "Repair"), (9, "Enhance"), (13, "Color")]);
         let (some, groups) = filter_menu(|name| matches!(name, "Rotate" | "Deinterlace" | "HDR to SDR"));
         assert_eq!(some, ["Rotate", "Deinterlace", "HDR to SDR"]);

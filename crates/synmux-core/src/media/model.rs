@@ -666,6 +666,38 @@ impl Deband {
     }
 }
 
+/// The colour adjustment: each value -100..=100, 0 is unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Grade {
+    pub on: bool,
+    pub values: [i32; 9],
+}
+
+impl Grade {
+    pub const TEMPERATURE: usize = 0;
+    pub const TINT: usize = 1;
+    pub const SHADOW_TEMPERATURE: usize = 2;
+    pub const SHADOW_TINT: usize = 3;
+    pub const BLACKS: usize = 4;
+    pub const WHITES: usize = 5;
+    pub const GAMMA: usize = 6;
+    pub const CONTRAST: usize = 7;
+    pub const SATURATION: usize = 8;
+
+    /// Settings key and label of each value.
+    pub const NAMES: [(&'static str, &'static str); 9] = [
+        ("temperature", "Temperature"),
+        ("tint", "Tint"),
+        ("shadow_temperature", "Shadow temperature"),
+        ("shadow_tint", "Shadow tint"),
+        ("blacks", "Blacks"),
+        ("whites", "Whites"),
+        ("gamma", "Gamma"),
+        ("contrast", "Contrast"),
+        ("saturation", "Saturation"),
+    ];
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Rotate {
     #[default]
@@ -776,6 +808,7 @@ pub struct Filters {
     pub kernel: Kernel,
     pub sharpen: bool,
     pub sharpen_strength: u32,
+    pub grade: Grade,
     pub deband: Deband,
     pub deband_strength: u32,
     pub grain: bool,
@@ -814,6 +847,7 @@ impl Default for Filters {
             kernel: Kernel::Neutral,
             sharpen: false,
             sharpen_strength: Strength::SHARPEN.profiles[1],
+            grade: Grade::default(),
             deband: Deband::Off,
             deband_strength: Strength::F3K.profiles[1],
             grain: false,
@@ -841,6 +875,7 @@ impl Filters {
             || self.model.is_some()
             || self.height > 0
             || self.sharpen
+            || self.grade.on
             || self.deband != Deband::Off
             || self.grain
     }

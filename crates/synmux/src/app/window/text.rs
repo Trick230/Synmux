@@ -367,6 +367,7 @@ pub fn in_use(f: &Filters) -> Vec<&'static str> {
         (f.deblock, "Deblock"),
     ];
     let after = [
+        (rows && f.grade.on, "Color"),
         (rows && f.deband != Deband::Off, "Deband"),
         (rows && f.grain, "Grain"),
         (!rows, "Script"),
