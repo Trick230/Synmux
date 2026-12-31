@@ -36,8 +36,8 @@ Synmux is a small desktop app, written in Rust with GPUI, for people who want to
 
 | Case | Result |
 | --- | --- |
-| NVENC AV1, 1500-frame 1080p test pattern, RTX 4060, 24 threads | ~400 fps end to end (decode alone ~2390 fps); measured at 36a5baa with the older, lighter settings, not re-measured with the average cap |
-| A/V onset of a test beep, Opus and AAC, MKV and MP4, audio starting 0.5 s late | within 0.1 ms of the source (measured at 36a5baa) |
+| NVENC AV1, 1500-frame 1080p test pattern, RTX 4060, 24 threads | ~400 fps end to end (decode alone ~2390 fps); measured at fb5320e with the older, lighter settings, not re-measured with the average cap |
+| A/V onset of a test beep, Opus and AAC, MKV and MP4, audio starting 0.5 s late | within 0.1 ms of the source (measured at fb5320e) |
 | Denoise (BM3D) at 1080p on an integrated AMD card (Ryzen 7 7730U, Linux) | 14.0 and 16.5 fps with Vulkan, 7.8 and 8.7 fps on the processor |
 | QTGMC on a 1080i clip, whole conversion with x264, same PC | veryslow 41.3 s, veryfast 26.5 s with part of it on the card; 51 s and 33.6 s on the processor alone |
 | AI model on the processor, 72 frames from 720p to 1440p, whole conversion with x264, same PC | 49.7 and 49.6 s with OpenVINO, 101.2 and 100.0 s with ONNX Runtime |
