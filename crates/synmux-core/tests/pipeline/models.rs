@@ -250,7 +250,7 @@ fn ai_fit_tries_a_picture_and_tiles_match_the_whole() {
         "small" => eprintln!("SKIP ai_fit memory query: not asked on Linux, or no card with 1 GB of its own"),
         said => assert_eq!(said, "True", "{}", String::from_utf8_lossy(&o.stderr)),
     }
-    let video = filter_clip(&c, "testsrc2=size=1280x704:rate=24:duration=0.25", &[]);
+    let video = filter_clip(&c, "testsrc2=size=1280x704:rate=25:duration=0.24", &[]);
     let src = c.dir.join("src.y4m");
     ff(&c.t, &[&"-i", &video, &"-f", &"yuv4mpegpipe", &src]);
     let model = model_file(&c, "x2.onnx", &enlarging(2, 2, 3));
@@ -787,6 +787,46 @@ fn ai_guard_cuts_the_whole_picture_into_pieces() {
     let (code, out, said) = python(&c, &code, &[&model.to_string_lossy(), &square.to_string_lossy()], None);
     let expected = "[([256, 256], [16, 16]), ([256, 256], [0, 0])]\n[([256, 256], [16, 16]), ([256, 256], [16, 16])]";
     assert_eq!((code, String::from_utf8_lossy(&out).trim()), (0, expected), "{said}");
+}
+
+/// A model that takes each picture's own mean into account gives neighbouring pieces another brightness.
+#[cfg(target_os = "linux")]
+#[test]
+fn ai_pieces_fade_into_each_other() {
+    let Some(c) = ai_ctx("ai_fade") else { return };
+    let nodes = [
+        pb_node("GlobalAveragePool", &["x"], "mean", &[]),
+        pb_node("Mul", &["mean", "k"], "part", &[]),
+        pb_node("Add", &["x", "part"], "z", &[]),
+        resize_node("z"),
+    ];
+    let weights = [pb_floats("k", &[0.25]), pb_floats("s", &[1.0, 1.0, 2.0, 2.0])];
+    let model = model_file(&c, "mean.onnx", &onnx(&nodes, &weights, (3, [0, 0]), (3, [0, 0])));
+    let code = format!(
+        r#"{IMPORT}import numpy, vapoursynth as vs
+core = vs.core
+core.max_cache_size = 1024  # MB, as main() sets it
+blank = core.std.BlankClip(width=704, height=448, format=vs.RGBS, length=3)
+def slope(n, f):
+    out = f.copy()
+    for p in range(3):
+        numpy.asarray(out[p])[:] = numpy.linspace(0, 0.5, 704, dtype='f4') + numpy.linspace(0, 0.3, 448, dtype='f4')[:, None] + n / 10
+    return out
+clip = blank.std.ModifyFrame(blank, slope)
+out = f.enlarge(clip, sys.argv[2], False, 256)[0]
+assert (out.width, out.height, out.num_frames) == (1408, 896, 3), out
+for n in (2, 0, 1):
+    with out.get_frame(n) as frame:
+        made = numpy.stack([numpy.asarray(frame[p]) for p in range(3)])
+    steps = [float(numpy.abs(numpy.diff(made, axis=axis)).max()) for axis in (1, 2)]
+    print(n, steps, float(made.mean()))
+    assert max(steps) < 0.008, steps
+    assert abs(made.mean() - 1.25 * (0.4 + n / 10)) < 0.01, made.mean()
+"#
+    );
+    let (code, out, said) = python(&c, &code, &[&model.to_string_lossy()], None);
+    assert_eq!(code, 0, "{}{said}", String::from_utf8_lossy(&out));
+    eprintln!("ai_fade: {}", String::from_utf8_lossy(&out));
 }
 
 #[cfg(target_os = "linux")]
@@ -1429,7 +1469,7 @@ assert f.ov_used
 #[test]
 fn ai_openvino_that_fails_gives_way_to_onnx_runtime() {
     const LOAD: &str = "out = core.ov.Model(";
-    const MADE: &str = r#"**how, **tiles)"#;
+    const MADE: &str = "                            **how)";
     let check = "*' check='*' on=ov'";
     let cases = [
         ("ai_ov_used", check, LOAD, LOAD.to_string()),

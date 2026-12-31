@@ -820,6 +820,8 @@ malicious file.
   conversion of `.pth` files does not know these architectures.
 - When a picture does not fit the graphics card's memory, Synmux cuts it into overlapping pieces, as
   large as fit (at most 1024, 768, 512 or 256 pixels a side; on Linux always at most 256). Small ones are slower.
+  The pieces fade into each other, so no line shows between them, but a model that sets the brightness from what it
+  sees may still leave slight differences in tone from one to the next.
 - A picture that is exactly the one before it is not enlarged again, which helps with screen recordings and
   a variable frame rate. After lossy compression held drawings are rarely exactly equal.
   A model that reads several pictures runs for every picture.

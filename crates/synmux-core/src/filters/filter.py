@@ -454,6 +454,80 @@ def layout(path, w, h, tile):
     return w, h, list(sides), [overlap if own or s < n else 0 for s, n in zip(sides, (w, h))]
 
 
+def spread(n, side, least):
+    """Where the pieces of `side` that cover `n` start, spread evenly, each sharing at least `least` with the next."""
+    count = -(-(n - least) // (side - least)) if n > side else 1
+    return [i * (n - side) // (count - 1) if count > 1 else 0 for i in range(count)]
+
+
+def shares(starts, side, margin, factor):
+    """What each piece gives along one side, enlarged `factor` times: for each, (place in the piece, place in the picture,
+    length, weights or None where it stands alone). A piece fades into the next; the `margin` at its edges, drawn without
+    what is around, is left out."""
+    import numpy
+    fades = []  # where one fades into the next; two fades never meet
+    for a, b in zip(starts, starts[1:]):
+        half = (a + side - b) // 2 - margin
+        if len(starts) > 2:
+            half = min(half, min(y - x for x, y in zip(starts, starts[1:])) // 2)
+        middle = (a + side + b) // 2
+        fades.append(((middle - half) * factor, (middle + half) * factor))
+    made = []
+    for i, start in enumerate(starts):
+        start *= factor
+        parts, first, last = [], start, start + side * factor
+        if i:
+            begin, first = fades[i - 1]
+            at = (numpy.arange(first - begin, dtype="f4") + 0.5) / (first - begin)
+            parts.append((begin - start, begin, first - begin, at * at * (3 - 2 * at)))
+        if i < len(fades):
+            last, end = fades[i]
+            at = (numpy.arange(end - last, dtype="f4") + 0.5) / (end - last)
+            parts.append((last - start, last, end - last, 1 - at * at * (3 - 2 * at)))
+        if last > first:
+            parts.append((first - start, first, last - first, None))
+        made.append(parts)
+    return made
+
+
+def joined(out, rgb, sides, across, down, margin):
+    """The pictures of `rgb` enlarged, each from `len(across) * len(down)` of `out`: its pieces, from left to right and from
+    top to bottom. They fade into each other: a model may give each a brightness of its own."""
+    import numpy
+    import vapoursynth as vs
+    factor, count = out.width // sides[0], len(across) * len(down)
+    if factor < 1 or (out.width, out.height) != (sides[0] * factor, sides[1] * factor) or out.format.id != vs.RGBS:
+        raise Verdict(NOT_IMAGE)
+    columns, rows = shares(across, sides[0], margin[0], factor), shares(down, sides[1], margin[1], factor)
+    out.std.SetVideoCache(0)  # each piece is asked for once
+    blank = rgb.std.BlankClip(width=rgb.width * factor, height=rgb.height * factor, keep=True)
+    last = out.num_frames // count
+
+    def join(n, f):
+        if n >= last:  # past its end a clip gives its last picture
+            raise RuntimeError("The video is too long for this model")
+        made = f[0].copy()
+        made.props.update(f[1].props)
+        for p in range(3):
+            whole = numpy.asarray(made[p])
+            for i, piece in enumerate(f[1:]):
+                piece = numpy.asarray(piece[p])
+                for top, y, tall, fall in rows[i // len(columns)]:
+                    for left, x, wide, fade in columns[i % len(columns)]:
+                        part, place = piece[top:top + tall, left:left + wide], whole[y:y + tall, x:x + wide]
+                        if fade is None and fall is None:
+                            place[:] = part
+                            continue
+                        if fade is not None:
+                            part = part * fade
+                        if fall is not None:
+                            part = part * fall[:, None]
+                        place += part
+        return made
+
+    return blank.std.ModifyFrame([blank] + [out[i::count] for i in range(count)], join)
+
+
 def around(rgb, count, luma=None):
     """The `count` clips a model reads for each picture, from the earliest to the latest, with the picture itself in the
     middle. Past an end, and with `luma` past a change of scene, the nearest picture of the scene is given again."""
@@ -533,29 +607,41 @@ def enlarge(rgb, path, half, tile, row="model", luma=None, on=None):
     w, h, sides, overlap = layout(path, rgb.width, rgb.height, tile)
     if (w, h) != (rgb.width, rgb.height):
         rgb = rgb.resize.Point(w, h, src_width=w, src_height=h)
-    tiles = {"tilesize": sides, "overlap": overlap} if tile else {}
     count, apart = pictures(path)
     clips = around(rgb, count, luma) if count > 1 else [rgb]
+    # the pieces go through the model as pictures of their own: the plugins would put them together with a hard cut
+    across, down = (spread(n, side, 2 * o) for n, side, o in zip((w, h), sides, overlap))
+    cut = len(across) * len(down)
+    if cut > 1:
+        most = (2**31 - 1) // cut  # pictures: a clip has no more frames than an int counts
+        clips = [c[:most] if c.num_frames > most else c for c in clips]
+        clips = [core.std.Interleave([c.std.CropAbs(*sides, x, y) for y in down for x in across], modify_duration=False) for c in clips]
+
+    def whole(out):
+        return joined(out, rgb, sides, across, down, [o // 4 for o in overlap]) if cut > 1 else out
+
     if (path, row) in trt:
         engine, device = trt[path, row]
         libraries(engine)
-        return core.trt.Model(clips, engine, num_streams=1, device_id=device, **tiles), w, h
+        return whole(core.trt.Model(clips, engine, num_streams=1, device_id=device)), w, h
     if apart:
         model, how = stacked(path, count, *sides), {"path_is_serialization": 1}
     else:
         model, how = path, {}
     if card_there:
-        out = on_the_card(card_there, clips, model, half, how | tiles)
+        out = on_the_card(card_there, clips, model, half, how)
     elif on == "ov" and LINUX and openvino():
         ov_used = True
         # one stream: more take several times the memory; f32: some processors would take bf16 by themselves
         out = core.ov.Model(clips, model, device="CPU", config=lambda: {"NUM_STREAMS": "1", "INFERENCE_PRECISION_HINT": "f32"},
-                            **how, **tiles)
+                            **how)
     else:
-        out = core.ort.Model(clips, model, fp16=half and not LINUX, **how, **provider(), **tiles)
-    if LINUX:  # 3 pictures of the output, and what VapourSynth's cache may still grow
+        out = core.ort.Model(clips, model, fp16=half and not LINUX, **how, **provider())
+    out = whole(out)
+    if LINUX:  # 3 pictures of the output, with their pieces, and what VapourSynth's cache may still grow
         cache = (core.max_cache_size << 20) - getattr(core, "used_cache_size", 0)
-        room(FLOOR + 3 * 12 * out.width * out.height + max(cache, 0))
+        pieces = cut * sides[0] * sides[1] / (w * h) if cut > 1 else 0
+        room(FLOOR + int(3 * 12 * out.width * out.height * (1 + pieces)) + max(cache, 0))
     return out, w, h
 
 
