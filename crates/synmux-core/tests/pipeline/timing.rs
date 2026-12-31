@@ -129,6 +129,53 @@ fn mp4_with_more_or_less_hidden_sound() {
     assert!(want < 0.05 && (got - want).abs() < 0.005, "beep at {got} instead of {want}");
 }
 
+/// The same for sound added from another file, beside new or copied video, whole or trimmed. A Matroska file is
+/// right as it is.
+#[test]
+fn added_aac_keeps_its_place() {
+    let Some(c) = ctx("added_aac", &["x264"]) else { return };
+    let src = make(&c, "src.mp4", &Spec { container: "mp4", frames: 120, subs: false, chapters: false, ..Default::default() });
+    let late = make(&c, "late.mp4", &Spec { container: "mp4", frames: 120, a_offset: 0.3, subs: false, chapters: false, ..Default::default() });
+    let (m4a, silent, mka) = (c.dir.join("a.m4a"), c.dir.join("silent.m4a"), c.dir.join("a.mka"));
+    // the second is silent for longer than the packets compared
+    for (file, at) in [(&m4a, 1.0), (&silent, 1.7)] {
+        let sound = format!("aevalsrc=(0.05*(2*random(0)-1)+0.8*sin(2*PI*1000*t))*gte(t\\,{at}):s=48000:d=4");
+        ff(&c.t, &[&"-f", &"lavfi", &"-i", &sound, &"-c:a", &"aac", file]);
+    }
+    ff(&c.t, &[&"-i", &m4a, &"-c", &"copy", &mka]);
+    // AC-3 from another MP4, delayed too, and AAC in a file whose times start later as a whole
+    let (ac3, ts) = (c.dir.join("ac3.mp4"), c.dir.join("a.ts"));
+    ff(&c.t, &[&"-i", &late, &"-map", &"0", &"-c:v", &"copy", &"-c:a", &"ac3", &ac3]);
+    ff(&c.t, &[&"-i", &m4a, &"-c", &"copy", &ts]);
+    let mut bad = Vec::new();
+    for file in [&m4a, &silent, &late, &ac3, &mka, &ts] {
+        let want = onset(&c, file);
+        // from the tenth picture on
+        for trim in [None, Some((10.0 * 1001.0 / 24000.0, 3.0))] {
+            for (video, own) in [(VideoCodec::X264, false), (VideoCodec::Copy, false), (VideoCodec::X264, true), (VideoCodec::Copy, true)] {
+                let mut j = job(&c, &src);
+                j.media.tracks[1].keep = own;
+                j.media.tracks.push(probe::probe_external(&c.t, file, "eng").unwrap());
+                // the added sound first: `onset` hears the first one
+                if own {
+                    j.media.tracks.swap(1, 2);
+                }
+                j.trim = trim;
+                let (out, note) = done(run(&c, &j, &opts(video, false, AudioCodec::Copy, Container::Mkv, &c.dir.join("out")), &[]));
+                // copied video is cut at its key picture
+                let from = trim.map_or(0.0, |t| if video == VideoCodec::Copy { 0.0 } else { t.0 });
+                let got = onset(&c, &out) + from;
+                let line = format!("{} {trim:?} {video:?} own {own}: beep at {got:.4} instead of {want:.4} ({note})", file.file_name().unwrap().to_string_lossy());
+                eprintln!("{line}");
+                if (got - want).abs() > 0.005 || (video == VideoCodec::Copy && pictures(&c, &out).len() != 120) {
+                    bad.push(line);
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
 /// Copied video moves with the copied sound beside it and loses no picture. ffmpeg remuxes MPEG-4 first, and that
 /// has the priming right already.
 #[test]

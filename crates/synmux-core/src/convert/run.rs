@@ -1981,9 +1981,14 @@ impl<'a> Runner<'a> {
         };
         // copied tracks whose place beside the encoded ones is to be checked: (input, tracks)
         let mut late: Vec<(usize, Vec<usize>)> = Vec::new();
-        let beside = self.host.is_none() && !media.matroska && enc_files.iter().any(|x| media.tracks[x.0].file.is_none());
         let whole = self.range.is_none();
-        for g in groups.iter().filter(|_| whole) {
+        let mut edited = Vec::new();
+        for g in &groups {
+            edited.push(whole && !g.primary && self.edited(g)?);
+        }
+        // sound put in its place beside the source needs the source in its own
+        let beside = self.host.is_none() && !media.matroska && (edited.contains(&true) || enc_files.iter().any(|x| media.tracks[x.0].file.is_none()));
+        for (g, &added) in groups.iter().zip(&edited).filter(|_| whole) {
             // what ffmpeg remuxed of a source that is not Matroska is checked too, not shifted
             let shift = if g.matroska && !(g.primary && !media.matroska) && primary_enc && g.start > 0.0005 { Some(-((g.start * 1000.0).round() as i64)) } else { None };
             let shift = if !g.primary && self.outside > 0.0 { Some(shift.unwrap_or(0) + (self.outside * 1000.0).round() as i64) } else { shift };
@@ -2004,7 +2009,7 @@ impl<'a> Runner<'a> {
                 });
                 place_of[i] = Some((inp_idx, tid));
             }
-            if beside && g.primary && !g.tids.is_empty() {
+            if (beside && g.primary && !g.tids.is_empty()) || added {
                 let (mut first, mut next, mut heard) = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
                 let (mut priming, mut hidden) = (false, false);
                 for &(i, _) in &g.tids {
@@ -2017,6 +2022,9 @@ impl<'a> Runner<'a> {
                             packets.iter().filter(|p| !p.untimed && (!p.discard || t.kind == Kind::Audio)).map(|p| (p.time, p.discard)).collect()
                         }
                     };
+                    // `listed` counts from the source's start
+                    let zero = if added { media.start - self.early } else { 0.0 };
+                    let times: Vec<(f64, bool)> = times.into_iter().map(|x| (x.0 + zero, x.1)).collect();
                     if let Some(least) = times.iter().min_by(|a, b| a.0.total_cmp(&b.0)).filter(|x| x.0 < first) {
                         (first, priming) = *least;
                         next = times.iter().map(|x| x.0).filter(|x| *x > -0.001).fold(f64::INFINITY, f64::min);
@@ -2033,7 +2041,7 @@ impl<'a> Runner<'a> {
                     // back, mkvmerge drops it. Not where that loses more sound than it moves (AC-3), nor beside hidden
                     // pictures: the key picture of the shown ones would go. A remux has the sound in its place already.
                     // Rounded so that the next packet stays
-                    tracks.iter_mut().for_each(|t| t.sync_ms = Some((first * 1000.0).trunc() as i64));
+                    tracks.iter_mut().for_each(|t| t.sync_ms = Some(shift.unwrap_or(0) + (first * 1000.0).trunc() as i64));
                 }
             }
             inputs.push(MuxInput {
@@ -2149,6 +2157,16 @@ impl<'a> Runner<'a> {
         Ok(Outcome { output: placed, note: self.notes.join("; ") })
     }
 
+    /// Whether the group is sound in an MP4, whose edit list hides priming or delays the sound: mkvmerge starts what
+    /// is taken from it at 0 all the same.
+    fn edited(&self, g: &Group) -> R<bool> {
+        if g.path.starts_with(a(&self.tmp)) || !g.tids.iter().any(|x| self.job.media.tracks[x.0].kind == Kind::Audio) {
+            return Ok(false);
+        }
+        let said = probe::capture(&self.tools.ffmpeg, &["-hide_banner".as_ref(), "-i".as_ref(), g.path.as_os_str()]).map_err(Fail::msg)?;
+        Ok(trim::mp4(&said.stderr))
+    }
+
     /// Holds the copied tracks of `late` against the source in the muxed file: sets their inputs' sync and says
     /// whether to mux again.
     fn resync(&mut self, late: &[(usize, Vec<usize>)], inputs: &mut [MuxInput], order: &[(usize, u32)], place_of: &[Option<(usize, u32)>], mkv: &Path) -> R<bool> {
@@ -2158,19 +2176,20 @@ impl<'a> Runner<'a> {
         for (input, tracks) in late {
             let own: Vec<(usize, u32)> = tracks.iter().filter_map(|&i| Some((i, order.iter().position(|x| Some(*x) == place_of[i])? as u32))).collect();
             // how much later the result has them than the source, each from its container's start
+            let zero = if own.iter().any(|x| media.tracks[x.0].file.is_some()) { -self.outside } else { media.start - self.early };
             let apart = match self.same_packet(media, &own, &mkv)? {
-                Some(apart) => apart + media.start - self.early,
+                Some(apart) => apart + zero,
                 None => {
                     let &(i, at) = own.iter().find(|x| media.tracks[x.0].kind == Kind::Audio).unwrap_or(&own[0]);
                     let first = |p: Vec<trim::Packet>| p.into_iter().map(|p| p.time).reduce(f64::min);
                     let there = first(self.listed(&mkv, at, None, &["-frames", "8"], None)?);
                     let here = self.listed(&self.track_src(&media.tracks[i]), media.tracks[i].index, None, &["-frames", "8"], None)?;
                     let here = first(trim::unprimed(here, media.tracks[i].kind));
-                    there.zip(here).map(|(there, here)| there + media.start - self.early - here).ok_or_else(|| Fail::msg("The tracks' times cannot be read"))?
+                    there.zip(here).map(|(there, here)| there + zero - here).ok_or_else(|| Fail::msg("The tracks' times cannot be read"))?
                 }
             };
             if apart.abs() > 0.001 {
-                inputs[*input].tracks.iter_mut().for_each(|t| t.sync_ms = Some(-((apart * 1000.0).round() as i64)));
+                inputs[*input].tracks.iter_mut().for_each(|t| t.sync_ms = Some(t.sync_ms.unwrap_or(0) - (apart * 1000.0).round() as i64));
                 moved = true;
             }
         }

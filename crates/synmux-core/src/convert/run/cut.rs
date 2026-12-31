@@ -376,19 +376,20 @@ impl Runner<'_> {
                 continue;
             }
             // what the file's own zero is in the file mkvmerge splits
-            let base = if !g.primary {
-                -self.outside
-            } else if !made && media.matroska {
+            let put = if g.primary { zero } else { -self.outside };
+            let base = if !g.primary && !self.edited(g)? {
+                put
+            } else if g.primary && !made && media.matroska {
                 media.start
             } else {
                 match self.same_packet(media, &own, &whole)? {
-                    Some(apart) => apart + zero,
+                    Some(apart) => apart + put,
                     None => {
                         let &(i, tid) = own.iter().find(|x| media.tracks[x.0].kind == Kind::Audio).unwrap_or(&own[0]);
                         let first = |p: Vec<trim::Packet>| p.into_iter().map(|p| p.time).reduce(f64::min);
                         let there = first(self.listed(&whole, tid, None, &["-frames", "8"], None)?);
                         let here = first(self.listed(&self.track_src(&media.tracks[i]), media.tracks[i].index, None, &["-frames", "8"], None)?);
-                        there.zip(here).map(|(there, here)| there + zero - here).ok_or_else(|| Fail::msg("Trim: the tracks' times cannot be read"))?
+                        there.zip(here).map(|(there, here)| there + put - here).ok_or_else(|| Fail::msg("Trim: the tracks' times cannot be read"))?
                     }
                 }
             };
