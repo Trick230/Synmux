@@ -752,7 +752,8 @@ ask for an engine choice, **Start** does not run.
   turn is added to that.
 - **Inverse telecine** works on sources at 29.97 fps (29.9 to 30.1 accepted): 29.97 becomes 23.976
   and 30 becomes 24. Other rates are skipped, with a note. Interlaced video put over the film, such as
-  rolling credits, is deinterlaced where stripes would stay; it moves at the film's rate.
+  rolling credits, is deinterlaced where stripes would stay; it moves at the film's rate, in steps as
+  even as that allows.
 - **Strength:** deblock, denoise, dehalo, anti-aliasing, sharpen, deband and grain each offer Light, Medium, Strong, or
   Custom with a free number from 1 to the maximum below. A filter that is switched on starts at
   Medium.

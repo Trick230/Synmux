@@ -45,6 +45,8 @@ class EncoderLeft(Exception):
 
 
 class Input:
+    keep = KEEP
+
     def __init__(self, f, start=0, last=b""):
         import numpy
         import vapoursynth as vs
@@ -92,7 +94,7 @@ class Input:
             self.error = "the last picture is cut short"
             return
         self.have[self.next] = buf
-        self.have.pop(self.next - KEEP, None)
+        self.have.pop(self.next - self.keep, None)
         self.next += 1
 
     def frame(self, n, f):
@@ -1172,9 +1174,9 @@ def out_of_memory(e):
     return isinstance(e, NoFit) or LINUX and (isinstance(e, MemoryError) or model_error(str(e)) == NO_MEMORY)
 
 
-def redrawn(clip, low, matched, top):
-    """`matched`, the film taken out of `clip` (`low`: in 8 bits), without the stripes left where real interlaced video,
-    such as rolling credits, was put over it: there one field is drawn again from the other."""
+def redrawn(clip, low, matched, top, decimate):
+    """`matched`, the film taken out of `clip` (`low`: in 8 bits), after `decimate`. Where real interlaced video, such
+    as rolling credits, was put over the film, stripes are left: there the picture is drawn from one field of `clip`."""
     import vapoursynth as vs
     from vapoursynth import core
     # Fine drawing looks combed too, so the source tells them apart: telecined film repeats a field of each kind in
@@ -1194,10 +1196,44 @@ def redrawn(clip, low, matched, top):
     video = core.akarin.Expr([five[i:size + i] for i in range(6)], "x y max z max a max b max c max 60 > 255 0 ?").resize.Point(y.width, y.height)
     comb = matched.std.ShufflePlanes(0, vs.GRAY).resize.Point(format=vs.GRAY8).vszip.CombMask(cthresh=9, mthresh=0).std.Maximum().std.Maximum()
     bits = matched.format.bits_per_sample
-    mask = core.akarin.Expr([comb, video], f"x y min 0 > {(1 << bits) - 1} 0 ?", vs.GRAY8 if bits == 8 else vs.GRAY10)
-    fixed = matched.std.MaskedMerge(matched.znedi3.nnedi3(field=int(top)), mask, first_plane=True)
+    # Letters are replaced whole: all of the video area that hangs together with a stripe, found at an eighth of the size.
+    w, h = -(-y.width // 8), -(-y.height // 8)
+
+    def small(mask):
+        mask = mask.std.AddBorders(right=w * 8 - y.width, bottom=h * 8 - y.height)
+        for _ in range(3):
+            mask = mask.std.Maximum()
+        return mask.resize.Point(w, h)
+
+    area = small(video)
     # not VFM's own `_Combed`: thin letters stay below it
-    return core.akarin.Select([matched, fixed], mask.std.PlaneStats(), "x.PlaneStatsMax 0 >")
+    found = stripes = small(core.akarin.Expr([comb, video], "x y min"))
+    for _ in range(12):
+        found = core.akarin.Expr([found.std.Maximum(), area], "x y min")
+    # where the film shows, in and around that area: 1; the area itself: 2
+    code = core.akarin.Expr([found, found.std.Maximum().std.Maximum(), stripes.std.Maximum()], "x 0 > 2 0 ? y 0 > z 0 = and 1 0 ? +")
+    code = code.resize.Point(w * 8, h * 8).std.Crop(right=w * 8 - y.width, bottom=h * 8 - y.height)
+    film, code = decimate(matched), decimate(code)
+    peak, kind = (1 << bits) - 1, vs.GRAY8 if bits == 8 else vs.GRAY10
+    mask = core.akarin.Expr(code, f"x 1 > {peak} 0 ?", kind)
+    shown = core.akarin.Expr(code, "x 2 % 255 *").std.PlaneStats()
+    # Four pictures stand for ten fields. The picture dropped from the film is a repeated one, but the letters moved in
+    # it too and would jump, so theirs are taken at even steps, or a field beside, where that one shows another picture
+    # of the film; where all three do, as at a cut, one field of the picture itself is drawn again.
+    double = clip.znedi3.nnedi3(field=3 if top else 2)
+    tries = [double.std.SelectEvery(10, [1 + n, 3 + n, 6 + n, 8 + n]).std.AssumeFPS(film) for n in (0, -1, 1)]
+    luma = film.std.ShufflePlanes(0, vs.GRAY)
+    lines = [0, 1, 0, 0, 0, 0, 1, 0]  # a line drawn from one field lies between those above and below
+    low, high = luma.std.Minimum(coordinates=lines), luma.std.Maximum(coordinates=lines)
+    off = 8 << bits - 8
+    wrong = [core.akarin.Expr([t.std.ShufflePlanes(0, vs.GRAY), low, high, code], f"a 2 % x y {off} - < x z {off} + > or and 255 0 ?", vs.GRAY8).std.PlaneStats() for t in tries]
+    a, b, c = (f"{clip}.PlaneStatsAverage" for clip in "xyz")
+    # each is only drawn when the one before it does not fit
+    beside = core.akarin.Select([*tries[1:], film.znedi3.nnedi3(field=int(top))], [*wrong[1:], shown],
+                                f"{a} {b} min {c} 0.02 * > 2 {a} {b} <= 0 1 ? ?")
+    letters = core.akarin.Select([tries[0], beside], [wrong[0], shown], f"{a} {b} 0.005 * <= 0 1 ?")
+    fixed = film.std.MaskedMerge(letters, mask, first_plane=True)
+    return core.akarin.Select([film, fixed], mask.std.PlaneStats(), "x.PlaneStatsMax 0 >")
 
 
 def graph(src, opt):
@@ -1229,6 +1265,7 @@ def graph(src, opt):
         top = src.field != "b" if order == "auto" else order == "tff"
         clip = clip.std.SetFrameProps(_FieldBased=2 if top else 1)
         if deint == "ivtc":
+            src.keep = 96  # the credits are drawn late, from pictures asked for again
             from vsdeinterlace import vdecimate, vfm
             # VFM spoils the last colour line, and can crash, where the colour has an odd number of lines, as in 720x486
             pad = 2 if src.given == src.fmt and clip.height % 4 else 0
@@ -1236,9 +1273,8 @@ def graph(src, opt):
                 clip = core.std.StackVertical([clip, clip.std.Crop(top=clip.height - pad)])
             low = clip.resize.Point(format=vs.YUV420P8 if src.given == src.fmt else vs.YUV422P8)  # vivtc only measures; the pictures keep their depth
             matched = vfm(low, tff=top, clip2=clip) if src.dt.itemsize == 2 else vfm(clip, tff=top)
-            clean = redrawn(clip, low, matched, top)
-            # the pictures to drop are chosen as if nothing was redrawn
-            clip = vdecimate(matched.resize.Point(format=vs.YUV420P8) if src.dt.itemsize == 2 else matched, clip2=clean)
+            measured = matched.resize.Point(format=vs.YUV420P8) if src.dt.itemsize == 2 else matched
+            clip = redrawn(clip, low, matched, top, lambda c: vdecimate(measured, clip2=c))
             if pad:
                 clip = clip.std.Crop(bottom=pad)
         else:

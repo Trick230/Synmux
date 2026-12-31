@@ -75,6 +75,13 @@ fn inverse_telecine_leaves_no_stripes_where_video_was_put_over_film() {
             };
             (36..120).map(|x| (20..high - 20).filter(|&y| alternates(x, y)).count()).sum::<usize>()
         };
+        // how far the strokes went from each picture to the next: two or three fields, never four
+        let drawn = |i: usize, x, y| (at(&alone[i], x, y) - at(&with[i], x, y)).abs() > 40;
+        for i in 3..43 {
+            let same = |by: usize| (36..120).map(|x| (30..high - 30).filter(|&y| drawn(i, x, y) && drawn(i + 1, x, y + by)).count()).sum::<usize>();
+            let by = (0..30).max_by_key(|&by| same(by)).unwrap();
+            assert!(by == 2 * step || by == 3 * step, "{high} lines, picture {i}: the strokes moved {by} lines, {step} a field");
+        }
         for (i, (a, b)) in alone.iter().zip(&with).enumerate() {
             // too few pictures around the first and the last ones to tell, and too few lines at the edges for fast text
             let (film, both) = (stripes(a), stripes(b));
@@ -82,6 +89,33 @@ fn inverse_telecine_leaves_no_stripes_where_video_was_put_over_film() {
             // the film beside the text stays as it was
             assert!((0..high).all(|y| (160..320).all(|x| at(a, x, y) == at(b, x, y))), "{high} lines, picture {i}");
         }
+    }
+}
+
+#[test]
+fn video_put_over_film_keeps_the_film_behind_it() {
+    let Some(c) = filter_ctx("filter_ivtc_behind") else { return };
+    // moving film that starts where even steps of the text would take every second picture's film from the one before
+    let film = "testsrc2=size=640x240:rate=24000/1001,scroll=horizontal=0.0125,fps=60000/1001,trim=start_frame=4,setpts=PTS-STARTPTS,format=yuv420p";
+    let text = "lt(mod(X\\,12)\\,2)*between(X\\,36\\,119)*lt(mod(Y+99000-N*3\\,60)\\,20)";
+    let text = format!("geq=lum=if({text}\\,235\\,lum(X\\,Y)):cb=cb(X\\,Y):cr=cr(X\\,Y)");
+    let made = |graph: &str| {
+        let src = c.dir.join("src.y4m");
+        let graph = format!("{graph},tinterlace=interleave_bottom");
+        ff(&c.t, &[&"-f", &"lavfi", &"-i", &graph, &"-frames:v", &"60", &"-pix_fmt", &"yuv420p", &src]);
+        let (code, out, err) = filter_py(&c, &src, &["deint=ivtc".into(), "field=bff".into()]);
+        assert_eq!(code, 0, "{err}");
+        out
+    };
+    let (alone, with) = (made(film), made(&format!("{film},{text}")));
+    let (alone, with) = (y4m(&alone).1, y4m(&with).1);
+    assert_eq!((alone.len(), with.len()), (48, 48));
+    let at = |p: &[u8], x: usize, y: usize| p["FRAME\n".len() + y * 640 + x] as i32;
+    for i in 3..44 {
+        // the text itself is brighter
+        let other = |x, y| at(&with[i], x, y) < 180 && (at(&alone[i], x, y) - at(&with[i], x, y)).abs() > 40;
+        let wrong = (36..120).map(|x| (20..220).filter(|&y| other(x, y)).count()).sum::<usize>();
+        assert!(wrong < 800, "picture {i}: {wrong} pixels of another picture of the film");
     }
 }
 
