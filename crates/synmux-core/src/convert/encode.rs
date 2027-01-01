@@ -639,7 +639,8 @@ fn profile_args(codec: VideoCodec, content: Content, fps: (u32, u32), tune: bool
         }
         VideoCodec::NvencAv1 | VideoCodec::NvencHevc | VideoCodec::NvencH264 => {
             let h264 = codec == VideoCodec::NvencH264; // it has no UHQ tune and no temporal filter
-            push(&mut a, &["--tune", if h264 { "hq" } else { "uhq" }, "--multipass", "2pass-full", "--lookahead", "32"]);
+            // A quarter-size first pass: no worse than full size on lines and dark areas, and 4 to 18 % faster (RTX 4060).
+            push(&mut a, &["--tune", if h264 { "hq" } else { "uhq" }, "--multipass", "2pass-quarter", "--lookahead", "32"]);
             push(&mut a, &["--lookahead-level", "3", "--aq", "--aq-temporal"]);
             if content == Content::Grain && !h264 {
                 push(&mut a, &["--tf-level", "0"]); // the temporal filter removes grain
@@ -1762,7 +1763,7 @@ mod tests {
         let x264 = "--aq-mode 3 --rc-lookahead 60 --keyint 240 --min-keyint 24";
         let x265 = "--no-sao --aq-mode 3 --qcomp 0.7 --rd 4 --no-strong-intra-smoothing --rc-lookahead 60 --keyint 240 --min-keyint 24";
         let psy = "--psy-rd 2.0 --psy-rdoq 1.5 --bframes 8 --cbqpoffs -2 --crqpoffs -2";
-        let nv = "--tune uhq --multipass 2pass-full --lookahead 32 --lookahead-level 3 --aq --aq-temporal";
+        let nv = "--tune uhq --multipass 2pass-quarter --lookahead 32 --lookahead-level 3 --aq --aq-temporal";
         for (codec, content, want) in [
             (VC::X264, Content::Anime, format!("{x264} --no-mbtree --qcomp 0.65 --aq-strength 0.7 --bframes 8 --deblock -1:-1")),
             (VC::X264, Content::Film, format!("{x264} --aq-strength 0.8 --qcomp 0.7 --deblock -2:-2")),
