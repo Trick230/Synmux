@@ -48,13 +48,15 @@ actions!(
 );
 
 const CONTEXT: &str = "TextBox";
-const BLINK: Duration = Duration::from_millis(500);
+/// Where the keys below work: the code box takes the same ones.
+const KEYS: &str = "TextBox || CodeBox";
+pub(super) const BLINK: Duration = Duration::from_millis(500);
 
-/// The keys of every text box.
+/// The keys of every text box and code box.
 pub fn bind_keys(cx: &mut App) {
     macro_rules! k {
         ($keys:expr, $a:expr) => {
-            KeyBinding::new($keys, $a, Some(CONTEXT))
+            KeyBinding::new($keys, $a, Some(KEYS))
         };
     }
     cx.bind_keys([
@@ -104,6 +106,7 @@ pub fn bind_keys(cx: &mut App) {
         k!("cmd-z", Undo),
         k!("cmd-shift-z", Redo),
     ]);
+    super::codebox::bind_keys(cx);
 }
 
 /// The Mac's Edit menu: the native file panels have their copy and paste through it.

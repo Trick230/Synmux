@@ -78,7 +78,7 @@ fn tick(end: Instant, last: Instant, now: Instant, held: Option<&'static str>) -
 fn holding(updating: bool, script: bool, reading: bool, dialog: bool, preview: bool) -> Option<&'static str> {
     [
         (updating, "the install or update is done"),
-        (script, "the script is saved"),
+        (script, "the code is written"),
         (reading, "the files are read"),
         (dialog, "the file dialog is closed"),
         (preview, "the preview is done"),

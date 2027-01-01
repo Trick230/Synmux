@@ -1,6 +1,7 @@
 // The window's own controls: their look and keys.
 mod button;
 mod checkbox;
+mod codebox;
 mod dropdown;
 mod radios;
 mod scroll;
@@ -12,6 +13,7 @@ mod textbox;
 
 pub use button::{Btn, IconButton};
 pub use checkbox::CheckBox;
+pub use codebox::{CodeBox, CodeBoxEvent};
 pub use dropdown::Dropdown;
 pub use radios::Radios;
 pub use scroll::ScrollView;

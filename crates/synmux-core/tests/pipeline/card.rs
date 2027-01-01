@@ -76,6 +76,24 @@ fn card_script_that_fails_anyway_says_why() {
 }
 
 #[test]
+fn card_script_error_in_its_card_branch_is_said() {
+    let Some(c) = card_ctx("card_script_branch") else { return };
+    let src = filter_clip(&c, "testsrc2=size=320x180:rate=24:duration=2", &[]);
+    let d = c.dir.join("out");
+    let script = own_script(&c, "s.vpy", "if gpu:\n    clip = Grainer(clip)\nclip.set_output()\n");
+    let said = "Filters: script: line 2: name 'Grainer' is not defined";
+    let (_, note) = done(rerun(&c, &job(&c, &src), &filter_opts(&d, script.clone())));
+    assert_eq!((note.matches(said).count(), note.matches(CARD_NOTE).count()), (1, 1), "{note}");
+    #[cfg(windows)]
+    {
+        let r = request(&c, &src, filter_opts(&d, script).filters, 0);
+        let shown = preview(&c.t, &r, &Kept::default(), &|_: Before| {}, &Control::new()).unwrap_or_else(|e| panic!("preview: {e:?}"));
+        assert_eq!(shown.notes, [said, CARD_NOTE]);
+    }
+    no_temp(&d);
+}
+
+#[test]
 fn card_script_fails_once_for_auto_quality_and_the_encode() {
     let Some(c) = card_ctx("card_script_quality") else { return };
     let src = make(&c, "src.mkv", &Spec { frames: 360, subs: false, chapters: false, ..Default::default() });

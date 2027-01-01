@@ -146,12 +146,13 @@ struct Part {
 struct Wanted {
     request: Request,
     engine: Option<String>,
+    run: u64, // the code window's Run: the same script again is a new picture
 }
 
 impl Wanted {
     /// The two are the same but for the picture's number.
     fn moved(&self, to: &Wanted) -> bool {
-        self.engine == to.engine && Request { frame: to.request.frame, ..self.request.clone() } == to.request
+        self.engine == to.engine && self.run == to.run && Request { frame: to.request.frame, ..self.request.clone() } == to.request
     }
 
     /// Whether a change to `to` waits: a new option may be followed by more, another place or source is meant.
@@ -193,6 +194,7 @@ pub(super) fn end_kept(kept: &Kept, slot: &Slot) {
 type End = Arc<Mutex<Option<Result<Shown, Error>>>>;
 
 struct Live {
+    run: u64,
     request: Request,
     handle: RunHandle,
     /// The source's picture, until it is on screen.
@@ -283,7 +285,7 @@ pub struct PreviewWindow {
     fps: f64,
     crop: Option<Option<[u32; 4]>>,
     deint: Option<Deint>, // what the crop was looked for with
-    script: Option<(PathBuf, Option<Arc<[u8]>>)>, // the user's script as it was read; None: it could not be
+    script: Option<(PathBuf, u64, Option<Arc<[u8]>>)>, // the user's script as it was read; None: it could not be
     wanted: Option<Wanted>, // None: nothing to ask for
     asked: Option<Wanted>,
     due: bool, // the pause after the last change is over
@@ -413,17 +415,8 @@ impl PreviewWindow {
         }
         let main = self.main.read(cx);
         let paused = self.paused;
-        self.paused = if main.running && !main.holding() {
-            Some(if main.idle_watch() {
-                "Paused while watching a folder"
-            } else if main.joining.is_some() {
-                "Paused while joining"
-            } else {
-                "Paused while converting"
-            })
-        } else {
-            main.filters.clicked().then_some("Paused while updating")
-        };
+        self.paused = main.preview_paused();
+        let run = main.code_run;
         let found = if self.paused.is_some() { None } else { main.preview_source() };
         let engine = main.filters.installed.as_ref().map(|e| e.version.clone());
         let (id, copy) = (main.sel.main(), main.main_options().video == VideoCodec::Copy);
@@ -457,12 +450,12 @@ impl PreviewWindow {
         }
         self.frame = self.frame.min(self.frames - 1);
         request.frame = self.frame;
-        // read once, until another script is chosen
-        if self.script.as_ref().map(|s| &s.0) != request.filters.script.as_ref() {
-            self.script = request.filters.script.as_ref().map(|p| (p.clone(), run::read_script(p).ok()));
+        // read once, until another script is chosen or the code window runs one
+        if self.script.as_ref().map(|s| (&s.0, s.1)) != request.filters.script.as_ref().map(|p| (p, run)) {
+            self.script = request.filters.script.as_ref().map(|p| (p.clone(), run, run::read_script(p).ok()));
         }
-        request.filters.script_text = self.script.as_ref().and_then(|s| s.1.clone());
-        let wanted = Wanted { request, engine };
+        request.filters.script_text = self.script.as_ref().and_then(|s| s.2.clone());
+        let wanted = Wanted { request, engine, run };
         if self.wanted.as_ref() == Some(&wanted) {
             return;
         }
@@ -525,7 +518,7 @@ impl PreviewWindow {
         if self.live.is_some() {
             return;
         }
-        let mut request = wanted.request.clone();
+        let (mut request, run) = (wanted.request.clone(), wanted.run);
         request.crop = self.crop;
         request.before = self.before_of.as_ref() != Some(&before_key(&request));
         self.asked = Some(wanted);
@@ -546,7 +539,7 @@ impl PreviewWindow {
             let r = run::preview(&tools, &asked, &kept, &|b| *first.lock().unwrap() = Some(b), &control);
             *result.lock().unwrap() = Some(r);
         });
-        self.live = Some(Live { pending: request.before, request, handle, early, end });
+        self.live = Some(Live { pending: request.before, request, run, handle, early, end });
         cx.notify();
     }
 
@@ -565,7 +558,9 @@ impl PreviewWindow {
         if finished {
             if let Some(live) = self.live.take() {
                 let end = live.end.lock().ok().and_then(|mut e| e.take());
-                self.finish(live.request, end.unwrap_or_else(|| Err(Error::Failed("Internal error".into()))), window);
+                let end = end.unwrap_or_else(|| Err(Error::Failed("Internal error".into())));
+                self.tell_code(live.run, &live.request, &end, cx);
+                self.finish(live.request, end, window);
                 cx.notify();
             }
         }
@@ -581,6 +576,25 @@ impl PreviewWindow {
             cx.notify();
         }
         busy
+    }
+
+    /// The code window is told how the request for a file it ran ended.
+    fn tell_code(&self, run: u64, request: &Request, end: &Result<Shown, Error>, cx: &mut Context<Self>) {
+        let Some(path) = request.filters.script.clone() else { return };
+        if run == 0 || matches!(end, Err(Error::Cancelled)) || self.stale(request) {
+            return;
+        }
+        let error = match end {
+            Err(Error::Failed(m)) => Some(m.lines().collect::<Vec<_>>().join(" ")),
+            // the card failed on a line of the script and the processor made up for it
+            Ok(s) => s.notes.iter().find(|n| n.starts_with("Filters: script: line ")).map(|n| format!("{}. The processor was used.", n.trim_end_matches('.'))),
+            _ => None,
+        };
+        let said = (run, self.id, path, error);
+        self.main.update(cx, |m, cx| {
+            m.code_said = Some(said);
+            cx.notify();
+        });
     }
 
     /// Another source was selected meanwhile.
@@ -1381,11 +1395,30 @@ impl Render for PreviewWindow {
             .children(bad.map(|why| row().child(div().text_color(c.warn).child(why))))
             .child(seek);
         let shut = this.downgrade();
-        frame::framed(window, cx, "Synmux preview", move |window, cx| drop(shut.update(cx, |t, _| t.shut(window))), page)
+        let leave = move |window: &mut Window, cx: &mut App| {
+            shut.update(cx, |t, _| t.shut(window)).ok();
+            true
+        };
+        frame::framed(window, cx, "Synmux preview", leave, page)
     }
 }
 
 impl MainWindow {
+    /// Why no picture is made for now.
+    pub(super) fn preview_paused(&self) -> Option<&'static str> {
+        if self.running && !self.holding() {
+            Some(if self.idle_watch() {
+                "Paused while watching a folder"
+            } else if self.joining.is_some() {
+                "Paused while joining"
+            } else {
+                "Paused while converting"
+            })
+        } else {
+            self.filters.clicked().then_some("Paused while updating")
+        }
+    }
+
     /// What the preview shows of the selected source; None: nothing is converted or it has no video. A copied
     /// video is shown as it is, without filters.
     /// Whether `preview_source` has one, without copying anything.
@@ -1577,7 +1610,7 @@ mod tests {
     fn wanted(path: &str, frame: u64, height: u32) -> Wanted {
         let filters = Filters { height, ..Default::default() };
         let request = Request { path: path.into(), index: 0, video: Default::default(), duration: 10., filters, ten_bit: false, frame, crop: None, before: false, burn: None, fonts: Vec::new() };
-        Wanted { request, engine: Some("82".into()) }
+        Wanted { request, engine: Some("82".into()), run: 0 }
     }
 
     #[test]

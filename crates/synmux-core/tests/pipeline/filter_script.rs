@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use synmux_core::batch::scripts;
 use synmux_core::tools::engine::Engine;
 use synmux_core::media::model::*;
 use synmux_core::media::probe;
@@ -371,6 +372,29 @@ fn a_script_does_a_whole_batch() {
     assert!(note.contains("Auto quality: CRF "), "{note}");
     assert_eq!(frames_of(&c, &out), 180);
     no_temp(&d);
+}
+
+#[test]
+fn a_stored_copy_runs_as_its_original_does() {
+    let Some(c) = filter_ctx("filter_script_copy") else { return };
+    let src = make(&c, "one.mkv", &Spec::default());
+    let folder = c.dir.join("mine");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("sibling_of_mine.py"), "EVERY = 2\n").unwrap();
+    let text = "from sibling_of_mine import EVERY\nclip = clip.std.SelectEvery(EVERY, 0)\nclip.set_output()\n";
+    let original = folder.join("s.vpy");
+    std::fs::write(&original, text).unwrap();
+    // the copy's folder has no sibling: it runs under the original's name
+    let copy = scripts::store(&c.dir.join("scripts"), text, Some(&original)).unwrap();
+    let [was, is] = [original, copy].map(|script| {
+        let filters = Filters { script_text: Some(read_script(&script).unwrap()), script: Some(script), ..Default::default() };
+        let o = filter_opts(&c.dir.join(if filters.script == Some(folder.join("s.vpy")) { "a" } else { "b" }), filters);
+        let (out, _) = done(run(&c, &job(&c, &src), &o, &[]));
+        let md5 = std::process::Command::new(&c.t.ffmpeg).args(["-v", "error", "-i"]).arg(&out).args(["-map", "0:v:0", "-f", "framemd5", "-"]).output().unwrap();
+        assert!(md5.status.success() && !md5.stdout.is_empty());
+        md5.stdout
+    });
+    assert!(was == is, "the copy's pictures differ from the original's");
 }
 
 #[test]

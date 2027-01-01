@@ -11,7 +11,7 @@ pub mod frame;
 pub mod frame {
     use gpui::{AnyElement, App, Edges, IntoElement, Pixels, SharedString, Styled, Window};
 
-    pub fn framed(_: &mut Window, _: &App, _: impl Into<SharedString>, _: impl Fn(&mut Window, &mut App) + 'static, content: impl IntoElement) -> AnyElement {
+    pub fn framed(_: &mut Window, _: &App, _: impl Into<SharedString>, _: impl Fn(&mut Window, &mut App) -> bool + 'static, content: impl IntoElement) -> AnyElement {
         content.into_any_element()
     }
 
@@ -25,6 +25,7 @@ pub mod frame {
 }
 #[cfg(target_os = "macos")]
 pub mod mac;
+pub mod python;
 pub mod theme;
 pub mod widgets;
 #[cfg(all(windows, feature = "drive"))]

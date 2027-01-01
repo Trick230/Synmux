@@ -7,9 +7,9 @@
 //   hold:X,Y (button down)  held:X,Y (a move with it down)  release:X,Y
 //   drag:X1,Y1,X2,Y2 (button down, moves, up, with a frame between)  resize:W,H
 //   close (as the title bar's close button: WM_CLOSE on Windows, performClose: on macOS; nothing on Linux)
-//   pick:PATH (the answer of the next script, model, watch-folder, join, attachment, chapters or iTunes dialog, which
-//   is not opened; the join and attachment dialogs take several files, separated by |)
-//   to:main / to:preview (the window the later steps go to; the main one at first)
+//   pick:PATH (the answer of the next code window's Open... or Save as..., model, watch-folder, join, attachment,
+//   chapters or iTunes dialog, which is not opened; the join and attachment dialogs take several files, separated by |)
+//   to:main / to:preview / to:code (the window the later steps go to; the main one at first)
 //   shot:NAME (writes that window's HWND, decimal, in DIR/NAME.req, then waits for DIR/NAME.ack: the
 //   caller takes the screenshot)  and, after the last step, DIR/done. Positions are logical pixels in
 //   the window.
@@ -158,8 +158,7 @@ pub fn start(window: &mut Window, cx: &mut App) {
                     "to" => {
                         let found = match arg {
                             "main" => Some(main),
-                            "preview" => cx.update(|_, cx| cx.windows().into_iter().find(|w| *w != main)).ok().flatten(),
-                            _ => None,
+                            _ => cx.update(|_, cx| crate::app::window::drive_window(arg, cx)).ok().flatten(),
                         };
                         match found {
                             Some(w) => target = w,

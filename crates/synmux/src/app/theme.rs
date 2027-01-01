@@ -29,6 +29,14 @@ pub struct Colors {
     pub popup: Rgba,
     pub pick: Rgba, // the highlighted list item
     pub track: Rgba, // the progress bar's rail
+    // the code box, on `edit`: Python's colours, the cursor's line and the line with the error
+    pub code_comment: Rgba,
+    pub code_string: Rgba,
+    pub code_number: Rgba,
+    pub code_keyword: Rgba,
+    pub code_call: Rgba,
+    pub code_line: Rgba,
+    pub code_mark: Rgba,
 }
 
 impl Colors {
@@ -55,6 +63,13 @@ impl Colors {
             popup: c(0x212125, 0xffffff),
             pick: rgba(if dark { 0xffffff24 } else { 0x0000001f }),
             track: c(0x34343a, 0xd2d2d8),
+            code_comment: c(0x939ca6, 0x56616b),
+            code_string: c(0xa5d6a7, 0x1a6b2a),
+            code_number: c(0xf0b37e, 0x9a4a00),
+            code_keyword: c(0xc4a1ff, 0x7a2ec0),
+            code_call: c(0x7cc4ff, 0x005cb8),
+            code_line: rgba(if dark { 0xffffff0d } else { 0x0000000a }),
+            code_mark: rgba(if dark { 0xff505030 } else { 0xd000001c }),
         }
     }
 }
@@ -153,5 +168,28 @@ mod tests {
         assert_eq!(l.edit, d.accent);
         assert_eq!(d.pick, rgba(0xffffff24));
         assert_eq!(l.pick, rgba(0x0000001f));
+    }
+
+    /// WCAG's contrast of two colours, `over` first laid on `under`.
+    fn contrast(text: Rgba, over: Rgba, under: Rgba) -> f32 {
+        let lum = |r: f32, g: f32, b: f32| {
+            let lin = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+        };
+        let mix = |o: f32, u: f32| o * over.a + u * (1. - over.a);
+        let (a, b) = (lum(text.r, text.g, text.b), lum(mix(over.r, under.r), mix(over.g, under.g), mix(over.b, under.b)));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn the_code_colours_can_be_read() {
+        for c in [Colors::of(true), Colors::of(false)] {
+            for text in [c.text, c.code_comment, c.code_string, c.code_number, c.code_keyword, c.code_call] {
+                for over in [c.edit, c.code_line, c.code_mark] {
+                    let got = contrast(text, over, c.edit);
+                    assert!(got >= 4.5, "{text:?} on {over:?}: {got}");
+                }
+            }
+        }
     }
 }

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{Context, Task};
+use synmux_core::batch::scripts;
 use synmux_core::media::model::{AudioCodec, Row, VideoCodec};
 use synmux_core::tools::engine::{self, Engine, Error, Outcome, Steps};
 use synmux_core::convert::run::{self, Control};
@@ -14,7 +15,7 @@ use synmux_core::tools::tensorrt;
 use synmux_core::tools::Tools;
 use synmux_core::tools::updates::{self, cpu, Kind, Report, Status};
 
-use super::{Asked, Dialog, Done, MainWindow, RunHandle, Slot};
+use super::{Asked, Done, MainWindow, RunHandle, Slot};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Op {
@@ -131,7 +132,7 @@ pub struct Filters {
     pub closing: bool,
     poll: Option<Task<()>>,
     pub script_saving: bool,
-    /// Why the last save of the rows as a script failed.
+    /// Why the rows' script could not be written.
     pub script_error: Option<String>,
     /// The chosen script's file was not there when last looked for.
     pub script_gone: bool,
@@ -399,7 +400,7 @@ impl MainWindow {
         let Some(path) = self.shown.filters.script.clone() else { return };
         cx.spawn(async move |this, cx| {
             let at = path.clone();
-            let gone = cx.background_executor().spawn(async move { !at.is_file() }).await;
+            let gone = cx.background_executor().spawn(async move { !scripts::script_file(&at).is_file() }).await;
             this.update(cx, |t, cx| {
                 if t.shown.filters.script.as_ref() == Some(&path) {
                     t.filters.script_gone = gone;
@@ -472,44 +473,6 @@ impl MainWindow {
         self.filters.itunes = path;
         self.filters.itunes_found = found;
         self.start_filters(Op::AppleFiles, cx);
-    }
-
-    /// What a script dialog answered.
-    pub(super) fn picked_script(&mut self, asked: Asked, what: Dialog, path: PathBuf, cx: &mut Context<Self>) {
-        self.filters.script_error = None;
-        self.forget_script_gone();
-        if !matches!(what, Dialog::SaveScript) {
-            self.answer(&asked, |o| o.filters.script = Some(path));
-            self.check_script(cx);
-            cx.notify();
-            return;
-        }
-        // writing runs the engine: off the UI thread
-        let (tools, filters) = (self.tools.clone(), asked.base.filters.clone());
-        self.filters.script_saving = true;
-        cx.spawn(async move |this, cx| {
-            let at = path.clone();
-            let done = cx.background_executor().spawn(async move { run::write_script(&tools, &filters, &at) }).await;
-            this.update(cx, |t, cx| {
-                t.filters.script_saving = false;
-                // what the tab says about a script is about the source it shows
-                let shown = t.opts_for == asked.shown;
-                match done {
-                    Ok(()) => {
-                        t.answer(&asked, |o| o.filters.script = Some(path));
-                        if shown {
-                            t.filters.script_gone = false;
-                        }
-                    }
-                    Err(e) if shown => t.filters.script_error = Some(e.lines().collect::<Vec<_>>().join(" ")),
-                    Err(_) => {}
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-        cx.notify();
     }
 
     pub(super) fn start_filters(&mut self, op: Op, cx: &mut Context<Self>) {

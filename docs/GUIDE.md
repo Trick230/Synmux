@@ -154,7 +154,7 @@ that come from it, where other programs can stop it.
   **Start**, adding files, a change to the list or to a file's options, closing the window, or a list
   that cannot be saved, an install you start, or the PC going to sleep meanwhile. The choice then goes
   back to nothing, as it does once carried out. Choosing the other action starts the 60 seconds again.
-- At zero it waits for an install or update, a file being read, a script being saved, an open file dialog
+- At zero it waits for an install or update, a file being read, code being written, an open file dialog
   or a preview to be over.
 - A shutdown ends every other program too, another Synmux or a command line conversion included.
 - A shutdown is never forced: a program with unsaved work may stop it. Sleep is offered only on a PC
@@ -709,7 +709,7 @@ With two or more of denoise, dehalo, anti-aliasing, AI model, AI model 2, resize
 rows in the **Filters** tab starts with a grip (six dots). Drag it onto another row, or focus it and
 press Up or Down, to change the order; these rows are shown in the order they run. **Reset order**,
 beside **Add filter**, brings the default back. The order is kept in the settings and in profiles, and
-the preview and **Save as script...** follow it. A script of your own replaces those rows, so there is no
+the preview and the code that **Edit code...** starts from follow it. A script of your own replaces those rows, so there is no
 order to change.
 
 Resize before the AI model makes the picture smaller before the model, which then enlarges that: a 1080p
@@ -901,7 +901,7 @@ pytorch.org and the rest from PyPI: 263 MB downloaded, about 710 MB on disk. It 
 there on macOS.
 
 - A `.pth`, `.pt` or `.safetensors` model is converted to ONNX once, when first used (**Start**, the preview or
-  **Save as script...**), on the processor. The file is at most 1 GB. The conversion uses at most half of the
+  **Edit code...**), on the processor. The file is at most 1 GB. The conversion uses at most half of the
   computer's memory (at least 4, at most 8 GB) and 10 minutes. On Linux it also leaves 3 GB of the system's memory
   free: it does not start, or ends, when it cannot.
 - Files are opened as weights only: one that carries code, and a TorchScript file, are refused. spandrel must
@@ -911,13 +911,13 @@ there on macOS.
   wrong runs on the processor, slowly, with a note; it is refused only when the processor's picture is not PyTorch's
   either.
 - Converted models are kept in the `models` folder beside the tools folder. It can be deleted: they are made
-  again when needed. Saved scripts use the files in it, and stop working without them.
+  again when needed. Code written from the rows uses the files in it, and stops working without them.
 
 **TensorRT (optional, NVIDIA)**
 
 **TensorRT** in Settings installs NVIDIA's own engine for AI models, under
 [NVIDIA's licence](https://docs.nvidia.com/deeplearning/tensorrt/latest/reference/sla.html). Conversions then use
-it where it is faster; the preview and saved scripts stay on DirectML. It is Windows only.
+it where it is faster; the preview and code written from the rows stay on DirectML. It is Windows only.
 
 - Needs a GeForce GTX 16 or RTX card, or a professional one of the same age or newer, a recent driver, and
   4.5 GB of free space. The download is about 2 GB.
@@ -932,19 +932,33 @@ it where it is faster; the preview and saved scripts stay on DirectML. It is Win
 
 ### Your own script
 
-**Load script...**, there once the filter engine is installed, puts a VapourSynth script of your own in the place of the filters
-from Denoise to Grain. Deinterlace, Deblock, Crop and Rotate still run before it. The replaced rows are hidden and keep
-their values.
+**Edit code...**, there once the filter engine is installed, opens the code window, where a VapourSynth script of your
+own takes the place of the filters from Denoise to Grain. Deinterlace, Deblock, Crop and Rotate still run before it; the
+window names those that do. It starts from the selected videos' script, or from their rows written as code. Once a
+script is used, the replaced rows are hidden and keep their values.
 
-| Button | What it does |
+| In the code window | What it does |
 | --- | --- |
-| Choose... | Uses another script |
-| Save as script... | Writes the rows' filters to a `.vpy` and uses it: a starting point to edit |
-| Edit | Opens the script in Notepad; on Linux in the desktop's text editor, or its folder when none is found |
-| × | Goes back to the rows |
+| Run (Ctrl+Enter; Cmd+Enter on macOS) | Gives the code to the selected videos and shows its picture in the preview. With none selected, new videos get it |
+| Open... | Loads a `.vpy` into the window |
+| Save as... | Writes the text to a `.vpy` of your choice, outside the `scripts` folder |
+| Back to the rows | Goes back to the rows and closes the window |
+
+Ctrl+F (Cmd+F on macOS) finds text: Enter and Shift+Enter go to the next and previous match, Escape closes. An error in
+the script is shown under the code, with its line marked. Running, finished and removed videos keep their code: a
+finished one can take new code once the queue is over.
+
+Each **Run** writes a code file in the `scripts` folder beside `settings.txt`, and the app never deletes those. A `.vpy`
+of yours is run from where it is while its text is unchanged; once edited, a copy is run and your file stays as it is.
+Only **Save as...** writes to it. Text not yet run is kept as a draft in the same folder. Closing the window with
+changes asks whether to run, discard or keep editing, and a draft left behind is offered with **Restore** and
+**Discard** the next time.
+
+On the **Filters** tab, the script's row shows **Your code**, or the name of your file, with **Edit code...** and ×, which
+goes back to the rows.
 
 **A script is a program.** It runs with your permissions and is not sandboxed: only use ones you trust.
-It runs after **Start**, and while the preview window is open. Choosing or editing it runs nothing by
+It runs after **Start**, and while the preview window is open. Opening or typing it runs nothing by
 itself.
 
 The script finds these names ready:
@@ -959,7 +973,7 @@ The script finds these names ready:
 | `full_height` | The height before the crop, once rotated |
 | `par` | The pixel aspect, a `Fraction`; assign it if the script changes the shape of the pixels |
 | `__file__` | The script's own path. Its folder is the current folder, so it can import modules beside it |
-| `ai_model(clip, path, factor, half, tile, matrix)` | Runs an ONNX model; **Save as script...** fills it in, with `'model2'` last for a second model |
+| `ai_model(clip, path, factor, half, tile, matrix)` | Runs an ONNX model; **Edit code...** fills it in, with `'model2'` last for a second model |
 | `matrix`, `transfer` | The video's colour matrix, for `ai_model`, and its transfer (16 and 18 are HDR) |
 
 `factor` is how many times the model enlarges; `half` is half precision (on Linux only on the card); `tile` is the largest
@@ -1000,7 +1014,7 @@ clip.set_output()
 | Filters: input: the decoder gives WxH instead of WxH | The decoder's picture size is not the probed one. The job fails |
 | Automatic crop skipped: the length is unknown | No crop detection; the picture is not cropped |
 | Inverse telecine skipped: the source is not 29.97 fps | The deinterlacing is left out for this source |
-| The script is gone: NAME | The chosen script is not there any more. Choose another or remove it |
+| The script is gone: NAME | The chosen script is not there any more. Use **Open...** in the code window to take another, or remove it |
 | The model is gone: NAME | The chosen model is not there any more. Choose another or remove it |
 | Update the filter engine in Settings | The engine was installed without the ONNX plugin |
 | Install PyTorch models in Settings to use NAME | A `.pth`, `.pt` or `.safetensors` model needs [PyTorch models](#pytorch-models) |
@@ -1067,7 +1081,7 @@ QTGMC. A script of your own is started again for each picture. This is not real-
 - **Position:** the seek bar, **-1 s**, **<**, **>** and **+1 s**. Left and Right move one picture (outside the Crop view),
   Shift+Left and Shift+Right one second, Space swaps before and after. I and O set the [Trim](#trim) **Start** and
   **End** at the picture shown. After Tab, Space presses the focused button.
-- **Reload** (with a script of your own): reads the script again after an edit.
+- **Reload** (with a script of your own): reads the script again after an edit made in another program.
 - **While converting:** the window says "Paused while converting". While the run itself is paused the
   preview works, without TensorRT, and **Resume** ends a picture in progress. **Start** cancels a preview in
   progress and unloads its filter engine. An update started in Settings does the same ("Paused while
@@ -1295,7 +1309,9 @@ values fall back to the defaults.
 
 The file is `settings.txt` beside `synmux.exe`, with the profiles' `profiles.txt` next to it, so
 copying the folder takes both along. To move to a new version, replace `synmux.exe` and `synmux-cli.exe`
-in the same folder, or copy `settings.txt` and `profiles.txt` to the new one.
+in the same folder, or copy `settings.txt`, `profiles.txt` and the `scripts` folder to the new one. That folder,
+beside `settings.txt`, holds the code files of [your own script](#your-own-script) and the drafts of code not run. The
+app never deletes a code file.
 
 When there is no `settings.txt` beside the exe, one is made there, and the files in
 `%APPDATA%\Synmux` (else `$XDG_CONFIG_HOME/synmux` or `~/.config/synmux`) are copied with it; those

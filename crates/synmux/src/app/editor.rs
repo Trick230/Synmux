@@ -1,11 +1,13 @@
-// A single-line text editor without any GUI: the text, the selection, the IME's marked range,
-// undo and redo, and the keys' moves and deletes. The text box (app/widgets/textbox.rs) draws it.
+// A text editor without any GUI: the text, the selection, the IME's marked range, undo and redo,
+// and the keys' moves and deletes. One line for the text box (app/widgets/textbox.rs), many for the
+// code box (app/widgets/codebox.rs).
 //
 // Derived from the text input of gpui's examples/input.rs.
 // Copyright 2022 - 2025 Zed Industries, Inc. Licensed under the Apache License, Version 2.0
 // (see LICENSE-APACHE next to Cargo.toml). Modified: the editor is split from its element,
 // with undo and redo, words, a clean-up of the text after each edit and a single-line paste.
 use std::ops::Range;
+use std::path::PathBuf;
 
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -21,12 +23,15 @@ pub fn clean_path(p: &str) -> &str {
 
 /// The most undo steps kept.
 const UNDO_LIMIT: usize = 100;
+/// The most text kept in the undo steps of code, whatever their number.
+const UNDO_BYTES: usize = 16 << 20;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Snapshot {
     text: String,
     sel: Range<usize>,
     reversed: bool,
+    origin: Option<PathBuf>,
 }
 
 /// What an edit is, for joining it to the one before: typing joins typing, a delete joins a delete.
@@ -57,6 +62,15 @@ pub fn flatten(s: &str) -> String {
     s.trim_end_matches(['\r', '\n']).replace("\r\n", " ").replace(['\r', '\n'], " ")
 }
 
+/// The line breaks of code as "\n", without the BOM some editors write.
+pub fn unix_lines(s: &str) -> String {
+    s.strip_prefix('\u{feff}').unwrap_or(s).replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn as_is(s: &str) -> &str {
+    s
+}
+
 pub struct Editor {
     text: String,
     sel: Range<usize>,
@@ -67,6 +81,9 @@ pub struct Editor {
     last: Option<Step>,
     compose: Option<Snapshot>, // the state before the IME composition in progress
     clean: fn(&str) -> &str,
+    code: bool,            // many lines
+    column: Option<usize>, // kept by the moves up and down
+    pub origin: Option<PathBuf>, // code: the file the text is from, which undo brings back with it
 }
 
 impl Editor {
@@ -82,6 +99,23 @@ impl Editor {
             last: None,
             compose: None,
             clean,
+            code: false,
+            column: None,
+            origin: None,
+        }
+    }
+
+    /// An editor of many lines.
+    pub fn code() -> Editor {
+        Editor { code: true, ..Editor::new(as_is) }
+    }
+
+    /// What typed or pasted text becomes.
+    fn fit(&self, s: &str) -> String {
+        if self.code {
+            unix_lines(s).replace('\t', "    ")
+        } else {
+            flatten(s)
         }
     }
 
@@ -116,31 +150,40 @@ impl Editor {
 
     /// The text set from outside: the cursor at the end, no history.
     pub fn set_text(&mut self, text: &str) {
-        self.text = text.to_string();
-        self.sel = text.len()..text.len();
+        self.text = if self.code { unix_lines(text) } else { text.to_string() };
+        self.sel = self.text.len()..self.text.len();
+        self.column = None;
         self.reversed = false;
         self.marked = None;
         self.compose = None;
         self.undo.clear();
         self.redo.clear();
         self.last = None;
+        self.origin = None;
     }
 
     fn snapshot(&self) -> Snapshot {
-        Snapshot { text: self.text.clone(), sel: self.sel.clone(), reversed: self.reversed }
+        Snapshot { text: self.text.clone(), sel: self.sel.clone(), reversed: self.reversed, origin: self.origin.clone() }
     }
 
     fn restore(&mut self, s: Snapshot) {
         self.text = s.text;
         self.sel = s.sel;
         self.reversed = s.reversed;
+        self.origin = s.origin;
         self.marked = None;
         self.compose = None;
+        self.column = None;
     }
 
     fn push_undo(&mut self, s: Snapshot) {
         self.undo.push(s);
-        if self.undo.len() > UNDO_LIMIT {
+        if self.code {
+            let mut bytes: usize = self.undo.iter().map(|s| s.text.len()).sum();
+            while bytes > UNDO_BYTES && self.undo.len() > 1 {
+                bytes -= self.undo.remove(0).text.len();
+            }
+        } else if self.undo.len() > UNDO_LIMIT {
             self.undo.remove(0);
         }
         self.redo.clear();
@@ -168,6 +211,7 @@ impl Editor {
         self.sel = end..end;
         self.reversed = false;
         self.marked = None;
+        self.column = None;
         self.clean_up();
         if self.text == before.text {
             self.last = None;
@@ -182,19 +226,51 @@ impl Editor {
         true
     }
 
+    // --- lines (split on "\n" only)
+
+    pub fn line_start(&self, offset: usize) -> usize {
+        self.text[..self.floor(offset)].rfind('\n').map_or(0, |i| i + 1)
+    }
+
+    pub fn line_end(&self, offset: usize) -> usize {
+        let o = self.floor(offset);
+        self.text[o..].find('\n').map_or(self.text.len(), |i| o + i)
+    }
+
+    /// Where graphemes and words are looked for: the line of `offset`, or all of a one-line text.
+    fn span(&self, offset: usize) -> Range<usize> {
+        if self.code {
+            self.line_start(offset)..self.line_end(offset)
+        } else {
+            0..self.text.len()
+        }
+    }
+
     // --- graphemes and words
 
     fn prev_boundary(&self, offset: usize) -> usize {
-        self.text.grapheme_indices(true).rev().find_map(|(i, _)| (i < offset).then_some(i)).unwrap_or(0)
+        let s = self.span(offset);
+        if offset == s.start {
+            return offset.saturating_sub(1);
+        }
+        s.start + self.text[s.clone()].grapheme_indices(true).rev().find_map(|(i, _)| (s.start + i < offset).then_some(i)).unwrap_or(0)
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
-        self.text.grapheme_indices(true).find_map(|(i, _)| (i > offset).then_some(i)).unwrap_or(self.text.len())
+        let s = self.span(offset);
+        if offset >= s.end {
+            return (offset + 1).min(self.text.len());
+        }
+        self.text[s.clone()].grapheme_indices(true).find_map(|(i, _)| (s.start + i > offset).then_some(s.start + i)).unwrap_or(s.end)
     }
 
     /// The start of the word before `offset`: the spaces, then the run of one kind of characters.
     fn word_start(&self, offset: usize) -> usize {
-        let gs: Vec<(usize, &str)> = self.text.grapheme_indices(true).filter(|(i, _)| *i < offset).collect();
+        let line = self.span(offset).start;
+        if offset == line {
+            return offset.saturating_sub(1);
+        }
+        let gs: Vec<(usize, &str)> = self.text[line..offset].grapheme_indices(true).map(|(i, g)| (line + i, g)).collect();
         let mut at = gs.len();
         while at > 0 && class(gs[at - 1].1) == Class::Space {
             at -= 1;
@@ -210,7 +286,11 @@ impl Editor {
 
     /// The start of the next word after `offset`: the rest of the run, then the spaces.
     fn word_end(&self, offset: usize) -> usize {
-        let gs: Vec<(usize, &str)> = self.text.grapheme_indices(true).filter(|(i, _)| *i >= offset).collect();
+        let end = self.span(offset).end;
+        if offset >= end {
+            return (offset + 1).min(self.text.len());
+        }
+        let gs: Vec<(usize, &str)> = self.text[offset..end].grapheme_indices(true).map(|(i, g)| (offset + i, g)).collect();
         let mut at = 0;
         if let Some(g) = gs.first() {
             let k = class(g.1);
@@ -221,14 +301,15 @@ impl Editor {
         while at < gs.len() && class(gs[at].1) == Class::Space {
             at += 1;
         }
-        gs.get(at).map_or(self.text.len(), |g| g.0)
+        gs.get(at).map_or(end, |g| g.0)
     }
 
     /// The word (or the run of spaces) around `offset`, for a double click.
     pub fn word_at(&self, offset: usize) -> Range<usize> {
-        let gs: Vec<(usize, &str)> = self.text.grapheme_indices(true).collect();
+        let line = self.span(offset);
+        let gs: Vec<(usize, &str)> = self.text[line.clone()].grapheme_indices(true).map(|(i, g)| (line.start + i, g)).collect();
         if gs.is_empty() {
-            return 0..0;
+            return line.start..line.start;
         }
         let at = gs.iter().rposition(|(i, _)| *i <= offset).unwrap_or(0);
         let k = class(gs[at].1);
@@ -239,7 +320,7 @@ impl Editor {
         while b < gs.len() && class(gs[b].1) == k {
             b += 1;
         }
-        gs[a].0..gs.get(b).map_or(self.text.len(), |g| g.0)
+        gs[a].0..gs.get(b).map_or(line.end, |g| g.0)
     }
 
     // --- moves (they end the typing step)
@@ -257,6 +338,7 @@ impl Editor {
         let o = self.floor(offset);
         self.sel = o..o;
         self.reversed = false;
+        self.column = None;
         self.last = None;
     }
 
@@ -272,6 +354,7 @@ impl Editor {
             self.reversed = !self.reversed;
             self.sel = self.sel.end..self.sel.start;
         }
+        self.column = None;
         self.last = None;
     }
 
@@ -308,16 +391,84 @@ impl Editor {
     }
 
     pub fn home(&mut self, select: bool) {
-        self.go(0, select);
+        self.go(self.span(self.cursor()).start, select);
     }
 
     pub fn end(&mut self, select: bool) {
-        self.go(self.text.len(), select);
+        self.go(self.span(self.cursor()).end, select);
+    }
+
+    /// Up (negative) or down by `lines`, keeping the column; past the first or last line, to its end.
+    pub fn vertical(&mut self, lines: isize, select: bool) {
+        let cursor = self.cursor();
+        let mut start = self.line_start(cursor);
+        let column = self.column.unwrap_or_else(|| self.text[start..cursor].graphemes(true).count());
+        let mut moved = false;
+        for _ in 0..lines.unsigned_abs() {
+            if lines < 0 {
+                if start == 0 {
+                    break;
+                }
+                start = self.line_start(start - 1);
+            } else {
+                let end = self.line_end(start);
+                if end == self.text.len() {
+                    break;
+                }
+                start = end + 1;
+            }
+            moved = true;
+        }
+        let to = if moved {
+            let line = &self.text[start..self.line_end(start)];
+            start + line.grapheme_indices(true).nth(column).map_or(line.len(), |g| g.0)
+        } else if lines < 0 {
+            0
+        } else {
+            self.text.len()
+        };
+        self.go(to, select);
+        self.column = Some(column);
+    }
+
+    /// The line around `offset` with its break, for a triple click.
+    pub fn select_line(&mut self, offset: usize) {
+        self.select_range(self.line_start(offset)..(self.line_end(offset) + 1).min(self.text.len()));
+    }
+
+    /// Selects the next (or previous) match of `query`, ignoring case and going around the end.
+    pub fn find(&mut self, query: &str, forward: bool) -> bool {
+        let query: Vec<char> = query.chars().collect();
+        if query.is_empty() {
+            return false;
+        }
+        let at = |start: usize| {
+            let mut chars = self.text[start..].char_indices();
+            let mut end = start;
+            for q in &query {
+                let (i, c) = chars.next()?;
+                if !c.to_lowercase().eq(q.to_lowercase()) {
+                    return None;
+                }
+                end = start + i + c.len_utf8();
+            }
+            Some(start..end)
+        };
+        let starts = || self.text.char_indices().map(|c| c.0);
+        let found = if forward {
+            starts().filter(|&i| i >= self.sel.end).find_map(at).or_else(|| starts().find_map(at))
+        } else {
+            starts().rev().filter(|&i| i < self.sel.start).find_map(at).or_else(|| starts().rev().find_map(at))
+        };
+        let Some(found) = found else { return false };
+        self.select_range(found);
+        true
     }
 
     pub fn select_all(&mut self) {
         self.sel = 0..self.text.len();
         self.reversed = false;
+        self.column = None;
         self.last = None;
     }
 
@@ -325,6 +476,7 @@ impl Editor {
         let (a, b) = (self.floor(r.start), self.floor(r.end));
         self.sel = a.min(b)..a.max(b);
         self.reversed = false;
+        self.column = None;
         self.last = None;
     }
 
@@ -341,7 +493,92 @@ impl Editor {
         if self.marked.is_some() {
             return false;
         }
-        self.edit(self.sel.clone(), &flatten(s), Step::Other)
+        let new = self.fit(s);
+        self.edit(self.sel.clone(), &new, Step::Other)
+    }
+
+    /// All the text replaced in one undo step, the cursor at the start.
+    pub fn replace_all(&mut self, text: &str) -> bool {
+        if self.marked.is_some() {
+            return false;
+        }
+        let new = if self.code { unix_lines(text) } else { flatten(text) };
+        let changed = self.edit(0..self.text.len(), &new, Step::Other);
+        if changed {
+            self.move_to(0);
+        }
+        changed
+    }
+
+    /// Enter in code: the line's indent again, and 4 more after a ":".
+    pub fn newline(&mut self) -> bool {
+        if !self.code || self.marked.is_some() {
+            return false;
+        }
+        let head = &self.text[self.line_start(self.sel.start)..self.sel.start];
+        let mut new = String::from("\n");
+        new.extend(head.chars().take_while(|c| matches!(c, ' ' | '\t')));
+        if head.trim_end().ends_with(':') {
+            new.push_str("    ");
+        }
+        self.edit(self.sel.clone(), &new, Step::Other)
+    }
+
+    /// Tab in code: 4 spaces, or the selected lines indented.
+    pub fn tab(&mut self) -> bool {
+        if !self.code || self.marked.is_some() {
+            return false;
+        }
+        if self.sel.is_empty() {
+            return self.edit(self.sel.clone(), "    ", Step::Other);
+        }
+        self.shift_lines(false)
+    }
+
+    /// Shift+Tab in code: the lines of the cursor or the selection, one step back.
+    pub fn outdent(&mut self) -> bool {
+        self.code && self.marked.is_none() && self.shift_lines(true)
+    }
+
+    fn shift_lines(&mut self, out: bool) -> bool {
+        let (sel, reversed) = (self.sel.clone(), self.reversed);
+        let first = self.line_start(sel.start);
+        // a selection that ends at a line's start does not take that line
+        let ends_before = !sel.is_empty() && self.line_start(sel.end) == sel.end;
+        let end = self.line_end(if ends_before { sel.end - 1 } else { sel.end });
+        let mut new = String::new();
+        let mut to = [sel.start, sel.end];
+        let mut at = first;
+        for (i, line) in self.text[first..end].split('\n').enumerate() {
+            let cut = match out {
+                false => 0,
+                true if line.starts_with('\t') => 1,
+                true => (line.len() - line.trim_start_matches(' ').len()).min(4),
+            };
+            let add = if out || line.is_empty() { 0 } else { 4 };
+            if i > 0 {
+                new.push('\n');
+            }
+            new.push_str(&"    "[..add]);
+            new.push_str(&line[cut..]);
+            for (to, old) in to.iter_mut().zip([sel.start, sel.end]) {
+                if old > at + line.len() {
+                    *to = *to + add - cut;
+                } else if old >= at {
+                    // a selection from the line's start keeps the new indent inside it
+                    let column = old - at;
+                    *to = *to + if column > 0 { add } else { 0 } - cut.min(column);
+                }
+            }
+            at += line.len() + 1;
+        }
+        if new == self.text[first..end] {
+            return false;
+        }
+        self.edit(first..end, &new, Step::Other);
+        self.sel = to[0]..to[1];
+        self.reversed = reversed;
+        true
     }
 
     /// Removes the selection (a cut).
@@ -438,6 +675,7 @@ impl Editor {
     pub fn set_selection_utf16(&mut self, r: Range<usize>) {
         self.sel = self.range_from_utf16(&r);
         self.reversed = false;
+        self.column = None;
         self.last = None;
     }
 
@@ -455,7 +693,7 @@ impl Editor {
     /// text was marked, commits it.
     pub fn replace(&mut self, range: Option<Range<usize>>, s: &str) -> bool {
         let range = range.map(|r| self.range_from_utf16(&r)).or(self.marked.clone()).unwrap_or(self.sel.clone());
-        let flat = flatten(s);
+        let flat = self.fit(s);
         if self.marked.is_none() {
             return self.edit(range, &flat, Step::Type);
         }
@@ -477,7 +715,8 @@ impl Editor {
         if self.compose.is_none() {
             self.compose = Some(self.snapshot());
         }
-        let flat = flatten(s);
+        self.column = None;
+        let flat = self.fit(s);
         self.text.replace_range(range.clone(), &flat);
         self.marked = (!flat.is_empty()).then(|| range.start..range.start + flat.len());
         let start16 = self.offset_to_utf16(range.start);
@@ -940,5 +1179,175 @@ mod tests {
         assert_eq!(e.selection(), 7..10);
         e.insert("z");
         assert_eq!(e.text(), "aç😀z");
+    }
+
+    fn code(text: &str) -> Editor {
+        let mut e = Editor::code();
+        e.set_text(text);
+        e.move_to(0);
+        e
+    }
+
+    #[test]
+    fn undo_brings_back_the_file_the_text_was_from() {
+        let mut e = Editor::code();
+        e.set_text("rows");
+        assert!(e.replace_all("a file"));
+        e.origin = Some("a.vpy".into());
+        typed(&mut e, " edited");
+        e.undo();
+        assert_eq!(e.origin, Some("a.vpy".into()));
+        e.undo();
+        assert_eq!((e.text(), e.origin.as_deref()), ("rows", None));
+        e.redo();
+        assert_eq!((e.text(), e.origin.clone()), ("a file", Some("a.vpy".into())));
+    }
+
+    #[test]
+    fn code_keeps_its_lines() {
+        let mut e = Editor::code();
+        e.paste("a\r\nb\rc\n\td\n");
+        assert_eq!(e.text(), "a\nb\nc\n    d\n");
+        typed(&mut e, "x\ty");
+        assert_eq!(e.text(), "a\nb\nc\n    d\nx    y");
+        // a text set from outside keeps its tabs
+        e.set_text("\u{feff}a\r\n\tb");
+        assert_eq!(e.text(), "a\n\tb");
+        e.replace_and_mark(None, "\nに", None);
+        e.replace(None, "\n日");
+        assert_eq!(e.text(), "a\n\tb\n日");
+    }
+
+    #[test]
+    fn home_end_and_the_boundaries_stay_on_the_line() {
+        let mut e = code("ab cd\n\n  ef");
+        e.move_to(3);
+        e.end(false);
+        assert_eq!(e.cursor(), 5);
+        e.home(false);
+        assert_eq!(e.cursor(), 0);
+        e.move_to(8);
+        e.home(true);
+        assert_eq!(e.selection(), 7..8);
+        // words and graphemes cross a line break as one step
+        e.move_to(5);
+        e.word_right(false);
+        assert_eq!(e.cursor(), 6);
+        e.word_right(false);
+        assert_eq!(e.cursor(), 7);
+        e.word_right(false);
+        assert_eq!(e.cursor(), 9);
+        e.move_to(7);
+        e.word_left(false);
+        assert_eq!(e.cursor(), 6);
+        e.left(false);
+        assert_eq!(e.cursor(), 5);
+        e.right(false);
+        e.right(false);
+        assert_eq!(e.cursor(), 7);
+        assert_eq!(e.word_at(1), 0..2);
+        assert_eq!(e.word_at(6), 6..6, "an empty line");
+        e.select_line(1);
+        assert_eq!(e.selected_text(), "ab cd\n");
+        e.select_line(9);
+        assert_eq!(e.selected_text(), "  ef");
+    }
+
+    #[test]
+    fn up_and_down_keep_the_column() {
+        let mut e = code("abcdef\nab\n日本語テキスト");
+        e.move_to(4);
+        e.vertical(1, false);
+        assert_eq!(e.cursor(), 9, "the end of a shorter line");
+        e.vertical(1, false);
+        assert_eq!(e.cursor(), 10 + 4 * 3);
+        e.vertical(1, false);
+        assert_eq!(e.cursor(), e.text().len());
+        e.vertical(-2, false);
+        assert_eq!(e.cursor(), 4);
+        e.vertical(-1, false);
+        assert_eq!(e.cursor(), 0);
+        e.vertical(9, true);
+        assert_eq!(e.selection(), 0..10 + 4 * 3, "the column is still the one from before");
+        // a move to the side forgets the column
+        e.move_to(9);
+        e.vertical(-1, false);
+        assert_eq!(e.cursor(), 2);
+    }
+
+    #[test]
+    fn enter_copies_the_indent() {
+        let mut e = code("    if x:");
+        e.end(false);
+        assert!(e.newline());
+        assert_eq!(e.text(), "    if x:\n        ");
+        typed(&mut e, "y");
+        e.newline();
+        assert_eq!(e.text(), "    if x:\n        y\n        ");
+        e.move_to(2);
+        e.newline();
+        assert!(e.text().starts_with("  \n    if x:"), "only the indent before the cursor");
+        assert!(!Editor::new(same).newline());
+    }
+
+    #[test]
+    fn tab_indents_the_selected_lines() {
+        let mut e = code("a\n\nbb\ncc");
+        e.tab();
+        assert_eq!((e.text(), e.cursor()), ("    a\n\nbb\ncc", 4));
+        e.undo();
+        // up to the start of the last line, which stays; the empty one too
+        e.select_range(0..6);
+        assert!(e.tab());
+        assert_eq!(e.text(), "    a\n\n    bb\ncc");
+        assert_eq!(e.selected_text(), "    a\n\n    bb\n");
+        assert!(e.outdent());
+        assert_eq!((e.text(), e.selection()), ("a\n\nbb\ncc", 0..6));
+        assert!(!e.outdent());
+        e.undo();
+        assert_eq!(e.text(), "    a\n\n    bb\ncc");
+        let mut e = code("\ta\n  b");
+        e.move_to(2);
+        e.select_to(5);
+        e.outdent();
+        assert_eq!((e.text(), e.selection()), ("a\nb", 1..2));
+    }
+
+    #[test]
+    fn find_ignores_case_and_goes_around() {
+        let mut e = code("Clip = clip\nCLIP ção");
+        for want in [0..4, 7..11, 12..16, 0..4] {
+            assert!(e.find("clip", true));
+            assert_eq!(e.selection(), want);
+        }
+        assert!(e.find("clip", false));
+        assert_eq!(e.selection(), 12..16);
+        assert!(e.find("ÇÃ", true));
+        assert_eq!(e.selected_text(), "çã");
+        assert!(!e.find("nothing", true) && !e.find("", true));
+    }
+
+    #[test]
+    fn replace_all_is_one_step() {
+        let mut e = code("old");
+        assert!(e.replace_all("new\r\n\ttext"));
+        assert_eq!((e.text(), e.cursor()), ("new\n\ttext", 0));
+        assert!(!e.replace_all("new\n\ttext"));
+        e.undo();
+        assert_eq!(e.text(), "old");
+    }
+
+    #[test]
+    fn the_history_of_code_is_limited_by_bytes() {
+        let mut e = code("");
+        for _ in 0..150 {
+            e.paste("x");
+        }
+        assert_eq!(e.undo.len(), 150);
+        e.set_text(&"a".repeat(5 << 20));
+        for _ in 0..6 {
+            e.paste("x");
+        }
+        assert_eq!(e.undo.len(), 3);
     }
 }

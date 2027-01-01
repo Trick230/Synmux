@@ -71,8 +71,8 @@ fn click(action: Click, e: &MouseDownEvent, window: &mut Window) {
 }
 
 /// `content` as the whole window, inside a frame where the system draws none. The bar's X does `leave`, what the
-/// window does when it is asked to close, and then closes it.
-pub fn framed(window: &mut Window, cx: &App, title: impl Into<SharedString>, leave: impl Fn(&mut Window, &mut App) + 'static, content: impl IntoElement) -> AnyElement {
+/// window does when it is asked to close, and then closes it unless `leave` refused.
+pub fn framed(window: &mut Window, cx: &App, title: impl Into<SharedString>, leave: impl Fn(&mut Window, &mut App) -> bool + 'static, content: impl IntoElement) -> AnyElement {
     // also maximized or fullscreen: GPUI drops it on the tiled sides, and a zero would lose it on the way back
     if tiling(window).is_some() && window.client_inset() != Some(px(SHADOW)) {
         window.set_client_inset(px(SHADOW));
@@ -138,8 +138,9 @@ pub fn framed(window: &mut Window, cx: &App, title: impl Into<SharedString>, lea
             WindowButton::Close => {
                 let leave = leave.clone();
                 button(b.id(), "Close", Glyph::Close).on_click(move |_, window, cx| {
-                    leave(window, cx);
-                    window.remove_window();
+                    if leave(window, cx) {
+                        window.remove_window();
+                    }
                 })
             }
         }))

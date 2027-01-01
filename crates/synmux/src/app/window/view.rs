@@ -11,6 +11,7 @@ use super::ending::Then;
 use synmux_core::batch::{pairs::Problem, profiles, settings};
 use synmux_core::convert::run;
 use synmux_core::tools::apple_dir;
+use synmux_core::batch::scripts;
 use synmux_core::tools::engine;
 use synmux_core::tools::pytorch;
 use synmux_core::tools::tensorrt;
@@ -221,32 +222,6 @@ fn open_dir(dir: &Path) {
         // some wait until the file manager closes
         std::thread::spawn(move || child.wait());
     }
-}
-
-/// Notepad, never the file association (which could run the script); not under `Control`, so it outlives a run.
-#[cfg(windows)]
-fn edit_script(path: &Path) {
-    let _ = std::process::Command::new(engine::system_dir().join("notepad.exe")).arg(path).spawn();
-}
-
-/// TextEdit, never the file association, for the same reason.
-#[cfg(target_os = "macos")]
-fn edit_script(path: &Path) {
-    if let Ok(mut child) = synmux_core::tools::command(Path::new("open")).arg("-e").arg(path).spawn() {
-        std::thread::spawn(move || child.wait());
-    }
-}
-
-/// The first of the desktops' text editors that is there, for the same reason; without one, the script's folder.
-#[cfg(target_os = "linux")]
-fn edit_script(path: &Path) {
-    for editor in ["gnome-text-editor", "gedit", "kate", "kwrite", "mousepad", "xed", "pluma", "featherpad", "lxqt-notepad"] {
-        if let Ok(mut child) = synmux_core::tools::command(Path::new(editor)).arg(path).spawn() {
-            std::thread::spawn(move || child.wait());
-            return;
-        }
-    }
-    open_dir(path.parent().unwrap_or(path));
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1805,19 +1780,11 @@ impl MainWindow {
                     },
                 )))
                 .child(Btn::new("preview", "Preview...").enabled((!self.running || self.holding()) && self.has_preview_source()).on_click(act(this, |t, _, cx| t.open_preview(cx))))
-                // the dialog takes a .vpy, which the engine reads
                 .when(rows_free && engine, |d| {
                     d.child(
-                        Btn::new("script-load", "Load script...")
-                            .enabled(free && !saving)
-                            .on_click(act(this, |t, w, cx| t.browse(Dialog::Script, w, cx))),
-                    )
-                })
-                .when(rows_free && engine, |d| {
-                    d.child(
-                        Btn::new("script-save", "Save as script...")
+                        Btn::new("script-code", "Edit code...")
                             .enabled(free && !engine_busy && !saving)
-                            .on_click(act(this, |t, w, cx| t.browse(Dialog::SaveScript, w, cx))),
+                            .on_click(act(this, |t, _, cx| t.open_code(cx))),
                     )
                 })
                 .when(f.reordered(), |d| {
@@ -2052,25 +2019,31 @@ impl MainWindow {
         }
 
         // the user's own script, in place of the rows from denoise on
-        let name = script.as_ref().map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        let name = script.as_ref().map(|p| {
+            if scripts::is_copy(p) {
+                "Your code".into()
+            } else {
+                p.file_name().unwrap_or_default().to_string_lossy().into_owned()
+            }
+        });
         let said = match (&self.filters.script_error, name) {
-            _ if saving => Some(("Saving...".to_string(), false)),
+            _ if saving => Some(("Writing the code...".to_string(), false)),
             (Some(e), _) => Some((e.clone(), true)),
             (None, Some(name)) if self.filters.script_gone => Some((format!("The script is gone: {name}"), true)),
             (None, name) => name.map(|name| (name, false)),
         };
         let said = said.map(|(said, warn)| named("script-name", said, warn));
-        if let Some(path) = script {
-            let own = row("Script")
-                .children(said)
-                .child(
-                    Btn::new("script-choose", "Choose...")
-                        .enabled(free && !saving)
-                        .on_click(act(this, |t, w, cx| t.browse(Dialog::Script, w, cx))),
-                )
-                .child(Btn::new("script-edit", "Edit").on_click(move |_, _| edit_script(&path)));
+        if script.is_some() {
+            let own = row("Script").children(said).child(
+                Btn::new("script-edit", "Edit code...")
+                    .enabled(free && !saving)
+                    .on_click(act(this, |t, _, cx| t.open_code(cx))),
+            );
             panel = panel
                 .child(remove(own, "script-remove", "Remove Script", |t: &mut MainWindow| {
+                    if let Some(path) = t.shown.filters.script.clone().filter(|_| !t.locked()) {
+                        t.removed.push((t.asked().ids, path));
+                    }
                     t.edit_options(|o| o.filters.script = None);
                     t.filters.script_error = None;
                     t.forget_script_gone();
@@ -2799,7 +2772,12 @@ impl Render for MainWindow {
             .child(middle)
             .children(not_used)
             .child(footer);
-        frame::framed(window, cx, "Synmux", act(&this, |t, _, cx| t.leave(cx)), page)
+        let leave = act(&this, |t, _, cx| t.leave(cx));
+        let leave = move |window: &mut Window, cx: &mut App| {
+            leave(window, cx);
+            true
+        };
+        frame::framed(window, cx, "Synmux", leave, page)
     }
 }
 

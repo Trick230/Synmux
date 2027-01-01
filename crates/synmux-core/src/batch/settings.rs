@@ -275,6 +275,11 @@ pub fn profiles_path() -> Option<PathBuf> {
     path().and_then(|p| beside(&p))
 }
 
+/// The code window's folder, `scripts` beside the settings; none as for the profiles.
+pub fn scripts_path() -> Option<PathBuf> {
+    path().filter(|p| !p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("scripts"))).map(|p| p.with_file_name("scripts"))
+}
+
 /// The saved list, queue.json beside the settings; none as for the profiles.
 pub fn queue_path() -> Option<PathBuf> {
     path().filter(|p| !p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("queue.json"))).map(|p| p.with_file_name("queue.json"))

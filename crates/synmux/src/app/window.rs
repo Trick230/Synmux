@@ -35,6 +35,7 @@ use saving::Saving;
 use watching::Watching;
 use worker::{shutdown, work};
 
+mod code;
 mod ending;
 mod filters;
 mod joining;
@@ -165,8 +166,6 @@ enum Dialog {
     Track(u64),
     Attach(u64),
     Chapters(u64),
-    Script,
-    SaveScript,
     Watch,
     Join,
     /// Whose model is asked for.
@@ -252,6 +251,11 @@ struct MainWindow {
     preview: Option<WindowHandle<preview::PreviewWindow>>,
     preview_opening: bool,
     preview_slot: Slot, // the preview's worker
+    code: Option<WindowHandle<code::CodeWindow>>,
+    code_opening: bool,
+    code_run: u64, // the code window's last Run
+    code_said: Option<(u64, Option<u64>, PathBuf, Option<String>)>, // how the preview's request for it ended
+    removed: Vec<(Vec<u64>, PathBuf)>, // scripts removed from rows, which Edit code... offers again
     kept: Kept, // its filter process
     sig: u64, // what the list looked like when the window last changed because of the worker
     poll: Option<Task<()>>, // dropping it stops the polling
@@ -569,6 +573,11 @@ impl MainWindow {
             preview: None,
             preview_opening: false,
             preview_slot,
+            code: None,
+            code_opening: false,
+            code_run: 0,
+            code_said: None,
+            removed: Vec::new(),
             kept: Kept::default(),
             missing: lacked(&tools),
             software: VideoCodec::software(&tools, cpu()),
@@ -690,6 +699,7 @@ impl MainWindow {
         self.filters.closing = true;
         self.filters.cancel();
         self.close_preview(cx);
+        self.close_code(cx);
     }
 
     /// The extra-arguments box shows the chosen encoder's own.
@@ -1256,9 +1266,9 @@ impl MainWindow {
             Dialog::Attach(id) => self.others(id),
             _ => vec![],
         };
-        // scripted UI runs answer the script, model, join, attachment and chapters dialogs themselves (`pick:PATH`)
+        // scripted UI runs answer the model, join, attachment and chapters dialogs themselves (`pick:PATH`)
         #[cfg(feature = "drive")]
-        if matches!(what, Dialog::Script | Dialog::SaveScript | Dialog::Watch | Dialog::Join | Dialog::Model(_) | Dialog::Attach(_) | Dialog::Chapters(_) | Dialog::ITunes) {
+        if matches!(what, Dialog::Watch | Dialog::Join | Dialog::Model(_) | Dialog::Attach(_) | Dialog::Chapters(_) | Dialog::ITunes) {
             if let Some(path) = crate::app::drive::PICK.lock().unwrap().take() {
                 return match what {
                     Dialog::Watch => self.watch_folder(path, cx),
@@ -1277,7 +1287,7 @@ impl MainWindow {
                         self.set_chapters_file(id, Some(path));
                         cx.notify();
                     }
-                    _ => self.picked_script(asked, what, path, cx),
+                    _ => {}
                 };
             }
         }
@@ -1300,8 +1310,6 @@ impl MainWindow {
                     let exts: Vec<&str> = files::VIDEO_EXT.to_vec();
                     dialog.add_filter("Video", &exts[..]).add_filter("All files", &["*"]).pick_files().await
                 }
-                Dialog::Script => dialog.add_filter("VapourSynth script", &["vpy"]).pick_file().await.map(|f| vec![f]),
-                Dialog::SaveScript => dialog.add_filter("VapourSynth script", &["vpy"]).save_file().await.map(|f| vec![f]),
                 Dialog::ITunes => {
                     let dialog = dialog.set_title("Choose the iTunes installer (iTunes64Setup.exe)");
                     dialog.add_filter("iTunes installer", &["exe"]).pick_file().await.map(|f| vec![f])
@@ -1340,11 +1348,6 @@ impl MainWindow {
                             t.answer(&asked, |o| o.out_dir = dir);
                             let text = t.shown.out_dir.clone();
                             t.out_box.update(cx, |b, cx| b.set_text(&text, window, cx));
-                        }
-                    }
-                    Dialog::Script | Dialog::SaveScript => {
-                        if let Some(p) = picked.into_iter().next() {
-                            t.picked_script(asked, what, p, cx);
                         }
                     }
                     Dialog::Watch => {
@@ -2369,6 +2372,16 @@ async fn ended() {
     .await
 }
 
+/// The preview or the code window, for a scripted UI run.
+#[cfg(feature = "drive")]
+pub(crate) fn drive_window(name: &str, cx: &App) -> Option<gpui::AnyWindowHandle> {
+    cx.windows().into_iter().find(|w| match name {
+        "preview" => w.downcast::<preview::PreviewWindow>().is_some(),
+        "code" => w.downcast::<code::CodeWindow>().is_some(),
+        _ => false,
+    })
+}
+
 pub fn run(hidden: bool) {
     // before any other thread starts
     #[cfg(not(windows))]
@@ -2451,9 +2464,10 @@ pub fn run(hidden: bool) {
                 cx.on_app_quit(move |cx| {
                     if !cx.windows().is_empty() {
                         quit_view.read(cx).save_at_exit();
-                        quit_view.update(cx, |t, _| {
+                        quit_view.update(cx, |t, cx| {
                             t.start_when_read = false;
                             t.close_list();
+                            t.save_code(cx);
                         });
                         // cancelled first, so both stop at once
                         quit_view.read(cx).filters.cancel();
@@ -2555,6 +2569,25 @@ mod tests {
             pairs: vec![],
             lacks: vec![],
             held: false,
+        }
+    }
+
+    #[test]
+    fn code_goes_to_the_rows_that_can_take_it() {
+        let mut l: Vec<Entry> = (0..3).map(entry).collect();
+        l[1].state = State::Running { stage: String::new(), progress: 0., fps: 0., left: None, started: std::time::Instant::now() };
+        l[2].state = State::Waiting;
+        let (h1, h2) = (Some(PathBuf::from("h1.vpy")), Some(PathBuf::from("h2.vpy")));
+        // a finished row while a batch is live, and a running one, keep theirs
+        assert_eq!(code::script_rows(&mut l, &[0, 1, 2], &h1, true), [2]);
+        assert_eq!(l.iter().map(|e| e.options.filters.script.clone()).collect::<Vec<_>>(), [None, None, h1.clone()]);
+        assert!(matches!(l[0].state, State::Done { .. }));
+        // no batch: the finished row takes it and waits again
+        for to in [&h1, &h2, &h1, &None] {
+            assert_eq!(code::script_rows(&mut l, &[0, 1, 2], to, false), [0, 2]);
+            assert_eq!([&l[0].options.filters.script, &l[2].options.filters.script], [to, to]);
+            assert_eq!(l[1].options.filters.script, None);
+            assert!(matches!(l[0].state, State::Waiting));
         }
     }
 

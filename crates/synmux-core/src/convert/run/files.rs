@@ -1,5 +1,6 @@
 // Moving files without overwriting, the work folder and the filter script.
 use super::*;
+use crate::batch::scripts;
 use crate::media::files;
 use crate::media::model::Row;
 
@@ -153,7 +154,11 @@ pub(super) fn script_gone(path: &Path) -> String {
 pub fn read_script(path: &Path) -> Result<Arc<[u8]>, String> {
     // what it imports may have changed as well: ask it again
     *lock(&PROBED) = None;
-    std::fs::read(path).map(Arc::from).map_err(|_| script_gone(path))
+    let file = scripts::script_file(path);
+    let bytes = std::fs::read(&file).map_err(|_| script_gone(path))?;
+    // a copy's last line is for the app, not for the script
+    let keep = std::str::from_utf8(&bytes).map_or(bytes.len(), |t| scripts::split(&file, t).0.len());
+    Ok(Arc::from(&bytes[..keep]))
 }
 
 static TMP_N: AtomicU32 = AtomicU32::new(0);
@@ -558,10 +563,11 @@ impl<'a> Runner<'a> {
         };
         let mut args = filter::plan(v, fps, &f, crop, e.gpu, &[], None, &mut Vec::new())?.args;
         args.push(format!("probe={}x{}@{}:{}:{}", v.width & !1, v.height & !1, fps.0, fps.1, if ten_bit { 10 } else { 8 }));
-        let answer = self.probe(e, f.script_text.clone().unwrap_or_default(), path, args)?;
+        let name = scripts::script_name(path);
+        let answer = self.probe(e, f.script_text.clone().unwrap_or_default(), &name, args)?;
         let mut plan = filter::plan(v, fps, &f, crop, e.gpu, &[], Some(&answer), &mut self.notes)?;
         plan.args.push(format!("script={}", self.tmp.join(OWN_SCRIPT).display()));
-        plan.args.push(format!("script_name={}", path.display()));
+        plan.args.push(format!("script_name={}", name.display()));
         Ok(plan)
     }
 
@@ -585,6 +591,10 @@ impl<'a> Runner<'a> {
             }
             if prepared::own_failure(code) && !self.processor && on_card(&key.3, Some(&text)) {
                 self.check()?;
+                // an error in the script's card branch is not lost with the card's
+                if let Some(line) = said.filter(|l| code == Some(2) && !self.notes.contains(l)) {
+                    self.notes.push(line);
+                }
                 self.processor = true;
                 continue;
             }

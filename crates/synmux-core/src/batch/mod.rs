@@ -6,6 +6,7 @@ pub mod plan;
 pub mod profiles;
 pub mod queue;
 pub mod saved;
+pub mod scripts;
 pub mod select;
 pub mod settings;
 pub mod watch;
