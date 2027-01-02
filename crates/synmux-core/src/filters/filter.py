@@ -650,9 +650,12 @@ def enlarge(rgb, path, half, tile, row="model", luma=None, on=None):
         out = on_the_card(card_there, clips, model, half, how)
     elif on == "ov" and processor(on) and openvino():
         ov_used = True
-        # one stream: more take several times the memory; f32: some processors would take bf16 by themselves
-        out = core.ov.Model(clips, model, device="CPU", config=lambda: {"NUM_STREAMS": "1", "INFERENCE_PRECISION_HINT": "f32"},
-                            **how)
+        # more streams take more memory: up to 4 on small pieces, where they are faster; measured only on Windows, so one elsewhere
+        small = sys.platform == "win32" and sides[0] * sides[1] <= 256 * 256
+        streams = max(1, min(4, (os.cpu_count() or 1) // 4)) if small else 1
+        # f32: some processors would take bf16 by themselves
+        config = {"NUM_STREAMS": str(streams), "INFERENCE_PRECISION_HINT": "f32"}
+        out = core.ov.Model(clips, model, device="CPU", config=lambda: config, **how)
     else:
         out = core.ort.Model(clips, model, fp16=half and not processor(on), **how, **provider(on))
     out = whole(out)
