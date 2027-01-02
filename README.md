@@ -155,7 +155,7 @@ Every test target and the map of the source: [Testing](docs/GUIDE.md#testing) an
 - [VapourSynth](https://www.vapoursynth.com), [AviSynth+](https://github.com/AviSynth/AviSynthPlus) and [BestSource](https://github.com/vapoursynth/bestsource) for scripts
 - [Opus tools](https://opus-codec.org) for Opus
 - [PyTorch](https://pytorch.org), [spandrel](https://github.com/chaiNNer-org/spandrel) and [ONNX](https://onnx.ai) for PyTorch models (Windows and Linux, not macOS): downloaded by a click, not bundled; the model architectures in spandrel have their own licences
-- [vs-mlrt](https://github.com/AmusementClub/vs-mlrt)'s OpenVINO plugin (GPL-3.0-or-later) and [OpenVINO](https://github.com/openvinotoolkit/openvino) (Apache-2.0) for AI models on the processor on Linux: downloaded with the filter engine, not bundled
+- [vs-mlrt](https://github.com/AmusementClub/vs-mlrt)'s OpenVINO plugin (GPL-3.0-or-later) and [OpenVINO](https://github.com/openvinotoolkit/openvino) (Apache-2.0) for AI models on the processor, on Linux and on Windows without a DirectX 12 graphics card: downloaded with the filter engine, not bundled
 
 ## License
 

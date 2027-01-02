@@ -49,28 +49,71 @@ pub struct Model {
     pub tile: u32,
     /// How many pictures it reads for each one it gives.
     pub pictures: u32,
-    /// It runs on the graphics card with the plugin Linux has for that.
-    pub on_card: bool,
-    /// It runs on the processor with OpenVINO, on Linux.
-    pub openvino: bool,
+    pub place: Place,
     /// The file that was checked: `len:time`.
     pub stamp: String,
 }
 
-/// The model's `_run` text for filter.py: `factor:half:tile`, then `:card` when it runs there or `:ov` for OpenVINO.
+/// Where a model runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Place {
+    /// Where filter.py puts it by itself: the card in Windows and macOS, ONNX Runtime on the processor in Linux.
+    Plain,
+    /// On the graphics card with the plugin Linux has for that.
+    Card,
+    /// On the processor with OpenVINO, on Linux and on Windows without a DirectX 12 card.
+    OpenVino,
+    /// On the processor with ONNX Runtime, on Windows without a DirectX 12 card.
+    Processor,
+}
+
+impl Place {
+    /// Whether the model takes the PC's memory.
+    pub(crate) fn on_processor(self) -> bool {
+        match self {
+            Place::Plain => cfg!(target_os = "linux"),
+            Place::Card => false,
+            Place::OpenVino | Place::Processor => true,
+        }
+    }
+
+    /// The same place with ONNX Runtime where OpenVINO was.
+    pub(crate) fn without_openvino(self) -> Place {
+        match self {
+            Place::OpenVino if cfg!(windows) => Place::Processor,
+            Place::OpenVino => Place::Plain,
+            place => place,
+        }
+    }
+}
+
+/// The model's `_run` text for filter.py: `factor:half:tile`, then `:card` when it runs there, `:ov` for OpenVINO or
+/// `:cpu` for Windows's processor.
 pub(crate) fn run_text(m: &Model, tile: u32) -> String {
-    format!("{}:{}:{tile}{}", m.factor, u8::from(m.half), if m.on_card { ":card" } else if m.openvino { ":ov" } else { "" })
+    let place = match m.place {
+        Place::Plain => "",
+        Place::Card => ":card",
+        Place::OpenVino => ":ov",
+        Place::Processor => ":cpu",
+    };
+    format!("{}:{}:{tile}{place}", m.factor, u8::from(m.half))
 }
 
 /// `factor half tile`, then the pictures it reads and `card`, `ov` or `cpu` when it says so, on the last line.
 pub fn parse_model(text: &str, stamp: &str) -> Option<Model> {
     let line = text.trim_end().lines().last()?;
-    let on_card = line.split_whitespace().any(|w| w == "card");
-    let openvino = line.split_whitespace().any(|w| w == "ov");
+    let said = |word| line.split_whitespace().any(|w| w == word);
+    let place = match () {
+        () if said("card") => Place::Card,
+        () if said("ov") => Place::OpenVino,
+        // Linux says it too, and needs no word for it
+        () if said("cpu") && cfg!(windows) => Place::Processor,
+        () => Place::Plain,
+    };
     let mut words = line.split_whitespace().map(|w| w.parse::<u32>().ok());
     let (factor, half, tile) = (words.next()??, words.next()??, words.next()??);
     let pictures = words.next().flatten().unwrap_or(1);
-    (factor > 0).then(|| Model { factor, half: half == 1, tile, pictures, on_card, openvino, stamp: stamp.into() })
+    (factor > 0).then(|| Model { factor, half: half == 1, tile, pictures, place, stamp: stamp.into() })
 }
 
 /// `WxH@num:den par=n:d`, then `assumed` and `enlarged`, each when it is so.
@@ -507,11 +550,17 @@ mod tests {
         let tiled = Model { tile: 512, ..m.clone() };
         // the answer of Linux's check, after its marker
         let card = parse_model("on-card\non-card\n2 1 0 1 card\n", "9:7").unwrap();
-        assert!(card.on_card && !m.on_card && !parse_model("2 0 0 1 cpu", "9:7").unwrap().on_card);
+        assert_eq!((card.place, m.place), (Place::Card, Place::Plain));
+        // Windows without a DirectX 12 card says `cpu` too, and must be told where to run the model
+        let cpu = parse_model("2 0 256 1 cpu", "9:7").unwrap();
+        let (place, text) = if cfg!(windows) { (Place::Processor, "2:0:256:cpu") } else { (Place::Plain, "2:0:256") };
+        assert_eq!((cpu.place, run_text(&cpu, 256).as_str()), (place, text));
         assert_eq!((run_text(&card, 256), run_text(&m, 0)), ("2:1:256:card".to_string(), "2:1:0".to_string()));
         assert_eq!(parse_model("on-card\n", "9:7"), None);
         let ov = parse_model("2 0 256 1 ov\n", "9:7").unwrap();
-        assert!(ov.openvino && !ov.on_card && !card.openvino && !m.openvino);
+        assert_eq!(ov.place, Place::OpenVino);
+        assert_eq!(ov.place.without_openvino(), if cfg!(windows) { Place::Processor } else { Place::Plain });
+        assert!(ov.place.on_processor() && !card.place.on_processor() && m.place.on_processor() == cfg!(target_os = "linux"));
         assert_eq!(run_text(&ov, 256), "2:0:256:ov");
         let p = plan(&v, FILM, &f, None, false, std::slice::from_ref(&tiled), None, &mut Vec::new()).unwrap();
         assert!(p.args.contains(&"model_run=2:1:512".into()), "{:?}", p.args);

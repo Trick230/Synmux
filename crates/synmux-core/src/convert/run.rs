@@ -169,6 +169,12 @@ pub(crate) fn has_model(args: &[String], script_text: Option<&[u8]>) -> bool {
     args.iter().any(|a| a.starts_with("model=") || a.starts_with("model2=")) || script_text.is_some_and(loads)
 }
 
+/// Whether `args` run an AI model on the processor in Windows.
+pub(crate) fn processor_run(args: &[String]) -> bool {
+    let run = |a: &String| a.starts_with("model_run=") || a.starts_with("model2_run=");
+    args.iter().any(|a| run(a) && (a.ends_with(":ov") || a.ends_with(":cpu")))
+}
+
 /// Whether a failed run gives up TensorRT: not when a row that can leave the card says it failed.
 fn drops_trt(trt: bool, to_processor: bool, why: &str) -> bool {
     trt && !(to_processor && ["Filters: denoise: ", "Filters: anti-aliasing: "].iter().any(|row| why.starts_with(row)))
@@ -800,7 +806,7 @@ impl<'a> Runner<'a> {
         // the script failed or crashed; 1 (the encoder left) and 3 (bad input) are judged after the others
         if let Some(p) = midp.as_ref().filter(|p| prepared::own_failure(p.code())) {
             // too little memory for a model, or a crash with one; a kill of ours never gets here
-            let short = LINUX && p.code() == Some(4);
+            let short = !cfg!(target_os = "macos") && p.code() == Some(4);
             let died = p.status.and_then(signal).filter(|_| mid.is_some_and(|m| has_model(&m.args, self.script_text(m).as_deref())));
             if short || died.is_some() {
                 let line = died.map_or_else(|| p.last_line(), signalled);

@@ -174,7 +174,7 @@ impl<'a> Runner<'a> {
     pub(super) fn tensorrt(&mut self, e: &Engine, plan: &filter::Plan, s: &Source, dur: f64) -> R<Vec<Prepared>> {
         let o = self.o;
         let models = o.filters.models();
-        if models.is_empty() {
+        if models.is_empty() || processor_run(&plan.args) {
             return Ok(Vec::new());
         }
         let found = tensorrt::find(&self.tools, self.ctl);

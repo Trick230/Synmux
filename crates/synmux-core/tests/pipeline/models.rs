@@ -271,7 +271,7 @@ fn ai_fit_tries_a_picture_and_tiles_match_the_whole() {
     };
     // on Linux without the limit, or the whole picture would be cut too
     let whole = if cfg!(target_os = "linux") {
-        let limit = "if not LINUX or (max(w, h) <= 256 if tile == 0 else tile <= 256):";
+        let limit = "if not processor(on) or (max(w, h) <= 256 if tile == 0 else tile <= 256):";
         let run = format!("model={}", model.display());
         let (code, out, err) = python(&c, PATCHED, &[limit, "if True:", &run, "model_run=2:1:0"], Some(&src));
         assert_eq!(code, 0, "{err}");
@@ -714,13 +714,13 @@ fn python(c: &Ctx, code: &str, args: &[&str], input: Option<&Path>) -> (i32, Vec
 }
 
 /// filter.py as the module `f`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const IMPORT: &str = "import importlib.util as u, sys, time\ns = u.spec_from_file_location('f', sys.argv[1]); f = u.module_from_spec(s); s.loader.exec_module(f); f.ERR = sys.stderr\n";
 
 /// filter.py run as it is, with its text `argv[2]` replaced by `argv[3]`.
 const PATCHED: &str = "import sys\npath, old, new = sys.argv[1:4]\ntext = open(path, encoding='utf-8').read()\nassert text.count(old) == 1\nsys.argv = [path, *sys.argv[4:]]\nexec(compile(text.replace(old, new), path, 'exec'), {'__name__': '__main__'})";
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const NO_ROOM: &str = "Filters: AI model: Not enough free memory for this model";
 
 /// The file whose lock lets one process at a time have a model.
@@ -1278,7 +1278,7 @@ fn ai_script_that_loads_the_cards_plugin_is_refused() {
 const PATCHED_ALL: &str = "import json, sys\npath, pairs = sys.argv[1:3]\ntext = open(path, encoding='utf-8').read()\nfor old, new in json.loads(pairs):\n    assert text.count(old) == 1, old\n    text = text.replace(old, new)\nsys.argv = [path, *sys.argv[3:]]\nexec(compile(text, path, 'exec'), {'__name__': '__main__'})";
 
 /// A 3x3 mean of each channel, then twice the size: pieces that do not overlap would show a seam.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn blurring_model() -> Vec<u8> {
     let raw: Vec<u8> = (0..81).flat_map(|i| (if (i / 27) == (i / 9 % 3) { 1.0f32 / 9.0 } else { 0.0 }).to_le_bytes()).collect();
     let weights = [pb_int(1, 3), pb_int(1, 3), pb_int(1, 3), pb_int(1, 3), pb_int(2, 1), pb(8, "k"), pb(9, raw)].concat();
@@ -1350,7 +1350,7 @@ sys.exit(0 if names and all('llvmpipe' in name for name in names) else 7)
 core = vs.core
 core.max_cache_size = 1024  # MB, as main() sets it
 f.choose = lambda devices: dict(index=0, type=devices[0]['type'], vendor_id=devices[0]['vendor_id'], device_id=devices[0]['device_id'], half=False)
-f.limited = lambda path, w, h, tile: tile  # or the whole would be cut too
+f.limited = lambda path, w, h, tile, on=None: tile  # or the whole would be cut too
 model = sys.argv[2]
 assert f.for_card(model)
 blank = core.std.BlankClip(width=640, height=384, format=vs.RGBS, length=1)
@@ -1429,7 +1429,7 @@ assert numpy.abs(whole - plain).max() <= 0.02 and numpy.abs(pieces - plain).max(
     assert_eq!((code, said.as_str()), (2, "Filters: AI model: broken here"));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn ov_ctx(name: &str) -> Option<Ctx> {
     let c = ai_ctx(name)?;
     if !Engine::find(&c.t).unwrap().ov {
@@ -1439,7 +1439,7 @@ fn ov_ctx(name: &str) -> Option<Ctx> {
     Some(c)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn ai_openvino_gives_what_onnx_runtime_gives() {
     let Some(c) = ov_ctx("ai_ov") else { return };
@@ -1453,7 +1453,7 @@ picture = blank.std.ModifyFrame(blank, f.texture)
 def made(on):
     with f.enlarge(picture, sys.argv[2], False, 256, on=on)[0].get_frame(0) as frame:
         return numpy.stack([numpy.asarray(frame[p]) for p in range(3)])
-plain = made(None)
+plain = made('cpu' if sys.platform == 'win32' else None)  # Windows goes to the card without a word
 assert not f.ov_used
 assert numpy.abs(made('ov') - plain).max() <= 0.02
 assert f.ov_used
@@ -1463,6 +1463,103 @@ assert f.ov_used
     assert_eq!(code, 0, "{said}");
     let (code, out, err) = filter_py(&c, &y4m_clip(&c), &[format!("check={}", model.display()), "on=ov".into()]);
     assert!(code == 0 && String::from_utf8_lossy(&out).trim().ends_with(" ov"), "{code} {err}");
+}
+
+/// SYNMUX_NO_CARD for the test that holds this, which must hold the tests' lock too: let go of before its Ctx.
+#[cfg(windows)]
+struct NoCard;
+
+#[cfg(windows)]
+impl NoCard {
+    fn set() -> NoCard {
+        std::env::set_var("SYNMUX_NO_CARD", "1");
+        NoCard
+    }
+}
+
+#[cfg(windows)]
+impl Drop for NoCard {
+    fn drop(&mut self) {
+        std::env::remove_var("SYNMUX_NO_CARD");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn ai_without_a_card_the_model_runs_on_the_processor() {
+    let Some(c) = ai_ctx("ai_no_card") else { return };
+    let src = filter_clip(&c, "testsrc2=size=320x240:rate=24:duration=1", &[]);
+    let pictures = y4m_clip(&c);
+    let model = model_file(&c, "x2.onnx", &enlarging(2, 2, 3));
+    let check = format!("check={}", model.display());
+    let ov = Engine::find(&c.t).unwrap().ov;
+    let _without = NoCard::set();
+    let (code, _, err) = filter_py(&c, &pictures, std::slice::from_ref(&check));
+    assert!(code == 2 && err.trim_end().ends_with("Filters: AI model: No DirectX 12 graphics card"), "{code} {err}");
+    for on in if ov { &["cpu", "ov"][..] } else { &["cpu"][..] } {
+        let (code, out, err) = filter_py(&c, &pictures, &[check.clone(), format!("on={on}")]);
+        assert!(code == 0 && String::from_utf8_lossy(&out).trim().ends_with(&format!(" {on}")), "{on} {code} {err}");
+    }
+    // the rows, and a script of the user's own that asks for OpenVINO, which gives way where there is none
+    let text = format!("clip = ai_model(clip, r'{}', 2, False, 0, matrix, on='ov')\nclip.set_output()\n", model.display());
+    let rows = Filters { model: Some(model.clone()), ..Default::default() };
+    for (at, (filters, slowly)) in [(rows, true), (own_script(&c, "own.vpy", &text), false)].into_iter().enumerate() {
+        let d = c.dir.join(format!("out{at}"));
+        let (out, note) = done(run(&c, &job(&c, &src), &filter_opts(&d, filters), &[]));
+        let v = video_of(&c, &out);
+        assert_eq!((v.width, v.height, frames_of(&c, &out)), (640, 480, 24), "{}", ff_text(&c.t, &out));
+        assert_eq!(note.contains("runs on the processor, slowly"), slowly, "{note}");
+    }
+    // too little memory to load it
+    let (code, _, said) = python(&c, PATCHED, &["START = 4 << 30", "START = 1 << 60", &check, "on=cpu"], None);
+    assert_eq!((code, said.as_str()), (4, NO_ROOM));
+    // another failure of the card is its own: not the line that sends the model to the processor
+    let raised = "raise RuntimeError(\"No DirectX 12 graphics card\")\n\n    class Desc";
+    let (code, _, said) = python(&c, PATCHED, &[raised, "raise RuntimeError(\"broken card\")\n\n    class Desc", &check], None);
+    assert_eq!((code, said.as_str()), (2, "Filters: AI model: broken card"));
+}
+
+#[cfg(windows)]
+#[test]
+fn ai_the_processor_gives_the_cards_picture() {
+    let Some(c) = ai_ctx("ai_processor") else { return };
+    let model = model_file(&c, "blur.onnx", &blurring_model());
+    let on: &[&str] = if Engine::find(&c.t).unwrap().ov { &["cpu", "ov"] } else { &["cpu"] };
+    let code = format!(
+        r#"{IMPORT}import numpy, vapoursynth as vs
+core = vs.core
+core.max_cache_size = 1024  # MB, as main() sets it for a model on the processor
+blank = core.std.BlankClip(width=640, height=384, format=vs.RGBS, length=1)
+picture = blank.std.ModifyFrame(blank, f.texture)
+def made(on):
+    with f.enlarge(picture, sys.argv[2], False, 256, on=on)[0].get_frame(0) as frame:
+        return numpy.stack([numpy.asarray(frame[p]) for p in range(3)])
+try:
+    want = made(None)
+except RuntimeError as e:
+    assert 'No DirectX 12 graphics card' in str(e), e
+    sys.exit(0)
+assert not f.shared
+def card(*a):
+    raise AssertionError('card() for the processor')
+f.card = card
+for on in sys.argv[3:]:
+    assert numpy.abs(made(on) - want).max() <= 0.02, on
+assert f.shared
+"#
+    );
+    let args: Vec<&str> = [model.to_str().unwrap()].iter().chain(on).copied().collect();
+    let (code, _, said) = python(&c, &code, &args, None);
+    assert_eq!(code, 0, "{said}");
+}
+
+#[cfg(windows)]
+#[test]
+fn ai_the_memory_watchdog_ends_the_process_on_windows() {
+    let Some(c) = ai_ctx("ai_watchdog") else { return };
+    let code = format!("{IMPORT}f.FLOOR = 1 << 60; f.step = 'AI model'; f.guard(); time.sleep(10)");
+    let (code, _, said) = python(&c, &code, &[], None);
+    assert_eq!((code, said.as_str()), (4, NO_ROOM));
 }
 
 #[cfg(target_os = "linux")]

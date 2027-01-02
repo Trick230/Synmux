@@ -217,6 +217,8 @@ impl Kept {
         let l = live.as_mut()?;
         l.base += STEP;
         let model = has_model(&l.args, r.script_text(script).as_deref());
+        // only a model in the PC's memory is waited for
+        let shared = LINUX || processor_run(&l.args);
         let (ctl, input, output, head, base, child) = (&l.ctl, &mut l.input, &mut l.output, &l.head, l.base, &mut l.child);
 
         let patience = if base == STEP { LOADING } else { PATIENCE };
@@ -253,7 +255,7 @@ impl Kept {
                 }
             };
             // before anything here kills it
-            *short = (LINUX && made.is_none()).then(|| ran_short(ctl, child, model)).flatten();
+            *short = (shared && made.is_none()).then(|| ran_short(ctl, child, model)).flatten();
             let sound = !emptied.load(Ordering::SeqCst) || r.ctl.cancelled() || decoded(&mut decp);
             enough.store(true, Ordering::SeqCst);
             decp.kill();
@@ -267,7 +269,7 @@ impl Kept {
             let sent = matches!(relay.join(), Ok(Ok(())));
             let made = made.filter(|_| sound && sent);
             // it can also end between its answer and the last picture given to it
-            if LINUX && !sent && short.is_none() {
+            if shared && !sent && short.is_none() {
                 *short = ran_short(ctl, child, model);
             }
             made

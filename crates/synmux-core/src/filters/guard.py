@@ -1,13 +1,15 @@
-# Linux's guards for a process with an AI model. Rust joins this file in front of filter.py and of source.py, which set
-# ERR, the stream for the line that says why, and may set `prefix` and `step`, its first words.
+# The guards for a process with an AI model that takes the PC's memory: Linux's, and Windows's on the processor. Rust
+# joins this file in front of filter.py and of source.py, which set ERR, the stream for the line that says why, and may set
+# `prefix` and `step`, its first words.
 import os
 import sys
 import threading
 import time
 
 LINUX = sys.platform.startswith("linux")
+shared = LINUX  # a model takes the PC's memory and guard() watches it; on Windows guard() says so
 NO_MEMORY = "Not enough free memory for this model" if LINUX else "Not enough graphics card memory for this model"
-FLOOR = 3 << 29  # bytes of memory that a model leaves free on Linux
+FLOOR = 3 << 29  # bytes of memory that a model leaves free
 START = 4 << 30  # the least there must be to load one
 LOCK_WAIT = 30  # seconds for another process's model to leave
 AI = r"\b(ort|onnx|mlrt|ncnn|vsscale|vsmlrt|DPIR|ArtCNN)\b"  # what a script that loads a model by itself says
@@ -15,6 +17,7 @@ NCNN_SCRIPT = "Scripts can use the graphics card for AI models only through ai_m
 watched = None  # the files with the used and the total memory of the graphics card in use
 prefix = "Filters"
 step = "start"
+status = None  # Windows: what available() reads into, made once
 guarded = None  # the lock's file, once guard() ran
 refused = None  # why it did not get it
 
@@ -28,7 +31,19 @@ class Refused(Exception):
 
 
 def available():
-    """Linux: the bytes of memory that can still be had."""
+    """The bytes of memory that can still be had."""
+    if not LINUX:  # Windows: the smaller of the free physical memory and the free commit
+        import ctypes
+        global status
+        if status is None:
+            class Status(ctypes.Structure):  # MEMORYSTATUSEX
+                _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32)] + [(n, ctypes.c_uint64) for n in (
+                    "physical", "free", "commit", "free_commit", "virtual", "free_virtual", "extended")]
+
+            status = Status(ctypes.sizeof(Status))
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            raise OSError("GlobalMemoryStatusEx failed")
+        return min(status.free, status.free_commit)
     with open("/proc/meminfo", "rb") as f:
         for line in f:
             if line.startswith(b"MemAvailable:"):
@@ -37,7 +52,7 @@ def available():
 
 
 def room(need):
-    """Linux: raises NoFit unless `need` bytes of memory can be had."""
+    """Raises NoFit unless `need` bytes of memory can be had."""
     if available() < need:
         raise NoFit(NO_MEMORY)
 
@@ -99,26 +114,29 @@ def sysfs(path):
 
 
 def guard(alone=True):
-    """Linux, once per process and before a model is loaded: the kernel is to take this process first, one process at a
-    time has a model, and it ends before the memory does, which the graphics card shares. `alone`
+    """Once per process and before a model is loaded: it ends before the memory does. On Linux also: the kernel is to
+    take this process first, one process at a time has a model, and the graphics card shares that memory. `alone`
     False, for what only reads a script (source.py's `info`): no lock, and it leaves before the watchdog of the job
     that has it."""
-    global guarded, refused
+    global guarded, refused, shared, NO_MEMORY
     if guarded is not None:
         return
     if refused:
         raise RuntimeError(refused)
-    try:
-        with open("/proc/self/oom_score_adj", "w") as f:
-            f.write("1000")
-    except OSError:
-        pass
-    held = locked() if alone else True
+    if LINUX:
+        try:
+            with open("/proc/self/oom_score_adj", "w") as f:
+                f.write("1000")
+        except OSError:
+            pass
+    else:
+        shared, NO_MEMORY = True, "Not enough free memory for this model"
+    held = locked() if alone and LINUX else True
     floor = FLOOR if alone else 2 * FLOOR
     try:
         available()
     except OSError as e:
-        refused = "Cannot read the free memory (/proc/meminfo)"
+        refused = "Cannot read the free memory (/proc/meminfo)" if LINUX else "Cannot read the free memory"
         raise RuntimeError(refused) from e
 
     def watch():

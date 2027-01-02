@@ -137,7 +137,8 @@ A join has only **Cancel**. **Retry failed**, at the top of the list when a file
 every failed file: with no run it starts just those, and during a run they join it.
 
 On Linux the queue or watch also stops when an AI model runs out of memory, crashes or takes too long
-on one piece. The other files stay waiting, and nothing is tried again until you start it.
+on one piece; on Windows without a DirectX 12 card, when it runs out of memory or takes too long. The other
+files stay waiting, and nothing is tried again until you start it.
 
 **When done**: **Queue**, beside **Start** and also there during a run, offers **When done:
 nothing**, **sleep** or **shut down**. It is off at every launch and is never saved. While it is not
@@ -831,8 +832,9 @@ malicious file.
 - Windows, macOS on Apple silicon, and Linux with the limits [below](#ai-models-on-linux).
 - Needs the [filter engine](#filter-engine) with its ONNX plugin (an engine installed before it: **Update**
   it in Settings).
-- On Windows it needs a DirectX 12 graphics card. There is no processor fallback. Of several cards, the one
-  with the most memory of its own is used. Tested only on an NVIDIA RTX 4060, not on AMD or Intel.
+- On Windows it runs on a DirectX 12 graphics card; a PC without one runs it on the
+  [processor](#ai-models-on-windows-without-a-directx-12-card). Of several cards, the one with the most memory
+  of its own is used. Tested only on an NVIDIA RTX 4060, not on AMD or Intel.
 - On macOS it runs through Core ML, on the Neural Engine, the graphics or the processor as macOS chooses. What
   Core ML lacks runs on the processor, slowly. Every model is compared with the processor before it is used, and
   refused if the two pictures differ. Not tested on a real Mac's hardware.
@@ -845,7 +847,8 @@ malicious file.
   at a change of scene the nearest picture of the same scene is given again. Only `.onnx` files: the
   conversion of `.pth` files does not know these architectures.
 - When a picture does not fit the graphics card's memory, Synmux cuts it into overlapping pieces, as
-  large as fit (at most 1024, 768, 512 or 256 pixels a side; on Linux always at most 256). Small ones are slower.
+  large as fit (at most 1024, 768, 512 or 256 pixels a side; on Linux, and on the processor in Windows, always at
+  most 256). Small ones are slower.
   The pieces fade into each other, so no line shows between them, but a model that sets the brightness from what it
   sees may still leave slight differences in tone from one to the next.
 - A picture that is exactly the one before it is not enlarged again, which helps with screen recordings and
@@ -862,6 +865,18 @@ malicious file.
 - Most models are made for SDR video; an HDR source gets a note.
 - Slow. One measured example, the model alone on the RTX 4060 with DirectML: a light x2 model ran at about 7 fps from
   1080p to 4K.
+
+#### AI models on Windows without a DirectX 12 card
+
+- Only a PC with no DirectX 12 graphics card, or whose card cannot run DirectX 12, uses the processor. Any other
+  failure of a card stays an error.
+- A model runs with OpenVINO, or else with ONNX Runtime, slowly, with a note. OpenVINO's picture of the model is
+  compared with ONNX Runtime's first, as on Linux. The filter engine installs OpenVINO only on such a PC (an
+  engine installed before: **Update** it in Settings).
+- Pictures are cut into overlapping pieces of at most 256 pixels a side, or the model's own fixed square.
+- A model needs 4 GB of free memory to start, and its process ends by itself when less than 1.5 GB is left. When
+  memory runs out, or the try of one piece takes too long, the job stops and the queue or watch stops too.
+- Not tested on a PC without a card.
 
 #### AI models on Linux
 
@@ -1000,6 +1015,8 @@ clip.set_output()
 - On Linux `ai_model` runs on the processor, with OpenVINO with `on='ov'` last, or on the graphics card with
   `on='card'` last: see [AI models on Linux](#ai-models-on-linux). In a script neither picture is compared with
   ONNX Runtime's on the processor, and without a usable card or OpenVINO the model runs there with no note.
+- On Windows `ai_model` runs on the graphics card; with `on='ov'` last it runs on the processor, with OpenVINO,
+  or with ONNX Runtime where the filter engine has no OpenVINO.
 - Encoded video is always 4:2:0. The colour of 4:2:2 and 4:4:4 sources is reduced after deinterlacing and before
   the other filters. In interlaced video that is not deinterlaced and whose height is not divisible by 4 this can
   blur colour between the fields.
@@ -1033,15 +1050,15 @@ clip.set_output()
 | AI model: reads N pictures for each one | The model also looks at the pictures around the one it gives |
 | Filters: AI model: The graphics card draws this model wrong | The card's picture is not PyTorch's: the converted model is not used. On macOS, Core ML's picture is not the processor's: the model is not used |
 | Filters: AI model: The graphics card cannot run this model | The card cannot load or run the converted model |
-| Filters: AI model: The converted model gives a wrong picture | On Linux, the processor's picture is not PyTorch's: the converted model is not used |
-| Filters: AI model: The converted model cannot be run | On Linux, the processor cannot load or run the converted model |
+| Filters: AI model: The converted model gives a wrong picture | On Linux, and on Windows without a DirectX 12 card, the processor's picture is not PyTorch's: the converted model is not used |
+| Filters: AI model: The converted model cannot be run | On Linux, and on Windows without a DirectX 12 card, the processor cannot load or run the converted model |
 | Filters: AI model: The converted model is damaged. Delete the models folder beside the tools folder | A kept file is not whole |
-| AI model: runs on the processor, slowly | On Linux there is no card with Vulkan that can run this model, or the filter engine needs an **Update** in Settings: the processor runs it. Only short clips are practical. The job goes on |
-| Filters: AI model: Not enough free memory for this model | On Linux, close other programs or use a lighter model. The queue stops |
+| AI model: runs on the processor, slowly | On Linux there is no card with Vulkan that can run this model, or the filter engine needs an **Update** in Settings; on Windows there is no DirectX 12 card: the processor runs it. Only short clips are practical. The job goes on |
+| Filters: AI model: Not enough free memory for this model | On Linux, and on Windows without a DirectX 12 card, close other programs or use a lighter model. The queue stops |
 | Filters: AI model: The graphics card cannot be used | On Linux, the card was there when the model was chosen but not when it ran. The queue stops |
 | Filters: AI model: The graphics card failed: REASON | On Linux, the driver reported an error while the model ran. The queue stops |
 | Filters: AI model: The model's engine crashed (signal N) | On Linux, the model's process was ended by a signal. The queue stops |
-| Filters: AI model: The model took longer than N s for one piece | On Linux, one piece took longer than N seconds. The queue stops and nothing is tried again |
+| Filters: AI model: The model took longer than N s for one piece | On Linux, and on Windows without a DirectX 12 card, one piece took longer than N seconds. The queue stops and nothing is tried again |
 | Another AI model is already running in Synmux | On Linux, another model's process holds the lock. Wait for it to finish, then start again. The job fails |
 | Scripts can use the graphics card for AI models only through ai_model() | On Linux, a script loaded the ncnn plugin itself, which is refused. Use `ai_model()` in the script |
 | The graphics card failed in the filters. The processor was used. | The filters failed on the card and were run again on the processor. The job goes on, only slower |
@@ -1096,7 +1113,8 @@ QTGMC. A script of your own is started again for each picture. This is not real-
 
 **Filter engine** in Settings (the gear) installs an isolated Python 3.14 with
 VapourSynth, filter plugins and the ONNX plugin for AI models into `<tools folder>/filters`; on Linux also the ncnn
-plugin, which runs them on the graphics card, and the OpenVINO plugin, which runs them on the processor, each at a fixed version and SHA-256. Nothing is installed in or changed on the system. Only the
+plugin, which runs them on the graphics card, and the OpenVINO plugin, which runs them on the processor (on Windows
+only on a PC without a DirectX 12 card, a 78 MB download), each at a fixed version and SHA-256. Nothing is installed in or changed on the system. Only the
 video filters that need VapourSynth use it; see [Video filters](#video-filters).
 
 **Requirements**

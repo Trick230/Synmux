@@ -19,7 +19,14 @@ const FFMPEG: &str = if cfg!(windows) { "ffmpeg/ffmpeg.exe" } else { "ffmpeg/ffm
 const SITE: &str = if cfg!(windows) { "py/Lib/site-packages/vapoursynth" } else { "py/lib/python3.14/site-packages/vapoursynth" };
 
 const NCNN_SHA256: &str = "a87d642169c9ff60e80bff54c178991943e3ec4403dca111558dc38702969e44";
-const OPENVINO_SHA256: &str = "360661ad0684ba4f76eab72cd9677a04bad80d49f07a12575f5aaf6ed8180d34";
+const OPENVINO_SHA256: &str = if cfg!(windows) {
+    "df7f1f8284934263e8070d93490037d2541d074462dd6f97359aec1a883e5a0a"
+} else {
+    "360661ad0684ba4f76eab72cd9677a04bad80d49f07a12575f5aaf6ed8180d34"
+};
+/// The files of OpenVINO's Windows plugin, beside vsov.dll, that stay in the engine.
+const OPENVINO_KEPT: [&str; 5] =
+    ["openvino.dll", "openvino_c.dll", "openvino_intel_cpu_plugin.dll", "openvino_onnx_frontend.dll", "tbb12.dll"];
 
 const PIP: &[u8] = b"fake pip";
 const ZIP: &[u8] = b"fake python";
@@ -55,6 +62,8 @@ enum Test {
 struct Fake {
     test: Cell<Test>,
     names_ok: Cell<bool>,
+    /// The PC has a DirectX 12 card.
+    card: Cell<bool>,
     names_timeout: Cell<bool>,
     hold_tmp: Cell<bool>,
     held: RefCell<Option<std::fs::File>>,
@@ -82,6 +91,7 @@ impl Fake {
         Fake {
             test: Cell::new(Test::Pass),
             names_ok: Cell::new(true),
+            card: Cell::new(true),
             names_timeout: Cell::new(false),
             hold_tmp: Cell::new(false),
             held: RefCell::new(None),
@@ -136,6 +146,10 @@ impl Steps for Fake {
     fn microsoft(&self, file: &Path) -> bool {
         assert!(file.is_file(), "{file:?}");
         self.unsigned.get().is_none_or(|d| !file.ends_with(d))
+    }
+
+    fn card(&self) -> bool {
+        self.card.get()
     }
 
     fn run(&self, cmd: Command, _: &str, _: Duration, ctl: &Control) -> Result<Done, Error> {
@@ -249,6 +263,8 @@ impl Steps for Fake {
                             items.push(format!(
                                 r#"{{"download_info":{{"url":"https://files.pythonhosted.org/ncnn.whl","archive_info":{{"hashes":{{"sha256":"{NCNN_SHA256}"}}}}}},"is_direct":false,"metadata":{{"name":"vapoursynth-mlrt-ncnn","version":"17.1.2"}}}}"#
                             ));
+                        }
+                        if cfg!(target_os = "linux") || cfg!(windows) && !self.card.get() {
                             items.push(format!(
                                 r#"{{"download_info":{{"url":"https://files.pythonhosted.org/ov.whl","archive_info":{{"hashes":{{"sha256":"{OPENVINO_SHA256}"}}}}}},"is_direct":false,"metadata":{{"name":"vapoursynth-mlrt-ov","version":"17.1.1"}}}}"#
                             ));
@@ -267,6 +283,15 @@ impl Steps for Fake {
                             std::fs::write(site.join("plugins/libvsncnn.so"), "x").unwrap();
                             std::fs::create_dir_all(site.join("plugins/ov")).unwrap();
                             std::fs::write(site.join("plugins/ov/libvsov.so"), "x").unwrap();
+                        }
+                        if cfg!(windows) && !self.card.get() {
+                            std::fs::create_dir_all(site.join("plugins/ov/vsov")).unwrap();
+                            for file in ["manifest.vs", "vsov.dll", "vsov/cache.json", "vsov/openvino_intel_gpu_plugin.dll"] {
+                                std::fs::write(site.join("plugins/ov").join(file), "x").unwrap();
+                            }
+                            for file in OPENVINO_KEPT {
+                                std::fs::write(site.join("plugins/ov/vsov").join(file), "x").unwrap();
+                            }
                         }
                         if self.cancel_at_install.get() {
                             ctl.cancel();
@@ -668,6 +693,37 @@ fn an_openvino_that_does_not_run_never_fails_the_install() {
         assert_eq!((e.ov, f.count("ov")), (ok, 1));
         let site = e.vspipe.parent().unwrap();
         assert!(site.join("aside/ov/libvsov.so").is_file() && !site.join("plugins/ov").exists());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_gets_openvino_only_without_a_directx_12_card() {
+    let files = |dir: &Path| {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    };
+    // no card and OpenVINO runs, no card and it does not, a card
+    for (card, ok) in [(false, true), (false, false), (true, true)] {
+        let (t, _) = tools("ov");
+        let f = Fake::new();
+        f.card.set(card);
+        f.ov_ok.set(ok);
+        assert_eq!(up(&f, &t, Kind::Install), installed(), "{card} {ok}");
+        let e = Engine::find(&t).unwrap();
+        assert_eq!((e.ov, f.count("ov")), (!card && ok, usize::from(!card)), "{card} {ok}");
+        let lock = std::fs::read_to_string(e.dir.join("lock.txt")).unwrap();
+        assert_eq!(lock.contains(&format!("vapoursynth-mlrt-ov==17.1.1 --hash=sha256:{OPENVINO_SHA256}")), !card, "{lock}");
+        assert!(!lock.contains("ncnn"), "{lock}");
+        let site = e.vspipe.parent().unwrap();
+        assert!(!site.join("plugins/ov").exists());
+        if card {
+            assert!(!site.join("aside").exists());
+        } else {
+            assert_eq!(files(&site.join("aside/ov")), ["vsov", "vsov.dll"]);
+            assert_eq!(files(&site.join("aside/ov/vsov")), OPENVINO_KEPT);
+        }
     }
 }
 

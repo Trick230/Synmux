@@ -51,20 +51,33 @@ const REQUIREMENTS: &[&str] = &[
 const NCNN: &str = "vapoursynth-mlrt-ncnn==17.1.2";
 const NCNN_SHA256: &str = "a87d642169c9ff60e80bff54c178991943e3ec4403dca111558dc38702969e44";
 
-/// The plugin that runs AI models with OpenVINO on the processor, Linux only, and the one file of it that is accepted.
+/// The plugin that runs AI models with OpenVINO on the processor, on Linux and on Windows without a DirectX 12 card,
+/// and the one file of it that is accepted on each.
 const OPENVINO: &str = "vapoursynth-mlrt-ov==17.1.1";
-const OPENVINO_SHA256: &str = "360661ad0684ba4f76eab72cd9677a04bad80d49f07a12575f5aaf6ed8180d34";
+const OPENVINO_SHA256: &str = if cfg!(windows) {
+    "df7f1f8284934263e8070d93490037d2541d074462dd6f97359aec1a883e5a0a"
+} else {
+    "360661ad0684ba4f76eab72cd9677a04bad80d49f07a12575f5aaf6ed8180d34"
+};
+/// What OpenVINO needs to run a model on the processor in Windows; the rest of the plugin is for Intel's GPU and NPU.
+const OPENVINO_KEPT: [&str; 5] =
+    ["openvino.dll", "openvino_c.dll", "openvino_intel_cpu_plugin.dll", "openvino_onnx_frontend.dll", "tbb12.dll"];
 
 /// REQUIREMENTS without what this system cannot use. fmtconv has no Linux wheel (vsjetpack asks it only for BM3D on RGB);
-/// the AI models' plugin runs on DirectX in Windows, on Core ML in macOS and, as installed here, on the processor in Linux;
+/// the AI models' plugin runs on DirectX in Windows, on Core ML in macOS and, as installed here, on the processor in Linux.
+/// On Windows without a DirectX 12 card the models run on the processor, where OpenVINO is installed too.
 /// CUDA is 270 MB of downloads.
 /// macOS has neither CUDA nor a build of DFTTest's usual processor backend for Apple silicon.
-fn requirements(os: &str, nvidia: bool) -> Vec<&'static str> {
+fn requirements(os: &str, nvidia: bool, card: bool) -> Vec<&'static str> {
     let (windows, macos) = (os == "windows", os == "macos");
     let nvidia = nvidia && !macos;
     let kept = REQUIREMENTS.iter().filter(|r| windows || **r != "vapoursynth-fmtconv");
     // AI models on the card, and with OpenVINO on the processor
-    let models: &[&str] = if os == "linux" { &[NCNN, OPENVINO] } else { &[] };
+    let models: &[&str] = match os {
+        "linux" => &[NCNN, OPENVINO],
+        "windows" if !card => &[OPENVINO],
+        _ => &[],
+    };
     let models = models.iter().copied();
     if windows || nvidia {
         return kept.copied().chain(models).collect();
@@ -260,7 +273,8 @@ def run(mode, path, out):
         return "ok " + fastest(mode == "cuda")
     if mode == "ov":  # a process of its own: an old processor may not run it
         step = "openvino"
-        core.std.LoadPlugin(os.path.join(os.path.dirname(vs.__file__), "aside", "ov", "libvsov.so"))
+        plugin = "vsov.dll" if sys.platform == "win32" else "libvsov.so"
+        core.std.LoadPlugin(os.path.join(os.path.dirname(vs.__file__), "aside", "ov", plugin))
         core.ov.Version()
         return "ok"
     step = "VapourSynth version"
@@ -439,6 +453,11 @@ pub trait Steps {
         nvidia_driver()
     }
 
+    /// Whether the PC has a DirectX 12 card for the AI models. Only Windows asks.
+    fn card(&self) -> bool {
+        dx12_card()
+    }
+
     /// The processor's kind: which builds can run.
     fn cpu(&self) -> crate::tools::updates::Cpu {
         crate::tools::updates::cpu()
@@ -577,7 +596,7 @@ pub struct Engine {
     pub ort: bool,
     /// The one that runs them on the graphics card, on Linux.
     pub ncnn: bool,
-    /// OpenVINO runs them on the processor, on Linux.
+    /// OpenVINO runs them on the processor, on Linux and on Windows without a DirectX 12 card.
     pub ov: bool,
     _marker: Arc<File>,
 }
@@ -1317,6 +1336,12 @@ impl Op<'_> {
             put_ncnn_aside(vspipe_exe(&dir).parent().unwrap()).map_err(failed)?;
             put_ov_aside(vspipe_exe(&dir).parent().unwrap()).map_err(failed)?;
         }
+        // Windows has it only without a DirectX 12 card
+        let windows_ov = cfg!(windows) && lock.contains("vapoursynth-mlrt-ov==");
+        if windows_ov {
+            let vapoursynth = vspipe_exe(&dir).parent().unwrap().to_path_buf();
+            put_ov_aside(&vapoursynth).and_then(|()| slim_ov(&vapoursynth.join("aside/ov"))).map_err(failed)?;
+        }
         self.add_vcrt(&dir)?;
 
         self.stage("Testing the engine", 0.85)?;
@@ -1358,7 +1383,7 @@ impl Op<'_> {
         }
 
         let mut ov = false;
-        if cfg!(target_os = "linux") {
+        if cfg!(target_os = "linux") || windows_ov {
             let mut c = self.python_cmd(&dir);
             c.arg(&script).arg("ov").arg(&clip);
             ov = match self.run(c, "OpenVINO test", TEST_TIME) {
@@ -1606,6 +1631,19 @@ fn put_ov_aside(vapoursynth: &Path) -> std::io::Result<()> {
     std::fs::rename(vapoursynth.join("plugins/ov"), vapoursynth.join("aside/ov"))
 }
 
+/// Leaves of the Windows plugin only vsov.dll and, beside it, OPENVINO_KEPT.
+fn slim_ov(ov: &Path) -> std::io::Result<()> {
+    for (dir, kept) in [(ov.to_path_buf(), &["vsov.dll", "vsov"][..]), (ov.join("vsov"), &OPENVINO_KEPT[..])] {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if !kept.iter().any(|k| entry.file_name().eq_ignore_ascii_case(k)) {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 const NOT_AVAILABLE: &str = "The filter engine is not available on this system";
 
 /// Installs or updates the engine. `progress` gets the stage and a fraction 0..1. A cancelled `control`
@@ -1628,7 +1666,7 @@ pub fn update_with(
     tools::updates::need(&["curl", "tar", "gzip"])?;
     let root = root(tools);
     let Some(_lock) = busy(&root)? else { return Ok(Outcome::Busy) };
-    let wanted = requirements(std::env::consts::OS, steps.nvenc());
+    let wanted = requirements(std::env::consts::OS, steps.nvenc(), steps.card());
     let mut op = Op { steps, tools: tools.absolute(), root, wanted, ctl: control, progress, dir: PathBuf::new(), tmp: PathBuf::new() };
     op.update(kind)
 }
@@ -1756,6 +1794,93 @@ pub fn nvidia_driver() -> bool {
         let library = libc::dlopen(c"libnvidia-encode.so.1".as_ptr(), libc::RTLD_LAZY);
         !library.is_null() && libc::dlclose(library) == 0
     }
+}
+
+/// Whether there is a DirectX 12 card, looked for as filter.py's card() does: false only without a hardware adapter or
+/// when Direct3D 12 does not support the one with the most memory. Any other failure counts as a card.
+#[cfg(windows)]
+fn dx12_card() -> bool {
+    use std::ffi::c_void;
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+
+    #[repr(C)]
+    struct Desc {
+        name: [u16; 128],
+        ids: [u32; 4],
+        video: usize,
+        system: usize,
+        shared: usize,
+        luid: [u32; 2],
+        flags: u32,
+    }
+    type Factory = unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> i32;
+    type Device = unsafe extern "system" fn(*mut c_void, i32, *const GUID, *mut *mut c_void) -> i32;
+    type Release = unsafe extern "system" fn(*mut c_void) -> u32;
+    type Adapters = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+    type Describe = unsafe extern "system" fn(*mut c_void, *mut Desc) -> i32;
+    const NOT_FOUND: i32 = 0x887A_0002_u32 as i32;
+    const UNSUPPORTED: i32 = 0x887A_0004_u32 as i32;
+
+    let load = |dll: &str, name: &[u8]| {
+        let dll: Vec<u16> = dll.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: NUL terminated names; the library stays loaded.
+        unsafe {
+            let library = LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if library.is_null() { None } else { GetProcAddress(library, name.as_ptr()) }
+        }
+    };
+    // SAFETY: the method at this place in a COM object's table.
+    let method = |this: *mut c_void, index: usize| unsafe { *(*(this as *const *const *const c_void)).add(index) };
+    let (Some(factory), Some(device)) = (load("dxgi.dll", b"CreateDXGIFactory1\0"), load("d3d12.dll", b"D3D12CreateDevice\0"))
+    else {
+        return true;
+    };
+    // SAFETY: the signatures of the two functions and of IUnknown, IDXGIFactory1 and IDXGIAdapter1; every object
+    // got is released once; D3D12CreateDevice with no place for the device only says whether it could make one.
+    unsafe {
+        let factory: Factory = std::mem::transmute(factory);
+        let device: Device = std::mem::transmute(device);
+        let release = |this| std::mem::transmute::<*const c_void, Release>(method(this, 2))(this);
+        let mut dxgi = std::ptr::null_mut();
+        if factory(&GUID::from_u128(0x770aae78_f26f_4dba_a829_253c83d1b387), &mut dxgi) < 0 {
+            return true;
+        }
+        let mut best: Option<(usize, *mut c_void)> = None;
+        let mut end = 0;
+        for i in 0.. {
+            let mut adapter = std::ptr::null_mut();
+            end = std::mem::transmute::<*const c_void, Adapters>(method(dxgi, 12))(dxgi, i, &mut adapter);
+            if end < 0 {
+                break;
+            }
+            let mut desc: Desc = std::mem::zeroed();
+            let described = std::mem::transmute::<*const c_void, Describe>(method(adapter, 10))(adapter, &mut desc);
+            // not the software adapter
+            if described >= 0 && desc.flags & 2 == 0 && best.is_none_or(|b| desc.video > b.0) {
+                if let Some((_, old)) = best.replace((desc.video, adapter)) {
+                    release(old);
+                }
+            } else {
+                release(adapter);
+            }
+        }
+        let card = match best {
+            Some((_, adapter)) => {
+                let made = device(adapter, 0xb000, &GUID::from_u128(0x189819f1_1db6_4b57_be54_1821339b85f7), std::ptr::null_mut());
+                release(adapter);
+                made != UNSUPPORTED
+            }
+            None => end != NOT_FOUND,
+        };
+        release(dxgi);
+        card
+    }
+}
+
+#[cfg(not(windows))]
+fn dx12_card() -> bool {
+    true
 }
 
 #[cfg(windows)]
@@ -1942,15 +2067,18 @@ mod tests {
 
     #[test]
     fn linux_leaves_out_what_it_cannot_use() {
-        assert_eq!(requirements("windows", false), REQUIREMENTS);
-        let nvidia = requirements("linux", true);
+        assert_eq!(requirements("windows", false, true), REQUIREMENTS);
+        let nvidia = requirements("linux", true, true);
         assert!(nvidia.contains(&"dfttest2[cpu,cufft]") && nvidia.contains(&"vapoursynth-mlrt-ort") && nvidia.len() == REQUIREMENTS.len() + 1);
-        let other = requirements("linux", false);
-        assert!(nvidia.contains(&NCNN) && other.contains(&NCNN) && !requirements("windows", true).contains(&NCNN));
-        assert!(nvidia.contains(&OPENVINO) && other.contains(&OPENVINO) && !requirements("windows", true).contains(&OPENVINO));
+        let other = requirements("linux", false, true);
+        assert!(nvidia.contains(&NCNN) && other.contains(&NCNN) && !requirements("windows", true, true).contains(&NCNN));
+        assert!(nvidia.contains(&OPENVINO) && other.contains(&OPENVINO) && !requirements("windows", true, true).contains(&OPENVINO));
+        // without a DirectX 12 card Windows runs the models on the processor
+        let without = requirements("windows", false, false);
+        assert!(without.contains(&OPENVINO) && !without.contains(&NCNN) && without.len() == REQUIREMENTS.len() + 1);
         assert!(other.contains(&"dfttest2[cpu]") && !other.contains(&"vapoursynth-vszipcu") && other.len() == REQUIREMENTS.len());
-        let mac = requirements("macos", false);
-        assert_eq!(requirements("macos", true), mac);
+        let mac = requirements("macos", false, true);
+        assert_eq!(requirements("macos", true, true), mac);
         let gone = ["vapoursynth-fmtconv", "vapoursynth-vszipcu", "dfttest2[cpu,cufft]"];
         assert!(mac.contains(&"dfttest2[gcc]") && mac.contains(&"vapoursynth-mlrt-ort") && !mac.iter().any(|r| gone.contains(r) || *r == NCNN || *r == OPENVINO) && mac.len() == REQUIREMENTS.len() - 2);
     }
